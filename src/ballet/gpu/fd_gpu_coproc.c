@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "fd_gpu_coproc.h"
+#include "fd_vk_dyn.h"
 #include "../ed25519/fd_curve25519.h"
 #include "../ed25519/fd_f25519.h"
 
@@ -7,7 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <vulkan/vulkan.h>
+
+#if FD_HAS_VULKAN_HEADERS
+
+#include "fd_gpu_shaders_glsl.h"
 
 #ifdef FD_GPU_EMBED_SHADERS
 #include "fd_gpu_shaders_spv.h"
@@ -34,15 +38,21 @@ typedef struct {
 } fd_gpu_push_t;
 
 struct fd_gpu_coproc {
+  fd_vk_api_t                vk;
+  pthread_mutex_t            submit_mu;
+  int                        mu_init;
+
   VkInstance                 instance;
   VkPhysicalDevice           phys_dev;
   VkPhysicalDeviceProperties props;
+  fd_vk_caps_t               caps;
   VkDevice                   device;
   VkQueue                    queue;
   VkCommandPool              cmd_pool;
   VkCommandBuffer            cmd;
   VkQueryPool                query_pool;
   ulong                      ts_mask;
+  uint                       subgroup_size;
   int                        has_bar;
   int                        use_direct_bar;
   char                       dev_name[256];
@@ -111,15 +121,15 @@ alloc_vk_buf( fd_gpu_coproc_t *     gpu,
     .size  = alloc_sz,
     .usage = usage
   };
-  if( vkCreateBuffer( gpu->device, &bci, NULL, &out->handle ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateBuffer( gpu->device, &bci, NULL, &out->handle ) != VK_SUCCESS ) {
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
   VkMemoryRequirements mreq;
-  vkGetBufferMemoryRequirements( gpu->device, out->handle, &mreq );
+  gpu->vk.GetBufferMemoryRequirements( gpu->device, out->handle, &mreq );
 
   VkPhysicalDeviceMemoryProperties mprops;
-  vkGetPhysicalDeviceMemoryProperties( gpu->phys_dev, &mprops );
+  gpu->vk.GetPhysicalDeviceMemoryProperties( gpu->phys_dev, &mprops );
 
   uint mem_idx = UINT32_MAX;
   for( uint i = 0U; i < mprops.memoryTypeCount; i++ ) {
@@ -130,7 +140,7 @@ alloc_vk_buf( fd_gpu_coproc_t *     gpu,
     }
   }
   if( mem_idx == UINT32_MAX ) {
-    vkDestroyBuffer( gpu->device, out->handle, NULL );
+    gpu->vk.DestroyBuffer( gpu->device, out->handle, NULL );
     out->handle = VK_NULL_HANDLE;
     return FD_GPU_COPROC_ERR_VULKAN;
   }
@@ -140,23 +150,23 @@ alloc_vk_buf( fd_gpu_coproc_t *     gpu,
     .allocationSize  = mreq.size,
     .memoryTypeIndex = mem_idx
   };
-  if( vkAllocateMemory( gpu->device, &mai, NULL, &out->memory ) != VK_SUCCESS ) {
-    vkDestroyBuffer( gpu->device, out->handle, NULL );
+  if( gpu->vk.AllocateMemory( gpu->device, &mai, NULL, &out->memory ) != VK_SUCCESS ) {
+    gpu->vk.DestroyBuffer( gpu->device, out->handle, NULL );
     out->handle = VK_NULL_HANDLE;
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
-  if( vkBindBufferMemory( gpu->device, out->handle, out->memory, 0U ) != VK_SUCCESS ) {
-    vkFreeMemory( gpu->device, out->memory, NULL );
-    vkDestroyBuffer( gpu->device, out->handle, NULL );
+  if( gpu->vk.BindBufferMemory( gpu->device, out->handle, out->memory, 0U ) != VK_SUCCESS ) {
+    gpu->vk.FreeMemory( gpu->device, out->memory, NULL );
+    gpu->vk.DestroyBuffer( gpu->device, out->handle, NULL );
     memset( out, 0, sizeof(*out) );
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
   if( req_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ) {
-    if( vkMapMemory( gpu->device, out->memory, 0U, alloc_sz, 0U, &out->map ) != VK_SUCCESS ) {
-      vkFreeMemory( gpu->device, out->memory, NULL );
-      vkDestroyBuffer( gpu->device, out->handle, NULL );
+    if( gpu->vk.MapMemory( gpu->device, out->memory, 0U, alloc_sz, 0U, &out->map ) != VK_SUCCESS ) {
+      gpu->vk.FreeMemory( gpu->device, out->memory, NULL );
+      gpu->vk.DestroyBuffer( gpu->device, out->handle, NULL );
       memset( out, 0, sizeof(*out) );
       return FD_GPU_COPROC_ERR_VULKAN;
     }
@@ -166,69 +176,24 @@ alloc_vk_buf( fd_gpu_coproc_t *     gpu,
 }
 
 static void
-free_vk_buf( VkDevice device, fd_vk_buf_t * b ) {
-  if( !b || !device ) return;
-  if( b->map && b->memory ) vkUnmapMemory( device, b->memory );
-  if( b->handle )           vkDestroyBuffer( device, b->handle, NULL );
-  if( b->memory )           vkFreeMemory( device, b->memory, NULL );
+free_vk_buf( fd_gpu_coproc_t * gpu, fd_vk_buf_t * b ) {
+  if( !b || !gpu || !gpu->device ) return;
+  if( b->map && b->memory ) gpu->vk.UnmapMemory( gpu->device, b->memory );
+  if( b->handle )           gpu->vk.DestroyBuffer( gpu->device, b->handle, NULL );
+  if( b->memory )           gpu->vk.FreeMemory( gpu->device, b->memory, NULL );
   memset( b, 0, sizeof(*b) );
 }
 
-static uint *
-read_spv_file( char const * path, ulong * out_sz ) {
-  FILE * f = fopen( path, "rb" );
-  if( !f ) return NULL;
-  if( fseek( f, 0L, SEEK_END ) != 0 ) { fclose( f ); return NULL; }
-  long sz = ftell( f );
-  if( sz <= 0L || (sz & 3L) != 0L ) { fclose( f ); return NULL; }
-  rewind( f );
-  uint * buf = (uint *)malloc( (size_t)sz );
-  if( !buf ) { fclose( f ); return NULL; }
-  if( fread( buf, 1UL, (size_t)sz, f ) != (size_t)sz ) {
-    free( buf );
-    fclose( f );
-    return NULL;
-  }
-  fclose( f );
-  *out_sz = (ulong)sz;
-  return buf;
-}
-
 static int
-create_wave32_pipeline( fd_gpu_coproc_t *  gpu,
-                        VkPipelineLayout   pipe_layout,
-                        uint const *       spv_words,
-                        ulong              spv_bytes,
-                        VkPipeline *       out_pipe ) {
-  VkShaderModuleCreateInfo smci = {
-    .sType    = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-    .codeSize = (size_t)spv_bytes,
-    .pCode    = spv_words
-  };
-  VkShaderModule mod = VK_NULL_HANDLE;
-  if( vkCreateShaderModule( gpu->device, &smci, NULL, &mod ) != VK_SUCCESS ) {
-    return FD_GPU_COPROC_ERR_VULKAN;
-  }
-
-  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req = {
-    .sType                = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-    .requiredSubgroupSize = 32U
-  };
-  VkComputePipelineCreateInfo cpci = {
-    .sType  = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-    .stage  = {
-      .sType               = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .pNext               = &sg_req,
-      .flags               = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT,
-      .stage               = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module              = mod,
-      .pName               = "main"
-    },
-    .layout = pipe_layout
-  };
-  VkResult rc = vkCreateComputePipelines( gpu->device, VK_NULL_HANDLE, 1U, &cpci, NULL, out_pipe );
-  vkDestroyShaderModule( gpu->device, mod, NULL );
-  return (rc == VK_SUCCESS) ? FD_GPU_COPROC_SUCCESS : FD_GPU_COPROC_ERR_VULKAN;
+create_compute_pipeline( fd_gpu_coproc_t *  gpu,
+                         VkPipelineLayout   pipe_layout,
+                         uint const *       spv_words,
+                         ulong              spv_bytes,
+                         VkPipeline *       out_pipe ) {
+  return (fd_vk_create_compute_pipeline( &gpu->vk, gpu->device, &gpu->caps,
+                                         pipe_layout, spv_words, spv_bytes, out_pipe ) == 0)
+           ? FD_GPU_COPROC_SUCCESS
+           : FD_GPU_COPROC_ERR_VULKAN;
 }
 
 /* Pack a canonical 32-byte little-endian GF(2^255-19) field element into
@@ -254,14 +219,12 @@ pack_fiat10_from_le32( uchar const b[32], uint out_limbs[10] ) {
    extended affine table form (Y+X, Y-X, 2*d*T), 32 uint32 words per entry. */
 static int
 init_ed25519_base_comb_table( fd_gpu_coproc_t * gpu ) {
-  /* RFC 8032 Ed25519 Base Point B compressed encoding: y = 4/5 mod p, x positive (even) */
   static uchar const B_bytes[32] = {
     0x58, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66,
     0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66
   };
-  /* 2*d mod p (fd_f25519_k) */
   static uchar const two_d_bytes[32] = {
     0x59, 0xf1, 0xb2, 0x26, 0x94, 0x9b, 0xd6, 0xeb,
     0x56, 0xb1, 0x83, 0x82, 0x9a, 0x14, 0xe0, 0x00,
@@ -286,7 +249,7 @@ init_ed25519_base_comb_table( fd_gpu_coproc_t * gpu ) {
 
   fd_ed25519_point_t base_pow[1];
   if( !fd_ed25519_point_frombytes( base_pow, B_bytes ) ) {
-    free_vk_buf( gpu->device, &stg );
+    free_vk_buf( gpu, &stg );
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
@@ -324,31 +287,31 @@ init_ed25519_base_comb_table( fd_gpu_coproc_t * gpu ) {
   }
 
   VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-  vkBeginCommandBuffer( gpu->cmd, &bi );
+  gpu->vk.BeginCommandBuffer( gpu->cmd, &bi );
   VkBufferCopy copy_reg = { .srcOffset = 0U, .dstOffset = 0U, .size = tbl_bytes };
-  vkCmdCopyBuffer( gpu->cmd, stg.handle, gpu->b_comb_dev.handle, 1U, &copy_reg );
+  gpu->vk.CmdCopyBuffer( gpu->cmd, stg.handle, gpu->b_comb_dev.handle, 1U, &copy_reg );
   VkMemoryBarrier mb = {
     .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
   };
-  vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb, 0U, NULL, 0U, NULL );
-  vkEndCommandBuffer( gpu->cmd );
+  gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb, 0U, NULL, 0U, NULL );
+  gpu->vk.EndCommandBuffer( gpu->cmd );
 
   VkSubmitInfo si = {
     .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
     .commandBufferCount = 1U,
     .pCommandBuffers    = &gpu->cmd
   };
-  VkResult rc0 = vkQueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE );
-  VkResult rc1 = vkQueueWaitIdle( gpu->queue );
-  free_vk_buf( gpu->device, &stg );
+  VkResult rc0 = gpu->vk.QueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE );
+  VkResult rc1 = gpu->vk.QueueWaitIdle( gpu->queue );
+  free_vk_buf( gpu, &stg );
   return (rc0 == VK_SUCCESS && rc1 == VK_SUCCESS) ? FD_GPU_COPROC_SUCCESS : FD_GPU_COPROC_ERR_VULKAN;
 }
 
 static void
-bind_ssbo( VkDevice device, VkDescriptorSet set, uint binding, fd_vk_buf_t const * buf ) {
+bind_ssbo( fd_gpu_coproc_t * gpu, VkDescriptorSet set, uint binding, fd_vk_buf_t const * buf ) {
   VkDescriptorBufferInfo dbi = {
     .buffer = buf->handle,
     .offset = 0U,
@@ -362,7 +325,7 @@ bind_ssbo( VkDevice device, VkDescriptorSet set, uint binding, fd_vk_buf_t const
     .descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     .pBufferInfo     = &dbi
   };
-  vkUpdateDescriptorSets( device, 1U, &w, 0U, NULL );
+  gpu->vk.UpdateDescriptorSets( gpu->device, 1U, &w, 0U, NULL );
 }
 
 fd_gpu_coproc_t *
@@ -370,145 +333,67 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
   fd_gpu_coproc_t * gpu = (fd_gpu_coproc_t *)calloc( 1UL, sizeof(fd_gpu_coproc_t) );
   if( !gpu ) return NULL;
 
+  if( pthread_mutex_init( &gpu->submit_mu, NULL ) != 0 ) {
+    free( gpu );
+    return NULL;
+  }
+  gpu->mu_init = 1;
+
+  if( fd_vk_load_global( &gpu->vk ) != 0 ) {
+    fd_gpu_coproc_destroy( gpu );
+    return NULL;
+  }
+
   gpu->max_acct_items    = (cfg && cfg->max_acct_items)    ? cfg->max_acct_items    : FD_GPU_DEFAULT_MAX_ACCT_ITEMS;
   gpu->max_acct_arena_sz = (cfg && cfg->max_acct_arena_sz) ? cfg->max_acct_arena_sz : FD_GPU_DEFAULT_MAX_ACCT_ARENA_SZ;
   gpu->max_ed25519_items = (cfg && cfg->max_ed25519_items) ? cfg->max_ed25519_items : FD_GPU_DEFAULT_MAX_ED25519_ITEMS;
   gpu->max_msg_arena_sz  = (cfg && cfg->max_msg_arena_sz)  ? cfg->max_msg_arena_sz  : FD_GPU_DEFAULT_MAX_MSG_ARENA_SZ;
 
   VkApplicationInfo app = {
-    .sType      = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    .sType            = VK_STRUCTURE_TYPE_APPLICATION_INFO,
     .pApplicationName = "emberdancer_gpu_coproc",
-    .apiVersion = VK_API_VERSION_1_3
+    .apiVersion       = VK_API_VERSION_1_3
   };
   VkInstanceCreateInfo ici = {
     .sType            = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
     .pApplicationInfo = &app
   };
-  if( vkCreateInstance( &ici, NULL, &gpu->instance ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateInstance( &ici, NULL, &gpu->instance ) != VK_SUCCESS ||
+      fd_vk_load_instance( &gpu->vk, gpu->instance ) != 0 ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
-
-  uint dev_cnt = 0U;
-  if( vkEnumeratePhysicalDevices( gpu->instance, &dev_cnt, NULL ) != VK_SUCCESS || dev_cnt == 0U ) {
-    fd_gpu_coproc_destroy( gpu );
-    return NULL;
-  }
-  VkPhysicalDevice devs[16];
-  if( dev_cnt > 16U ) dev_cnt = 16U;
-  vkEnumeratePhysicalDevices( gpu->instance, &dev_cnt, devs );
-
-  /* Prefer discrete GPU (e.g. Radeon RX 6750 XT gfx1031) */
-  gpu->phys_dev = devs[0];
-  for( uint i = 0U; i < dev_cnt; i++ ) {
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties( devs[i], &p );
-    if( p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ) {
-      gpu->phys_dev = devs[i];
-      break;
-    }
-  }
-
-  VkPhysicalDeviceSubgroupSizeControlProperties sg_sz = {
-    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES
-  };
-  VkPhysicalDeviceSubgroupProperties sg_props = {
-    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-    .pNext = &sg_sz
-  };
-  VkPhysicalDeviceProperties2 props2 = {
-    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-    .pNext = &sg_props
-  };
-  vkGetPhysicalDeviceProperties2( gpu->phys_dev, &props2 );
-  gpu->props = props2.properties;
-  snprintf( gpu->dev_name, sizeof(gpu->dev_name), "%s", gpu->props.deviceName );
 
   uint const req_sg = VK_SUBGROUP_FEATURE_BASIC_BIT |
                       VK_SUBGROUP_FEATURE_BALLOT_BIT |
                       VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
-  if( (sg_props.supportedOperations & req_sg) != req_sg ||
-      32U < sg_sz.minSubgroupSize || 32U > sg_sz.maxSubgroupSize ||
-      !(sg_sz.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) ) {
+  if( fd_vk_select_and_create_device( &gpu->vk, gpu->instance, req_sg,
+                                      /*req_int64=*/1,
+                                      (cfg && cfg->force_wave64) ? 1 : 0,
+                                      &gpu->caps, &gpu->device, &gpu->queue ) != 0 ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
 
-  /* Probe Resizable BAR (full DEVICE_LOCAL heap also HOST_VISIBLE | HOST_COHERENT) */
-  VkPhysicalDeviceMemoryProperties mprops;
-  vkGetPhysicalDeviceMemoryProperties( gpu->phys_dev, &mprops );
-  VkDeviceSize total_local = 0U, bar_local = 0U;
+  gpu->phys_dev       = gpu->caps.phys_dev;
+  gpu->props          = gpu->caps.props;
+  gpu->ts_mask        = (ulong)gpu->caps.ts_mask;
+  gpu->subgroup_size  = gpu->caps.subgroup_size;
+  gpu->has_bar        = gpu->caps.has_bar;
+  gpu->use_direct_bar = (gpu->has_bar && !(cfg && cfg->force_staging)) ? 1 : 0;
+  snprintf( gpu->dev_name, sizeof(gpu->dev_name), "%s", gpu->props.deviceName );
+
   VkMemoryPropertyFlags const bar_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-  for( uint i = 0U; i < mprops.memoryHeapCount; i++ ) {
-    if( (mprops.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
-        mprops.memoryHeaps[i].size > total_local ) {
-      total_local = mprops.memoryHeaps[i].size;
-    }
-  }
-  for( uint i = 0U; i < mprops.memoryTypeCount; i++ ) {
-    if( (mprops.memoryTypes[i].propertyFlags & bar_flags) == bar_flags ) {
-      VkDeviceSize hsz = mprops.memoryHeaps[mprops.memoryTypes[i].heapIndex].size;
-      if( hsz > bar_local ) bar_local = hsz;
-    }
-  }
-  gpu->has_bar        = (bar_local > 0U && bar_local >= (total_local >> 1)) ? 1 : 0;
-  gpu->use_direct_bar = (gpu->has_bar && !(cfg && cfg->force_staging)) ? 1 : 0;
-
-  /* Select compute queue with timestamp support */
-  VkQueueFamilyProperties qf[32];
-  uint qcnt = 32U;
-  vkGetPhysicalDeviceQueueFamilyProperties( gpu->phys_dev, &qcnt, qf );
-  uint qfam = UINT32_MAX;
-  for( uint i = 0U; i < qcnt; i++ ) {
-    if( (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].timestampValidBits > 0U ) {
-      qfam = i;
-      break;
-    }
-  }
-  if( qfam == UINT32_MAX ) {
-    fd_gpu_coproc_destroy( gpu );
-    return NULL;
-  }
-  gpu->ts_mask = (qf[qfam].timestampValidBits >= 64U)
-                   ? UINT64_MAX
-                   : ((1UL << qf[qfam].timestampValidBits) - 1UL);
-
-  float qprio = 1.0f;
-  VkDeviceQueueCreateInfo dqci = {
-    .sType            = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-    .queueFamilyIndex = qfam,
-    .queueCount       = 1U,
-    .pQueuePriorities = &qprio
-  };
-  VkPhysicalDeviceVulkan13Features f13 = {
-    .sType               = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-    .subgroupSizeControl = VK_TRUE,
-    .computeFullSubgroups = VK_TRUE
-  };
-  VkPhysicalDeviceFeatures f10 = {
-    .shaderInt64 = VK_TRUE
-  };
-  VkDeviceCreateInfo dci = {
-    .sType                = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-    .pNext                = &f13,
-    .queueCreateInfoCount = 1U,
-    .pQueueCreateInfos    = &dqci,
-    .pEnabledFeatures     = &f10
-  };
-  if( vkCreateDevice( gpu->phys_dev, &dci, NULL, &gpu->device ) != VK_SUCCESS ) {
-    fd_gpu_coproc_destroy( gpu );
-    return NULL;
-  }
-  vkGetDeviceQueue( gpu->device, qfam, 0U, &gpu->queue );
+  uint const qfam = gpu->caps.queue_family;
 
   VkCommandPoolCreateInfo cpci = {
     .sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
     .flags            = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
     .queueFamilyIndex = qfam
   };
-  if( vkCreateCommandPool( gpu->device, &cpci, NULL, &gpu->cmd_pool ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateCommandPool( gpu->device, &cpci, NULL, &gpu->cmd_pool ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -518,7 +403,7 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     .commandBufferCount = 1U
   };
-  if( vkAllocateCommandBuffers( gpu->device, &cbai, &gpu->cmd ) != VK_SUCCESS ) {
+  if( gpu->vk.AllocateCommandBuffers( gpu->device, &cbai, &gpu->cmd ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -528,7 +413,7 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .queryType  = VK_QUERY_TYPE_TIMESTAMP,
     .queryCount = 4U
   };
-  if( vkCreateQueryPool( gpu->device, &qpci, NULL, &gpu->query_pool ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateQueryPool( gpu->device, &qpci, NULL, &gpu->query_pool ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -553,8 +438,8 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .bindingCount = 4U,
     .pBindings    = b4
   };
-  if( vkCreateDescriptorSetLayout( gpu->device, &dl3, NULL, &gpu->lthash_set_layout ) != VK_SUCCESS ||
-      vkCreateDescriptorSetLayout( gpu->device, &dl4, NULL, &gpu->ed25519_set_layout ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateDescriptorSetLayout( gpu->device, &dl3, NULL, &gpu->lthash_set_layout ) != VK_SUCCESS ||
+      gpu->vk.CreateDescriptorSetLayout( gpu->device, &dl4, NULL, &gpu->ed25519_set_layout ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -566,7 +451,7 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .poolSizeCount = 1U,
     .pPoolSizes    = &psz
   };
-  if( vkCreateDescriptorPool( gpu->device, &dpci, NULL, &gpu->desc_pool ) != VK_SUCCESS ) {
+  if( gpu->vk.CreateDescriptorPool( gpu->device, &dpci, NULL, &gpu->desc_pool ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -579,7 +464,7 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .descriptorSetCount = 2U,
     .pSetLayouts        = layouts
   };
-  if( vkAllocateDescriptorSets( gpu->device, &dsai, sets ) != VK_SUCCESS ) {
+  if( gpu->vk.AllocateDescriptorSets( gpu->device, &dsai, sets ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
@@ -605,18 +490,18 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     .pushConstantRangeCount = 1U,
     .pPushConstantRanges    = &pcr
   };
-  if( vkCreatePipelineLayout( gpu->device, &pl_lt, NULL, &gpu->lthash_pipe_layout ) != VK_SUCCESS ||
-      vkCreatePipelineLayout( gpu->device, &pl_ed, NULL, &gpu->ed25519_pipe_layout ) != VK_SUCCESS ) {
+  if( gpu->vk.CreatePipelineLayout( gpu->device, &pl_lt, NULL, &gpu->lthash_pipe_layout ) != VK_SUCCESS ||
+      gpu->vk.CreatePipelineLayout( gpu->device, &pl_ed, NULL, &gpu->ed25519_pipe_layout ) != VK_SUCCESS ) {
     fd_gpu_coproc_destroy( gpu );
     return NULL;
   }
 
-  /* Load SPIR-V shaders (from explicit path if provided, else embedded SPIR-V) */
-  uint * lt_spv_dyn = NULL;
-  uint const * lt_spv = NULL;
-  ulong lt_spv_sz = 0UL;
+  /* Load SPIR-V shaders: explicit spv_path -> embedded SPIR-V -> cached GLSL compile */
+  uint *       lt_spv_dyn = NULL;
+  uint const * lt_spv     = NULL;
+  ulong        lt_spv_sz  = 0UL;
   if( cfg && cfg->lthash_spv_path ) {
-    lt_spv_dyn = read_spv_file( cfg->lthash_spv_path, &lt_spv_sz );
+    lt_spv_dyn = fd_vk_read_spv_file( cfg->lthash_spv_path, &lt_spv_sz );
     lt_spv     = lt_spv_dyn;
   }
 #ifdef FD_GPU_EMBED_SHADERS
@@ -625,12 +510,19 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     lt_spv_sz = sizeof(fd_gpu_blake3_lthash_spv);
   }
 #endif
+  if( !lt_spv ) {
+    if( fd_vk_compile_glsl_to_spv( fd_gpu_blake3_lthash_glsl,
+                                   sizeof(fd_gpu_blake3_lthash_glsl) - 1UL,
+                                   "blake3_lthash", &lt_spv_dyn, &lt_spv_sz ) == 0 ) {
+      lt_spv = lt_spv_dyn;
+    }
+  }
 
-  uint * ed_spv_dyn = NULL;
-  uint const * ed_spv = NULL;
-  ulong ed_spv_sz = 0UL;
+  uint *       ed_spv_dyn = NULL;
+  uint const * ed_spv     = NULL;
+  ulong        ed_spv_sz  = 0UL;
   if( cfg && cfg->ed25519_spv_path ) {
-    ed_spv_dyn = read_spv_file( cfg->ed25519_spv_path, &ed_spv_sz );
+    ed_spv_dyn = fd_vk_read_spv_file( cfg->ed25519_spv_path, &ed_spv_sz );
     ed_spv     = ed_spv_dyn;
   }
 #ifdef FD_GPU_EMBED_SHADERS
@@ -639,10 +531,17 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
     ed_spv_sz = sizeof(fd_gpu_ed25519_verify_spv);
   }
 #endif
+  if( !ed_spv ) {
+    if( fd_vk_compile_glsl_to_spv( fd_gpu_ed25519_verify_glsl,
+                                   sizeof(fd_gpu_ed25519_verify_glsl) - 1UL,
+                                   "ed25519_verify", &ed_spv_dyn, &ed_spv_sz ) == 0 ) {
+      ed_spv = ed_spv_dyn;
+    }
+  }
 
   if( !lt_spv || !ed_spv ||
-      create_wave32_pipeline( gpu, gpu->lthash_pipe_layout,  lt_spv, lt_spv_sz, &gpu->lthash_pipe  ) != FD_GPU_COPROC_SUCCESS ||
-      create_wave32_pipeline( gpu, gpu->ed25519_pipe_layout, ed_spv, ed_spv_sz, &gpu->ed25519_pipe ) != FD_GPU_COPROC_SUCCESS ) {
+      create_compute_pipeline( gpu, gpu->lthash_pipe_layout,  lt_spv, lt_spv_sz, &gpu->lthash_pipe  ) != FD_GPU_COPROC_SUCCESS ||
+      create_compute_pipeline( gpu, gpu->ed25519_pipe_layout, ed_spv, ed_spv_sz, &gpu->ed25519_pipe ) != FD_GPU_COPROC_SUCCESS ) {
     free( lt_spv_dyn );
     free( ed_spv_dyn );
     fd_gpu_coproc_destroy( gpu );
@@ -658,7 +557,7 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
   VkMemoryPropertyFlags const host_cached = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-  VkMemoryPropertyFlags const dev_only    = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+  VkMemoryPropertyFlags const dev_only     = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
   VkMemoryPropertyFlags const in_mem_flags = gpu->use_direct_bar ? bar_flags : dev_only;
 
   ulong const acct_items_bytes = gpu->max_acct_items * sizeof(fd_gpu_acct_delta_t);
@@ -690,16 +589,15 @@ fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) {
   }
 
   /* Bind persistent descriptor sets once for the lifetime of gpu */
-  bind_ssbo( gpu->device, gpu->lthash_set,  0U, &gpu->acct_items_dev      );
-  bind_ssbo( gpu->device, gpu->lthash_set,  1U, &gpu->acct_arena_dev      );
-  bind_ssbo( gpu->device, gpu->lthash_set,  2U, &gpu->lthash_partials_dev );
+  bind_ssbo( gpu, gpu->lthash_set,  0U, &gpu->acct_items_dev      );
+  bind_ssbo( gpu, gpu->lthash_set,  1U, &gpu->acct_arena_dev      );
+  bind_ssbo( gpu, gpu->lthash_set,  2U, &gpu->lthash_partials_dev );
 
-  bind_ssbo( gpu->device, gpu->ed25519_set, 0U, &gpu->b_comb_dev    );
-  bind_ssbo( gpu->device, gpu->ed25519_set, 1U, &gpu->ed_items_dev  );
-  bind_ssbo( gpu->device, gpu->ed25519_set, 2U, &gpu->msg_arena_dev );
-  bind_ssbo( gpu->device, gpu->ed25519_set, 3U, &gpu->ed_flags_dev  );
+  bind_ssbo( gpu, gpu->ed25519_set, 0U, &gpu->b_comb_dev    );
+  bind_ssbo( gpu, gpu->ed25519_set, 1U, &gpu->ed_items_dev  );
+  bind_ssbo( gpu, gpu->ed25519_set, 2U, &gpu->msg_arena_dev );
+  bind_ssbo( gpu, gpu->ed25519_set, 3U, &gpu->ed_flags_dev  );
 
-  /* Default bound account arena to the BAR-mapped / staging account arena */
   gpu->bound_acct_arena    = (uchar const *)(gpu->use_direct_bar ? gpu->acct_arena_dev.map : gpu->acct_arena_stg.map);
   gpu->bound_acct_arena_sz = 0UL;
 
@@ -715,34 +613,36 @@ void
 fd_gpu_coproc_destroy( fd_gpu_coproc_t * gpu ) {
   if( !gpu ) return;
   if( gpu->device ) {
-    vkDeviceWaitIdle( gpu->device );
-    free_vk_buf( gpu->device, &gpu->acct_items_dev );
-    free_vk_buf( gpu->device, &gpu->acct_items_stg );
-    free_vk_buf( gpu->device, &gpu->acct_arena_dev );
-    free_vk_buf( gpu->device, &gpu->acct_arena_stg );
-    free_vk_buf( gpu->device, &gpu->lthash_partials_dev );
-    free_vk_buf( gpu->device, &gpu->lthash_readback );
+    gpu->vk.DeviceWaitIdle( gpu->device );
+    free_vk_buf( gpu, &gpu->acct_items_dev );
+    free_vk_buf( gpu, &gpu->acct_items_stg );
+    free_vk_buf( gpu, &gpu->acct_arena_dev );
+    free_vk_buf( gpu, &gpu->acct_arena_stg );
+    free_vk_buf( gpu, &gpu->lthash_partials_dev );
+    free_vk_buf( gpu, &gpu->lthash_readback );
 
-    free_vk_buf( gpu->device, &gpu->b_comb_dev );
-    free_vk_buf( gpu->device, &gpu->ed_items_dev );
-    free_vk_buf( gpu->device, &gpu->ed_items_stg );
-    free_vk_buf( gpu->device, &gpu->msg_arena_dev );
-    free_vk_buf( gpu->device, &gpu->msg_arena_stg );
-    free_vk_buf( gpu->device, &gpu->ed_flags_dev );
-    free_vk_buf( gpu->device, &gpu->ed_flags_readback );
+    free_vk_buf( gpu, &gpu->b_comb_dev );
+    free_vk_buf( gpu, &gpu->ed_items_dev );
+    free_vk_buf( gpu, &gpu->ed_items_stg );
+    free_vk_buf( gpu, &gpu->msg_arena_dev );
+    free_vk_buf( gpu, &gpu->msg_arena_stg );
+    free_vk_buf( gpu, &gpu->ed_flags_dev );
+    free_vk_buf( gpu, &gpu->ed_flags_readback );
 
-    if( gpu->lthash_pipe         ) vkDestroyPipeline( gpu->device, gpu->lthash_pipe, NULL );
-    if( gpu->ed25519_pipe        ) vkDestroyPipeline( gpu->device, gpu->ed25519_pipe, NULL );
-    if( gpu->lthash_pipe_layout  ) vkDestroyPipelineLayout( gpu->device, gpu->lthash_pipe_layout, NULL );
-    if( gpu->ed25519_pipe_layout ) vkDestroyPipelineLayout( gpu->device, gpu->ed25519_pipe_layout, NULL );
-    if( gpu->desc_pool           ) vkDestroyDescriptorPool( gpu->device, gpu->desc_pool, NULL );
-    if( gpu->lthash_set_layout   ) vkDestroyDescriptorSetLayout( gpu->device, gpu->lthash_set_layout, NULL );
-    if( gpu->ed25519_set_layout  ) vkDestroyDescriptorSetLayout( gpu->device, gpu->ed25519_set_layout, NULL );
-    if( gpu->query_pool          ) vkDestroyQueryPool( gpu->device, gpu->query_pool, NULL );
-    if( gpu->cmd_pool            ) vkDestroyCommandPool( gpu->device, gpu->cmd_pool, NULL );
-    vkDestroyDevice( gpu->device, NULL );
+    if( gpu->lthash_pipe         ) gpu->vk.DestroyPipeline( gpu->device, gpu->lthash_pipe, NULL );
+    if( gpu->ed25519_pipe        ) gpu->vk.DestroyPipeline( gpu->device, gpu->ed25519_pipe, NULL );
+    if( gpu->lthash_pipe_layout  ) gpu->vk.DestroyPipelineLayout( gpu->device, gpu->lthash_pipe_layout, NULL );
+    if( gpu->ed25519_pipe_layout ) gpu->vk.DestroyPipelineLayout( gpu->device, gpu->ed25519_pipe_layout, NULL );
+    if( gpu->desc_pool           ) gpu->vk.DestroyDescriptorPool( gpu->device, gpu->desc_pool, NULL );
+    if( gpu->lthash_set_layout   ) gpu->vk.DestroyDescriptorSetLayout( gpu->device, gpu->lthash_set_layout, NULL );
+    if( gpu->ed25519_set_layout  ) gpu->vk.DestroyDescriptorSetLayout( gpu->device, gpu->ed25519_set_layout, NULL );
+    if( gpu->query_pool          ) gpu->vk.DestroyQueryPool( gpu->device, gpu->query_pool, NULL );
+    if( gpu->cmd_pool            ) gpu->vk.DestroyCommandPool( gpu->device, gpu->cmd_pool, NULL );
+    gpu->vk.DestroyDevice( gpu->device, NULL );
   }
-  if( gpu->instance ) vkDestroyInstance( gpu->instance, NULL );
+  if( gpu->instance && gpu->vk.DestroyInstance ) gpu->vk.DestroyInstance( gpu->instance, NULL );
+  fd_vk_unload( &gpu->vk );
+  if( gpu->mu_init ) pthread_mutex_destroy( &gpu->submit_mu );
   free( gpu );
 }
 
@@ -754,6 +654,11 @@ fd_gpu_coproc_device_name( fd_gpu_coproc_t const * gpu ) {
 int
 fd_gpu_coproc_has_resizable_bar( fd_gpu_coproc_t const * gpu ) {
   return gpu ? gpu->use_direct_bar : 0;
+}
+
+uint
+fd_gpu_coproc_subgroup_size( fd_gpu_coproc_t const * gpu ) {
+  return gpu ? gpu->subgroup_size : 0U;
 }
 
 void
@@ -806,8 +711,8 @@ fd_gpu_coproc_bind_acct_arena( fd_gpu_coproc_t * gpu,
 static void
 record_stats( fd_gpu_coproc_t * gpu, double t0_wall, double host_upload_ms ) {
   ulong ts[4] = {0UL, 0UL, 0UL, 0UL};
-  vkGetQueryPoolResults( gpu->device, gpu->query_pool, 0U, 4U, sizeof(ts), ts, sizeof(ulong),
-                         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT );
+  gpu->vk.GetQueryPoolResults( gpu->device, gpu->query_pool, 0U, 4U, sizeof(ts), ts, sizeof(ulong),
+                               VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT );
   double const scale = 1e-6 * (double)gpu->props.limits.timestampPeriod;
   gpu->last_stats.host_upload_ms  = host_upload_ms;
   gpu->last_stats.gpu_upload_ms   = (double)((ts[1] - ts[0]) & gpu->ts_mask) * scale;
@@ -826,11 +731,14 @@ fd_gpu_lthash_accumulate_deltas( fd_gpu_coproc_t *           gpu,
     return FD_GPU_COPROC_ERR_ARGS;
   }
   if( FD_UNLIKELY( n_items == 0UL ) ) {
-    memset( &gpu->last_stats, 0, sizeof(gpu->last_stats) );
     return FD_GPU_COPROC_SUCCESS;
   }
+
+  pthread_mutex_lock( &gpu->submit_mu );
+
   if( FD_UNLIKELY( n_items > gpu->max_acct_items ||
                    gpu->bound_acct_arena_sz > gpu->max_acct_arena_sz ) ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
     return FD_GPU_COPROC_ERR_OVERFLOW;
   }
 
@@ -856,98 +764,104 @@ fd_gpu_lthash_accumulate_deltas( fd_gpu_coproc_t *           gpu,
   if( n_wgs > FD_GPU_LTHASH_MAX_WGS ) n_wgs = FD_GPU_LTHASH_MAX_WGS;
 
   VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-  if( vkBeginCommandBuffer( gpu->cmd, &bi ) != VK_SUCCESS ) return FD_GPU_COPROC_ERR_VULKAN;
+  if( gpu->vk.BeginCommandBuffer( gpu->cmd, &bi ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
 
-  vkCmdResetQueryPool( gpu->cmd, gpu->query_pool, 0U, 4U );
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->query_pool, 0U );
+  gpu->vk.CmdResetQueryPool( gpu->cmd, gpu->query_pool, 0U, 4U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->query_pool, 0U );
 
   if( !gpu->use_direct_bar ) {
     VkBufferCopy c_items = { 0U, 0U, items_bytes };
-    vkCmdCopyBuffer( gpu->cmd, gpu->acct_items_stg.handle, gpu->acct_items_dev.handle, 1U, &c_items );
+    gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->acct_items_stg.handle, gpu->acct_items_dev.handle, 1U, &c_items );
     if( arena_bytes > 0UL ) {
       VkBufferCopy c_arena = { 0U, 0U, arena_bytes };
-      vkCmdCopyBuffer( gpu->cmd, gpu->acct_arena_stg.handle, gpu->acct_arena_dev.handle, 1U, &c_arena );
+      gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->acct_arena_stg.handle, gpu->acct_arena_dev.handle, 1U, &c_arena );
     }
     VkMemoryBarrier mb_up = {
       .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
     };
-    vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_up, 0U, NULL, 0U, NULL );
+    gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_up, 0U, NULL, 0U, NULL );
   } else {
     VkMemoryBarrier mb_host = {
       .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
     };
-    vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_HOST_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_host, 0U, NULL, 0U, NULL );
+    gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_host, 0U, NULL, 0U, NULL );
   }
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpu->query_pool, 1U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpu->query_pool, 1U );
 
-  vkCmdBindPipeline( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->lthash_pipe );
-  vkCmdBindDescriptorSets( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                           gpu->lthash_pipe_layout, 0U, 1U, &gpu->lthash_set, 0U, NULL );
+  gpu->vk.CmdBindPipeline( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->lthash_pipe );
+  gpu->vk.CmdBindDescriptorSets( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 gpu->lthash_pipe_layout, 0U, 1U, &gpu->lthash_set, 0U, NULL );
 
-  /* Pass 0: Wave32 BLAKE3-2048B XOF + per-workgroup LtHash reduction */
   fd_gpu_push_t pc0 = { .n_items = (uint)n_items, .arg1 = 0U, .arg2 = 0U, .arg3 = 0U };
-  vkCmdPushConstants( gpu->cmd, gpu->lthash_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc0), &pc0 );
-  vkCmdDispatch( gpu->cmd, n_wgs, 1U, 1U );
+  gpu->vk.CmdPushConstants( gpu->cmd, gpu->lthash_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc0), &pc0 );
+  gpu->vk.CmdDispatch( gpu->cmd, n_wgs, 1U, 1U );
 
-  /* Pass 1 (if n_wgs > 1): fold n_wgs partials on GPU down to 1 x 2048B delta at partials[0] */
   if( n_wgs > 1U ) {
     VkMemoryBarrier mb_mid = {
       .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
     };
-    vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_mid, 0U, NULL, 0U, NULL );
+    gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_mid, 0U, NULL, 0U, NULL );
 
     fd_gpu_push_t pc1 = { .n_items = n_wgs, .arg1 = 1U, .arg2 = 0U, .arg3 = 0U };
-    vkCmdPushConstants( gpu->cmd, gpu->lthash_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc1), &pc1 );
-    vkCmdDispatch( gpu->cmd, 4U, 1U, 1U ); /* 4 x 128 = 512 threads (1 per u16x2 word) */
+    gpu->vk.CmdPushConstants( gpu->cmd, gpu->lthash_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc1), &pc1 );
+    gpu->vk.CmdDispatch( gpu->cmd, 4U, 1U, 1U );
   }
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 2U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 2U );
 
   VkMemoryBarrier mb_dl = {
     .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
   };
-  vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0U, 1U, &mb_dl, 0U, NULL, 0U, NULL );
+  gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0U, 1U, &mb_dl, 0U, NULL, 0U, NULL );
 
   VkBufferCopy c_out = { 0U, 0U, FD_LTHASH_LEN_BYTES };
-  vkCmdCopyBuffer( gpu->cmd, gpu->lthash_partials_dev.handle, gpu->lthash_readback.handle, 1U, &c_out );
+  gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->lthash_partials_dev.handle, gpu->lthash_readback.handle, 1U, &c_out );
 
   VkMemoryBarrier mb_host_rd = {
     .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_HOST_READ_BIT
   };
-  vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_HOST_BIT, 0U, 1U, &mb_host_rd, 0U, NULL, 0U, NULL );
+  gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT, 0U, 1U, &mb_host_rd, 0U, NULL, 0U, NULL );
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 3U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 3U );
 
-  if( vkEndCommandBuffer( gpu->cmd ) != VK_SUCCESS ) return FD_GPU_COPROC_ERR_VULKAN;
+  if( gpu->vk.EndCommandBuffer( gpu->cmd ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
 
   VkSubmitInfo si = {
     .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
     .commandBufferCount = 1U,
     .pCommandBuffers    = &gpu->cmd
   };
-  if( vkQueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE ) != VK_SUCCESS ||
-      vkQueueWaitIdle( gpu->queue ) != VK_SUCCESS ) {
+  if( gpu->vk.QueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE ) != VK_SUCCESS ||
+      gpu->vk.QueueWaitIdle( gpu->queue ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
   fd_lthash_add( inout_bank_lthash, (fd_lthash_value_t const *)gpu->lthash_readback.map );
   record_stats( gpu, t0, host_upload_ms );
+  pthread_mutex_unlock( &gpu->submit_mu );
   return FD_GPU_COPROC_SUCCESS;
 }
 
@@ -962,10 +876,13 @@ fd_gpu_ed25519_verify_batch_ex( fd_gpu_coproc_t *             gpu,
     return FD_GPU_COPROC_ERR_ARGS;
   }
   if( FD_UNLIKELY( n_items == 0UL ) ) {
-    memset( &gpu->last_stats, 0, sizeof(gpu->last_stats) );
     return FD_GPU_COPROC_SUCCESS;
   }
+
+  pthread_mutex_lock( &gpu->submit_mu );
+
   if( FD_UNLIKELY( n_items > gpu->max_ed25519_items || msg_arena_sz > gpu->max_msg_arena_sz ) ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
     return FD_GPU_COPROC_ERR_OVERFLOW;
   }
 
@@ -985,85 +902,93 @@ fd_gpu_ed25519_verify_batch_ex( fd_gpu_coproc_t *             gpu,
   }
   double const host_upload_ms = now_ms() - t0;
 
-  uint const n_wgs = (uint)((n_items + 31UL) / 32UL);
+  uint const n_wgs = (uint)((n_items + 63UL) / 64UL);
 
   VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-  if( vkBeginCommandBuffer( gpu->cmd, &bi ) != VK_SUCCESS ) return FD_GPU_COPROC_ERR_VULKAN;
+  if( gpu->vk.BeginCommandBuffer( gpu->cmd, &bi ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
 
-  vkCmdResetQueryPool( gpu->cmd, gpu->query_pool, 0U, 4U );
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->query_pool, 0U );
+  gpu->vk.CmdResetQueryPool( gpu->cmd, gpu->query_pool, 0U, 4U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, gpu->query_pool, 0U );
 
   if( !gpu->use_direct_bar ) {
     VkBufferCopy c_items = { 0U, 0U, items_bytes };
-    vkCmdCopyBuffer( gpu->cmd, gpu->ed_items_stg.handle, gpu->ed_items_dev.handle, 1U, &c_items );
+    gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->ed_items_stg.handle, gpu->ed_items_dev.handle, 1U, &c_items );
     if( msg_arena_sz > 0UL ) {
       VkBufferCopy c_arena = { 0U, 0U, msg_arena_sz };
-      vkCmdCopyBuffer( gpu->cmd, gpu->msg_arena_stg.handle, gpu->msg_arena_dev.handle, 1U, &c_arena );
+      gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->msg_arena_stg.handle, gpu->msg_arena_dev.handle, 1U, &c_arena );
     }
     VkMemoryBarrier mb_up = {
       .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
     };
-    vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_up, 0U, NULL, 0U, NULL );
+    gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_up, 0U, NULL, 0U, NULL );
   } else {
     VkMemoryBarrier mb_host = {
       .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_SHADER_READ_BIT
     };
-    vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_HOST_BIT,
-                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_host, 0U, NULL, 0U, NULL );
+    gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_HOST_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0U, 1U, &mb_host, 0U, NULL, 0U, NULL );
   }
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpu->query_pool, 1U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, gpu->query_pool, 1U );
 
-  vkCmdBindPipeline( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->ed25519_pipe );
-  vkCmdBindDescriptorSets( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
-                           gpu->ed25519_pipe_layout, 0U, 1U, &gpu->ed25519_set, 0U, NULL );
+  gpu->vk.CmdBindPipeline( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gpu->ed25519_pipe );
+  gpu->vk.CmdBindDescriptorSets( gpu->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                 gpu->ed25519_pipe_layout, 0U, 1U, &gpu->ed25519_set, 0U, NULL );
 
   fd_gpu_push_t pc = { .n_items = (uint)n_items, .arg1 = 0U, .arg2 = 0U, .arg3 = 0U };
-  vkCmdPushConstants( gpu->cmd, gpu->ed25519_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc );
-  vkCmdDispatch( gpu->cmd, n_wgs, 1U, 1U );
+  gpu->vk.CmdPushConstants( gpu->cmd, gpu->ed25519_pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(pc), &pc );
+  gpu->vk.CmdDispatch( gpu->cmd, n_wgs, 1U, 1U );
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 2U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 2U );
 
   VkMemoryBarrier mb_dl = {
     .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT
   };
-  vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0U, 1U, &mb_dl, 0U, NULL, 0U, NULL );
+  gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0U, 1U, &mb_dl, 0U, NULL, 0U, NULL );
 
   VkBufferCopy c_out = { 0U, 0U, flags_bytes };
-  vkCmdCopyBuffer( gpu->cmd, gpu->ed_flags_dev.handle, gpu->ed_flags_readback.handle, 1U, &c_out );
+  gpu->vk.CmdCopyBuffer( gpu->cmd, gpu->ed_flags_dev.handle, gpu->ed_flags_readback.handle, 1U, &c_out );
 
   VkMemoryBarrier mb_host_rd = {
     .sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
     .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
     .dstAccessMask = VK_ACCESS_HOST_READ_BIT
   };
-  vkCmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_HOST_BIT, 0U, 1U, &mb_host_rd, 0U, NULL, 0U, NULL );
+  gpu->vk.CmdPipelineBarrier( gpu->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_HOST_BIT, 0U, 1U, &mb_host_rd, 0U, NULL, 0U, NULL );
 
-  vkCmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 3U );
+  gpu->vk.CmdWriteTimestamp( gpu->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, gpu->query_pool, 3U );
 
-  if( vkEndCommandBuffer( gpu->cmd ) != VK_SUCCESS ) return FD_GPU_COPROC_ERR_VULKAN;
+  if( gpu->vk.EndCommandBuffer( gpu->cmd ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
 
   VkSubmitInfo si = {
     .sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO,
     .commandBufferCount = 1U,
     .pCommandBuffers    = &gpu->cmd
   };
-  if( vkQueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE ) != VK_SUCCESS ||
-      vkQueueWaitIdle( gpu->queue ) != VK_SUCCESS ) {
+  if( gpu->vk.QueueSubmit( gpu->queue, 1U, &si, VK_NULL_HANDLE ) != VK_SUCCESS ||
+      gpu->vk.QueueWaitIdle( gpu->queue ) != VK_SUCCESS ) {
+    pthread_mutex_unlock( &gpu->submit_mu );
     return FD_GPU_COPROC_ERR_VULKAN;
   }
 
   memcpy( out_valid_flags, gpu->ed_flags_readback.map, n_items );
   record_stats( gpu, t0, host_upload_ms );
+  pthread_mutex_unlock( &gpu->submit_mu );
   return FD_GPU_COPROC_SUCCESS;
 }
 
@@ -1086,3 +1011,42 @@ fd_gpu_ed25519_verify_batch( fd_gpu_coproc_t *             gpu,
   }
   return fd_gpu_ed25519_verify_batch_ex( gpu, items, msg_arena, arena_sz, n_items, out_valid_flags );
 }
+
+#else /* !FD_HAS_VULKAN_HEADERS */
+
+struct fd_gpu_coproc { int unused; };
+
+fd_gpu_coproc_t * fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) { (void)cfg; return NULL; }
+void fd_gpu_coproc_destroy( fd_gpu_coproc_t * gpu ) { (void)gpu; }
+char const * fd_gpu_coproc_device_name( fd_gpu_coproc_t const * gpu ) { (void)gpu; return ""; }
+int fd_gpu_coproc_has_resizable_bar( fd_gpu_coproc_t const * gpu ) { (void)gpu; return 0; }
+uint fd_gpu_coproc_subgroup_size( fd_gpu_coproc_t const * gpu ) { (void)gpu; return 0U; }
+void fd_gpu_coproc_last_stats( fd_gpu_coproc_t const * gpu, fd_gpu_coproc_stats_t * out_stats ) {
+  (void)gpu; if( out_stats ) memset( out_stats, 0, sizeof(*out_stats) );
+}
+fd_gpu_acct_delta_t * fd_gpu_coproc_acct_items_map( fd_gpu_coproc_t * gpu, ulong * out_max_items ) {
+  (void)gpu; if( out_max_items ) *out_max_items = 0UL; return NULL;
+}
+uchar * fd_gpu_coproc_acct_arena_map( fd_gpu_coproc_t * gpu, ulong * out_max_bytes ) {
+  (void)gpu; if( out_max_bytes ) *out_max_bytes = 0UL; return NULL;
+}
+fd_gpu_ed25519_item_t * fd_gpu_coproc_ed25519_items_map( fd_gpu_coproc_t * gpu, ulong * out_max_items ) {
+  (void)gpu; if( out_max_items ) *out_max_items = 0UL; return NULL;
+}
+uchar * fd_gpu_coproc_msg_arena_map( fd_gpu_coproc_t * gpu, ulong * out_max_bytes ) {
+  (void)gpu; if( out_max_bytes ) *out_max_bytes = 0UL; return NULL;
+}
+void fd_gpu_coproc_bind_acct_arena( fd_gpu_coproc_t * gpu, uchar const * arena, ulong arena_sz ) {
+  (void)gpu; (void)arena; (void)arena_sz;
+}
+int fd_gpu_lthash_accumulate_deltas( fd_gpu_coproc_t * gpu, fd_gpu_acct_delta_t const * items, ulong n_items, fd_lthash_value_t * inout_bank_lthash ) {
+  (void)gpu; (void)items; (void)n_items; (void)inout_bank_lthash; return FD_GPU_COPROC_ERR_VULKAN;
+}
+int fd_gpu_ed25519_verify_batch_ex( fd_gpu_coproc_t * gpu, fd_gpu_ed25519_item_t const * items, uchar const * msg_arena, ulong msg_arena_sz, ulong n_items, uchar * out_valid_flags ) {
+  (void)gpu; (void)items; (void)msg_arena; (void)msg_arena_sz; (void)n_items; (void)out_valid_flags; return FD_GPU_COPROC_ERR_VULKAN;
+}
+int fd_gpu_ed25519_verify_batch( fd_gpu_coproc_t * gpu, fd_gpu_ed25519_item_t const * items, uchar const * msg_arena, ulong n_items, uchar * out_valid_flags ) {
+  (void)gpu; (void)items; (void)msg_arena; (void)n_items; (void)out_valid_flags; return FD_GPU_COPROC_ERR_VULKAN;
+}
+
+#endif /* FD_HAS_VULKAN_HEADERS */

@@ -217,8 +217,10 @@ void main() {
         return;
     }
 
-    uint lane        = gl_SubgroupInvocationID; // 0..31
-    uint wave_id     = gl_SubgroupID;           // 0..3
+    uint raw_lane    = gl_SubgroupInvocationID;        // 0..31 on Wave32/Warp32; 0..63 on Wave64
+    uint half_base   = raw_lane & 32u;                 // 0u on Wave32/Warp32; 0u or 32u on Wave64
+    uint lane        = raw_lane & 31u;                 // Virtual 32-lane ID: always 0..31
+    uint wave_id     = gl_LocalInvocationID.x >> 5;    // Virtual 32-lane wave ID: always 0..3
     uint global_wave = gl_WorkGroupID.x * 4u + wave_id;
     uint total_waves = gl_NumWorkGroups.x * 4u;
 
@@ -276,11 +278,14 @@ void main() {
 
             // -----------------------------------------------------------------
             // FAST PATH 1: Single-Chunk Accounts (C == 1, data_len <= 951 B)
-            // All 32 lanes prepare their own pre-root CVs in parallel, then each
-            // active account expands 32 XOF blocks across all 32 Wave32 lanes!
+            // Subgroup-uniform across Wave32, NVIDIA Warp32, and dual-half Wave64!
             // -----------------------------------------------------------------
-            uint small_mask = subgroupBallot(is_small).x;
-            if (small_mask != 0u) {
+            uvec4 small_bal   = subgroupBallot(is_small);
+            uint  small_mask  = (half_base != 0u) ? small_bal.y : small_bal.x;
+            uint  small_iters = (gl_SubgroupSize > 32u)
+                                  ? uint(max(bitCount(small_bal.x), bitCount(small_bal.y)))
+                                  : uint(bitCount(small_bal.x));
+            if (small_iters != 0u) {
                 uint my_cv[8];
                 uint my_msg[16];
                 uint my_last_len = 0u;
@@ -304,30 +309,38 @@ void main() {
                     [[unroll]] for (int i = 0; i < 16; i++) my_msg[i] = 0u;
                 }
 
-                while (small_mask != 0u) {
-                    uint src = uint(findLSB(small_mask));
-                    small_mask &= (small_mask - 1u);
+                for (uint it = 0u; it < small_iters; it++) {
+                    bool half_has = (small_mask != 0u);
+                    uint src      = half_has ? uint(findLSB(small_mask)) : 0u;
+                    small_mask   &= (small_mask - 1u);
 
+                    uint shuf_src = half_base + src;
                     uint r_cv[8];
                     uint r_msg[16];
-                    [[unroll]] for (int i = 0; i < 8; i++)  r_cv[i]  = subgroupShuffle(my_cv[i],  src);
-                    [[unroll]] for (int i = 0; i < 16; i++) r_msg[i] = subgroupShuffle(my_msg[i], src);
-                    uint r_len   = subgroupShuffle(my_last_len, src);
-                    uint r_flags = subgroupShuffle(my_rflags,   src);
+                    [[unroll]] for (int i = 0; i < 8; i++)  r_cv[i]  = subgroupShuffle(my_cv[i],  shuf_src);
+                    [[unroll]] for (int i = 0; i < 16; i++) r_msg[i] = subgroupShuffle(my_msg[i], shuf_src);
+                    uint r_len   = subgroupShuffle(my_last_len, shuf_src);
+                    uint r_flags = subgroupShuffle(my_rflags,   shuf_src);
 
-                    uint xof[16];
-                    blake3_compress_xof64(r_cv, r_msg, r_len, lane, r_flags, xof);
-                    accumulate_xof(acc, xof, is_sub);
+                    if (half_has) {
+                        uint xof[16];
+                        blake3_compress_xof64(r_cv, r_msg, r_len, lane, r_flags, xof);
+                        accumulate_xof(acc, xof, is_sub);
+                    }
                 }
             }
 
             // -----------------------------------------------------------------
             // FAST PATH 2: Medium Multi-Chunk Accounts (2 <= C <= 4, <= 4 KiB)
-            // 8 teams of 4 lanes hash up to 8 accounts' chunks (up to 32 chunks)
-            // simultaneously across the Wave32!
+            // 8 teams of 4 lanes per 32-lane half-wave (subgroup-uniform bounds)!
             // -----------------------------------------------------------------
-            uint med_mask = subgroupBallot(is_med).x;
-            while (med_mask != 0u) {
+            uvec4 med_bal   = subgroupBallot(is_med);
+            uint  med_mask  = (half_base != 0u) ? med_bal.y : med_bal.x;
+            uint  med_cnt   = (gl_SubgroupSize > 32u)
+                                ? uint(max(bitCount(med_bal.x), bitCount(med_bal.y)))
+                                : uint(bitCount(med_bal.x));
+            uint  med_iters = (med_cnt + 7u) >> 3;
+            for (uint mit = 0u; mit < med_iters; mit++) {
                 uint team = lane >> 2;  // 0..7
                 uint sub  = lane & 3u;  // 0..3
                 uint my_src = 0u;
@@ -342,15 +355,16 @@ void main() {
                     }
                 }
 
-                uint t_lam_lo = subgroupShuffle(lam_lo,   my_src);
-                uint t_lam_hi = subgroupShuffle(lam_hi,   my_src);
-                uint t_doff   = subgroupShuffle(data_off, my_src);
-                uint t_dlen   = subgroupShuffle(data_len, my_src);
-                uint t_exec   = subgroupShuffle(exec_bit, my_src);
+                uint shuf_src = half_base + my_src;
+                uint t_lam_lo = subgroupShuffle(lam_lo,   shuf_src);
+                uint t_lam_hi = subgroupShuffle(lam_hi,   shuf_src);
+                uint t_doff   = subgroupShuffle(data_off, shuf_src);
+                uint t_dlen   = subgroupShuffle(data_len, shuf_src);
+                uint t_exec   = subgroupShuffle(exec_bit, shuf_src);
                 uint t_own[8], t_pub[8];
                 [[unroll]] for (int i = 0; i < 8; i++) {
-                    t_own[i] = subgroupShuffle(owner[i],  my_src);
-                    t_pub[i] = subgroupShuffle(pubkey[i], my_src);
+                    t_own[i] = subgroupShuffle(owner[i],  shuf_src);
+                    t_pub[i] = subgroupShuffle(pubkey[i], shuf_src);
                 }
 
                 bool team_active = ((team_valid_mask & (1u << team)) != 0u);
@@ -364,7 +378,7 @@ void main() {
                 }
 
                 uint sib_cv[8];
-                [[unroll]] for (int i = 0; i < 8; i++) sib_cv[i] = subgroupShuffle(my_cv[i], lane ^ 1u);
+                [[unroll]] for (int i = 0; i < 8; i++) sib_cv[i] = subgroupShuffle(my_cv[i], half_base + (lane ^ 1u));
 
                 uint left_cv[8], right_cv[8];
                 [[unroll]] for (int i = 0; i < 8; i++) {
@@ -386,45 +400,58 @@ void main() {
                 }
 
                 uint lane2_cv[8];
-                [[unroll]] for (int i = 0; i < 8; i++) lane2_cv[i] = subgroupShuffle(my_cv[i], (team << 2) + 2u);
+                [[unroll]] for (int i = 0; i < 8; i++) lane2_cv[i] = subgroupShuffle(my_cv[i], half_base + (team << 2) + 2u);
                 if (team_active && C >= 3u && sub == 0u) {
                     [[unroll]] for (int i = 0; i < 8; i++) right_cv[i] = lane2_cv[i];
                 }
 
                 uint iv_cv[8] = uint[](IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7);
                 for (uint t = 0u; t < 8u; t++) {
-                    if ((team_valid_mask & (1u << t)) == 0u) break;
-                    uint root_lane = t << 2;
+                    uvec4 tb = subgroupBallot((team_valid_mask & (1u << t)) != 0u);
+                    uint t_any = (gl_SubgroupSize > 32u) ? (tb.x | tb.y) : tb.x;
+                    if (t_any == 0u) break;
+                    uint root_lane = half_base + (t << 2);
                     uint r_msg[16];
                     [[unroll]] for (int i = 0; i < 8; i++) {
                         r_msg[i]     = subgroupShuffle(left_cv[i],  root_lane);
                         r_msg[i + 8] = subgroupShuffle(right_cv[i], root_lane);
                     }
-                    uint xof[16];
-                    blake3_compress_xof64(iv_cv, r_msg, 64u, lane, FLAG_PARENT | FLAG_ROOT, xof);
-                    accumulate_xof(acc, xof, is_sub);
+                    if ((team_valid_mask & (1u << t)) != 0u) {
+                        uint xof[16];
+                        blake3_compress_xof64(iv_cv, r_msg, 64u, lane, FLAG_PARENT | FLAG_ROOT, xof);
+                        accumulate_xof(acc, xof, is_sub);
+                    }
                 }
             }
 
             // -----------------------------------------------------------------
             // FAST PATH 3: Large Multi-Chunk Accounts (C >= 5, 4 KiB .. 10 MiB+)
-            // All 32 Wave32 lanes hash 32 KiB (32 chunks) per pass in parallel
-            // with 5-level dyadic subgroup tree reduction + LDS Merkle stack!
+            // 100% subgroup-uniform across Wave32, Warp32, and Wave64!
             // -----------------------------------------------------------------
-            uint large_mask = subgroupBallot(is_large).x;
-            while (large_mask != 0u) {
-                uint src = uint(findLSB(large_mask));
-                large_mask &= (large_mask - 1u);
+            uvec4 large_bal = subgroupBallot(is_large);
+            uint  lb_lo     = large_bal.x;
+            uint  lb_hi     = (gl_SubgroupSize > 32u) ? large_bal.y : 0u;
+            uint  sg_slot   = (gl_SubgroupSize > 32u) ? (wave_id & ~1u) : wave_id;
 
-                uint l_lam_lo = subgroupShuffle(lam_lo,   src);
-                uint l_lam_hi = subgroupShuffle(lam_hi,   src);
-                uint l_doff   = subgroupShuffle(data_off, src);
-                uint l_dlen   = subgroupShuffle(data_len, src);
-                uint l_exec   = subgroupShuffle(exec_bit, src);
+            while ((lb_lo | lb_hi) != 0u) {
+                uint raw_src;
+                if (lb_lo != 0u) {
+                    raw_src = uint(findLSB(lb_lo));
+                    lb_lo  &= (lb_lo - 1u);
+                } else {
+                    raw_src = 32u + uint(findLSB(lb_hi));
+                    lb_hi  &= (lb_hi - 1u);
+                }
+
+                uint l_lam_lo = subgroupShuffle(lam_lo,   raw_src);
+                uint l_lam_hi = subgroupShuffle(lam_hi,   raw_src);
+                uint l_doff   = subgroupShuffle(data_off, raw_src);
+                uint l_dlen   = subgroupShuffle(data_len, raw_src);
+                uint l_exec   = subgroupShuffle(exec_bit, raw_src);
                 uint l_own[8], l_pub[8];
                 [[unroll]] for (int i = 0; i < 8; i++) {
-                    l_own[i] = subgroupShuffle(owner[i],  src);
-                    l_pub[i] = subgroupShuffle(pubkey[i], src);
+                    l_own[i] = subgroupShuffle(owner[i],  raw_src);
+                    l_pub[i] = subgroupShuffle(pubkey[i], raw_src);
                 }
 
                 uint total_len = l_dlen + 73u;
@@ -435,21 +462,22 @@ void main() {
                     uint batch_n = min(32u, C - base_c);
                     uint my_cv[8];
                     [[unroll]] for (int i = 0; i < 8; i++) my_cv[i] = 0u;
-                    if (lane < batch_n) {
-                        hash_leaf_chunk(base_c + lane, total_len, l_lam_lo, l_lam_hi, l_doff, l_dlen, l_exec, l_own, l_pub, my_cv);
+                    if (raw_lane < batch_n) {
+                        hash_leaf_chunk(base_c + raw_lane, total_len, l_lam_lo, l_lam_hi, l_doff, l_dlen, l_exec, l_own, l_pub, my_cv);
                     }
 
-                    // 5-level dyadic Wave32 subgroup tree merge
+                    // 5-level dyadic 32-lane subgroup tree merge
                     for (uint h = 1u; h <= 5u; h++) {
                         uint span      = 1u << h;
                         uint half_span = 1u << (h - 1u);
-                        uint partner   = (lane + half_span) & 31u;
+                        uint partner   = (raw_lane + half_span) & 31u;
                         uint r_cv[8];
                         [[unroll]] for (int i = 0; i < 8; i++) r_cv[i] = subgroupShuffle(my_cv[i], partner);
 
-                        bool do_merge = ((lane & (span - 1u)) == 0u)
-                                     && (lane + span <= batch_n)
-                                     && !(base_c == 0u && lane == 0u && span == C);
+                        bool do_merge = (raw_lane < 32u)
+                                     && ((raw_lane & (span - 1u)) == 0u)
+                                     && (raw_lane + span <= batch_n)
+                                     && !(base_c == 0u && raw_lane == 0u && span == C);
                         if (do_merge) {
                             uint p_cv[8];
                             blake3_parent_cv(my_cv, r_cv, p_cv);
@@ -470,10 +498,10 @@ void main() {
                         uint cur_span = span;
 
                         while (stack_len >= 1u) {
-                            uint top_span = lds_span[wave_id][stack_len - 1u];
+                            uint top_span = lds_span[sg_slot][stack_len - 1u];
                             if (top_span == cur_span && !(stack_len == 1u && (2u * cur_span) == C)) {
                                 uint left_cv[8];
-                                [[unroll]] for (int i = 0; i < 8; i++) left_cv[i] = lds_stack[wave_id][stack_len - 1u][i];
+                                [[unroll]] for (int i = 0; i < 8; i++) left_cv[i] = lds_stack[sg_slot][stack_len - 1u][i];
                                 stack_len--;
                                 uint merged[8];
                                 blake3_parent_cv(left_cv, cur_cv, merged);
@@ -484,11 +512,11 @@ void main() {
                             }
                         }
 
-                        if (lane < 8u) {
-                            lds_stack[wave_id][stack_len][lane] = cur_cv[lane];
+                        if (raw_lane < 8u) {
+                            lds_stack[sg_slot][stack_len][raw_lane] = cur_cv[raw_lane];
                         }
-                        if (lane == 0u) {
-                            lds_span[wave_id][stack_len] = cur_span;
+                        if (raw_lane == 0u) {
+                            lds_span[sg_slot][stack_len] = cur_span;
                         }
                         subgroupMemoryBarrierShared();
                         stack_len++;
@@ -499,28 +527,31 @@ void main() {
                 while (stack_len > 2u) {
                     uint right_cv[8], left_cv[8];
                     [[unroll]] for (int i = 0; i < 8; i++) {
-                        right_cv[i] = lds_stack[wave_id][stack_len - 1u][i];
-                        left_cv[i]  = lds_stack[wave_id][stack_len - 2u][i];
+                        right_cv[i] = lds_stack[sg_slot][stack_len - 1u][i];
+                        left_cv[i]  = lds_stack[sg_slot][stack_len - 2u][i];
                     }
                     stack_len -= 2u;
                     uint merged[8];
                     blake3_parent_cv(left_cv, right_cv, merged);
-                    if (lane < 8u) {
-                        lds_stack[wave_id][stack_len][lane] = merged[lane];
+                    if (raw_lane < 8u) {
+                        lds_stack[sg_slot][stack_len][raw_lane] = merged[raw_lane];
                     }
                     subgroupMemoryBarrierShared();
                     stack_len++;
                 }
 
-                uint r_msg[16];
-                [[unroll]] for (int i = 0; i < 8; i++) {
-                    r_msg[i]     = lds_stack[wave_id][0][i];
-                    r_msg[i + 8] = lds_stack[wave_id][1][i];
+                if (half_base == (raw_src & 32u)) {
+                    uint r_msg[16];
+                    [[unroll]] for (int i = 0; i < 8; i++) {
+                        r_msg[i]     = lds_stack[sg_slot][0][i];
+                        r_msg[i + 8] = lds_stack[sg_slot][1][i];
+                    }
+                    uint iv_cv[8] = uint[](IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7);
+                    uint xof[16];
+                    blake3_compress_xof64(iv_cv, r_msg, 64u, lane, FLAG_PARENT | FLAG_ROOT, xof);
+                    accumulate_xof(acc, xof, is_sub);
                 }
-                uint iv_cv[8] = uint[](IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7);
-                uint xof[16];
-                blake3_compress_xof64(iv_cv, r_msg, 64u, lane, FLAG_PARENT | FLAG_ROOT, xof);
-                accumulate_xof(acc, xof, is_sub);
+                subgroupMemoryBarrierShared();
             }
         }
     }

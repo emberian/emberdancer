@@ -1099,9 +1099,11 @@ main( int argc, char ** argv ) {
   CHECK( gpu != NULL );
   printf( "Emberdancer Vulkan GPU Co-Processor initialized:\n"
           "  Device        : %s\n"
+          "  Subgroup Size : %u\n"
           "  Resizable BAR : %s\n"
           "  Bench samples : %u (median)\n\n",
           fd_gpu_coproc_device_name( gpu ),
+          fd_gpu_coproc_subgroup_size( gpu ),
           fd_gpu_coproc_has_resizable_bar( gpu ) ? "YES (DEVICE_LOCAL | HOST_VISIBLE)" : "NO (HOST_CACHED staging)",
           reps );
 
@@ -1140,6 +1142,24 @@ main( int argc, char ** argv ) {
     assert_lthash_bit_exact( "staging_fallback_lthash", b_stg, b_bar );
     fd_gpu_coproc_destroy( gpu_stg );
     printf( "  [PASS] Automatic HOST_CACHED staging fallback path verified bit-exact with BAR path!\n" );
+  }
+
+  /* Verify dual-32-lane Wave64 (gl_SubgroupSize == 64) fallback path when hardware supports Wave64 */
+  {
+    fd_gpu_coproc_cfg_t w64_cfg = {
+      .force_wave64 = 1
+    };
+    fd_gpu_coproc_t * gpu_w64 = fd_gpu_coproc_init( &w64_cfg );
+    if( gpu_w64 ) {
+      CHECK( fd_gpu_coproc_subgroup_size( gpu_w64 ) == 64U );
+      printf( "\n=== Qualifying Hardware Wave64 (gl_SubgroupSize == 64) Dual-Half-Wave Fallback ===\n" );
+      run_lthash_acid_tests( gpu_w64 );
+      run_ed25519_acid_tests( gpu_w64 );
+      fd_gpu_coproc_destroy( gpu_w64 );
+      printf( "  [PASS] Hardware Wave64 (gl_SubgroupSize == 64) LtHash + Ed25519 acid suites 100%% bit-exact!\n" );
+    } else {
+      printf( "  [INFO] Hardware is fixed Warp32-only (Wave64 unsupported on this GPU); Wave64 test skipped.\n" );
+    }
   }
 
   if( !skip_bench ) {

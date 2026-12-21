@@ -1,0 +1,316 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+
+/* reedsol_turbine.comp: Vendor- & Subgroup-General (Wave32, Wave64, NVIDIA Warp32)
+   Solana Turbine Shred Reed-Solomon GF(2^8) Erasure Encoder & Recovery Kernel.
+
+   Bit-for-bit identical to Firedancer fd_reedsol_encode_* and fd_reedsol_recover_*
+   across 32:32, 64:64, and arbitrary variable (data_shred_cnt, parity_shred_cnt)
+   in [1..67] x [1..67] (up to 134 shreds/FEC set, arbitrary shred_sz >= 32):
+     - Field: GF(2^8) = GF(2)[x] / (x^8 + x^4 + x^3 + x^2 + 1) (0x11d)
+     - Basis: Lin-Al-Naffouri-Han-Chung Cantor / subspace polynomial FFT basis
+     - Vectorization: u8x4 SWAR parallel GF(2^8) arithmetic (4 shred bytes/uint32),
+       100% coalesced 128-byte cache-line loads/stores across tx = 0..31, and
+       bank-conflict-free padded LDS butterflies (stride 33 for N<=128, 17 for N=256;
+       17.0 KiB total LDS < 32 KiB baseline Vulkan limit). */
+
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_sets;
+    uint first_set;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+/* Binding 0: Precomputed GF(2^8) Cantor basis tables (640 uint32 words = 2,560 B):
+   - words [  0..511]: sbar[8][256] packed LE (64 uint32 words per round r = 0..7)
+   - words [512..575]: B[256] formal-derivative pre-scale weights packed LE
+   - words [576..639]: invB[256] formal-derivative post-scale weights packed LE */
+layout(std430, binding = 0) readonly buffer ConstTables { uint consts[]; };
+
+/* Binding 1: fd_gpu_reedsol_set_desc_t (88 uint32 words = 352 bytes per FEC set):
+   - [0]: mode (0 = fast power-of-2 IFFT+FFT encode for 32:32 / 64:64;
+                1 = general Cantor Pi + IFFT + FDERIV + FFT + 1/Pi' recover/var-encode)
+   - [1]: data_cnt   (K in 1..67)
+   - [2]: parity_cnt (M in 1..67)
+   - [3]: fft_n      (N in {16, 32, 64, 128, 256})
+   - [4]: shred_sz   (bytes per shred, e.g. 1228)
+   - [5]: shred_word_stride (uint32 words between consecutive shreds in ShredArena)
+   - [6]: base_word_off     (uint32 word offset of shred 0 of this FEC set)
+   - [7]: lg_n              (log2(fft_n) in 4..8)
+   - [ 8..15]: erased_bits[8]     (bit i == 1 iff shred i is an output erasure)
+   - [16..23]: eff_erased_bits[8] (bit i == 1 iff _erased[i] == 1 in [0..N))
+   - [24..87]: pi_words[64]       (256 bytes packed LE: Pi(i) or 1/Pi'(i)) */
+layout(std430, binding = 1) readonly buffer SetDescs { uint descs[]; };
+
+/* Binding 2: Flat ShredArena holding packed u8x4 shred payloads */
+layout(std430, binding = 2) coherent buffer ShredArena { uint shreds[]; };
+
+/* Binding 3: Per-FEC-set status flags (atomicOr bit 0 on FD_REEDSOL_ERR_CORRUPT) */
+layout(std430, binding = 3) coherent buffer StatusOut { uint status_out[]; };
+
+/* Bank-conflict-free LDS butterfly matrix:
+   - N <= 128: [128][33] = 4,224 uint32s (32 u8x4 columns = 128B per pass, 4 teams of 32)
+   - N == 256: [256][17] = 4,352 uint32s (16 u8x4 columns =  64B per pass, 8 teams of 16) */
+shared uint lds_v[4352];
+
+uint get_sbar(uint r, uint x) {
+    uint w = consts[(r << 6) + (x >> 2)];
+    return (w >> ((x & 3u) << 3)) & 0xFFu;
+}
+
+uint get_B(uint x) {
+    uint w = consts[512u + (x >> 2)];
+    return (w >> ((x & 3u) << 3)) & 0xFFu;
+}
+
+uint get_invB(uint x) {
+    uint w = consts[576u + (x >> 2)];
+    return (w >> ((x & 3u) << 3)) & 0xFFu;
+}
+
+uint get_pi(uint dbase, uint i) {
+    uint w = descs[dbase + 24u + (i >> 2)];
+    return (w >> ((i & 3u) << 3)) & 0xFFu;
+}
+
+bool is_erased(uint dbase, uint i) {
+    uint w = descs[dbase + 8u + (i >> 5)];
+    return ((w >> (i & 31u)) & 1u) != 0u;
+}
+
+bool is_eff_erased(uint dbase, uint i) {
+    uint w = descs[dbase + 16u + (i >> 5)];
+    return ((w >> (i & 31u)) & 1u) != 0u;
+}
+
+/* Vectorized u8x4 SWAR multiplication of 4 packed GF(2^8) bytes in `a` by
+   wave-uniform GF(2^8) scalar `c` modulo x^8 + x^4 + x^3 + x^2 + 1 (0x11d). */
+uint gf256_mul_u8x4(uint a, uint c) {
+    if (c == 0u) return 0u;
+    if (c == 1u) return a;
+    uint p = ((c & 1u) != 0u) ? a : 0u;
+    [[unroll]] for (uint bit = 1u; bit < 8u; bit++) {
+        uint hi = (a & 0x80808080u) >> 7;
+        a = ((a & 0x7F7F7F7Fu) << 1) ^ (hi * 0x1Du);
+        if (((c >> bit) & 1u) != 0u) {
+            p ^= a;
+        }
+    }
+    return p;
+}
+
+void store_shred_word(uint addr, uint val, uint valid_mask) {
+    if (valid_mask == 0xFFFFFFFFu) {
+        shreds[addr] = val;
+    } else {
+        shreds[addr] = (shreds[addr] & ~valid_mask) | (val & valid_mask);
+    }
+}
+
+void cantor_ifft_lds(uint N, uint lg_n, uint shift, uint team, uint n_teams, uint col_lane, uint stride) {
+    uint half_n = N >> 1;
+    for (uint r = 0u; r < lg_n; r++) {
+        uint half_step = 1u << r;
+        uint mask      = (~((half_step << 1) - 1u)) & 0xFFu;
+        for (uint b = team; b < half_n; b += n_teams) {
+            uint idx0 = ((b >> r) << (r + 1u)) | (b & (half_step - 1u));
+            uint idx1 = idx0 + half_step;
+            uint c    = get_sbar(r, (idx0 & mask) ^ shift);
+            uint a0   = idx0 * stride + col_lane;
+            uint a1   = idx1 * stride + col_lane;
+            uint v0   = lds_v[a0];
+            uint v1   = lds_v[a1] ^ v0;
+            v0       ^= gf256_mul_u8x4(v1, c);
+            lds_v[a0] = v0;
+            lds_v[a1] = v1;
+        }
+        barrier();
+    }
+}
+
+void cantor_fft_lds(uint N, uint lg_n, uint shift, uint team, uint n_teams, uint col_lane, uint stride) {
+    uint half_n = N >> 1;
+    for (int ri = int(lg_n) - 1; ri >= 0; ri--) {
+        uint r         = uint(ri);
+        uint half_step = 1u << r;
+        uint mask      = (~((half_step << 1) - 1u)) & 0xFFu;
+        for (uint b = team; b < half_n; b += n_teams) {
+            uint idx0 = ((b >> r) << (r + 1u)) | (b & (half_step - 1u));
+            uint idx1 = idx0 + half_step;
+            uint c    = get_sbar(r, (idx0 & mask) ^ shift);
+            uint a0   = idx0 * stride + col_lane;
+            uint a1   = idx1 * stride + col_lane;
+            uint v0   = lds_v[a0];
+            uint v1   = lds_v[a1];
+            v0       ^= gf256_mul_u8x4(v1, c);
+            v1       ^= v0;
+            lds_v[a0] = v0;
+            lds_v[a1] = v1;
+        }
+        barrier();
+    }
+}
+
+void cantor_fderiv_lds(uint N, uint lg_n, uint team, uint n_teams, uint col_lane, uint stride) {
+    for (uint i = team; i < N; i += n_teams) {
+        uint addr   = i * stride + col_lane;
+        lds_v[addr] = gf256_mul_u8x4(lds_v[addr], get_B(i));
+    }
+    barrier();
+
+    uint deriv_tmp[32];
+    uint q_cnt = N / n_teams; /* Always <= 32 (128/4 == 32, 256/8 == 32) */
+    for (uint q = 0u; q < q_cnt; q++) {
+        uint k   = team + q * n_teams;
+        uint acc = 0u;
+        for (uint l = 0u; l < lg_n; l++) {
+            uint bit = 1u << l;
+            if ((k & bit) == 0u) {
+                acc ^= lds_v[(k | bit) * stride + col_lane];
+            }
+        }
+        deriv_tmp[q] = gf256_mul_u8x4(acc, get_invB(k));
+    }
+    barrier();
+
+    for (uint q = 0u; q < q_cnt; q++) {
+        uint k = team + q * n_teams;
+        lds_v[k * stride + col_lane] = deriv_tmp[q];
+    }
+    barrier();
+}
+
+void main() {
+    uint local_set = gl_WorkGroupID.y;
+    if (local_set >= pc.n_sets) return;
+
+    uint set_idx   = pc.first_set + local_set;
+    uint dbase     = set_idx * 88u;
+
+    uint mode      = descs[dbase + 0u];
+    uint K         = descs[dbase + 1u];
+    uint M         = descs[dbase + 2u];
+    uint N         = descs[dbase + 3u];
+    uint shred_sz  = descs[dbase + 4u];
+    uint w_stride  = descs[dbase + 5u];
+    uint base_off  = descs[dbase + 6u];
+    uint lg_n      = descs[dbase + 7u];
+
+    uint n_words   = (shred_sz + 3u) >> 2;
+    uint col_tile  = gl_WorkGroupID.x * 32u;
+    if (col_tile >= n_words) return;
+
+    uint tx        = gl_LocalInvocationID.x; /* 0..31 */
+    uint ty        = gl_LocalInvocationID.y; /* 0..3  */
+    uint tail_rem  = shred_sz & 3u;
+    uint last_mask = (tail_rem == 0u) ? 0xFFFFFFFFu : ((1u << (tail_rem << 3)) - 1u);
+
+    /* Fast Path: Power-of-2 32:32 and 64:64 Turbine Shred Encoding (160 / 384 butterflies) */
+    if (mode == 0u) {
+        uint col        = col_tile + tx;
+        bool col_valid  = (col < n_words);
+        uint valid_mask = (col + 1u == n_words) ? last_mask : 0xFFFFFFFFu;
+        uint stride     = 33u;
+
+        for (uint i = ty; i < K; i += 4u) {
+            lds_v[i * stride + tx] = col_valid ? shreds[base_off + i * w_stride + col] : 0u;
+        }
+        barrier();
+
+        cantor_ifft_lds(K, lg_n, 0u, ty, 4u, tx, stride);
+        cantor_fft_lds(K, lg_n, K, ty, 4u, tx, stride);
+
+        if (col_valid) {
+            for (uint p = ty; p < M; p += 4u) {
+                store_shred_word(base_off + (K + p) * w_stride + col,
+                                 lds_v[p * stride + tx], valid_mask);
+            }
+        }
+        return;
+    }
+
+    /* General Variable-(K, M) Encoding & Erasure Recovery + Corrupt-Shred Verification */
+    uint total    = K + M;
+    uint sub_cnt  = (N == 256u) ? 2u  : 1u;
+    uint sub_cols = (N == 256u) ? 16u : 32u;
+    uint stride   = (N == 256u) ? 17u : 33u;
+    uint n_teams  = (N == 256u) ? 8u  : 4u;
+    uint team     = (N == 256u) ? ((ty << 1) | (tx >> 4)) : ty;
+    uint col_lane = (N == 256u) ? (tx & 15u) : tx;
+
+    for (uint sub = 0u; sub < sub_cnt; sub++) {
+        uint col        = col_tile + sub * sub_cols + col_lane;
+        bool col_valid  = (col < n_words);
+        uint valid_mask = (col + 1u == n_words) ? last_mask : 0xFFFFFFFFu;
+
+        /* 1. Load first K un-erased shreds scaled by Pi(i); zero all _erased positions */
+        for (uint i = team; i < N; i += n_teams) {
+            uint val = 0u;
+            if (col_valid && i < total && !is_eff_erased(dbase, i)) {
+                uint raw = shreds[base_off + i * w_stride + col];
+                val      = gf256_mul_u8x4(raw, get_pi(dbase, i));
+            }
+            lds_v[i * stride + col_lane] = val;
+        }
+        barrier();
+
+        /* 2. Cantor IFFT(N, 0) -> Formal Derivative FDERIV(N) -> Cantor FFT(N, 0) */
+        cantor_ifft_lds(N, lg_n, 0u, team, n_teams, col_lane, stride);
+        cantor_fderiv_lds(N, lg_n, team, n_teams, col_lane, stride);
+        cantor_fft_lds(N, lg_n, 0u, team, n_teams, col_lane, stride);
+
+        /* 3. Scale by 1/Pi'(i), write recovered erasures, verify un-erased extra shreds,
+              and reload P(0..N-1) if total > N requires shifted continuation chunks */
+        for (uint i = team; i < N; i += n_teams) {
+            uint gen_val = gf256_mul_u8x4(lds_v[i * stride + col_lane], get_pi(dbase, i));
+            if (i < total) {
+                uint saddr = base_off + i * w_stride + col;
+                if (is_erased(dbase, i)) {
+                    if (col_valid) store_shred_word(saddr, gen_val, valid_mask);
+                    if (total > N) lds_v[i * stride + col_lane] = gen_val;
+                } else if (is_eff_erased(dbase, i)) {
+                    uint cur = col_valid ? shreds[saddr] : 0u;
+                    if (col_valid && (((gen_val ^ cur) & valid_mask) != 0u)) {
+                        atomicOr(status_out[set_idx], 1u);
+                    }
+                    if (total > N) lds_v[i * stride + col_lane] = cur;
+                } else {
+                    if (total > N) {
+                        lds_v[i * stride + col_lane] = col_valid ? shreds[saddr] : 0u;
+                    }
+                }
+            }
+        }
+        barrier();
+
+        /* 4. Evaluate remaining chunks [N..total) via shifted IFFT(N, c*N) -> FFT(N, (c+1)*N) */
+        uint chunk = 0u;
+        uint done  = N;
+        while (done < total) {
+            cantor_ifft_lds(N, lg_n, N * chunk, team, n_teams, col_lane, stride);
+            cantor_fft_lds(N, lg_n, N * (chunk + 1u), team, n_teams, col_lane, stride);
+
+            uint take = min(N, total - done);
+            for (uint i = team; i < take; i += n_teams) {
+                uint sidx = done + i;
+                uint val  = lds_v[i * stride + col_lane];
+                if (col_valid) {
+                    uint saddr = base_off + sidx * w_stride + col;
+                    if (is_erased(dbase, sidx)) {
+                        store_shred_word(saddr, val, valid_mask);
+                    } else {
+                        uint cur = shreds[saddr];
+                        if (((val ^ cur) & valid_mask) != 0u) {
+                            atomicOr(status_out[set_idx], 1u);
+                        }
+                    }
+                }
+            }
+            done += take;
+            chunk++;
+            barrier();
+        }
+    }
+}

@@ -70,6 +70,7 @@ struct fd_gpu_coproc_cfg {
   ulong max_ed25519_items;   /* Default: 65536  */
   ulong max_msg_arena_sz;    /* Default: 64 MiB */
   int   force_staging;       /* If non-zero, force HOST_CACHED staging -> DEVICE_LOCAL copy even when BAR is available */
+  int   force_wave64;        /* If non-zero, select Wave64 (gl_SubgroupSize == 64) when supported by hardware */
   char const * lthash_spv_path;  /* Optional override path to blake3_lthash.spv  */
   char const * ed25519_spv_path; /* Optional override path to ed25519_verify.spv */
 };
@@ -105,6 +106,9 @@ fd_gpu_coproc_device_name( fd_gpu_coproc_t const * gpu );
 
 int
 fd_gpu_coproc_has_resizable_bar( fd_gpu_coproc_t const * gpu );
+
+uint
+fd_gpu_coproc_subgroup_size( fd_gpu_coproc_t const * gpu );
 
 void
 fd_gpu_coproc_last_stats( fd_gpu_coproc_t const * gpu,
