@@ -17,7 +17,89 @@
 #include "generated/block.pb.h"
 #include "../../capture/fd_capture_ctx.h"
 #include "../../capture/fd_solcap_writer.h"
+#include "../../alpenglow/fd_block_marker_serde.h"
+#include <stdio.h>
 #include <stdlib.h>
+
+/* Optional real mainnet solcap Alpenglow footer + multi-slot chain replay state
+   (activated solely when SOLCAP_FOOTER is present in the environment; zero effect
+   on standard solfuzz harness runs). */
+static struct {
+  int                                  enabled;
+  ulong                                slot, cap, sigs;
+  fd_hash_t                            hash;
+  fd_lthash_value_t                    lt;
+  fd_accdb_fork_id_t                   fork;
+  fd_exec_test_blockhash_queue_entry_t hashes[ 512 ];
+  uint                                 count;
+  fd_pubkey_t                          stakes[ 2048 ];
+  uint                                 stake_count;
+} solcap_chain;
+
+static fd_block_marker_t solcap_marker;
+static ushort            solcap_version;
+static uint              solcap_validators;
+static uchar             solcap_records[ FD_VOTOR_VAT_MAX ][ 121 ];
+
+static void
+solcap_before_slot( fd_exec_test_block_bank_t * b ) {
+  solcap_chain.enabled = getenv( "SOLCAP_CHAIN" ) != NULL;
+  if( !solcap_chain.enabled ) return;
+  if( !solcap_chain.slot ) {
+    solcap_chain.count = b->blockhash_queue_count;
+    FD_TEST( solcap_chain.count && solcap_chain.count <= 512U );
+    memcpy( solcap_chain.hashes, b->blockhash_queue,
+            solcap_chain.count * sizeof(*solcap_chain.hashes) );
+  } else {
+    FD_TEST( b->parent_slot == solcap_chain.slot );
+    b->capitalization         = solcap_chain.cap;
+    b->parent_signature_count = solcap_chain.sigs;
+    memcpy( b->parent_bank_hash, &solcap_chain.hash, 32UL );
+    memcpy( b->parent_lt_hash,   &solcap_chain.lt,   2048UL );
+    b->blockhash_queue       = solcap_chain.hashes;
+    b->blockhash_queue_count = solcap_chain.count;
+  }
+}
+
+static void
+solcap_after_slot( fd_bank_t * b ) {
+  if( !solcap_chain.enabled ) return;
+  solcap_chain.slot = b->f.slot;
+  solcap_chain.cap  = b->f.capitalization;
+  solcap_chain.sigs = b->f.signature_count;
+  solcap_chain.hash = b->f.bank_hash;
+  solcap_chain.lt   = b->f.lthash;
+  solcap_chain.fork = b->accdb_fork_id;
+  memmove( solcap_chain.hashes, solcap_chain.hashes + 1,
+           (solcap_chain.count - 1U) * sizeof(*solcap_chain.hashes) );
+  fd_exec_test_blockhash_queue_entry_t * h = solcap_chain.hashes + solcap_chain.count - 1U;
+  memcpy( h->blockhash, &b->f.poh, 32UL );
+  h->lamports_per_signature = b->f.rbh_lamports_per_sig;
+}
+
+static void
+solcap_read_marker( char const * footer_path ) {
+  FILE * f = fopen( footer_path, "rb" );
+  ushort n = 0U;
+  uchar  raw[ FD_BLOCK_MARKER_SER_MAX ];
+  FD_TEST( f && fread( &solcap_version, 2UL, 1UL, f ) == 1UL &&
+                fread( &n,              2UL, 1UL, f ) == 1UL );
+  FD_TEST( fread( &solcap_validators, 4UL, 1UL, f ) == 1UL &&
+           solcap_validators <= FD_VOTOR_VAT_MAX );
+  FD_TEST( n <= sizeof(raw) && fread( raw, 1UL, n, f ) == n );
+  FD_TEST( !fd_block_marker_de( &solcap_marker, raw, n ) &&
+           solcap_marker.kind == FD_BLOCK_MARKER_KIND_FOOTER );
+  FD_TEST( fread( solcap_records, 121UL, solcap_validators, f ) == solcap_validators &&
+           fgetc( f ) == EOF );
+  fclose( f );
+}
+
+static uchar const *
+solcap_vote_key( uint                i,
+                 fd_pubkey_t const * key ) {
+  FD_TEST( i < solcap_validators && !memcmp( solcap_records[i], key, 32UL ) );
+  return solcap_records[i] + 72UL;
+}
 
 /* Templatized leader schedule sort helper functions */
 typedef struct {
@@ -84,10 +166,11 @@ fd_solfuzz_block_update_prev_epoch_stakes( fd_vote_stakes_t *                 vo
     }
 
     uchar const no_bls[ FD_BLS_PUBKEY_COMPRESSED_SZ ] = {0};
+    uchar const * t2_bls = (!use_t_1 && getenv( "SOLCAP_FOOTER" ) != NULL) ? solcap_vote_key( i, &vote_pubkey ) : no_bls;
     fd_validator_location_t const no_loc = {0};
     if( use_t_1 ) fd_vote_stakes_snap_insert_t_1( vote_stakes, vote_stakes_fork_id, &vote_pubkey, &node_pubkey, stake, commission, no_bls,
                                                   block_revenue_commission_bps, pending_delegator_rewards, inflation_collector, block_collector, &no_loc );
-    else          fd_vote_stakes_snap_insert_t_2( vote_stakes, vote_stakes_fork_id, &vote_pubkey, &node_pubkey, stake, commission, no_bls,
+    else          fd_vote_stakes_snap_insert_t_2( vote_stakes, vote_stakes_fork_id, &vote_pubkey, &node_pubkey, stake, commission, t2_bls,
                                                   block_revenue_commission_bps, pending_delegator_rewards, inflation_collector, block_collector, &no_loc );
   }
 }
@@ -134,12 +217,18 @@ fd_solfuzz_pb_block_ctx_destroy( fd_solfuzz_runner_t * runner ) {
   runner->bank->stake_rewards_fork_id = USHORT_MAX;
   fd_stake_rewards_clear( fd_bank_stake_rewards_modify( runner->bank ) );
 
-  fd_progcache_reset( runner->progcache->join );
+  if( getenv( "SOLCAP_FOOTER" ) != NULL ) {
+    fd_progcache_advance_root( runner->progcache->join, runner->bank->progcache_fork_id );
+  } else {
+    fd_progcache_reset( runner->progcache->join );
+  }
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot
      is released back for reuse.  Without this, repeated harness
      invocations (e.g. under a fuzzer) exhaust max_live_slots. */
-  fd_accdb_purge( runner->accdb, runner->bank->accdb_fork_id );
+  if( !solcap_chain.enabled ) {
+    fd_accdb_purge( runner->accdb, runner->bank->accdb_fork_id );
+  }
   int charge_busy = 0;
   fd_accdb_background( runner->accdb, &charge_busy );
 
@@ -159,12 +248,22 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
 
   fd_runtime_stack_t * runtime_stack = runner->runtime_stack;
 
+  char const * solcap_footer = getenv( "SOLCAP_FOOTER" );
+  if( solcap_footer != NULL ) {
+    solcap_read_marker( solcap_footer );
+    solcap_before_slot( (fd_exec_test_block_bank_t *)(ulong)&test_ctx->bank );
+  }
+
   fd_banks_clear_bank( banks, bank );
 
-  runner->bank->progcache_fork_id = fd_progcache_attach_child( runner->progcache->join, fd_progcache_fork_id_initial() );
+  runner->bank->progcache_fork_id = (solcap_footer != NULL)
+    ? runner->progcache->join->shmem->txn.root
+    : fd_progcache_attach_child( runner->progcache->join, fd_progcache_fork_id_initial() );
 
   /* Attach a fork off the runner's root for context loading */
-  fd_accdb_fork_id_t fork_id = fd_accdb_attach_child( accdb, runner->root_fork_id );
+  fd_accdb_fork_id_t fork_id = (solcap_footer != NULL && solcap_chain.slot)
+    ? solcap_chain.fork
+    : fd_accdb_attach_child( accdb, runner->root_fork_id );
   bank->accdb_fork_id        = fork_id;
   bank->parent_accdb_fork_id = bank->accdb_fork_id;
 
@@ -231,7 +330,9 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   FD_TEST( block_bank->has_features );
   fd_exec_test_feature_set_t const * feature_set = &block_bank->features;
   fd_features_t * features_bm = &bank->f.features;
-  fd_solfuzz_pb_create_feature_accounts( accdb, fork_id, feature_set, test_ctx->acct_states, test_ctx->acct_states_count );
+  if( !(solcap_footer != NULL && solcap_chain.slot) ) {
+    fd_solfuzz_pb_create_feature_accounts( accdb, fork_id, feature_set, test_ctx->acct_states, test_ctx->acct_states_count );
+  }
   FD_TEST( fd_solfuzz_pb_restore_features( features_bm, feature_set ) );
 
   /* Total epoch stake (derived from T-1 vote accounts) */
@@ -263,12 +364,23 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   FD_TEST( block_bank->vote_accounts_t_1_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
   FD_TEST( block_bank->vote_accounts_t_2_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
 
-  for( ushort i=0; i<test_ctx->acct_states_count; i++ ) {
+  if( solcap_footer != NULL ) {
+    for( uint j=0U; j<solcap_chain.stake_count; j++ ) {
+      fd_solfuzz_block_register_stake_delegation( accdb, fork_id, stake_delegations, solcap_chain.stakes + j );
+    }
+  }
+
+  for( uint i=0U; i<test_ctx->acct_states_count; i++ ) {
     fd_solfuzz_pb_load_account( runner->runtime, accdb, fork_id, &test_ctx->acct_states[i], i );
 
     /* Update the stake delegations cache for epoch T */
     fd_pubkey_t pubkey;
     memcpy( &pubkey, test_ctx->acct_states[i].address, sizeof(fd_pubkey_t) );
+    if( solcap_footer != NULL && solcap_chain.enabled &&
+        !memcmp( test_ctx->acct_states[i].owner, &fd_solana_stake_program_id, 32UL ) ) {
+      FD_TEST( solcap_chain.stake_count < 2048U );
+      solcap_chain.stakes[ solcap_chain.stake_count++ ] = pubkey;
+    }
     fd_solfuzz_block_register_stake_delegation( accdb, fork_id, stake_delegations, &pubkey );
   }
 
@@ -298,6 +410,9 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   parent->vote_stakes_fork_id = fd_vote_stakes_init( vote_stakes, bank->f.epoch );
   fd_solfuzz_block_update_prev_epoch_stakes( vote_stakes, parent->vote_stakes_fork_id, 1, block_bank->vote_accounts_t_1, block_bank->vote_accounts_t_1_count );
   fd_solfuzz_block_update_prev_epoch_stakes( vote_stakes, parent->vote_stakes_fork_id, 0, block_bank->vote_accounts_t_2, block_bank->vote_accounts_t_2_count );
+  if( solcap_footer != NULL ) {
+    fd_vote_stakes_finalize( vote_stakes, parent->vote_stakes_fork_id, FD_VOTE_STAKES_ITER_T_2 );
+  }
   fd_vote_stakes_refresh( vote_stakes, parent->vote_stakes_fork_id, accdb, fork_id );
   bank->vote_stakes_fork_id = fd_vote_stakes_new_fork( vote_stakes, parent->vote_stakes_fork_id, bank->f.epoch );
 
@@ -425,8 +540,32 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
 
     /* Process new epoch may push a new spad frame onto the runtime spad. We should make sure this frame gets
        cleared (if it was allocated) before executing the block. */
+    int const solcap_mode = (getenv( "SOLCAP_FOOTER" ) != NULL);
+    int const solcap_tx_trace = solcap_mode && (getenv( "EMBERDANCER_QUIET_TX" ) == NULL);
+    if( solcap_mode ) {
+      ulong const * restart = fd_sysvar_cache_last_restart_slot_read( runner->runtime->sysvar_cache );
+      FD_TEST( restart );
+      runner->bank->f.hard_fork_cnt       = 1UL;
+      runner->bank->f.hard_forks[0].slot  = *restart;
+    }
+
     int is_epoch_boundary = 0;
     fd_runtime_block_execute_prepare( runner->banks, runner->bank, runner->accdb, runner->runtime_stack, capture_ctx, &is_epoch_boundary );
+
+    if( solcap_mode && getenv( "SOLCAP_DIR" ) != NULL ) {
+      char filename[ 4096 ];
+      snprintf( filename, sizeof(filename), "%s/block-%lu.wire", getenv( "SOLCAP_DIR" ), runner->bank->f.slot );
+      FILE * w = fopen( filename, "rb" );
+      uchar raw[ FD_TXN_MTU ];
+      FD_TEST( w && fread( raw, 1UL, 8UL, w ) == 8UL && !memcmp( raw, "SVMWIRE1", 8UL ) );
+      for( ulong i=0UL; i<txn_cnt; i++ ) {
+        ushort n = 0U;
+        FD_TEST( fread( &n, 2UL, 1UL, w ) == 1UL && n == txn_ptrs[i].payload_sz && n <= sizeof(raw) );
+        FD_TEST( fread( raw, 1UL, n, w ) == n && !memcmp( raw, txn_ptrs[i].payload, n ) );
+      }
+      FD_TEST( fgetc( w ) == EOF );
+      fclose( w );
+    }
 
     /* Sequential transaction execution.  Continue processing
        transactions even if a prior one was uncommitable. */
@@ -447,9 +586,16 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       fd_log_collector_t log[1];
       runtime->log.log_collector = log;
       fd_solfuzz_txn_ctx_exec( runner, runtime, &txn_in, &res, txn_out, 1 );
+      if( solcap_tx_trace ) {
+        fprintf( stderr, "tx %lu %d %d %u %lu\n", i, res, txn_out->err.exec_err,
+                 res ? txn_out->err.custom_err : 0U,
+                 txn_out->details.compute_budget.compute_unit_limit -
+                 txn_out->details.compute_budget.compute_meter );
+      }
       txn_out->err.exec_err = res;
 
       if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
+        if( solcap_tx_trace ) fprintf( stderr, "cancel %lu err %d\n", i, res );
         fd_runtime_cancel_txn( runtime, NULL, NULL, txn_out );
         has_err = 1;
         continue;
@@ -468,7 +614,11 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
        updated in the blockhash queue. */
     runner->bank->f.poh = *poh;
     /* Finalize the block */
-    fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+    if( solcap_mode ) {
+      FD_TEST( !fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, &solcap_marker.footer, solcap_version, NULL ) );
+    } else {
+      fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+    }
 
     return !has_err;
   } FD_SPAD_FRAME_END;
@@ -635,8 +785,22 @@ fd_solfuzz_pb_block_run( fd_solfuzz_runner_t * runner,
       return 0;
     }
 
+    int const solcap_mode = (getenv( "SOLCAP_FOOTER" ) != NULL);
+    long  started      = solcap_mode ? fd_log_wallclock() : 0L;
+    long  cycle        = solcap_mode ? fd_tickcount()     : 0L;
+    ulong ticks_before = runner->runtime->metrics.vm_exec_cum_ticks;
+
     /* Execute the constructed block against the runtime. */
     int is_committable = fd_solfuzz_block_ctx_exec( runner, txn_ptrs, txn_cnt, &poh );
+
+    if( solcap_mode ) {
+      long ns    = fd_log_wallclock() - started;
+      long ticks = fd_tickcount()     - cycle;
+      fprintf( stderr, "runtime %ld tsc %ld\n", ns, ticks );
+      fprintf( stderr, "VM ticks %lu tx %lu\n",
+               runner->runtime->metrics.vm_exec_cum_ticks - ticks_before, txn_cnt );
+      solcap_after_slot( runner->bank );
+    }
 
     /* Start saving block exec results */
     FD_SCRATCH_ALLOC_INIT( l, output_buf );

@@ -316,8 +316,10 @@ assert_trace_notrace_eq( char const *          name,
                          fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha1[1]; fd_sha256_t * sha1 = fd_sha256_join( fd_sha256_new( _sha1 ) );
   fd_sha256_t _sha2[1]; fd_sha256_t * sha2 = fd_sha256_join( fd_sha256_new( _sha2 ) );
+  fd_sha256_t _sha3[1]; fd_sha256_t * sha3 = fd_sha256_join( fd_sha256_new( _sha3 ) );
   fd_vm_t     _vm1 [1]; fd_vm_t     * vm1  = fd_vm_join    ( fd_vm_new    ( _vm1  ) );
   fd_vm_t     _vm2 [1]; fd_vm_t     * vm2  = fd_vm_join    ( fd_vm_new    ( _vm2  ) );
+  fd_vm_t     _vm3 [1]; fd_vm_t     * vm3  = fd_vm_join    ( fd_vm_new    ( _vm3  ) );
 
   static uchar trace_mem[ 65536 ] __attribute__((aligned(8)));
   fd_vm_trace_t * trace = fd_vm_trace_join( fd_vm_trace_new( trace_mem, 256UL ) );
@@ -329,7 +331,7 @@ assert_trace_notrace_eq( char const *          name,
                        (uchar const *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
                        0UL, calldests, sbpf_version, NULL, sha1,
                        NULL, 0U, NULL, 0, 0, init_reg ) );
-  int err1 = fd_vm_exec( vm1 );
+  int err1 = fd_vm_exec_notrace_interp( vm1 );
   test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
 
   FD_TEST( fd_vm_init( vm2, instr_ctx, FD_VM_HEAP_DEFAULT, cu_limit,
@@ -339,14 +341,29 @@ assert_trace_notrace_eq( char const *          name,
   int err2 = fd_vm_exec( vm2 );
   test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
 
-  if( FD_UNLIKELY( err1 != expected_err || err1 != err2 ) ) {
-    FD_LOG_ERR(( "%s: err1=%i err2=%i expected=%i", name, err1, err2, expected_err ));
+  FD_TEST( fd_vm_init( vm3, instr_ctx, FD_VM_HEAP_DEFAULT, cu_limit,
+                       (uchar const *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
+                       0UL, calldests, sbpf_version, NULL, sha3,
+                       NULL, 0U, NULL, 0, 0, init_reg ) );
+  int err3 = fd_vm_exec( vm3 );
+  test_vm_clear_txn_ctx_err( instr_ctx->txn_out );
+
+  if( FD_UNLIKELY( err1 != expected_err || err1 != err2 || err1 != err3 ) ) {
+    FD_LOG_ERR(( "%s: err1=%i err2=%i err3=%i expected=%i", name, err1, err2, err3, expected_err ));
   }
   FD_TEST( vm1->pc == vm2->pc );
   FD_TEST( vm1->ic == vm2->ic );
   FD_TEST( vm1->cu == vm2->cu );
+  FD_TEST( vm3->cu == vm2->cu );
   for( ulong r=0UL; r<FD_VM_REG_CNT; r++ ) {
     FD_TEST( vm1->reg[r] == vm2->reg[r] );
+  }
+  if( expected_err != FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS ) {
+    FD_TEST( vm3->pc == vm2->pc );
+    FD_TEST( vm3->ic == vm2->ic );
+    for( ulong r=0UL; r<FD_VM_REG_CNT; r++ ) {
+      FD_TEST( vm3->reg[r] == vm2->reg[r] );
+    }
   }
   if( expected_err == FD_VM_SUCCESS ) {
     FD_TEST( vm1->reg[0] == expected_r0 );
@@ -611,7 +628,7 @@ test_input_region_lookup( fd_exec_instr_ctx_t * instr_ctx ) {
                          (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
                          0UL, NULL, FD_SBPF_V3, NULL, sha,
                          regs, 5U, arm, 0, 0, init_reg ) );
-    FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+    FD_TEST( fd_vm_exec_notrace_interp( vm ) == FD_VM_SUCCESS );
     FD_TEST( vm->region_voff [ FD_VM_INPUT_REGION ] == 96U   );
     FD_TEST( vm->region_haddr[ FD_VM_INPUT_REGION ] != 0UL   );
     FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
@@ -624,7 +641,7 @@ test_input_region_lookup( fd_exec_instr_ctx_t * instr_ctx ) {
                              (uchar const *)prog_warm, sizeof(prog_warm), prog_warm, sizeof(prog_warm)/8UL, 0UL, sizeof(prog_warm),
                              0UL, NULL, FD_SBPF_V3, NULL, sha,
                              regs, 5U, arm, 0, 0, init_reg ) );
-        FD_TEST( fd_vm_exec( vm ) == FD_VM_SUCCESS );
+        FD_TEST( fd_vm_exec_notrace_interp( vm ) == FD_VM_SUCCESS );
         FD_TEST( vm->region_ld_sz[ FD_VM_INPUT_REGION ] == 1024U );
         FD_TEST( vm->region_st_sz[ FD_VM_INPUT_REGION ] == 1024U );
       }

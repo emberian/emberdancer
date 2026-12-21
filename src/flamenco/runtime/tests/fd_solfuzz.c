@@ -82,17 +82,19 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   int stake_delegations_fd = -1;
 
+  int const solcap_replay = ( getenv( "SOLCAP_DIR" )!=NULL || getenv( "EMBERDANCER_SOLCAP_REPLAY" )!=NULL );
+
   /* Allocate objects */
   ulong const txn_max  = 16UL;
-  ulong const progcache_sz = fd_progcache_shmem_min_sz( txn_max );
+  ulong const progcache_sz = solcap_replay ? (512UL<<20) : fd_progcache_shmem_min_sz( txn_max );
   ulong const spad_max = 2300000000UL; /* 2.3GB: 128 accounts * ~10MB + 100MB execute_wrapper
                                           out buf + 64MB cmp_binary_strict scratch + headroom
                                           + 4 more VM trace buffers of 128MiB */
   ulong const bank_max = 2UL;
 
-  ulong const max_accounts         = 1024UL;
+  ulong const max_accounts         = solcap_replay ? 131072UL : 1024UL;
   ulong const max_live_slots       = txn_max;
-  ulong const writes_per_slot      = 1024UL;
+  ulong const writes_per_slot      = solcap_replay ? 131072UL : 1024UL;
   ulong const partition_cnt        = 8192UL;
   ulong const partition_sz         = (1UL<<30UL);
   ulong const cache_footprint      = (9UL<<30UL);
@@ -101,7 +103,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,
                                                    writes_per_slot, partition_cnt,
                                                    cache_footprint, acquire_acct_max, 1UL, 0UL );
-  ulong accdb_join_sz  = fd_accdb_footprint( max_live_slots, 0 );
+  ulong accdb_join_sz  = fd_accdb_footprint( max_live_slots, solcap_replay ? 1 : 0 );
 
   fd_solfuzz_runner_t * runner       = fd_wksp_alloc_laddr( wksp, alignof(fd_solfuzz_runner_t), sizeof(fd_solfuzz_runner_t),                                 wksp_tag );
   void *                accdb_shmem  = fd_wksp_alloc_laddr( wksp, fd_accdb_shmem_align(),       accdb_shmem_sz,                                              wksp_tag );
@@ -135,7 +137,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
                           writes_per_slot, partition_cnt,
                           partition_sz, cache_footprint, acquire_acct_max, 1, 42UL, 1UL, 0UL ) );
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
-  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, 0 ) );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, solcap_replay ? 1 : 0 ) );
   if( FD_UNLIKELY( !accdb ) ) goto bail1;
   runner->accdb = accdb;
 

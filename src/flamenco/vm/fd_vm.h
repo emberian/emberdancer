@@ -379,16 +379,32 @@ fd_vm_is_check_size_enabled( fd_vm_t const * vm ) {
    a trace.  fd_vm_exec_notrace runs without tracing even if vm
    is attached to a trace. */
 
+struct fd_progcache_rec;
+
 int
 fd_vm_exec_trace( fd_vm_t * vm );
 
 int
 fd_vm_exec_notrace( fd_vm_t * vm );
 
+int
+fd_vm_exec_notrace_interp( fd_vm_t * vm );
+
+int
+fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
+                             struct fd_progcache_rec const * rec );
+
 static inline int
 fd_vm_exec( fd_vm_t * vm ) {
   if( FD_UNLIKELY( vm->trace ) ) return fd_vm_exec_trace  ( vm );
   else                           return fd_vm_exec_notrace( vm );
+}
+
+static inline int
+fd_vm_exec_cached( fd_vm_t *                       vm,
+                   struct fd_progcache_rec const * rec ) {
+  if( FD_UNLIKELY( vm->trace ) ) return fd_vm_exec_trace             ( vm );
+  else                           return fd_vm_trjitt_exec_progcache  ( vm, rec );
 }
 
 FD_PROTOTYPES_END

@@ -1,10 +1,11 @@
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
+#include "fd_vm_trjitt.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../runtime/tests/fd_dump_pb.h"
 
 int
-fd_vm_exec_notrace( fd_vm_t * vm ) {
+fd_vm_exec_notrace_interp( fd_vm_t * vm ) {
 
 # undef FD_VM_INTERP_EXE_TRACING_ENABLED
 
@@ -16,6 +17,11 @@ fd_vm_exec_notrace( fd_vm_t * vm ) {
 # include "fd_vm_interp_core.c"
 
   return err;
+}
+
+int
+fd_vm_exec_notrace( fd_vm_t * vm ) {
+  return fd_vm_trjitt_exec_notrace( vm );
 }
 
 int

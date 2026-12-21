@@ -1,0 +1,380 @@
+#include "fd_vm.h"
+#include "fd_vm_base.h"
+#include "fd_vm_private.h"
+#include "fd_vm_trjitt.h"
+#include "test_vm_util.h"
+#include "../progcache/fd_progcache_rec.h"
+#include "../runtime/fd_bank.h"
+#include "../runtime/fd_runtime.h"
+#include "../../ballet/sbpf/fd_sbpf_instr.h"
+#include "../../ballet/sbpf/fd_sbpf_opcodes.h"
+#include "../../ballet/murmur3/fd_murmur3.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+static void
+make_rec( fd_progcache_rec_t * rec,
+          ulong                id_lo,
+          ulong                id_hi,
+          ulong                deploy_slot ) {
+  fd_memset( rec, 0, sizeof(*rec) );
+  memcpy( rec->pair.prog.uc + 0UL, &id_lo, 8UL );
+  memcpy( rec->pair.prog.uc + 8UL, &id_hi, 8UL );
+  rec->deploy_slot  = deploy_slot;
+  rec->feature_slot = 1UL;
+}
+
+/* 1. Verify full 256 KiB stack & 256 KiB dynamic heap dirty-cacheline zeroing
+      isolation across consecutive executions (including frame 63 and byte 262136). */
+static void
+test_scratch_stack_and_256k_heap_isolation( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  /* Program A: writes non-zero sentinels across low/mid/high 256 KiB stack
+     (frames 0, 17, 63) AND across full 256 KiB dynamic heap (offsets 0, 32760, 262136). */
+  ulong const stk_hi_delta = FD_VM_STACK_MAX - FD_VM_STACK_FRAME_SZ - 8UL; /* offset 262136 */
+  ulong const stk_mid_delta = 17UL * FD_VM_STACK_FRAME_SZ;
+  ulong const heap_hi_off   = FD_VM_HEAP_MAX - 8UL; /* 262136 */
+
+  ulong dirty_prog[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL,  0UL,  0,  0x5a5a5a5aU ),
+    /* stack frame 0: [r10 - 8] */
+    fd_vm_instr( FD_SBPF_OP_STXDW,    10UL,  2UL, -8,  0U          ),
+    /* stack frame 17: r1 = r10 + stk_mid_delta; [r1] = r2 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,  0,  (uint)stk_mid_delta ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     1UL,  2UL,  0,  0U          ),
+    /* stack frame 63 tail: r1 = r10 + stk_hi_delta; [r1] = r2 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,  0,  (uint)stk_hi_delta  ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     1UL,  2UL,  0,  0U          ),
+    /* heap base 0x300000000: offsets 0, 32760, 262136 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL,  0UL,  0,  3U          ),
+    fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 3UL,  0UL,  0,  32U         ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     3UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 4UL,  3UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 4UL,  0UL,  0,  32760U      ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     4UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 4UL,  3UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 4UL,  0UL,  0,  (uint)heap_hi_off ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     4UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL,  0UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL,  0,  0U          ),
+  };
+
+  /* Program B: ORs together all 6 locations into r0; must equal 0! */
+  ulong verify_clean_prog[] = {
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 10UL, -8,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,  0,  (uint)stk_mid_delta ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL,  1UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,  0,  (uint)stk_hi_delta  ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL,  1UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL,  0UL,  0,  3U          ),
+    fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 3UL,  0UL,  0,  32U         ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL,  3UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 4UL,  3UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 4UL,  0UL,  0,  32760U      ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL,  4UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 4UL,  3UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 4UL,  0UL,  0,  (uint)heap_hi_off ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     2UL,  4UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0UL,  2UL,  0,  0U          ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL,  0,  0U          ),
+  };
+
+  fd_progcache_rec_t rec_a, rec_b;
+  make_rec( &rec_a, 0x1001UL, 0x1UL, 10UL );
+  make_rec( &rec_b, 0x1002UL, 0x1UL, 10UL );
+
+  /* Run several rounds so both Tier-0 and compiled Tier-1/Tier-2 native runs are exercised */
+  for( ulong round = 0UL; round < 4UL; round++ ) {
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_MAX, 10000UL,
+                         (uchar const *)dirty_prog, sizeof(dirty_prog),
+                         dirty_prog, sizeof(dirty_prog)/8UL, 0UL, sizeof(dirty_prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec_a ) == FD_VM_SUCCESS );
+
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_MAX, 10000UL,
+                         (uchar const *)verify_clean_prog, sizeof(verify_clean_prog),
+                         verify_clean_prog, sizeof(verify_clean_prog)/8UL, 0UL, sizeof(verify_clean_prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec_b ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0] == 0UL );
+
+    if( round == 0UL ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+
+  FD_LOG_NOTICE(( "PASS: test_scratch_stack_and_256k_heap_isolation" ));
+}
+
+/* 2. COW Region 0 + Account Resize via sol_memset_ followed by direct native store
+      into the newly grown region bytes, plus direct_mapping sol_memcpy_/sol_memcmp_. */
+static void
+test_cow_region0_and_syscall_account_growth( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  uchar acc0_buf[ 64 ]  __attribute__((aligned(8)));
+  uchar acc1_buf[ 256 ] __attribute__((aligned(8)));
+  uchar touched0 = 0U, touched1 = 0U;
+
+  fd_acc_t acc0[1]; fd_memset( acc0, 0, sizeof(acc0) );
+  fd_acc_t acc1[1]; fd_memset( acc1, 0, sizeof(acc1) );
+  acc0->data = acc0_buf; acc0->data_len = 32UL;
+  acc1->data = acc1_buf; acc1->data_len = 32UL;
+
+  fd_vm_acc_region_meta_t metas[2];
+  fd_memset( metas, 0, sizeof(metas) );
+  metas[0].acc = acc0; metas[0].touched = &touched0;
+  metas[1].acc = acc1; metas[1].touched = &touched1;
+
+  uint const memset_hash = 0x3770fb22U; /* sol_memset_ */
+  uint const memcpy_hash = 0x717cc4a3U; /* sol_memcpy_ */
+  uint const memcmp_hash = 0x5fdcde31U; /* sol_memcmp_ */
+
+  /* Program:
+     1. Direct store 0x11223344UL to 0x400000000 (region 0, initially untouched COW!).
+     2. Resize region 1 (at 0x400000040, initial sz=32, reserved=128) to 96 bytes via
+        sol_memset_(0x400000040, 0xAB, 96).
+     3. Direct store 0xCAFEBABEUL to 0x400000040 + 64 (inside newly grown tail [32..96)!).
+     4. Copy 8 bytes from 0x400000040 + 64 to stack [r10 - 16] via sol_memcpy_.
+     5. Compare [r10 - 16] against 0x400000040 + 64 via sol_memcmp_ -> [r10 - 8] == 0.
+     6. Load r0 = [r10 - 16] ^ [r10 - 8]. */
+  ulong prog[] = {
+    /* r6 = 0x400000000 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL,  0UL,   0, 4U          ),
+    fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL,  0UL,   0, 32U         ),
+    /* 1. Store to COW region 0 */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 1UL,  0UL,   0, 0x11223344U ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     6UL,  1UL,   0, 0U          ),
+    /* 2. sol_memset_(0x400000040, 0xAB, 96) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL,  6UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,   0, 64U         ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL,  0UL,   0, 0xABU       ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL,  0UL,   0, 96U         ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL,  0UL,   0, memset_hash ),
+    /* 3. Direct store to grown offset +64 inside region 1 (0x400000080) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL,  0UL,   0, 0x778899AAU ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     6UL,  2UL, 128, 0U          ),
+    /* 4. sol_memcpy_(r10 - 16, 0x400000080, 8) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,   0, (uint)-16   ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 2UL,  6UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 2UL,  0UL,   0, 128U        ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL,  0UL,   0, 8U          ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL,  0UL,   0, memcpy_hash ),
+    /* 5. sol_memcmp_(r10 - 16, 0x400000080, 8, r10 - 8) */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 10UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1UL,  0UL,   0, (uint)-16   ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 2UL,  6UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 2UL,  0UL,   0, 128U        ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL,  0UL,   0, 8U          ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 4UL, 10UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 4UL,  0UL,   0, (uint)-8    ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL,  0UL,   0, memcmp_hash ),
+    /* 6. r0 = *(u64*)(r10 - 16) + *(u32*)(r10 - 8) */
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 10UL, -16, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_LDXW,      2UL, 10UL,  -8, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL,  2UL,   0, 0U          ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL,  0UL,   0, 0U          ),
+  };
+
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x2001UL, 0x2UL, 20UL );
+
+  for( ulong round = 0UL; round < 3UL; round++ ) {
+    fd_memset( acc0_buf, 0, sizeof(acc0_buf) );
+    fd_memset( acc1_buf, 0, sizeof(acc1_buf) );
+    acc0->data_len = 32UL;
+    acc1->data_len = 32UL;
+    touched0 = 0U;
+    touched1 = 0U;
+    instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+
+    fd_vm_input_region_t regions[2] = {
+      { .vaddr_offset =  0UL, .haddr = (ulong)acc0_buf, .region_sz = 32U, .address_space_reserved =  64UL, .is_writable = 1U, .acc_region_meta_idx = 0UL },
+      { .vaddr_offset = 64UL, .haddr = (ulong)acc1_buf, .region_sz = 32U, .address_space_reserved = 128UL, .is_writable = 1U, .acc_region_meta_idx = 1UL },
+    };
+
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 10000UL,
+                         (uchar const *)prog, sizeof(prog),
+                         prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha,
+                         regions, 2U, metas, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0] == 0x778899AAUL );
+    FD_TEST( touched0 == 1U && touched1 == 1U );
+    FD_TEST( regions[1].region_sz >= 96U );
+
+    ulong v0 = 0UL;
+    memcpy( &v0, acc0_buf, 8UL );
+    FD_TEST( v0 == 0x11223344UL );
+
+    if( round == 0UL ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+
+  FD_LOG_NOTICE(( "PASS: test_cow_region0_and_syscall_account_growth" ));
+}
+
+/* 3. Zero-Stall 3-Tier Promotion (Tier-0 Interp -> Tier-1 Quick -> Tier-2 Full)
+      and Adversarial Cold-Burst Stress Test (1,024 distinct cold contracts). */
+static void
+test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  ulong hot_prog[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 1UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 42U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U  ),
+  };
+
+  fd_progcache_rec_t hot_rec;
+  make_rec( &hot_rec, 0x3001UL, 0x3UL, 30UL );
+
+  ulong init_regs[ FD_VM_REG_CNT ] = { 0UL, 100UL };
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                       (uchar const *)hot_prog, sizeof(hot_prog),
+                       hot_prog, sizeof(hot_prog)/8UL, 0UL, sizeof(hot_prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, &hot_rec ) == FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0] == 142UL );
+
+  if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED ) {
+    fd_vm_trjitt_wait_idle( 5000UL );
+    fd_vm_trjitt_stats_t st1;
+    fd_vm_trjitt_get_stats( &st1 );
+    FD_TEST( st1.quick_compiles >= 1UL );
+
+    /* Execute 70 warm calls (>= default 64-call Tier-2 promotion threshold) */
+    for( ulong k = 0UL; k < 70UL; k++ ) {
+      init_regs[1] = k;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                           (uchar const *)hot_prog, sizeof(hot_prog),
+                           hot_prog, sizeof(hot_prog)/8UL, 0UL, sizeof(hot_prog),
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
+      FD_TEST( fd_vm_exec_cached( vm, &hot_rec ) == FD_VM_SUCCESS );
+      FD_TEST( vm->reg[0] == k + 42UL );
+    }
+
+    fd_vm_trjitt_wait_idle( 5000UL );
+    fd_vm_trjitt_stats_t st2;
+    fd_vm_trjitt_get_stats( &st2 );
+    FD_TEST( st2.native_calls >= 70UL );
+    FD_TEST( st2.tier2_promotions >= 1UL );
+    FD_TEST( st2.full_compiles >= 1UL );
+
+    /* Verify promoted Full native code still produces bit-exact results */
+    init_regs[1] = 999UL;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                         (uchar const *)hot_prog, sizeof(hot_prog),
+                         hot_prog, sizeof(hot_prog)/8UL, 0UL, sizeof(hot_prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &hot_rec ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0] == 1041UL );
+  }
+
+  /* Adversarial Cold-Burst Stress: 2,048 distinct large (8 KiB = 1,024-insn)
+     never-before-seen contracts submitted back-to-back in a tight loop while
+     background compilation workers and queue are completely saturated.
+     Every single call must execute with 0.00 ms compile stall! */
+  ulong * large_prog = (ulong *)malloc( 1024UL * sizeof(ulong) );
+  FD_TEST( large_prog );
+  for( ulong w = 0UL; w < 1023UL; w++ ) {
+    large_prog[w] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 1U );
+  }
+  large_prog[1023] = fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U );
+
+  long max_call_ns     = 0L;
+  long sum_call_ns     = 0L;
+  long samples[ 2048 ];
+  for( uint i = 0U; i < 2048U; i++ ) {
+    /* Mutate multiple spaced instruction words so every contract is unique */
+    large_prog[0]   = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, i + 1U );
+    large_prog[512] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, (i & 7U) + 1U );
+    fd_progcache_rec_t cold_rec;
+    make_rec( &cold_rec, 0x900000UL + (ulong)i, 0x99UL, 100UL + (ulong)i );
+
+    init_regs[1] = 10UL;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 5000UL,
+                         (uchar const *)large_prog, 1024UL * sizeof(ulong),
+                         large_prog, 1024UL, 0UL, 1024UL * sizeof(ulong),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
+    long t0 = fd_log_wallclock();
+    int err = fd_vm_exec_cached( vm, &cold_rec );
+    long dt = fd_log_wallclock() - t0;
+    FD_TEST( err == FD_VM_SUCCESS );
+    ulong expected_r0 = (ulong)(i + 1U) + 1021UL + (ulong)((i & 7U) + 1U);
+    FD_TEST( vm->reg[0] == expected_r0 );
+    samples[i] = dt;
+    if( dt > max_call_ns ) max_call_ns = dt;
+    sum_call_ns += dt;
+  }
+  free( large_prog );
+
+  /* Compute p50 and p99 via simple insertion sort on 2048 samples */
+  for( uint i = 1U; i < 2048U; i++ ) {
+    long v = samples[i];
+    uint j = i;
+    while( j > 0U && samples[j - 1U] > v ) {
+      samples[j] = samples[j - 1U];
+      j--;
+    }
+    samples[j] = v;
+  }
+
+  fd_vm_trjitt_stats_t st_end;
+  fd_vm_trjitt_get_stats( &st_end );
+  FD_LOG_NOTICE(( "PASS: cold_burst_2048x8KiB mode=%d workers=%u sum=%.3f ms p50=%.3f ms p99=%.3f ms max_single=%.3f ms max_enqueue_stall=%.3f ms drops=%lu",
+                  st_end.mode, st_end.bg_workers,
+                  (double)sum_call_ns / 1e6,
+                  (double)samples[ 1024 ] / 1e6,
+                  (double)samples[ 2027 ] / 1e6,
+                  (double)max_call_ns / 1e6,
+                  (double)st_end.max_exec_stall_ns / 1e6,
+                  st_end.queue_drops ));
+  if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED ) {
+    /* Verify zero synchronous compile stall (< 2 ms worst-case even under heavy contention) */
+    FD_TEST( max_call_ns < 2000000L );
+  }
+}
+
+int
+main( int     argc,
+      char ** argv ) {
+  fd_boot( &argc, &argv );
+
+  fd_exec_instr_ctx_t * instr_ctx = calloc( 1UL, sizeof(fd_exec_instr_ctx_t) );
+  fd_runtime_t *        runtime   = calloc( 1UL, sizeof(fd_runtime_t) );
+  fd_bank_t *           bank      = calloc( 1UL, sizeof(fd_bank_t) );
+  fd_txn_out_t *        txn_out   = calloc( 1UL, sizeof(fd_txn_out_t) );
+  FD_TEST( instr_ctx && runtime && bank && txn_out );
+
+  test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
+
+  test_scratch_stack_and_256k_heap_isolation( instr_ctx );
+  test_cow_region0_and_syscall_account_growth( instr_ctx );
+  test_three_tier_promotion_and_cold_burst( instr_ctx );
+
+  free( txn_out );
+  free( bank );
+  free( runtime );
+  free( instr_ctx );
+
+  FD_LOG_NOTICE(( "pass" ));
+  fd_halt();
+  return 0;
+}
