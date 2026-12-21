@@ -1,0 +1,1036 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint n_items;
+    uint first_idx;
+    uint _pad0;
+    uint _pad1;
+} pc;
+
+// Precomputed [1..8][16^i]B affine table: 64 * 8 = 512 entries, 32 uint32 words each:
+// words [0..9] = YpX, [10..19] = YmX, [20..29] = T2d, [30..31] = pad
+layout(std430, binding = 0) readonly buffer BaseTable { uint b_comb[];  };
+// fd_gpu_ed25519_item_t: 104 bytes = 26 uint32 words per item:
+// words [0..7] = R (32B), [8..15] = S (32B), [16..23] = pubkey A (32B), [24] = msg_off, [25] = msg_len
+layout(std430, binding = 1) readonly buffer Items     { uint items[];   };
+// Flat byte arena of messages
+layout(std430, binding = 2) readonly buffer MsgArena  { uint msgs[];    };
+// Packed uchar valid flags (4 flags per uint32 LE)
+layout(std430, binding = 3) writeonly buffer OutFlags { uint out_u32[]; };
+
+// Bank-conflict-free per-thread w=3 wNAF multiples {1*(-A), 3*(-A)}:
+// [0..29]  = 1*(-A) affine table (YpX[10], YmX[10], T2d[10]; Z=1!)
+// [30..69] = 3*(-A) projective table (YpX[10], YmX[10], Z2[10], T2d[10])
+// Total LDS = 70 * 32 * 4 = 8,960 bytes (8.75 KiB/Wave32 => 7 Wave32s/WGP across all 80 SIMDs!)
+shared uint lds_Atab[70][32];
+
+// ============================================================================
+// SHA-512 (FIPS 180-4) over (R[32] || A[32] || msg[0..msg_len))
+// ============================================================================
+const uint64_t K512[80] = uint64_t[](
+    0x428a2f98d728ae22ul, 0x7137449123ef65cdul, 0xb5c0fbcfec4d3b2ful, 0xe9b5dba58189dbbcul,
+    0x3956c25bf348b538ul, 0x59f111f1b605d019ul, 0x923f82a4af194f9bul, 0xab1c5ed5da6d8118ul,
+    0xd807aa98a3030242ul, 0x12835b0145706fbeul, 0x243185be4ee4b28cul, 0x550c7dc3d5ffb4e2ul,
+    0x72be5d74f27b896ful, 0x80deb1fe3b1696b1ul, 0x9bdc06a725c71235ul, 0xc19bf174cf692694ul,
+    0xe49b69c19ef14ad2ul, 0xefbe4786384f25e3ul, 0x0fc19dc68b8cd5b5ul, 0x240ca1cc77ac9c65ul,
+    0x2de92c6f592b0275ul, 0x4a7484aa6ea6e483ul, 0x5cb0a9dcbd41fbd4ul, 0x76f988da831153b5ul,
+    0x983e5152ee66dfabul, 0xa831c66d2db43210ul, 0xb00327c898fb213ful, 0xbf597fc7beef0ee4ul,
+    0xc6e00bf33da88fc2ul, 0xd5a79147930aa725ul, 0x06ca6351e003826ful, 0x142929670a0e6e70ul,
+    0x27b70a8546d22ffcul, 0x2e1b21385c26c926ul, 0x4d2c6dfc5ac42aedul, 0x53380d139d95b3dful,
+    0x650a73548baf63deul, 0x766a0abb3c77b2a8ul, 0x81c2c92e47edaee6ul, 0x92722c851482353bul,
+    0xa2bfe8a14cf10364ul, 0xa81a664bbc423001ul, 0xc24b8b70d0f89791ul, 0xc76c51a30654be30ul,
+    0xd192e819d6ef5218ul, 0xd69906245565a910ul, 0xf40e35855771202aul, 0x106aa07032bbd1b8ul,
+    0x19a4c116b8d2d0c8ul, 0x1e376c085141ab53ul, 0x2748774cdf8eeb99ul, 0x34b0bcb5e19b48a8ul,
+    0x391c0cb3c5c95a63ul, 0x4ed8aa4ae3418acbul, 0x5b9cca4f7763e373ul, 0x682e6ff3d6b2b8a3ul,
+    0x748f82ee5defb2fcul, 0x78a5636f43172f60ul, 0x84c87814a1f0ab72ul, 0x8cc702081a6439ecul,
+    0x90befffa23631e28ul, 0xa4506cebde82bde9ul, 0xbef9a3f7b2c67915ul, 0xc67178f2e372532bul,
+    0xca273eceea26619cul, 0xd186b8c721c0c207ul, 0xeada7dd6cde0eb1eul, 0xf57d4f7fee6ed178ul,
+    0x06f067aa72176fbaul, 0x0a637dc5a2c898a6ul, 0x113f9804bef90daeul, 0x1b710b35131c471bul,
+    0x28db77f523047d84ul, 0x32caab7b40c72493ul, 0x3c9ebe0a15c9bebcul, 0x431d67c49c100d4cul,
+    0x4cc5d4becb3e42b6ul, 0x597f299cfc657e2aul, 0x5fcb6fab3ad6faecul, 0x6c44198c4a475817ul
+);
+
+uint64_t rotr64(uint64_t x, uint n) {
+    return (x >> n) | (x << (64u - n));
+}
+
+uint bswap32(uint x) {
+    return ((x & 0x000000FFu) << 24) |
+           ((x & 0x0000FF00u) <<  8) |
+           ((x & 0x00FF0000u) >>  8) |
+           ((x & 0xFF000000u) >> 24);
+}
+
+uint64_t bswap64(uint64_t x) {
+    uint lo = bswap32(uint(x));
+    uint hi = bswap32(uint(x >> 32));
+    return (uint64_t(lo) << 32) | uint64_t(hi);
+}
+
+uint sha_stream_byte(uint pos, uint Rw[8], uint Aw[8], uint msg_off, uint msg_len) {
+    uint total = 64u + msg_len;
+    if (pos < 32u) {
+        return (Rw[pos >> 2] >> ((pos & 3u) << 3)) & 0xFFu;
+    }
+    if (pos < 64u) {
+        uint k = pos - 32u;
+        return (Aw[k >> 2] >> ((k & 3u) << 3)) & 0xFFu;
+    }
+    if (pos < total) {
+        uint moff = msg_off + (pos - 64u);
+        return (msgs[moff >> 2] >> ((moff & 3u) << 3)) & 0xFFu;
+    }
+    if (pos == total) return 0x80u;
+    return 0u;
+}
+
+uint64_t sha_stream_u64_be(uint pos, uint Rw[8], uint Aw[8], uint msg_off, uint msg_len) {
+    uint total = 64u + msg_len;
+    if (pos + 8u <= 32u) {
+        uint wi = pos >> 2;
+        return (uint64_t(bswap32(Rw[wi])) << 32) | uint64_t(bswap32(Rw[wi + 1u]));
+    }
+    if (pos >= 32u && pos + 8u <= 64u) {
+        uint wi = (pos - 32u) >> 2;
+        return (uint64_t(bswap32(Aw[wi])) << 32) | uint64_t(bswap32(Aw[wi + 1u]));
+    }
+    if (pos >= 64u && pos + 8u <= total) {
+        uint moff = msg_off + (pos - 64u);
+        uint wi   = moff >> 2;
+        uint sh   = (moff & 3u) << 3;
+        uint w0, w1;
+        if (sh == 0u) {
+            w0 = msgs[wi];
+            w1 = msgs[wi + 1u];
+        } else {
+            uint a0 = msgs[wi], a1 = msgs[wi + 1u], a2 = msgs[wi + 2u];
+            w0 = (a0 >> sh) | (a1 << (32u - sh));
+            w1 = (a1 >> sh) | (a2 << (32u - sh));
+        }
+        return (uint64_t(bswap32(w0)) << 32) | uint64_t(bswap32(w1));
+    }
+    uint hi = (sha_stream_byte(pos,      Rw, Aw, msg_off, msg_len) << 24) |
+              (sha_stream_byte(pos + 1u, Rw, Aw, msg_off, msg_len) << 16) |
+              (sha_stream_byte(pos + 2u, Rw, Aw, msg_off, msg_len) <<  8) |
+               sha_stream_byte(pos + 3u, Rw, Aw, msg_off, msg_len);
+    uint lo = (sha_stream_byte(pos + 4u, Rw, Aw, msg_off, msg_len) << 24) |
+              (sha_stream_byte(pos + 5u, Rw, Aw, msg_off, msg_len) << 16) |
+              (sha_stream_byte(pos + 6u, Rw, Aw, msg_off, msg_len) <<  8) |
+               sha_stream_byte(pos + 7u, Rw, Aw, msg_off, msg_len);
+    return (uint64_t(hi) << 32) | uint64_t(lo);
+}
+
+void sha512_hram(uint Rw[8], uint Aw[8], uint msg_off, uint msg_len, out uint64_t h_le[8]) {
+    uint64_t st0 = 0x6a09e667f3bcc908ul, st1 = 0xbb67ae8584caa73bul;
+    uint64_t st2 = 0x3c6ef372fe94f82bul, st3 = 0xa54ff53a5f1d36f1ul;
+    uint64_t st4 = 0x510e527fade682d1ul, st5 = 0x9b05688c2b3e6c1ful;
+    uint64_t st6 = 0x1f83d9abfb41bd6bul, st7 = 0x5be0cd19137e2179ul;
+
+    uint total      = 64u + msg_len;
+    uint n_blocks   = (total + 17u + 127u) >> 7;
+    uint64_t bit_lo = uint64_t(total) << 3;
+    uint64_t bit_hi = uint64_t(total) >> 61;
+
+    uint64_t w[16];
+    for (uint blk = 0u; blk < n_blocks; blk++) {
+        uint base = blk << 7;
+        [[unroll]] for (uint j = 0u; j < 16u; j++) {
+            w[j] = sha_stream_u64_be(base + (j << 3), Rw, Aw, msg_off, msg_len);
+        }
+        if (blk + 1u == n_blocks) {
+            w[14] = bit_hi;
+            w[15] = bit_lo;
+        }
+
+        uint64_t a = st0, b = st1, c = st2, d = st3;
+        uint64_t e = st4, f = st5, g = st6, h = st7;
+
+        [[dont_unroll]] for (uint i = 0u; i < 80u; i++) {
+            if (i >= 16u) {
+                uint64_t x  = w[(i + 1u)  & 15u];
+                uint64_t y  = w[(i + 14u) & 15u];
+                uint64_t s0 = rotr64(x, 1u)  ^ rotr64(x, 8u)  ^ (x >> 7);
+                uint64_t s1 = rotr64(y, 19u) ^ rotr64(y, 61u) ^ (y >> 6);
+                w[i & 15u] += s0 + w[(i + 9u) & 15u] + s1;
+            }
+            uint64_t S1  = rotr64(e, 14u) ^ rotr64(e, 18u) ^ rotr64(e, 41u);
+            uint64_t ch  = (e & f) ^ ((~e) & g);
+            uint64_t t1  = h + S1 + ch + K512[i] + w[i & 15u];
+            uint64_t S0  = rotr64(a, 28u) ^ rotr64(a, 34u) ^ rotr64(a, 39u);
+            uint64_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint64_t t2  = S0 + maj;
+
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+
+        st0 += a; st1 += b; st2 += c; st3 += d;
+        st4 += e; st5 += f; st6 += g; st7 += h;
+    }
+
+    h_le[0] = bswap64(st0); h_le[1] = bswap64(st1);
+    h_le[2] = bswap64(st2); h_le[3] = bswap64(st3);
+    h_le[4] = bswap64(st4); h_le[5] = bswap64(st5);
+    h_le[6] = bswap64(st6); h_le[7] = bswap64(st7);
+}
+
+// ============================================================================
+// Exact Curve25519 Scalar Validation & 512->256 mod-L Reduction
+// ============================================================================
+bool scalar_is_canonical(uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3) {
+    if (s3 != 0x1000000000000000ul) return s3 < 0x1000000000000000ul;
+    if (s2 != 0x0000000000000000ul) return false;
+    if (s1 != 0x14def9dea2f79cd6ul) return s1 < 0x14def9dea2f79cd6ul;
+    return s0 < 0x5812631a5cf5d3edul;
+}
+
+void scalar_reduce_512(uint64_t in_w[8], out uint64_t k0, out uint64_t k1, out uint64_t k2, out uint64_t k3) {
+    uint64_t in0 = in_w[0], in1 = in_w[1], in2 = in_w[2], in3 = in_w[3];
+    uint64_t in4 = in_w[4], in5 = in_w[5], in6 = in_w[6], in7 = in_w[7];
+    const uint64_t mask = (1ul << 21) - 1ul;
+
+    int64_t s0  = int64_t(              in0       & mask);
+    int64_t s1  = int64_t((in0 >> 21)             & mask);
+    int64_t s2  = int64_t((in0 >> 42)             & mask);
+    int64_t s3  = int64_t(((in0 >> 63) | (in1 << 1)) & mask);
+    int64_t s4  = int64_t((in1 >> 20)             & mask);
+    int64_t s5  = int64_t((in1 >> 41)             & mask);
+    int64_t s6  = int64_t(((in1 >> 62) | (in2 << 2)) & mask);
+    int64_t s7  = int64_t((in2 >> 19)             & mask);
+    int64_t s8  = int64_t((in2 >> 40)             & mask);
+    int64_t s9  = int64_t(((in2 >> 61) | (in3 << 3)) & mask);
+    int64_t s10 = int64_t((in3 >> 18)             & mask);
+    int64_t s11 = int64_t((in3 >> 39)             & mask);
+    int64_t s12 = int64_t(((in3 >> 60) | (in4 << 4)) & mask);
+    int64_t s13 = int64_t((in4 >> 17)             & mask);
+    int64_t s14 = int64_t((in4 >> 38)             & mask);
+    int64_t s15 = int64_t(((in4 >> 59) | (in5 << 5)) & mask);
+    int64_t s16 = int64_t((in5 >> 16)             & mask);
+    int64_t s17 = int64_t((in5 >> 37)             & mask);
+    int64_t s18 = int64_t(((in5 >> 58) | (in6 << 6)) & mask);
+    int64_t s19 = int64_t((in6 >> 15)             & mask);
+    int64_t s20 = int64_t((in6 >> 36)             & mask);
+    int64_t s21 = int64_t(((in6 >> 57) | (in7 << 7)) & mask);
+    int64_t s22 = int64_t((in7 >> 14)             & mask);
+    int64_t s23 = int64_t( in7 >> 35                    );
+
+    s11 += s23*666643l; s12 += s23*470296l; s13 += s23*654183l; s14 -= s23*997805l; s15 += s23*136657l; s16 -= s23*683901l;
+    s10 += s22*666643l; s11 += s22*470296l; s12 += s22*654183l; s13 -= s22*997805l; s14 += s22*136657l; s15 -= s22*683901l;
+    s9  += s21*666643l; s10 += s21*470296l; s11 += s21*654183l; s12 -= s21*997805l; s13 += s21*136657l; s14 -= s21*683901l;
+    s8  += s20*666643l; s9  += s20*470296l; s10 += s20*654183l; s11 -= s20*997805l; s12 += s20*136657l; s13 -= s20*683901l;
+    s7  += s19*666643l; s8  += s19*470296l; s9  += s19*654183l; s10 -= s19*997805l; s11 += s19*136657l; s12 -= s19*683901l;
+    s6  += s18*666643l; s7  += s18*470296l; s8  += s18*654183l; s9  -= s18*997805l; s10 += s18*136657l; s11 -= s18*683901l;
+
+    const int64_t half_w = 1l << 20;
+    const int64_t step_w = 1l << 21;
+    int64_t c6  = (s6  + half_w) >> 21; s7  += c6;  s6  -= c6  * step_w;
+    int64_t c8  = (s8  + half_w) >> 21; s9  += c8;  s8  -= c8  * step_w;
+    int64_t c10 = (s10 + half_w) >> 21; s11 += c10; s10 -= c10 * step_w;
+    int64_t c12 = (s12 + half_w) >> 21; s13 += c12; s12 -= c12 * step_w;
+    int64_t c14 = (s14 + half_w) >> 21; s15 += c14; s14 -= c14 * step_w;
+    int64_t c16 = (s16 + half_w) >> 21; s17 += c16; s16 -= c16 * step_w;
+
+    int64_t c7  = (s7  + half_w) >> 21; s8  += c7;  s7  -= c7  * step_w;
+    int64_t c9  = (s9  + half_w) >> 21; s10 += c9;  s9  -= c9  * step_w;
+    int64_t c11 = (s11 + half_w) >> 21; s12 += c11; s11 -= c11 * step_w;
+    int64_t c13 = (s13 + half_w) >> 21; s14 += c13; s13 -= c13 * step_w;
+    int64_t c15 = (s15 + half_w) >> 21; s16 += c15; s15 -= c15 * step_w;
+
+    s5 += s17*666643l; s6 += s17*470296l; s7 += s17*654183l; s8 -= s17*997805l; s9 += s17*136657l; s10 -= s17*683901l;
+    s4 += s16*666643l; s5 += s16*470296l; s6 += s16*654183l; s7 -= s16*997805l; s8 += s16*136657l; s9  -= s16*683901l;
+    s3 += s15*666643l; s4 += s15*470296l; s5 += s15*654183l; s6 -= s15*997805l; s7 += s15*136657l; s8  -= s15*683901l;
+    s2 += s14*666643l; s3 += s14*470296l; s4 += s14*654183l; s5 -= s14*997805l; s6 += s14*136657l; s7  -= s14*683901l;
+    s1 += s13*666643l; s2 += s13*470296l; s3 += s13*654183l; s4 -= s13*997805l; s5 += s13*136657l; s6  -= s13*683901l;
+    s0 += s12*666643l; s1 += s12*470296l; s2 += s12*654183l; s3 -= s12*997805l; s4 += s12*136657l; s5  -= s12*683901l;
+    s12 = 0l;
+
+    int64_t c0 = (s0 + half_w) >> 21; s1  += c0;  s0  -= c0  * step_w;
+    int64_t c2 = (s2 + half_w) >> 21; s3  += c2;  s2  -= c2  * step_w;
+    int64_t c4 = (s4 + half_w) >> 21; s5  += c4;  s4  -= c4  * step_w;
+    c6         = (s6 + half_w) >> 21; s7  += c6;  s6  -= c6  * step_w;
+    c8         = (s8 + half_w) >> 21; s9  += c8;  s8  -= c8  * step_w;
+    c10        = (s10+ half_w) >> 21; s11 += c10; s10 -= c10 * step_w;
+
+    int64_t c1 = (s1 + half_w) >> 21; s2  += c1;  s1  -= c1  * step_w;
+    int64_t c3 = (s3 + half_w) >> 21; s4  += c3;  s3  -= c3  * step_w;
+    int64_t c5 = (s5 + half_w) >> 21; s6  += c5;  s5  -= c5  * step_w;
+    c7         = (s7 + half_w) >> 21; s8  += c7;  s7  -= c7  * step_w;
+    c9         = (s9 + half_w) >> 21; s10 += c9;  s9  -= c9  * step_w;
+    c11        = (s11+ half_w) >> 21; s12 += c11; s11 -= c11 * step_w;
+
+    s0 += s12*666643l; s1 += s12*470296l; s2 += s12*654183l; s3 -= s12*997805l; s4 += s12*136657l; s5 -= s12*683901l;
+    s12 = 0l;
+
+    c0 = s0 >> 21; s1 += c0; s0 -= c0 * step_w;
+    c1 = s1 >> 21; s2 += c1; s1 -= c1 * step_w;
+    c2 = s2 >> 21; s3 += c2; s2 -= c2 * step_w;
+    c3 = s3 >> 21; s4 += c3; s3 -= c3 * step_w;
+    c4 = s4 >> 21; s5 += c4; s4 -= c4 * step_w;
+    c5 = s5 >> 21; s6 += c5; s5 -= c5 * step_w;
+    c6 = s6 >> 21; s7 += c6; s6 -= c6 * step_w;
+    c7 = s7 >> 21; s8 += c7; s7 -= c7 * step_w;
+    c8 = s8 >> 21; s9 += c8; s8 -= c8 * step_w;
+    c9 = s9 >> 21; s10+= c9; s9 -= c9 * step_w;
+    c10= s10>> 21; s11+= c10;s10-= c10* step_w;
+    c11= s11>> 21; s12+= c11;s11-= c11* step_w;
+
+    s0 += s12*666643l; s1 += s12*470296l; s2 += s12*654183l; s3 -= s12*997805l; s4 += s12*136657l; s5 -= s12*683901l;
+
+    c0 = s0 >> 21; s1 += c0; s0 -= c0 * step_w;
+    c1 = s1 >> 21; s2 += c1; s1 -= c1 * step_w;
+    c2 = s2 >> 21; s3 += c2; s2 -= c2 * step_w;
+    c3 = s3 >> 21; s4 += c3; s3 -= c3 * step_w;
+    c4 = s4 >> 21; s5 += c4; s4 -= c4 * step_w;
+    c5 = s5 >> 21; s6 += c5; s5 -= c5 * step_w;
+    c6 = s6 >> 21; s7 += c6; s6 -= c6 * step_w;
+    c7 = s7 >> 21; s8 += c7; s7 -= c7 * step_w;
+    c8 = s8 >> 21; s9 += c8; s8 -= c8 * step_w;
+    c9 = s9 >> 21; s10+= c9; s9 -= c9 * step_w;
+    c10= s10>> 21; s11+= c10;s10-= c10* step_w;
+
+    k0 =  uint64_t(s0)        | (uint64_t(s1) << 21) | (uint64_t(s2) << 42) | (uint64_t(s3) << 63);
+    k1 = (uint64_t(s3) >>  1) | (uint64_t(s4) << 20) | (uint64_t(s5) << 41) | (uint64_t(s6) << 62);
+    k2 = (uint64_t(s6) >>  2) | (uint64_t(s7) << 19) | (uint64_t(s8) << 40) | (uint64_t(s9) << 61);
+    k3 = (uint64_t(s9) >>  3) | (uint64_t(s10)<< 18) | (uint64_t(s11)<< 39);
+}
+
+// ============================================================================
+// Small-Order Torsion & Canonical Encoding Check (fd_ed25519_crc_r_canon.h)
+// ============================================================================
+bool r_canon_check(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3,
+                   out uint64_t c0, out uint64_t c1, out uint64_t c2, out uint64_t c3) {
+    uint64_t sgn = w3 & 0x8000000000000000ul;
+    uint64_t y0 = w0, y1 = w1, y2 = w2, y3 = w3 ^ sgn;
+    if (y3 == 0x7ffffffffffffffful && y2 == 0xfffffffffffffffful &&
+        y1 == 0xfffffffffffffffful && y0 >= 0xffffffffffffffedul) {
+        y0 += 19ul;
+        y1 = 0ul; y2 = 0ul; y3 = 0ul;
+    }
+    c0 = y0; c1 = y1; c2 = y2; c3 = y3 | sgn;
+    if (y1 == 0ul && y2 == 0ul && y3 == 0ul && (y0 == 0ul || y0 == 1ul)) return false;
+    if (y0 == 0xffffffffffffffecul && y1 == 0xfffffffffffffffful &&
+        y2 == 0xfffffffffffffffful && y3 == 0x7ffffffffffffffful) return false;
+    if (y0 == 0xb027b2c28f95e826ul && y1 == 0xf098eff289f4c345ul &&
+        y2 == 0x3933c6d305acdfd5ul && y3 == 0x05fc536d880238b1ul) return false;
+    if (y0 == 0x4fd84d3d706a17c7ul && y1 == 0x0f67100d760b3cbaul &&
+        y2 == 0xc6cc392cfa53202aul && y3 == 0x7a03ac9277fdc74eul) return false;
+    return true;
+}
+
+// ============================================================================
+// Coq-Verified Fiat-Crypto 10-limb (26/25-bit) GF(2^255 - 19) Arithmetic
+// ============================================================================
+struct Fe { uint v[10]; };
+
+Fe fe_zero() {
+    return Fe(uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+}
+
+Fe fe_one() {
+    return Fe(uint[](1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u));
+}
+
+Fe fe_from_words8(uint w[8]) {
+    uint w7 = w[7] & 0x7fffffffu;
+    Fe r;
+    r.v[0] =   w[0]                         & 0x3ffffffu;
+    r.v[1] = ((w[0] >> 26) | (w[1] <<  6))  & 0x1ffffffu;
+    r.v[2] = ((w[1] >> 19) | (w[2] << 13))  & 0x3ffffffu;
+    r.v[3] = ((w[2] >> 13) | (w[3] << 19))  & 0x1ffffffu;
+    r.v[4] =  (w[3] >>  6)                  & 0x3ffffffu;
+    r.v[5] =   w[4]                         & 0x1ffffffu;
+    r.v[6] = ((w[4] >> 25) | (w[5] <<  7))  & 0x3ffffffu;
+    r.v[7] = ((w[5] >> 19) | (w[6] << 13))  & 0x1ffffffu;
+    r.v[8] = ((w[6] >> 12) | (w7   << 20))  & 0x3ffffffu;
+    r.v[9] =  (w7   >>  6)                  & 0x1ffffffu;
+    return r;
+}
+
+Fe fe_from_u64x4(uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3) {
+    uint w[8] = uint[](
+        uint(u0), uint(u0 >> 32),
+        uint(u1), uint(u1 >> 32),
+        uint(u2), uint(u2 >> 32),
+        uint(u3), uint(u3 >> 32)
+    );
+    return fe_from_words8(w);
+}
+
+Fe fe_d() {
+    return fe_from_u64x4(8496970652267935907ul, 31536524315187371ul,
+                         10144147576115030168ul, 5909686906226998899ul);
+}
+
+Fe fe_2d() {
+    return fe_from_u64x4(16993941304535871833ul, 63073048630374742ul,
+                         1841551078520508720ul, 2596001775599221991ul);
+}
+
+Fe fe_sqrtm1() {
+    return fe_from_u64x4(14190309331451158704ul, 3405592160176694392ul,
+                         3120150775007532967ul, 3135389899092516619ul);
+}
+
+Fe fe_carry(Fe a) {
+    uint x1  = a.v[0];
+    uint x2  = (x1 >> 26) + a.v[1];
+    uint x3  = (x2 >> 25) + a.v[2];
+    uint x4  = (x3 >> 26) + a.v[3];
+    uint x5  = (x4 >> 25) + a.v[4];
+    uint x6  = (x5 >> 26) + a.v[5];
+    uint x7  = (x6 >> 25) + a.v[6];
+    uint x8  = (x7 >> 26) + a.v[7];
+    uint x9  = (x8 >> 25) + a.v[8];
+    uint x10 = (x9 >> 26) + a.v[9];
+    uint x11 = (x1 & 0x3ffffffu) + ((x10 >> 25) * 19u);
+    uint x12 = (x11 >> 26) + (x2 & 0x1ffffffu);
+    Fe r;
+    r.v[0] = x11 & 0x3ffffffu;
+    r.v[1] = x12 & 0x1ffffffu;
+    r.v[2] = (x12 >> 25) + (x3 & 0x3ffffffu);
+    r.v[3] = x4  & 0x1ffffffu;
+    r.v[4] = x5  & 0x3ffffffu;
+    r.v[5] = x6  & 0x1ffffffu;
+    r.v[6] = x7  & 0x3ffffffu;
+    r.v[7] = x8  & 0x1ffffffu;
+    r.v[8] = x9  & 0x3ffffffu;
+    r.v[9] = x10 & 0x1ffffffu;
+    return r;
+}
+
+Fe fe_add_nr(Fe a, Fe b) {
+    Fe r;
+    [[unroll]] for (int i = 0; i < 10; i++) r.v[i] = a.v[i] + b.v[i];
+    return r;
+}
+
+Fe fe_sub_nr(Fe a, Fe b) {
+    Fe r;
+    r.v[0] = (0x7ffffdau + a.v[0]) - b.v[0];
+    r.v[1] = (0x3fffffeu + a.v[1]) - b.v[1];
+    r.v[2] = (0x7fffffeu + a.v[2]) - b.v[2];
+    r.v[3] = (0x3fffffeu + a.v[3]) - b.v[3];
+    r.v[4] = (0x7fffffeu + a.v[4]) - b.v[4];
+    r.v[5] = (0x3fffffeu + a.v[5]) - b.v[5];
+    r.v[6] = (0x7fffffeu + a.v[6]) - b.v[6];
+    r.v[7] = (0x3fffffeu + a.v[7]) - b.v[7];
+    r.v[8] = (0x7fffffeu + a.v[8]) - b.v[8];
+    r.v[9] = (0x3fffffeu + a.v[9]) - b.v[9];
+    return r;
+}
+
+Fe fe_opp_nr(Fe a) {
+    Fe r;
+    r.v[0] = 0x7ffffdau - a.v[0];
+    r.v[1] = 0x3fffffeu - a.v[1];
+    r.v[2] = 0x7fffffeu - a.v[2];
+    r.v[3] = 0x3fffffeu - a.v[3];
+    r.v[4] = 0x7fffffeu - a.v[4];
+    r.v[5] = 0x3fffffeu - a.v[5];
+    r.v[6] = 0x7fffffeu - a.v[6];
+    r.v[7] = 0x3fffffeu - a.v[7];
+    r.v[8] = 0x7fffffeu - a.v[8];
+    r.v[9] = 0x3fffffeu - a.v[9];
+    return r;
+}
+
+Fe fe_add(Fe a, Fe b) { return fe_carry(fe_add_nr(a, b)); }
+Fe fe_sub(Fe a, Fe b) { return fe_carry(fe_sub_nr(a, b)); }
+Fe fe_opp(Fe a)       { return fe_carry(fe_opp_nr(a)); }
+
+// Column-accumulated Coq-verified fiat_25519_carry_mul (100 u32x32->u64 products, 2-VGPR live carry!)
+Fe fe_mul(Fe a, Fe b) {
+    uint64_t c = uint64_t(a.v[0])*b.v[0]
+               + uint64_t(a.v[1])*(b.v[9]*38u) + uint64_t(a.v[2])*(b.v[8]*19u) + uint64_t(a.v[3])*(b.v[7]*38u)
+               + uint64_t(a.v[4])*(b.v[6]*19u) + uint64_t(a.v[5])*(b.v[5]*38u) + uint64_t(a.v[6])*(b.v[4]*19u)
+               + uint64_t(a.v[7])*(b.v[3]*38u) + uint64_t(a.v[8])*(b.v[2]*19u) + uint64_t(a.v[9])*(b.v[1]*38u);
+    uint r0 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*b.v[1] + uint64_t(a.v[1])*b.v[0]
+       + uint64_t(a.v[2])*(b.v[9]*19u) + uint64_t(a.v[3])*(b.v[8]*19u) + uint64_t(a.v[4])*(b.v[7]*19u)
+       + uint64_t(a.v[5])*(b.v[6]*19u) + uint64_t(a.v[6])*(b.v[5]*19u) + uint64_t(a.v[7])*(b.v[4]*19u)
+       + uint64_t(a.v[8])*(b.v[3]*19u) + uint64_t(a.v[9])*(b.v[2]*19u);
+    uint r1 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*b.v[2] + uint64_t(a.v[1])*(b.v[1]*2u) + uint64_t(a.v[2])*b.v[0]
+       + uint64_t(a.v[3])*(b.v[9]*38u) + uint64_t(a.v[4])*(b.v[8]*19u) + uint64_t(a.v[5])*(b.v[7]*38u)
+       + uint64_t(a.v[6])*(b.v[6]*19u) + uint64_t(a.v[7])*(b.v[5]*38u) + uint64_t(a.v[8])*(b.v[4]*19u)
+       + uint64_t(a.v[9])*(b.v[3]*38u);
+    uint r2 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*b.v[3] + uint64_t(a.v[1])*b.v[2] + uint64_t(a.v[2])*b.v[1] + uint64_t(a.v[3])*b.v[0]
+       + uint64_t(a.v[4])*(b.v[9]*19u) + uint64_t(a.v[5])*(b.v[8]*19u) + uint64_t(a.v[6])*(b.v[7]*19u)
+       + uint64_t(a.v[7])*(b.v[6]*19u) + uint64_t(a.v[8])*(b.v[5]*19u) + uint64_t(a.v[9])*(b.v[4]*19u);
+    uint r3 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*b.v[4] + uint64_t(a.v[1])*(b.v[3]*2u) + uint64_t(a.v[2])*b.v[2]
+       + uint64_t(a.v[3])*(b.v[1]*2u) + uint64_t(a.v[4])*b.v[0] + uint64_t(a.v[5])*(b.v[9]*38u)
+       + uint64_t(a.v[6])*(b.v[8]*19u) + uint64_t(a.v[7])*(b.v[7]*38u) + uint64_t(a.v[8])*(b.v[6]*19u)
+       + uint64_t(a.v[9])*(b.v[5]*38u);
+    uint r4 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*b.v[5] + uint64_t(a.v[1])*b.v[4] + uint64_t(a.v[2])*b.v[3]
+       + uint64_t(a.v[3])*b.v[2] + uint64_t(a.v[4])*b.v[1] + uint64_t(a.v[5])*b.v[0]
+       + uint64_t(a.v[6])*(b.v[9]*19u) + uint64_t(a.v[7])*(b.v[8]*19u) + uint64_t(a.v[8])*(b.v[7]*19u)
+       + uint64_t(a.v[9])*(b.v[6]*19u);
+    uint r5 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*b.v[6] + uint64_t(a.v[1])*(b.v[5]*2u) + uint64_t(a.v[2])*b.v[4]
+       + uint64_t(a.v[3])*(b.v[3]*2u) + uint64_t(a.v[4])*b.v[2] + uint64_t(a.v[5])*(b.v[1]*2u)
+       + uint64_t(a.v[6])*b.v[0] + uint64_t(a.v[7])*(b.v[9]*38u) + uint64_t(a.v[8])*(b.v[8]*19u)
+       + uint64_t(a.v[9])*(b.v[7]*38u);
+    uint r6 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*b.v[7] + uint64_t(a.v[1])*b.v[6] + uint64_t(a.v[2])*b.v[5]
+       + uint64_t(a.v[3])*b.v[4] + uint64_t(a.v[4])*b.v[3] + uint64_t(a.v[5])*b.v[2]
+       + uint64_t(a.v[6])*b.v[1] + uint64_t(a.v[7])*b.v[0] + uint64_t(a.v[8])*(b.v[9]*19u)
+       + uint64_t(a.v[9])*(b.v[8]*19u);
+    uint r7 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*b.v[8] + uint64_t(a.v[1])*(b.v[7]*2u) + uint64_t(a.v[2])*b.v[6]
+       + uint64_t(a.v[3])*(b.v[5]*2u) + uint64_t(a.v[4])*b.v[4] + uint64_t(a.v[5])*(b.v[3]*2u)
+       + uint64_t(a.v[6])*b.v[2] + uint64_t(a.v[7])*(b.v[1]*2u) + uint64_t(a.v[8])*b.v[0]
+       + uint64_t(a.v[9])*(b.v[9]*38u);
+    uint r8 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*b.v[9] + uint64_t(a.v[1])*b.v[8] + uint64_t(a.v[2])*b.v[7]
+       + uint64_t(a.v[3])*b.v[6] + uint64_t(a.v[4])*b.v[5] + uint64_t(a.v[5])*b.v[4]
+       + uint64_t(a.v[6])*b.v[3] + uint64_t(a.v[7])*b.v[2] + uint64_t(a.v[8])*b.v[1]
+       + uint64_t(a.v[9])*b.v[0];
+    uint r9 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c = uint64_t(r0) + c * 19ul;
+    r0 = uint(c) & 0x3ffffffu;
+    uint c1 = uint(c >> 26) + r1;
+    r1 = c1 & 0x1ffffffu;
+    r2 += (c1 >> 25);
+
+    return Fe(uint[](r0, r1, r2, r3, r4, r5, r6, r7, r8, r9));
+}
+
+// Column-accumulated Coq-verified fiat_25519_carry_square (55 products, 2-VGPR live carry!)
+Fe fe_sqr(Fe a) {
+    uint64_t c = uint64_t(a.v[0])*a.v[0]
+               + uint64_t(a.v[1])*(uint64_t(a.v[9])*76ul) + uint64_t(a.v[2])*(uint64_t(a.v[8])*38ul)
+               + uint64_t(a.v[3])*(uint64_t(a.v[7])*76ul) + uint64_t(a.v[4])*(uint64_t(a.v[6])*38ul)
+               + uint64_t(a.v[5])*(a.v[5]*38u);
+    uint r0 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*(a.v[1]*2u) + uint64_t(a.v[2])*(a.v[9]*38u)
+       + uint64_t(a.v[3])*(uint64_t(a.v[8])*38ul) + uint64_t(a.v[4])*(a.v[7]*38u)
+       + uint64_t(a.v[5])*(uint64_t(a.v[6])*38ul);
+    uint r1 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*(a.v[2]*2u) + uint64_t(a.v[1])*(a.v[1]*2u)
+       + uint64_t(a.v[3])*(uint64_t(a.v[9])*76ul) + uint64_t(a.v[4])*(uint64_t(a.v[8])*38ul)
+       + uint64_t(a.v[5])*(uint64_t(a.v[7])*76ul) + uint64_t(a.v[6])*(a.v[6]*19u);
+    uint r2 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*(a.v[3]*2u) + uint64_t(a.v[1])*(a.v[2]*2u)
+       + uint64_t(a.v[4])*(a.v[9]*38u) + uint64_t(a.v[5])*(uint64_t(a.v[8])*38ul)
+       + uint64_t(a.v[6])*(a.v[7]*38u);
+    uint r3 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*(a.v[4]*2u) + uint64_t(a.v[1])*(a.v[3]*4u) + uint64_t(a.v[2])*a.v[2]
+       + uint64_t(a.v[5])*(uint64_t(a.v[9])*76ul) + uint64_t(a.v[6])*(uint64_t(a.v[8])*38ul)
+       + uint64_t(a.v[7])*(a.v[7]*38u);
+    uint r4 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*(a.v[5]*2u) + uint64_t(a.v[1])*(a.v[4]*2u) + uint64_t(a.v[2])*(a.v[3]*2u)
+       + uint64_t(a.v[6])*(a.v[9]*38u) + uint64_t(a.v[7])*(uint64_t(a.v[8])*38ul);
+    uint r5 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*(a.v[6]*2u) + uint64_t(a.v[1])*(a.v[5]*4u) + uint64_t(a.v[2])*(a.v[4]*2u)
+       + uint64_t(a.v[3])*(a.v[3]*2u) + uint64_t(a.v[7])*(uint64_t(a.v[9])*76ul)
+       + uint64_t(a.v[8])*(a.v[8]*19u);
+    uint r6 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*(a.v[7]*2u) + uint64_t(a.v[1])*(a.v[6]*2u) + uint64_t(a.v[2])*(a.v[5]*2u)
+       + uint64_t(a.v[3])*(a.v[4]*2u) + uint64_t(a.v[8])*(a.v[9]*38u);
+    uint r7 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c += uint64_t(a.v[0])*(a.v[8]*2u) + uint64_t(a.v[1])*(a.v[7]*4u) + uint64_t(a.v[2])*(a.v[6]*2u)
+       + uint64_t(a.v[3])*(a.v[5]*4u) + uint64_t(a.v[4])*a.v[4] + uint64_t(a.v[9])*(a.v[9]*38u);
+    uint r8 = uint(c) & 0x3ffffffu; c >>= 26;
+
+    c += uint64_t(a.v[0])*(a.v[9]*2u) + uint64_t(a.v[1])*(a.v[8]*2u) + uint64_t(a.v[2])*(a.v[7]*2u)
+       + uint64_t(a.v[3])*(a.v[6]*2u) + uint64_t(a.v[4])*(a.v[5]*2u);
+    uint r9 = uint(c) & 0x1ffffffu; c >>= 25;
+
+    c = uint64_t(r0) + c * 19ul;
+    r0 = uint(c) & 0x3ffffffu;
+    uint c1 = uint(c >> 26) + r1;
+    r1 = c1 & 0x1ffffffu;
+    r2 += (c1 >> 25);
+
+    return Fe(uint[](r0, r1, r2, r3, r4, r5, r6, r7, r8, r9));
+}
+
+void subborrow_u26(out uint v, out uint b, uint bin, uint a, uint p) {
+    int x = int(a) - int(bin) - int(p);
+    v = uint(x) & 0x3ffffffu;
+    b = uint(-(x >> 26));
+}
+void subborrow_u25(out uint v, out uint b, uint bin, uint a, uint p) {
+    int x = int(a) - int(bin) - int(p);
+    v = uint(x) & 0x1ffffffu;
+    b = uint(-(x >> 25));
+}
+void addcarry_u26(out uint v, out uint c, uint cin, uint a, uint m) {
+    uint x = cin + a + m;
+    v = x & 0x3ffffffu;
+    c = x >> 26;
+}
+void addcarry_u25(out uint v, out uint c, uint cin, uint a, uint m) {
+    uint x = cin + a + m;
+    v = x & 0x1ffffffu;
+    c = x >> 25;
+}
+
+Fe fe_canon(Fe raw) {
+    Fe a = fe_carry(raw);
+    uint d0, d1, d2, d3, d4, d5, d6, d7, d8, d9;
+    uint b0, b1, b2, b3, b4, b5, b6, b7, b8, b9;
+    subborrow_u26(d0, b0, 0u, a.v[0], 0x3ffffedu);
+    subborrow_u25(d1, b1, b0, a.v[1], 0x1ffffffu);
+    subborrow_u26(d2, b2, b1, a.v[2], 0x3ffffffu);
+    subborrow_u25(d3, b3, b2, a.v[3], 0x1ffffffu);
+    subborrow_u26(d4, b4, b3, a.v[4], 0x3ffffffu);
+    subborrow_u25(d5, b5, b4, a.v[5], 0x1ffffffu);
+    subborrow_u26(d6, b6, b5, a.v[6], 0x3ffffffu);
+    subborrow_u25(d7, b7, b6, a.v[7], 0x1ffffffu);
+    subborrow_u26(d8, b8, b7, a.v[8], 0x3ffffffu);
+    subborrow_u25(d9, b9, b8, a.v[9], 0x1ffffffu);
+
+    uint mask = (b9 != 0u) ? 0xffffffffu : 0u;
+    Fe r;
+    uint c0, c1, c2, c3, c4, c5, c6, c7, c8, c9;
+    addcarry_u26(r.v[0], c0, 0u, d0, mask & 0x3ffffedu);
+    addcarry_u25(r.v[1], c1, c0, d1, mask & 0x1ffffffu);
+    addcarry_u26(r.v[2], c2, c1, d2, mask & 0x3ffffffu);
+    addcarry_u25(r.v[3], c3, c2, d3, mask & 0x1ffffffu);
+    addcarry_u26(r.v[4], c4, c3, d4, mask & 0x3ffffffu);
+    addcarry_u25(r.v[5], c5, c4, d5, mask & 0x1ffffffu);
+    addcarry_u26(r.v[6], c6, c5, d6, mask & 0x3ffffffu);
+    addcarry_u25(r.v[7], c7, c6, d7, mask & 0x1ffffffu);
+    addcarry_u26(r.v[8], c8, c7, d8, mask & 0x3ffffffu);
+    addcarry_u25(r.v[9], c9, c8, d9, mask & 0x1ffffffu);
+    return r;
+}
+
+void fe_to_canon_u64x4(Fe raw, out uint64_t u0, out uint64_t u1, out uint64_t u2, out uint64_t u3) {
+    Fe c = fe_canon(raw);
+    uint w0 =  c.v[0]        | (c.v[1] << 26);
+    uint w1 = (c.v[1] >>  6) | (c.v[2] << 19);
+    uint w2 = (c.v[2] >> 13) | (c.v[3] << 13);
+    uint w3 = (c.v[3] >> 19) | (c.v[4] <<  6);
+    uint w4 =  c.v[5]        | (c.v[6] << 25);
+    uint w5 = (c.v[6] >>  7) | (c.v[7] << 19);
+    uint w6 = (c.v[7] >> 13) | (c.v[8] << 12);
+    uint w7 = (c.v[8] >> 20) | (c.v[9] <<  6);
+    u0 = uint64_t(w0) | (uint64_t(w1) << 32);
+    u1 = uint64_t(w2) | (uint64_t(w3) << 32);
+    u2 = uint64_t(w4) | (uint64_t(w5) << 32);
+    u3 = uint64_t(w6) | (uint64_t(w7) << 32);
+}
+
+bool fe_eq(Fe a, Fe b) {
+    Fe ca = fe_canon(a), cb = fe_canon(b);
+    uint diff = 0u;
+    [[unroll]] for (int i = 0; i < 10; i++) diff |= (ca.v[i] ^ cb.v[i]);
+    return diff == 0u;
+}
+
+bool fe_is_zero(Fe a) {
+    Fe ca = fe_canon(a);
+    uint acc = 0u;
+    [[unroll]] for (int i = 0; i < 10; i++) acc |= ca.v[i];
+    return acc == 0u;
+}
+
+uint fe_sign(Fe a) {
+    Fe ca = fe_canon(a);
+    return ca.v[0] & 1u;
+}
+
+// Compact I-cache-friendly optimal addition chain for a^(2^252 - 3) (is_inv=false)
+// and a^(2^255 - 21) = a^(p - 2) (is_inv=true), using only ONE fe_sqr and ONE fe_mul!
+Fe fe_pow_chain(Fe a, bool is_inv) {
+    const int SQRS[14] = int[](  1, 2, 0, 1, 5, 10, 20, 10, 50, 100, 50, 2, 2, 1 );
+    const int MSRC[14] = int[]( -1, 0, 1, 2, 1,  1,  2,  1,  1,   2,  1, 0, 0, 0 );
+    const int SAVE[14] = int[](  1, 2, 0, 1, 1,  2,  0,  1,  2,   0,  0, 0, 0, 0 );
+
+    Fe st1 = a, st2 = a, cur = a;
+    int steps = is_inv ? 14 : 12;
+    [[dont_unroll]] for (int s = 0; s < steps; s++) {
+        int nq = SQRS[s];
+        [[dont_unroll]] for (int q = 0; q < nq; q++) {
+            cur = fe_sqr(cur);
+        }
+        int ms = MSRC[s];
+        if (ms >= 0) {
+            Fe rhs = (ms == 0) ? a : ((ms == 1) ? st1 : st2);
+            cur = fe_mul(cur, rhs);
+        }
+        int sv = SAVE[s];
+        if (sv == 1) st1 = cur;
+        else if (sv == 2) st2 = cur;
+    }
+    return cur;
+}
+
+// ============================================================================
+// Extended Twisted Edwards Curve (-x^2 + y^2 = 1 + d x^2 y^2)
+// ============================================================================
+struct GeExt { Fe X, Y, Z, T; };
+
+GeExt ge_zero() {
+    return GeExt(fe_zero(), fe_one(), fe_one(), fe_zero());
+}
+
+// Decompress public_key A and return -A = (-x, y, 1, -x*y)
+bool ge_decode_neg(uint Aw[8], out GeExt negA) {
+    uint sign = (Aw[7] >> 31) & 1u;
+    Fe y  = fe_from_words8(Aw);
+    Fe y2 = fe_sqr(y);
+    Fe u  = fe_sub(y2, fe_one());                  // y^2 - 1
+    Fe v  = fe_add(fe_mul(y2, fe_d()), fe_one());  // d*y^2 + 1
+
+    Fe v2  = fe_sqr(v);
+    Fe v3  = fe_mul(v2, v);
+    Fe v7  = fe_mul(fe_sqr(v3), v);
+    Fe uv7 = fe_mul(u, v7);
+    Fe e   = fe_pow_chain(uv7, false);
+    Fe x   = fe_mul(fe_mul(u, v3), e);
+
+    Fe vx2 = fe_mul(v, fe_sqr(x));
+    if (!fe_eq(vx2, u)) {
+        if (fe_eq(vx2, fe_opp(u))) {
+            x = fe_mul(x, fe_sqrtm1());
+        } else {
+            negA = ge_zero();
+            return false;
+        }
+    }
+    if (fe_sign(x) != sign) {
+        x = fe_opp(x);
+    }
+    Fe nx = fe_opp(x);
+    negA = GeExt(nx, y, fe_one(), fe_mul(nx, y));
+    return true;
+}
+
+GeExt ge_dbl(GeExt P, bool need_T) {
+    Fe t0  = fe_add_nr(P.X, P.Y);
+    Fe t0b = fe_sqr(t0);
+    Fe t1  = fe_sqr(P.Z);
+    Fe t1b = fe_add(t1, t1);
+    Fe t2  = fe_sqr(P.X);
+    Fe t3  = fe_sqr(P.Y);
+    Fe t4  = fe_add(t2, t3);
+    Fe t2b = fe_sub(t2, t3);
+    Fe t3b = fe_add_nr(t1b, t2b);
+    Fe t1c = fe_sub_nr(t4, t0b);
+
+    GeExt R;
+    R.X = fe_mul(t1c, t3b);
+    R.Y = fe_mul(t2b, t4);
+    R.Z = fe_mul(t3b, t2b);
+    R.T = need_T ? fe_mul(t1c, t4) : fe_zero();
+    return R;
+}
+
+GeExt ge_add(GeExt P, GeExt Q) {
+    Fe r1  = fe_sub_nr(P.Y, P.X);
+    Fe r2  = fe_add_nr(P.Y, P.X);
+    Fe q1  = fe_sub_nr(Q.Y, Q.X);
+    Fe q2  = fe_add_nr(Q.Y, Q.X);
+    Fe a   = fe_mul(r1, q1);
+    Fe b   = fe_mul(r2, q2);
+    Fe c   = fe_mul(fe_mul(P.T, Q.T), fe_2d());
+    Fe z2  = fe_add_nr(Q.Z, Q.Z);
+    Fe dd  = fe_mul(P.Z, z2);
+    Fe e   = fe_sub_nr(b, a);
+    Fe f   = fe_sub_nr(dd, c);
+    Fe g   = fe_add_nr(dd, c);
+    Fe h   = fe_add_nr(b, a);
+    return GeExt(fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h));
+}
+
+GeExt ge_add_affine_comb(GeExt P, uint comb_idx, bool neg) {
+    uint base = comb_idx * 32u;
+    Fe YpX, YmX, T2d;
+    [[unroll]] for (int i = 0; i < 10; i++) {
+        uint p_limb = b_comb[base + uint(i)];
+        uint m_limb = b_comb[base + 10u + uint(i)];
+        YpX.v[i] = neg ? m_limb : p_limb;
+        YmX.v[i] = neg ? p_limb : m_limb;
+        T2d.v[i] = b_comb[base + 20u + uint(i)];
+    }
+    if (neg) T2d = fe_opp(T2d);
+
+    Fe r1 = fe_sub_nr(P.Y, P.X);
+    Fe r2 = fe_add_nr(P.Y, P.X);
+    Fe a  = fe_mul(r1, YmX);
+    Fe b  = fe_mul(r2, YpX);
+    Fe c  = fe_mul(P.T, T2d);
+    Fe dd = fe_add(P.Z, P.Z);
+    Fe e  = fe_sub_nr(b, a);
+    Fe f  = fe_sub_nr(dd, c);
+    Fe g  = fe_add_nr(dd, c);
+    Fe h  = fe_add_nr(b, a);
+    return GeExt(fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h));
+}
+
+void store_lds_a1_affine(uint tid, GeExt Q) {
+    Fe YpX = fe_add(Q.Y, Q.X);
+    Fe YmX = fe_sub(Q.Y, Q.X);
+    Fe T2d = fe_mul(fe_2d(), Q.T);
+    [[unroll]] for (int i = 0; i < 10; i++) {
+        lds_Atab[i     ][tid] = YpX.v[i];
+        lds_Atab[10 + i][tid] = YmX.v[i];
+        lds_Atab[20 + i][tid] = T2d.v[i];
+    }
+}
+
+void store_lds_a3_proj(uint tid, GeExt Q) {
+    Fe YpX = fe_add(Q.Y, Q.X);
+    Fe YmX = fe_sub(Q.Y, Q.X);
+    Fe Z2  = fe_add(Q.Z, Q.Z);
+    Fe T2d = fe_mul(fe_2d(), Q.T);
+    [[unroll]] for (int i = 0; i < 10; i++) {
+        lds_Atab[30 + i][tid] = YpX.v[i];
+        lds_Atab[40 + i][tid] = YmX.v[i];
+        lds_Atab[50 + i][tid] = Z2.v[i];
+        lds_Atab[60 + i][tid] = T2d.v[i];
+    }
+}
+
+GeExt ge_add_lds_wnaf(GeExt P, bool is_3, bool neg, uint tid) {
+    Fe YpX, YmX, T2d;
+    uint base = is_3 ? 30u : 0u;
+    [[unroll]] for (int i = 0; i < 10; i++) {
+        uint p_limb = lds_Atab[base + uint(i)      ][tid];
+        uint m_limb = lds_Atab[base + 10u + uint(i)][tid];
+        YpX.v[i] = neg ? m_limb : p_limb;
+        YmX.v[i] = neg ? p_limb : m_limb;
+        T2d.v[i] = lds_Atab[base + (is_3 ? 30u : 20u) + uint(i)][tid];
+    }
+    if (neg) T2d = fe_opp(T2d);
+
+    Fe r1 = fe_sub_nr(P.Y, P.X);
+    Fe r2 = fe_add_nr(P.Y, P.X);
+    Fe a  = fe_mul(r1, YmX);
+    Fe b  = fe_mul(r2, YpX);
+    Fe c  = fe_mul(P.T, T2d);
+    Fe dd;
+    if (is_3) {
+        Fe Z2;
+        [[unroll]] for (int i = 0; i < 10; i++) Z2.v[i] = lds_Atab[50 + i][tid];
+        dd = fe_mul(P.Z, Z2);
+    } else {
+        dd = fe_add(P.Z, P.Z);
+    }
+    Fe e = fe_sub_nr(b, a);
+    Fe f = fe_sub_nr(dd, c);
+    Fe g = fe_add_nr(dd, c);
+    Fe h = fe_add_nr(b, a);
+    return GeExt(fe_mul(e, f), fe_mul(g, h), fe_mul(f, g), fe_mul(e, h));
+}
+
+// Array-free Booth-4 recoding digits for [S]B
+uint bit256(uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, int pos) {
+    if (pos < 0 || pos >= 256) return 0u;
+    uint wi = uint(pos) >> 6;
+    uint sh = uint(pos) & 63u;
+    uint64_t w = (wi == 0u) ? u0 : (wi == 1u) ? u1 : (wi == 2u) ? u2 : u3;
+    return uint((w >> sh) & 1ul);
+}
+
+int booth4(uint64_t s0, uint64_t s1, uint64_t s2, uint64_t s3, int i) {
+    int base = 4 * i;
+    int b0 = int(bit256(s0, s1, s2, s3, base));
+    int b1 = int(bit256(s0, s1, s2, s3, base + 1));
+    int b2 = int(bit256(s0, s1, s2, s3, base + 2));
+    int b3 = int(bit256(s0, s1, s2, s3, base + 3));
+    int cm = int(bit256(s0, s1, s2, s3, base - 1));
+    return b0 + 2 * b1 + 4 * b2 + cm - 8 * b3; // in [-8..8]
+}
+
+// Bitmask w=3 wNAF encoder (digits in {-3, -1, 0, +1, +3}) into 12 uint64 scalars (0 arrays!)
+int wnaf3_encode(uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3,
+                 out uint64_t nz0, out uint64_t nz1, out uint64_t nz2, out uint64_t nz3,
+                 out uint64_t m30, out uint64_t m31, out uint64_t m32, out uint64_t m33,
+                 out uint64_t ng0, out uint64_t ng1, out uint64_t ng2, out uint64_t ng3) {
+    nz0 = 0ul; nz1 = 0ul; nz2 = 0ul; nz3 = 0ul;
+    m30 = 0ul; m31 = 0ul; m32 = 0ul; m33 = 0ul;
+    ng0 = 0ul; ng1 = 0ul; ng2 = 0ul; ng3 = 0ul;
+    uint64_t w0 = k0, w1 = k1, w2 = k2, w3 = k3;
+    int top_bit = -1;
+    [[dont_unroll]] for (int b = 0; b < 256; b++) {
+        if ((w0 | w1 | w2 | w3) == 0ul) break;
+        if ((w0 & 1ul) != 0ul) {
+            uint lo = uint(w0 & 7ul);
+            int di  = (lo >= 4u) ? (int(lo) - 8) : int(lo);
+            uint wi = uint(b) >> 6;
+            uint64_t bit = 1ul << (uint(b) & 63u);
+            uint64_t b3  = (abs(di) == 3) ? bit : 0ul;
+            uint64_t bn  = (di < 0)       ? bit : 0ul;
+            if (wi == 0u)      { nz0 |= bit; m30 |= b3; ng0 |= bn; }
+            else if (wi == 1u) { nz1 |= bit; m31 |= b3; ng1 |= bn; }
+            else if (wi == 2u) { nz2 |= bit; m32 |= b3; ng2 |= bn; }
+            else               { nz3 |= bit; m33 |= b3; ng3 |= bn; }
+            top_bit = b;
+            if (di > 0) {
+                uint64_t sub = uint64_t(uint(di));
+                uint64_t bc0 = (w0 < sub) ? 1ul : 0ul; w0 -= sub;
+                uint64_t bc1 = (w1 < bc0) ? 1ul : 0ul; w1 -= bc0;
+                uint64_t bc2 = (w2 < bc1) ? 1ul : 0ul; w2 -= bc1;
+                w3 -= bc2;
+            } else {
+                uint64_t add = uint64_t(uint(-di));
+                w0 += add; uint64_t cc0 = (w0 < add) ? 1ul : 0ul;
+                w1 += cc0; uint64_t cc1 = (w1 < cc0) ? 1ul : 0ul;
+                w2 += cc1; uint64_t cc2 = (w2 < cc1) ? 1ul : 0ul;
+                w3 += cc2;
+            }
+        }
+        w0 = (w0 >> 1) | (w1 << 63);
+        w1 = (w1 >> 1) | (w2 << 63);
+        w2 = (w2 >> 1) | (w3 << 63);
+        w3 >>= 1;
+    }
+    return top_bit;
+}
+
+uint verify_one(uint idx, uint tid) {
+    uint base = (pc.first_idx + idx) * 26u;
+
+    // 1. Canonical scalar S < L & small-order torsion checks on R and A
+    {
+        uint64_t s0 = uint64_t(items[base +  8u]) | (uint64_t(items[base +  9u]) << 32);
+        uint64_t s1 = uint64_t(items[base + 10u]) | (uint64_t(items[base + 11u]) << 32);
+        uint64_t s2 = uint64_t(items[base + 12u]) | (uint64_t(items[base + 13u]) << 32);
+        uint64_t s3 = uint64_t(items[base + 14u]) | (uint64_t(items[base + 15u]) << 32);
+        if (!scalar_is_canonical(s0, s1, s2, s3)) return 0u;
+    }
+
+    uint64_t k0, k1, k2, k3;
+    {
+        uint Rw[8], Aw[8];
+        [[unroll]] for (int i = 0; i < 8; i++) {
+            Rw[i] = items[base + uint(i)];
+            Aw[i] = items[base + 16u + uint(i)];
+        }
+        uint64_t c0, c1, c2, c3;
+        if (!r_canon_check(uint64_t(Rw[0]) | (uint64_t(Rw[1]) << 32),
+                           uint64_t(Rw[2]) | (uint64_t(Rw[3]) << 32),
+                           uint64_t(Rw[4]) | (uint64_t(Rw[5]) << 32),
+                           uint64_t(Rw[6]) | (uint64_t(Rw[7]) << 32),
+                           c0, c1, c2, c3)) return 0u;
+        if (!r_canon_check(uint64_t(Aw[0]) | (uint64_t(Aw[1]) << 32),
+                           uint64_t(Aw[2]) | (uint64_t(Aw[3]) << 32),
+                           uint64_t(Aw[4]) | (uint64_t(Aw[5]) << 32),
+                           uint64_t(Aw[6]) | (uint64_t(Aw[7]) << 32),
+                           c0, c1, c2, c3)) return 0u;
+
+        // 2. k = SHA-512(R || A || msg) mod L
+        uint msg_off = items[base + 24u];
+        uint msg_len = items[base + 25u];
+        uint64_t h_le[8];
+        sha512_hram(Rw, Aw, msg_off, msg_len, h_le);
+        scalar_reduce_512(h_le, k0, k1, k2, k3);
+    }
+
+    // 3. Decompress A -> -A and stage {1*(-A), 3*(-A)} into 8.75 KiB conflict-free LDS
+    {
+        uint Aw[8];
+        [[unroll]] for (int i = 0; i < 8; i++) Aw[i] = items[base + 16u + uint(i)];
+        GeExt negA;
+        if (!ge_decode_neg(Aw, negA)) return 0u;
+        store_lds_a1_affine(tid, negA);
+        GeExt P2 = ge_dbl(negA, true);
+        GeExt P3 = ge_add_lds_wnaf(P2, false, false, tid);
+        store_lds_a3_proj(tid, P3);
+    }
+
+    // 4. Compute [k](-A) via w=3 wNAF bitmasks (75% zero steps skip T, half of adds are 7-mul affine!)
+    GeExt Rc = ge_zero();
+    {
+        uint64_t nz0, nz1, nz2, nz3, m30, m31, m32, m33, ng0, ng1, ng2, ng3;
+        int top_bit = wnaf3_encode(k0, k1, k2, k3, nz0, nz1, nz2, nz3, m30, m31, m32, m33, ng0, ng1, ng2, ng3);
+        [[dont_unroll]] for (int b = top_bit; b >= 0; b--) {
+            bool has_d  = bit256(nz0, nz1, nz2, nz3, b) != 0u;
+            if (b < top_bit) {
+                Rc = ge_dbl(Rc, has_d || (b == 0));
+            }
+            if (has_d) {
+                bool is_3   = bit256(m30, m31, m32, m33, b) != 0u;
+                bool is_neg = bit256(ng0, ng1, ng2, ng3, b) != 0u;
+                Rc = ge_add_lds_wnaf(Rc, is_3, is_neg, tid);
+            }
+        }
+    }
+
+    // 5. Accumulate [S]B directly onto Rc via precomputed 64x8 radix-16 comb table (0 doublings!)
+    {
+        uint64_t s0 = uint64_t(items[base +  8u]) | (uint64_t(items[base +  9u]) << 32);
+        uint64_t s1 = uint64_t(items[base + 10u]) | (uint64_t(items[base + 11u]) << 32);
+        uint64_t s2 = uint64_t(items[base + 12u]) | (uint64_t(items[base + 13u]) << 32);
+        uint64_t s3 = uint64_t(items[base + 14u]) | (uint64_t(items[base + 15u]) << 32);
+        [[dont_unroll]] for (int i = 0; i < 64; i++) {
+            int d = booth4(s0, s1, s2, s3, i);
+            if (d != 0) {
+                Rc = ge_add_affine_comb(Rc, uint(i) * 8u + uint(abs(d) - 1), d < 0);
+            }
+        }
+    }
+
+    if (fe_is_zero(Rc.Z)) return 0u;
+
+    // 6. Fast projective Y check before Z inversion: Rc.Y == (rc_y) * Rc.Z (mod p)
+    uint64_t rc0, rc1, rc2, rc3;
+    r_canon_check(uint64_t(items[base + 0u]) | (uint64_t(items[base + 1u]) << 32),
+                  uint64_t(items[base + 2u]) | (uint64_t(items[base + 3u]) << 32),
+                  uint64_t(items[base + 4u]) | (uint64_t(items[base + 5u]) << 32),
+                  uint64_t(items[base + 6u]) | (uint64_t(items[base + 7u]) << 32),
+                  rc0, rc1, rc2, rc3);
+
+    Fe ry = fe_from_u64x4(rc0, rc1, rc2, rc3 & 0x7ffffffffffffffful);
+    if (!fe_eq(Rc.Y, fe_mul(ry, Rc.Z))) return 0u;
+
+    // 7. Invert Z to verify canonical affine Y and X parity bit
+    Fe zi = fe_pow_chain(Rc.Z, true);
+    Fe cx = fe_mul(Rc.X, zi);
+    Fe cy = fe_mul(Rc.Y, zi);
+
+    uint64_t cy0, cy1, cy2, cy3;
+    fe_to_canon_u64x4(cy, cy0, cy1, cy2, cy3);
+    uint64_t enc3 = cy3 | (uint64_t(fe_sign(cx)) << 63);
+
+    return (cy0 == rc0 && cy1 == rc1 && cy2 == rc2 && enc3 == rc3) ? 1u : 0u;
+}
+
+void main() {
+    uint lane = gl_SubgroupInvocationID; // 0..31 (local_size_x == 32)
+    uint gid  = gl_GlobalInvocationID.x;
+    uint valid = (gid < pc.n_items) ? verify_one(gid, lane) : 0u;
+
+    uint base_lane = lane & ~3u;
+    uint b0 = subgroupShuffle(valid, base_lane + 0u);
+    uint b1 = subgroupShuffle(valid, base_lane + 1u);
+    uint b2 = subgroupShuffle(valid, base_lane + 2u);
+    uint b3 = subgroupShuffle(valid, base_lane + 3u);
+
+    uint word_idx = gid >> 2;
+    uint n_words  = (pc.n_items + 3u) >> 2;
+    if ((lane & 3u) == 0u && word_idx < n_words) {
+        out_u32[word_idx] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    }
+}
