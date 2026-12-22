@@ -47,8 +47,9 @@ rounds differ by at most 3%.
 transaction on the serial block.
 
 **A hop on one contested pool costs 37.6 us.** That is the ceiling for a
-block in which everything swaps on one pool: 26,600 swaps/s. More
-workers do not help.
+block in which everything swaps on one pool and runs in order: 26,600
+swaps/s. More workers do not help, unless the swaps are taken apart as
+in the next section.
 
 Those runs compile programs in the background while the block runs, so
 some of its first calls are interpreted. How many depends on when the
@@ -67,6 +68,67 @@ a third build in both that repeated within 1%:
 Nearly all of it comes from derived addresses (below). The rest, about
 1%, is from remembering which account region an address was in, which
 `sol_memcmp` and `sol_memcpy` used to search for on each call.
+
+### One pool on several cores
+
+In order, a swap on one contested pool has to wait for the one before it,
+and more workers do not help. With `EMBERDANCER_POOL_FISSION=1` (see
+[EMBERDANCER.md](../EMBERDANCER.md)) only the part of a swap that depends
+on the pool runs in order. Both use the same build, native code and
+direct token instructions.
+
+Zen 5 cores at a fixed 4.0 GHz, isolated from the scheduler. Execution
+time, best of three rounds (65,536: of two; 16,384 in order: one).
+Rounds differ by at most 4%:
+
+| Swaps on one pool | In order, 1 core | Fission, 1 core | Fission, 3 cores |
+|---:|---:|---:|---:|
+| 8,192 | 247.6 ms (33,100/s) | 50.5 ms (162,000/s) | **28.1 ms (292,000/s)** |
+| 16,384 | 498.5 ms (32,900/s) | 102.1 ms (161,000/s) | **53.0 ms (309,000/s)** |
+| 65,536 | | 540.2 ms (121,000/s) | 266.5 ms (246,000/s) |
+
+Whole block at three cores, with signatures and account hash on the same
+cores: 8,192 swaps in 96 ms (430 ms on one core in order), 16,384 in
+190 ms. About half of that is signatures.
+
+Up to 16 virtual CPUs of a shared EPYC Genoa server, load 2 to 9 from
+other work. Execution time, best and worst of three rounds:
+
+| Workers | 8,192 swaps | 16,384 | 65,536 |
+|---|---:|---:|---:|
+| In order, 1 | 326 to 335 ms (25,100/s) | 681 to 733 (24,100/s) | 3,236 (20,300/s) |
+| Fission, 1 | 49 to 55 (166,500/s) | 95 to 104 (172,500/s) | 757 to 787 (86,600/s) |
+| 3 | 34 to 39 (242,400/s) | 61 to 67 (266,800/s) | 444 to 557 (147,700/s) |
+| 8 | **28 to 36 (297,900/s)** | **48 to 50 (339,900/s)** | 267 to 355 (245,800/s) |
+| 16 | 36 to 44 (230,100/s) | 55 to 63 (299,000/s) | **211 to 305 (310,700/s)** |
+
+**Beyond eight workers there is little to gain**, for three reasons:
+
+- Recording the paths takes 10 to 15 ms per block whatever its size:
+  four recordings in two rounds, each round waiting for the last.
+- Writing the accounts back does not get faster with more workers. In
+  this harness much of it is page faults, since every block starts with
+  accounts memory that was never touched. The ordinary executor pays the
+  same.
+- At 65,536 swaps the block has 268,000 accounts, and reading and writing
+  those takes more than half of the time. The engine's own part is 52 ms
+  of 263.
+
+The part that has to run in order takes 0.13 us per swap. A pool alone
+would allow some 7 million swaps per second; what is above is what it
+costs to feed one.
+
+What happens to the other blocks:
+
+| Block | 1 worker | 8 workers |
+|---|---|---|
+| lattice | declined after 5 ms (forced: 251 ms instead of 361) | declined at once |
+| wide | declined at once | declined at once |
+| wide-wsol | declined after 17 ms of 734 | declined after 5 ms |
+
+A path is recorded per pool, so 256 unrelated pools need some 900
+recordings. Taking those blocks anyway makes them 1.5 times slower on one
+worker and more than twice as slow on eight.
 
 ### Wrapped SOL pools: width 8 to 256
 
@@ -273,6 +335,34 @@ replaces the one stored in the account.
 - `test_exec_par_dag` compares the DAG with every pair of conflicting
   uses, credits included. `test_vm_taint` covers the tracker.
 
+- **Fission, every transaction also executed by the runtime**
+  (`EMBERDANCER_VERIFY_FISSION=1`): 8,192 and 16,384 swaps on one pool,
+  4,096 in the lattice and 16,384 in wide (the last two forced), without a
+  difference. Bank hash, block effects and the list of results equal the
+  interpreter's.
+- **Fission on mainnet**: 200 of 200 signed bank hashes, both as it
+  would run, where it declines every block, and forced to take blocks and
+  to record even single transactions. Forced, it took 170 blocks with
+  116,480 transactions. 20,425 of them ran on a recorded path, of which
+  the runtime confirmed 18,639, and the runtime executed the rest. 15
+  blocks were declined for loader management and the like, 15 for changes
+  to stake or vote accounts.
+- `test_exec_fission`: 30 blocks of 768 trades on two pools. In most, a
+  tenth to a third of them are something else: a payer that runs dry, a wrong,
+  foreign or aliased account, a shared account that grows, too low a
+  compute unit limit, a new account left below the rent-exempt minimum,
+  tips, a transaction like no other. Compared with sequential execution
+  in every result, the account hash and every count in the bank.
+
+These checks found six mistakes before the engine was finished. Four
+were in the library: a failed transaction's fee not taken when all
+payers have the same balance, two in the compute units of programs that
+fault or run out, and a resized account read after it was freed, which
+gave a wrong bank hash in the sixth mainnet block. Two were in the
+engine here: accounts left unread when a worker woke up too late, and a
+table of programs that threw out entries still in use, so that most
+mainnet blocks were declined.
+
 What the credit list rests on is stated in
 [EMBERDANCER.md](../EMBERDANCER.md): the tracker vouches for the
 executions it saw, not for every path through the program.
@@ -328,6 +418,12 @@ python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config 
   --workers 8 EMBERDANCER_OPT_VAULT=1
 python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-verify --workers 4 \
   EMBERDANCER_OPT_VAULT=1 EMBERDANCER_VERIFY_CREDIT=1 EMBERDANCER_VERIFY_PDA_CACHE=1
+
+# one pool on three workers, and the same with every transaction checked
+python3 $G run --world world/a --so $SO --jit-lib $JIT --out-dir out/a --config jit-token --name fission \
+  --workers 3 --warm EMBERDANCER_POOL_FISSION=1 EMBERDANCER_FISSION_SYNC=1
+python3 $G run --world world/a --so $SO --jit-lib $JIT --out-dir out/a --config jit-token --name fission-verify \
+  --workers 3 --warm EMBERDANCER_VERIFY_FISSION=1 EMBERDANCER_FISSION_SYNC=1
 
 # signatures on the GPU, account hash on the workers
 python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-token --name gpu \

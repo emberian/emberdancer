@@ -25,6 +25,7 @@ machine load they were taken under; the machine was never quiet.
 | Hot-account conveyor | `src/flamenco/runtime/fd_exec_conveyor.{h,c}` | Takes a block dominated by one writable account: speculative execution against a snapshot, 64-byte-line read/write tracking for slab accounts, direct SPL Token and Token-2022 instructions |
 | Opt-vault | `src/flamenco/runtime/fd_exec_opt_vault.{h,c}` | Takes a block whose transactions share zero-net vaults or fee collectors and executes them optimistically, re-executing serially when a vault does not return to its start state |
 | Credits | `src/flamenco/runtime/fd_exec_credit.{h,c}`, `src/flamenco/vm/fd_vm_taint.{h,c}` | Lets the block executor run transactions side by side that pay into the same token account; see below |
+| Fission | `src/flamenco/runtime/fd_exec_fission.{h,c}` | Takes a block that is mostly one long chain, like thousands of swaps on one pool, and runs in order only what depends on the order; see below |
 | GPU co-processor | `src/ballet/gpu/`, `src/flamenco/runtime/fd_exec_gpu.{h,c}`, `src/flamenco/vm/fd_vm_gpu.{h,c}` | Vulkan compute: batch Ed25519, LtHash, Reed-Solomon, and an sBPF interpreter shader |
 | ZK sidecar hooks | `src/flamenco/runtime/fd_zk_sidecar.{h,c}`, `contrib/zk-sidecar/` | Records per-slot account pre/post states for an external prover |
 
@@ -73,8 +74,46 @@ machine load they were taken under; the machine was never quiet.
    LtHash of each vote account's previous image is remembered from the
    block before.
 
-Before step 4 the block is offered to the opt-vault and conveyor
-engines, which take it whole only if one account dominates it.
+Before step 4 the block is offered to three engines, each of which takes
+it whole or not at all: fission, if the block is mostly one long chain,
+then opt-vault and the conveyor, if one account dominates it.
+
+### Fission
+
+A swap reads the reserves that the swap before it wrote, so thousands of
+swaps on one pool are one chain on one core. But little of a swap depends
+on the reserves. With `EMBERDANCER_POOL_FISSION=1` the engine records, for
+each kind of transaction, how its outcome depends on the accounts it
+shares with others, checks on all workers which transactions a record
+fits, and replays only that dependence in order: 0.13 us per PumpSwap
+swap instead of 30.
+
+The recording is done by the simulation library that comes with the JIT.
+It names no program: the swap arithmetic and the token transfers are
+recovered from the deployed code by running it. What the block commits to
+is decided by this runtime:
+
+- A transaction that no record fits is executed by the runtime, on the
+  shared accounts as they are at its place in the block.
+- The first transaction on every recorded path is executed by the runtime
+  as well. Result, compute units, fee and every byte of every account it
+  may write have to be equal, or the path is dropped.
+- Fee, compute budget, loaded data size, rent state, block cost and the
+  status cache are the runtime's own rules for every transaction.
+- Nothing is written before the outcome of the whole block is known. The
+  engine can decline at any point, and the block then runs on the DAG.
+
+**One confirmed transaction does not prove a path.** It catches a rule
+that the simulator lacks. A mistake that shows only on other operands
+would get through; the arguments against those are the library's own
+tests and `EMBERDANCER_VERIFY_FISSION=1`, which has the runtime execute
+every transaction as well and stops at a difference.
+
+It declines blocks with loader management, blocks that change a stake or
+vote account, and blocks it would not speed up. A path takes about a
+millisecond to record and is good for one pool, so a block of many
+unrelated pools is left to the DAG. Mainnet blocks as they are today are
+all declined: in 200 captured slots not one is expected to gain.
 
 ### Credits
 
@@ -309,6 +348,9 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_SIGVERIFY` | 0 | Verify block signatures in the executor |
 | `EMBERDANCER_OOB_LTHASH` | 1 | Telescoped LtHash; 0 keeps in-band hashing (single worker only) |
 | `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines. The second also turns credits on |
+| `EMBERDANCER_POOL_FISSION`, `EMBERDANCER_VERIFY_FISSION` | 0, 0 | Offer blocks to the fission engine; the second also has the runtime execute every transaction and stops at a difference |
+| `EMBERDANCER_SIM_LIB` | unset | Library with the fission engine, if it is not in the JIT library |
+| `EMBERDANCER_FISSION_SYNC`, `EMBERDANCER_FISSION_FORCE`, `EMBERDANCER_FISSION_MEMBERS`, `EMBERDANCER_FISSION_REPORT` | 0, 0, 8, 0 | For tests and benchmarks: wait for programs to be compiled instead of declining the block; take blocks without an expected gain; how many transactions a recorded path has to be good for; a line of stage times per block |
 | `EMBERDANCER_VERIFY_CREDIT`, `EMBERDANCER_VERIFY_PDA_CACHE`, `EMBERDANCER_VERIFY_TOKEN_FASTPATH` | 0 | Check every credit, remembered address or direct token instruction against a full execution; a difference is fatal |
 | `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first. Without the Vulkan headers at build time the GPU path is left out, and all that says so is a warning that no GPU is available |
 | `EMBERDANCER_GPU_LTHASH` | 1 | 0 leaves the account hash to the workers while the GPU verifies signatures |
