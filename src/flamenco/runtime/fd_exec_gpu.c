@@ -985,9 +985,12 @@ fd_exec_gpu_verify_block_txns( fd_txn_p_t const * txns,
   uchar batch_dig[32];
   sig_batch_digest( txns, txn_cnt, tx_digs, batch_dig );
 
-  /* 1. The same batch was the last one verified. */
+  /* 1. The same batch was the last one verified.  A benchmark that runs a
+        block twice turns this off with EMBERDANCER_GPU_SIG_REUSE=0. */
+  char const * env_reuse = getenv( "EMBERDANCER_GPU_SIG_REUSE" );
+  int const    reuse     = !( env_reuse && env_reuse[0]=='0' );
   pthread_mutex_lock( &g_exec_gpu.sig_mu );
-  if( g_exec_gpu.sig_batch_known && !memcmp( g_exec_gpu.sig_batch_digest, batch_dig, 32UL ) ) {
+  if( reuse && g_exec_gpu.sig_batch_known && !memcmp( g_exec_gpu.sig_batch_digest, batch_dig, 32UL ) ) {
     if( out_all_valid ) *out_all_valid = g_exec_gpu.sig_batch_all_valid;
     pthread_mutex_unlock( &g_exec_gpu.sig_mu );
     free( tx_digs );

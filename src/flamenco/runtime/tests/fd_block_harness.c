@@ -554,7 +554,10 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
     fd_exec_gpu_stats_t gpu_st0 = {0};
     if( fd_exec_gpu_is_enabled() ) {
       fd_exec_gpu_get_stats( &gpu_st0 );
-      fd_exec_gpu_lthash_slot_begin( runner->bank );
+      /* EMBERDANCER_GPU_LTHASH=0 leaves the account hash to the block
+         executor's workers.  With eight of them that is faster. */
+      char const * gpu_lthash = getenv( "EMBERDANCER_GPU_LTHASH" );
+      if( !( gpu_lthash && gpu_lthash[0]=='0' ) ) fd_exec_gpu_lthash_slot_begin( runner->bank );
     }
     fd_zk_sidecar_slot_begin( runner->bank );
 

@@ -2217,9 +2217,9 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   pool->cur_bank         = bank;
   pool->cur_txns         = txn_ptrs;
   pool->cur_txn_cnt      = txn_cnt;
-  pool->cur_gpu_on       = gpu_enabled;
   pool->cur_gpu_force    = gpu_forced;
   pool->cur_gpu_wave_min = (uint)wave_env_ulong( "EMBERDANCER_GPU_WAVE_MIN", 128UL, 1UL, 4096UL );
+  pool->cur_gpu_on       = gpu_forced || ( gpu_enabled && max_width >= pool->cur_gpu_wave_min );
   pool->ready_cpu.cnt    = 0U;
   pool->ready_gpu.cnt    = 0U;
   pool->sleepers         = 0U;
