@@ -235,10 +235,10 @@ def worker_main(args: argparse.Namespace) -> int:
         lib.sol_compat_prefetch_wire_v1.argtypes = [c.c_ulong, c.c_char_p]
         lib.sol_compat_prefetch_wire_v1.restype = c.c_int
 
-    has_trjitt_wait = hasattr(lib, "fd_vm_trjitt_wait_idle")
-    if has_trjitt_wait:
-        lib.fd_vm_trjitt_wait_idle.argtypes = [c.c_ulong]
-        lib.fd_vm_trjitt_wait_idle.restype = None
+    has_jit_wait = hasattr(lib, "sol_compat_jit_wait_idle_v1")
+    if has_jit_wait:
+        lib.sol_compat_jit_wait_idle_v1.argtypes = []
+        lib.sol_compat_jit_wait_idle_v1.restype = None
 
     has_gpu_wait = hasattr(lib, "fd_vm_gpu_wait_idle")
     if has_gpu_wait:
@@ -278,8 +278,8 @@ def worker_main(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"warm pre-pass failed rc={rc}")
         del warm_payloads
 
-        if has_trjitt_wait:
-            lib.fd_vm_trjitt_wait_idle(15000)
+        if has_jit_wait:
+            lib.sol_compat_jit_wait_idle_v1()
         if has_gpu_wait:
             lib.fd_vm_gpu_wait_idle(15000)
 

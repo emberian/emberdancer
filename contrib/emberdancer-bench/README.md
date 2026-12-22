@@ -60,6 +60,13 @@ EMBERDANCER_TRJITT_LIB=/path/to/libleansvm_jit.so EMBERDANCER_VM_MODE=quick  "$O
 EMBERDANCER_TRJITT_LIB=/path/to/libleansvm_jit.so EMBERDANCER_VM_MODE=tiered "$OBJDIR/unit-test/test_vm_trjitt"
 ```
 
+## Stress blocks and the token transfer check
+
+`defi_gauntlet.py` builds blocks of 2,048 to 16,384 real swaps from a
+captured chain and compares configurations on them.
+`token_fastpath_fuzz.py` checks direct token transfers against the VM.
+Results and commands: [DEFI_GAUNTLET_REPORT.md](../../docs/DEFI_GAUNTLET_REPORT.md).
+
 ## Mainnet Block & 16-Slot Streaming Chain Replay
 
 ```bash
