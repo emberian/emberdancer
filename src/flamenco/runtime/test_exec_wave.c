@@ -302,6 +302,111 @@ test_duplicates( fd_svm_mini_t * mini,
   FD_LOG_INFO(( "%lu copies in a block of %lu and copies of an ancestor's transactions rejected (%s)", DUP_BLK_CNT-DUP_TXN_CNT, DUP_BLK_CNT, hot ? "conveyor" : "conflict DAG" ));
 }
 
+/* A block with one bad signature is rejected, wherever that signature
+   is: any place in a set of eight, sets that span transactions, and the
+   incomplete last set.  Versions of the block that differ in length
+   move the end of the last set. */
+
+#define SIG_TXN_CNT (99UL)
+
+/* A transaction of signer_cnt signers without instructions */
+static void
+build_signers_txn( fd_txn_p_t *      out,
+                   test_kp_t const * kp,
+                   ulong             signer_cnt,
+                   ulong             extra_acct_cnt,
+                   fd_hash_t const * blockhash,
+                   fd_sha512_t *     sha ) {
+  uchar * p = out->payload;
+  ulong   i = 0UL;
+  p[ i++ ] = (uchar)signer_cnt;
+  ulong sig_off = i; i += 64UL*signer_cnt;
+  ulong msg_off = i;
+  p[ i++ ] = (uchar)signer_cnt; p[ i++ ] = 0U; p[ i++ ] = 0U;
+  p[ i++ ] = (uchar)( signer_cnt+extra_acct_cnt );
+  for( ulong s=0UL; s<signer_cnt; s++ ) { memcpy( p+i, kp[ s ].pub.uc, 32UL ); i += 32UL; }
+  for( ulong a=0UL; a<extra_acct_cnt; a++ ) { memset( p+i, (int)( 0x51UL+a ), 32UL ); i += 32UL; }
+  memcpy( p+i, blockhash->uc, 32UL ); i += 32UL;
+  p[ i++ ] = 0U; /* instructions */
+  for( ulong s=0UL; s<signer_cnt; s++ ) fd_ed25519_sign( p+sig_off+64UL*s, p+msg_off, i-msg_off, kp[ s ].pub.uc, kp[ s ].priv, sha );
+  out->payload_sz = (ushort)i;
+  FD_TEST( fd_txn_parse( out->payload, i, TXN( out ), NULL ) );
+}
+
+static void
+test_block_signatures( fd_svm_mini_t * mini,
+                       fd_sha512_t *   sha ) {
+  FD_TEST( !setenv( "EMBERDANCER_SIGVERIFY", "1", 1 ) );
+  mini->runtime->status_cache = NULL;
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->root_slot = 500UL;
+  ulong              root_idx  = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
+  fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
+  fd_accdb_t *       accdb     = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &root_bank->f.features );
+
+  static fd_txn_p_t txns[ SIG_TXN_CNT ];
+  fd_hash_t bh      = root_bank->f.poh;
+  ulong     sig_cnt = 0UL;
+  for( ulong t=0UL; t<SIG_TXN_CNT; t++ ) {
+    test_kp_t kp[ 9 ];
+    ulong signers = t%7UL==3UL ? 9UL : 1UL+t%3UL; /* 9 is more than a set */
+    for( ulong s=0UL; s<signers; s++ ) make_kp( &kp[ s ], "sig-signer", (uint)( 16UL*t+s ), sha );
+    put_acct( accdb, root_fk, root_bank, &kp[ 0 ].pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
+    build_signers_txn( &txns[ t ], kp, signers, t%5UL, &bh, sha );
+    sig_cnt += signers;
+  }
+
+  static fd_exec_wave_tx_summary_t sums[ SIG_TXN_CNT ];
+  fd_exec_wave_stats_t st[ 1 ];
+  static uint const worker_cnts[ 2 ] = { 1U, 4U };
+  ulong rejected = 0UL;
+  for( ulong k=0UL; k<2UL; k++ ) {
+    void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+    FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+    fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+        (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames,
+        accdb, mini->runtime, worker_cnts[ k ] );
+    FD_TEST( pool );
+    ulong       idx  = fd_svm_mini_attach_child( mini, root_idx, 501UL );
+    fd_bank_t * bank = fd_svm_mini_bank( mini, idx );
+    for( ulong n=SIG_TXN_CNT-8UL; n<=SIG_TXN_CNT; n++ ) {
+      for( ulong t=0UL; t<n; t++ ) {
+        fd_txn_t const * txn = TXN( &txns[ t ] );
+        for( ulong s=0UL; s<txn->signature_cnt; s++ ) {
+          /* R, S, the signer or the message, in turn */
+          ulong off = 0UL;
+          switch( ( n+t+s )&3UL ) {
+          case 0UL: off = txn->signature_off +64UL*s+7UL;    break;
+          case 1UL: off = txn->signature_off +64UL*s+40UL;   break;
+          case 2UL: off = txn->acct_addr_off +32UL*s+3UL;    break;
+          default:  off = txn->recent_blockhash_off+(s&31UL); break;
+          }
+          txns[ t ].payload[ off ] ^= 0x10U;
+          FD_TEST( !fd_exec_wave_execute_block( pool, bank, txns, n, sums, st ) );
+          FD_TEST( !st->sbpf_txn_cnt && !st->wave_cnt ); /* nothing ran */
+          txns[ t ].payload[ off ] ^= 0x10U;
+          rejected++;
+        }
+      }
+    }
+    fd_svm_mini_cancel_fork( mini, idx );
+    for( ulong n=SIG_TXN_CNT-6UL; n<=SIG_TXN_CNT; n+=3UL ) {
+      idx  = fd_svm_mini_attach_child( mini, root_idx, 501UL );
+      bank = fd_svm_mini_bank( mini, idx );
+      FD_TEST( fd_exec_wave_execute_block( pool, bank, txns, n, sums, st )==1 );
+      FD_TEST( st->sigverify_enabled && st->sig_cnt && ( n<SIG_TXN_CNT || st->sig_cnt==sig_cnt ) );
+      fd_svm_mini_cancel_fork( mini, idx );
+    }
+    fd_exec_wave_pool_destroy( pool );
+    free( frames );
+  }
+  FD_TEST( !unsetenv( "EMBERDANCER_SIGVERIFY" ) );
+  FD_LOG_NOTICE(( "%lu blocks with one bad signature rejected, up to %lu signatures", rejected, sig_cnt ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -321,6 +426,7 @@ main( int     argc,
   fd_sha512_t _sha[ 1 ];
   fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
   test_wide_block( mini, sha );
+  test_block_signatures( mini, sha );
   FD_LOG_NOTICE(( "copies of processed transactions" ));
   for( ulong r=0UL; r<8UL; r++ ) {
     test_duplicates( mini, sha, 200UL+10UL*r, 0 );

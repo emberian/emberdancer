@@ -2,6 +2,7 @@
 #include "fd_ed25519.h"
 #include "fd_curve25519.h"
 #include "../hex/fd_hex.h"
+#include <stdio.h>
 #include "test_ed25519_cctv.c"
 #include "test_ed25519_wycheproof.c"
 
@@ -182,6 +183,139 @@ test_messages( fd_rng_t *    rng,
   FD_LOG_NOTICE(( "counts 0..33, SHA boundaries, encoding/scalar precedence, small order pairs, %lu mixed random rounds: pass", 200UL*iters ));
 }
 
+/* test_mutations checks cnt signatures, in groups of 1 to 8: valid ones
+   and every kind of alteration on which verifiers have been known to
+   disagree.  Every result is compared with fd_ed25519_verify and, where
+   the kind settles it, with the known answer.  If path is not NULL, the
+   signatures are written there as records of public key (32), signature
+   (64), message (32) and 1 if valid, for another implementation to
+   check. */
+
+#define MUT_KIND_CNT (14UL)
+
+static void
+test_mutations( fd_rng_t *    rng,
+                fd_sha512_t * shas[],
+                ulong         cnt,
+                char const *  path ) {
+  static char const * const kind_name[ MUT_KIND_CNT ] = {
+    "valid", "S plus L", "S near a multiple of L", "bit of R", "bit of S", "bit of the public key", "bit of the message",
+    "small order public key", "small order R", "both small order", "noncanonical encodings", "public key of mixed order",
+    "R of mixed order", "signature of another message" };
+  static uchar const order[ 32 ] = {
+    0xed,0xd3,0xf5,0x5c,0x1a,0x63,0x12,0x58,0xd6,0x9c,0xf7,0xa2,0xde,0xf9,0xde,0x14,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x10 };
+  ulong ok_cnt[ MUT_KIND_CNT ] = {0}, all_cnt[ MUT_KIND_CNT ] = {0};
+  FILE * file = path ? fopen( path, "wb" ) : NULL;
+  FD_TEST( !path || file );
+
+  /* The points of small order: [n]T8 */
+  fd_ed25519_point_t torsion[ 8 ];
+  uchar              small[ 8 ][ 32 ];
+  uchar              t8[ 32 ];
+  fd_hex_decode( t8, "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05", 32UL );
+  FD_TEST( fd_ed25519_point_frombytes( torsion+1, t8 ) );
+  fd_ed25519_point_set_zero( torsion );
+  for( ulong n=2UL; n<8UL; n++ ) fd_ed25519_point_add( torsion+n, torsion+n-1, torsion+1 );
+  for( ulong n=0UL; n<8UL; n++ ) fd_ed25519_point_tobytes( small[ n ], torsion+n );
+
+  uchar msg[ 8 ][ 32 ], sig[ 8 ][ 64 ], pub[ 8 ][ 32 ];
+  ulong kind[ 8 ];
+  ulong n = 0UL, group = 1UL+fd_rng_ulong_roll( rng, 8UL );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uchar priv[ 32 ], az[ 64 ], a[ 32 ], k[ 64 ], r[ 64 ];
+    uchar * m = msg[ n ], * R = sig[ n ], * S = sig[ n ]+32, * A = pub[ n ];
+    for( ulong b=0UL; b<32UL; b++ ) { priv[ b ] = fd_rng_uchar( rng ); m[ b ] = fd_rng_uchar( rng ); }
+    fd_ed25519_public_from_private( A, priv, shas[0] );
+    fd_ed25519_sign( sig[ n ], m, 32UL, A, priv, shas[0] );
+    uint  bit = fd_rng_uint( rng );
+    ulong at  = ( bit>>3 )&31UL;
+    ulong tor = 1UL+fd_rng_ulong_roll( rng, 7UL );
+    kind[ n ] = i%MUT_KIND_CNT;
+    switch( kind[ n ] ) {
+    case 0UL: break;
+    case 1UL: { /* the same scalar, not reduced */
+      uint c = 0U;
+      for( ulong b=0UL; b<32UL; b++ ) { c += (uint)S[ b ]+(uint)order[ b ]; S[ b ] = (uchar)c; c >>= 8; }
+      break;
+    }
+    case 2UL: { /* e*L+d: e in [0,8), d in [-1,1] */
+      ulong e = bit&7U; int d = (int)( ( bit>>3 )%3U )-1;
+      if( !e && d<0 ) d = 0;
+      long c = d;
+      for( ulong b=0UL; b<32UL; b++ ) { c += (long)( e*order[ b ] ); S[ b ] = (uchar)c; c >>= 8; }
+      break;
+    }
+    case 3UL: R[ at ] ^= (uchar)( 1U<<( bit&7U ) ); break;
+    case 4UL: S[ at ] ^= (uchar)( 1U<<( bit&7U ) ); break;
+    case 5UL: A[ at ] ^= (uchar)( 1U<<( bit&7U ) ); break;
+    case 6UL: m[ at ] ^= (uchar)( 1U<<( bit&7U ) ); break;
+    case 7UL: memcpy( A, small[ tor ], 32UL ); if( bit&1U ) memset( S, 0, 32UL ); break;
+    case 8UL: memcpy( R, small[ tor ], 32UL ); if( bit&1U ) memset( S, 0, 32UL ); break;
+    case 9UL: /* passes the equation for some messages */
+      memcpy( A, small[ bit&7U ], 32UL ); memcpy( R, small[ ( bit>>3 )&7U ], 32UL ); memset( S, 0, 32UL );
+      break;
+    case 10UL: { /* y in [p,2^255), with either sign */
+      uchar * p = ( bit&1U ) ? A : R;
+      memset( p, 0xff, 32UL );
+      p[ 0 ]  = (uchar)( 0xedU+fd_rng_uint_roll( rng, 19U ) );
+      p[ 31 ] = (uchar)( ( bit&2U ) ? 0xffU : 0x7fU );
+      break;
+    }
+    case 11UL: { /* A plus a small point, signed so that the equation times 8 holds.  The equation itself holds if k is a multiple of the small point's order. */
+      fd_ed25519_point_t P[ 1 ];
+      FD_TEST( fd_ed25519_point_frombytes( P, A ) );
+      fd_ed25519_point_add( P, P, torsion+tor );
+      fd_ed25519_point_tobytes( A, P );
+      break;
+    }
+    case 12UL: {
+      fd_ed25519_point_t P[ 1 ];
+      FD_TEST( fd_ed25519_point_frombytes( P, R ) );
+      fd_ed25519_point_add( P, P, torsion+tor );
+      fd_ed25519_point_tobytes( R, P );
+      break;
+    }
+    default: { uchar other[ 32 ]; memcpy( other, m, 32UL ); other[ at ]++; fd_ed25519_sign( sig[ n ], other, 32UL, A, priv, shas[0] ); break; }
+    }
+    if( kind[ n ]==11UL || kind[ n ]==12UL ) {
+      /* S = r + k a for the new R and A */
+      fd_sha512_hash( priv, 32UL, az );
+      memcpy( a, az, 32UL ); a[ 0 ] &= 0xf8U; a[ 31 ] = (uchar)( ( a[ 31 ]&0x7fU )|0x40U );
+      fd_sha512_fini( fd_sha512_append( fd_sha512_append( fd_sha512_init( shas[0] ), az+32, 32UL ), m, 32UL ), r );
+      fd_sha512_fini( fd_sha512_append( fd_sha512_append( fd_sha512_append( fd_sha512_init( shas[0] ), R, 32UL ), A, 32UL ), m, 32UL ), k );
+      fd_curve25519_scalar_reduce( r, r );
+      fd_curve25519_scalar_reduce( k, k );
+      fd_curve25519_scalar_muladd( S, k, a, r );
+    }
+    n++;
+    if( n<group && i+1UL<cnt ) continue;
+
+    uchar const * msgs[ 8 ], * sigs[ 8 ], * pubs[ 8 ]; ulong sizes[ 8 ]; int results[ 8 ];
+    for( ulong j=0UL; j<n; j++ ) { msgs[ j ] = msg[ j ]; sigs[ j ] = sig[ j ]; pubs[ j ] = pub[ j ]; sizes[ j ] = 32UL; }
+    fd_ed25519_verify_batch8( msgs, sizes, sigs, pubs, shas, results, n );
+    for( ulong j=0UL; j<n; j++ ) {
+      int expected = fd_ed25519_verify( msg[ j ], 32UL, sig[ j ], pub[ j ], shas[0] );
+      if( FD_UNLIKELY( results[ j ]!=expected ) ) FD_LOG_ERR(( "%s: got %d expected %d (lane %lu of %lu)", kind_name[ kind[ j ] ], results[ j ], expected, j, n ));
+      int ok = !results[ j ];
+      if( kind[ j ]==0UL                    ) FD_TEST(  ok );
+      if( kind[ j ]!=0UL && kind[ j ]!=11UL ) FD_TEST( !ok );
+      all_cnt[ kind[ j ] ]++;
+      ok_cnt [ kind[ j ] ] += (ulong)ok;
+      if( file ) {
+        uchar v = (uchar)ok;
+        FD_TEST( fwrite( pub[ j ], 32UL, 1UL, file )==1UL && fwrite( sig[ j ], 64UL, 1UL, file )==1UL &&
+                 fwrite( msg[ j ], 32UL, 1UL, file )==1UL && fwrite( &v,       1UL,  1UL, file )==1UL );
+      }
+    }
+    n     = 0UL;
+    group = 1UL+fd_rng_ulong_roll( rng, 8UL );
+  }
+  if( file ) FD_TEST( !fclose( file ) );
+  for( ulong j=0UL; j<MUT_KIND_CNT; j++ ) FD_LOG_NOTICE(( "%-30s %6lu signatures, %6lu valid", kind_name[ j ], all_cnt[ j ], ok_cnt[ j ] ));
+  /* About one in 4.7: k is a multiple of 8, 4 or 2, as the order demands */
+  if( cnt>=10000UL ) FD_TEST( ok_cnt[ 11 ]>all_cnt[ 11 ]/8UL && ok_cnt[ 11 ]<all_cnt[ 11 ]/3UL );
+}
+
 static void
 bench_messages( fd_sha512_t * shas[],
                 ulong         iters ) {
@@ -230,11 +364,14 @@ main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
   ulong bench = fd_env_strip_cmdline_ulong( &argc, &argv, "--bench", NULL, 0UL );
   ulong iters = fd_env_strip_cmdline_ulong( &argc, &argv, "--iters", NULL, 1UL );
+  ulong mut   = fd_env_strip_cmdline_ulong( &argc, &argv, "--mutations", NULL, 131072UL );
+  char const * out = fd_env_strip_cmdline_cstr( &argc, &argv, "--out", NULL, NULL );
   fd_rng_t rng_mem[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_mem, 0U, 0UL ) );
   fd_sha512_t sha_mem[TEST_MAX]; fd_sha512_t * shas[TEST_MAX];
   for( ulong j=0; j<TEST_MAX; j++ ) shas[j] = fd_sha512_join( fd_sha512_new( &sha_mem[j] ) );
   test_messages( rng, shas, iters );
   test_corpora( shas );
+  test_mutations( rng, shas, mut, out );
   if( bench ) bench_messages( shas, bench );
   for( ulong j=0; j<TEST_MAX; j++ ) fd_sha512_delete( fd_sha512_leave( shas[j] ) );
   fd_rng_delete( fd_rng_leave( rng ) );

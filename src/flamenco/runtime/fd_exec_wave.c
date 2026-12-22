@@ -18,8 +18,9 @@
 #include "../log_collector/fd_log_collector.h"
 #include "../vm/fd_vm_gpu.h"
 #include "../../ballet/base58/fd_base58.h"
-#include "../../ballet/ed25519/fd_ed25519.h"
+#include "../../ballet/ed25519/fd_ed25519_verifier.h"
 #include "../../ballet/lthash/fd_lthash.h"
+#include "../../ballet/lthash/fd_lthash_adder.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -88,9 +89,6 @@ wave_hash_pubkey( fd_pubkey_t const * pk ) {
 
 #define FD_WAVE_MAX_WORKERS     (16U)
 
-/* Accounts hashed per fd_hashes_account_lthash_xn call in the slot-end
-   fold (each account contributes a prev and a post hash). */
-#define FD_WAVE_LT_BATCH        (FD_BLAKE3_XN_MAX / 2UL)
 
 /* Binary min-heap of transaction indices.  Lowest index first keeps the
    executor close to block order, which is the order the longest
@@ -145,12 +143,19 @@ struct fd_wave_dirty_acct {
   fd_pubkey_t pubkey;
   uchar       prev_owner[32];
   ulong       prev_lamports;
-  ulong       prev_data_off;
+  ulong       prev_off;         /* arena offset of the data, or of the lthash if prev_hashed */
   ulong       seq;
   uint        prev_data_len;
   uchar       prev_executable;
+  uchar       prev_hashed;
 };
 typedef struct fd_wave_dirty_acct fd_wave_dirty_acct_t;
+
+/* The pre-state of an account with this much data is kept as its lthash,
+   taken from the accounts database's own copy when the slot first writes
+   the account.  Smaller ones are copied: the slot-end fold hashes many
+   of those at a time. */
+#define FD_WAVE_PRE_HASH_SZ (16384UL)
 
 struct fd_wave_dirty_bucket {
   uint        gen;
@@ -178,7 +183,7 @@ typedef struct fd_wave_dirty_tab fd_wave_dirty_tab_t;
 
 struct fd_wave_dirty_ref {
   fd_wave_dirty_acct_t const * acct;
-  uchar const *                prev_data;
+  uchar const *                prev; /* data, or lthash if prev_hashed */
 };
 typedef struct fd_wave_dirty_ref fd_wave_dirty_ref_t;
 
@@ -225,7 +230,7 @@ struct fd_wave_worker {
   fd_runtime_t *        runtime;
   fd_txn_out_t *        txn_out;
   fd_log_collector_t *  log;
-  fd_sha512_t *         sha512;
+  fd_ed25519_verifier_t * verifier;
 
   fd_wave_stage_ticks_t ticks;
   fd_lthash_value_t     lthash_delta;
@@ -270,6 +275,7 @@ struct fd_wave_sig_prefetch {
   pthread_t                  thread;
   int                        thread_started;
   int                        shutting_down;
+  fd_ed25519_verifier_t *    verifier; /* the thread's */
   fd_wave_sig_prefetch_ent_t ent[ FD_WAVE_PREFETCH_SLOTS ];
 };
 typedef struct fd_wave_sig_prefetch fd_wave_sig_prefetch_t;
@@ -407,13 +413,9 @@ struct fd_exec_wave_pool {
   fd_slot_hashes_t            dag_slot_hashes[1];
   int                         dag_has_slot_hashes;
 
-  /* CPU batch Ed25519 state */
-  fd_gpu_ed25519_item_t *     sig_items;
-  uchar *                     sig_msg_arena;
-  uchar *                     sig_valid_flags;
-  ulong                       sig_items_cap;
-  ulong                       sig_arena_cap;
-  ulong                       cur_sig_cnt;
+  /* Signature phase: workers take transactions off sig_cursor */
+  fd_txn_p_t const *          sig_txns;
+  ulong                       sig_txn_cnt;
   ulong                       sig_cursor;
   int                         sig_any_invalid;
 
@@ -423,6 +425,10 @@ struct fd_exec_wave_pool {
   fd_wave_dirty_tab_t         dirty_tabs[ FD_WAVE_MAX_WORKERS + 1U ];
   pthread_mutex_t             foreign_lock;
   ulong                       prestate_seq;
+  pthread_mutex_t             hashed_lock; /* guards hashed_keys */
+  fd_pubkey_t *               hashed_keys; /* accounts whose pre-state was hashed this slot */
+  ulong                       hashed_cap;
+  ulong                       hashed_cnt;
   fd_wave_dirty_tab_t         merge_tab; /* map only: pubkey -> dirty_refs index */
   fd_wave_dirty_ref_t *       dirty_refs;
   ulong                       dirty_refs_cap;
@@ -597,11 +603,54 @@ wave_dirty_ref_key( void const * ctx,
   return &((fd_exec_wave_pool_t const *)ctx)->dirty_refs[ i ].acct->pubkey;
 }
 
+/* Makes room for sz bytes at a multiple of 8 in the arena and returns
+   their offset. */
+static ulong
+wave_dirty_arena_alloc( fd_wave_dirty_tab_t * t,
+                        ulong                 sz ) {
+  ulong off = fd_ulong_align_up( t->arena_used, 8UL );
+  if( FD_UNLIKELY( off + sz > t->arena_cap ) ) {
+    ulong cap = t->arena_cap ? t->arena_cap * 2UL : (4UL << 20);
+    while( cap < off + sz ) cap *= 2UL;
+    uchar * na = (uchar *)realloc( t->arena, cap );
+    if( FD_UNLIKELY( !na ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory growing pre-state arena to %lu bytes", cap ));
+    t->arena     = na;
+    t->arena_cap = cap;
+  }
+  t->arena_used = off + sz;
+  return off;
+}
+
+/* Returns 1 for the first caller of the slot to name pubkey.  The DAG
+   orders the writers of an account, so that one is its first writer. */
+static int
+wave_hashed_first( fd_exec_wave_pool_t * pool,
+                   fd_pubkey_t const *   pubkey ) {
+  int first = 1;
+  pthread_mutex_lock( &pool->hashed_lock );
+  for( ulong i = 0UL; i < pool->hashed_cnt; i++ ) {
+    if( FD_UNLIKELY( fd_pubkey_eq( &pool->hashed_keys[ i ], pubkey ) ) ) { first = 0; break; }
+  }
+  if( FD_LIKELY( first ) ) {
+    if( FD_UNLIKELY( pool->hashed_cnt >= pool->hashed_cap ) ) {
+      ulong         cap = pool->hashed_cap ? pool->hashed_cap * 2UL : 64UL;
+      fd_pubkey_t * nk  = (fd_pubkey_t *)realloc( pool->hashed_keys, cap * sizeof(fd_pubkey_t) );
+      if( FD_UNLIKELY( !nk ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory growing the list of hashed pre-states to %lu", cap ));
+      pool->hashed_keys = nk;
+      pool->hashed_cap  = cap;
+    }
+    pool->hashed_keys[ pool->hashed_cnt++ ] = *pubkey;
+  }
+  pthread_mutex_unlock( &pool->hashed_lock );
+  return first;
+}
+
 /* Records acc's pre-state if this is the first write to pubkey that the
    owning thread commits in the slot.  Later writes by the same thread
    telescope away: no copy and no hash. */
 static void
-wave_dirty_record( fd_wave_dirty_tab_t * t,
+wave_dirty_record( fd_exec_wave_pool_t * pool,
+                   fd_wave_dirty_tab_t * t,
                    ulong                 seq,
                    fd_pubkey_t const *   pubkey,
                    fd_acc_t const *      acc ) {
@@ -613,7 +662,6 @@ wave_dirty_record( fd_wave_dirty_tab_t * t,
 
   ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
   ulong prior_dlen     = prior_lamports ? acc->prior_data_len : 0UL;
-  ulong aligned_off    = (t->arena_used + 7UL) & ~7UL;
 
   if( FD_UNLIKELY( t->cnt >= t->list_cap ) ) {
     ulong cap = t->list_cap ? t->list_cap * 2UL : 1024UL;
@@ -622,31 +670,31 @@ wave_dirty_record( fd_wave_dirty_tab_t * t,
     t->list     = nl;
     t->list_cap = cap;
   }
-  if( FD_UNLIKELY( aligned_off + prior_dlen > t->arena_cap ) ) {
-    ulong cap = t->arena_cap ? t->arena_cap * 2UL : (4UL << 20);
-    while( cap < aligned_off + prior_dlen ) cap *= 2UL;
-    uchar * na = (uchar *)realloc( t->arena, cap );
-    if( FD_UNLIKELY( !na ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory growing pre-state arena to %lu bytes", cap ));
-    t->arena     = na;
-    t->arena_cap = cap;
-  }
 
   uint d_idx = (uint)t->cnt++;
   fd_wave_dirty_acct_t * d = &t->list[ d_idx ];
   d->pubkey          = *pubkey;
   d->prev_lamports   = prior_lamports;
-  d->prev_data_off   = aligned_off;
+  d->prev_off        = 0UL;
   d->seq             = seq;
   d->prev_data_len   = (uint)prior_dlen;
   d->prev_executable = (uchar)(prior_lamports ? !!acc->prior_executable : 0);
-  if( prior_lamports ) {
-    memcpy( d->prev_owner, acc->prior_owner, 32UL );
-    if( prior_dlen ) {
-      memcpy( t->arena + aligned_off, acc->prior_data, (size_t)prior_dlen );
-      t->arena_used = aligned_off + prior_dlen;
+  d->prev_hashed     = (uchar)( prior_dlen >= FD_WAVE_PRE_HASH_SZ );
+  if( prior_lamports ) memcpy( d->prev_owner, acc->prior_owner, 32UL );
+  else                 memset( d->prev_owner, 0,                32UL );
+
+  if( FD_UNLIKELY( d->prev_hashed ) ) {
+    /* If another worker wrote it before, that worker has the smaller seq
+       and this record is dropped when the tables are merged. */
+    if( FD_LIKELY( wave_hashed_first( pool, pubkey ) ) ) {
+      fd_lthash_value_t h[1];
+      fd_hashes_account_lthash_simple( pubkey->uc, d->prev_owner, prior_lamports, d->prev_executable, acc->prior_data, prior_dlen, h );
+      d->prev_off = wave_dirty_arena_alloc( t, sizeof(fd_lthash_value_t) );
+      memcpy( t->arena + d->prev_off, h, sizeof(fd_lthash_value_t) );
     }
-  } else {
-    memset( d->prev_owner, 0, 32UL );
+  } else if( prior_dlen ) {
+    d->prev_off = wave_dirty_arena_alloc( t, prior_dlen );
+    memcpy( t->arena + d->prev_off, acc->prior_data, (size_t)prior_dlen );
   }
 
   b->gen = t->gen;
@@ -656,9 +704,12 @@ wave_dirty_record( fd_wave_dirty_tab_t * t,
 
 /* Mirrors the accounts fd_runtime_commit_txn hashes for txn_out.  Call
    before the commit: it reads the accounts' prior_* fields, which the
-   commit's release invalidates. */
+   commit's release invalidates.  An account the transaction left as it
+   was is not recorded.  If a later one changes it, what that one found
+   is still the pre-slot state. */
 static void
-wave_capture_txn_prestates_tab( fd_wave_dirty_tab_t * t,
+wave_capture_txn_prestates_tab( fd_exec_wave_pool_t * pool,
+                                fd_wave_dirty_tab_t * t,
                                 ulong                 seq,
                                 fd_txn_out_t const *  txn_out ) {
   if( !txn_out->err.txn_err ) {
@@ -666,15 +717,16 @@ wave_capture_txn_prestates_tab( fd_wave_dirty_tab_t * t,
       if( !txn_out->accounts.is_writable[i] )      continue;
       if( !txn_out->accounts.touched[i] )          continue;
       if( !txn_out->accounts.account_acquired[i] ) continue;
-      wave_dirty_record( t, seq, &txn_out->accounts.keys[i], txn_out->accounts.account[i] );
+      if( !fd_runtime_account_changed( txn_out->accounts.account[i] ) ) continue;
+      wave_dirty_record( pool, t, seq, &txn_out->accounts.keys[i], txn_out->accounts.account[i] );
     }
   } else if( !txn_out->err.is_noop ) {
     if( FD_UNLIKELY( txn_out->accounts.nonce_idx_in_txn != ULONG_MAX ) ) {
       ulong nidx = txn_out->accounts.nonce_idx_in_txn;
-      wave_dirty_record( t, seq, &txn_out->accounts.keys[ nidx ], txn_out->accounts.account[ nidx ] );
+      wave_dirty_record( pool, t, seq, &txn_out->accounts.keys[ nidx ], txn_out->accounts.account[ nidx ] );
     }
     if( FD_LIKELY( txn_out->accounts.nonce_idx_in_txn != FD_FEE_PAYER_TXN_IDX ) ) {
-      wave_dirty_record( t, seq, &txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ],
+      wave_dirty_record( pool, t, seq, &txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ],
                          txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ] );
     }
   }
@@ -708,8 +760,8 @@ wave_merge_dirty_tabs( fd_exec_wave_pool_t * pool ) {
       wave_dirty_tab_reserve( m, wave_dirty_ref_key, pool );
       fd_wave_dirty_bucket_t * b = wave_dirty_tab_probe( m, &d->pubkey );
       fd_wave_dirty_ref_t ref = {
-        .acct      = d,
-        .prev_data = d->prev_data_len ? (t->arena + d->prev_data_off) : NULL,
+        .acct = d,
+        .prev = d->prev_data_len ? (t->arena + d->prev_off) : NULL,
       };
       if( b->gen == m->gen ) {
         if( d->seq < pool->dirty_refs[ b->idx ].acct->seq ) pool->dirty_refs[ b->idx ] = ref;
@@ -944,29 +996,90 @@ wave_build_conflict_dag( fd_exec_wave_pool_t *    pool,
  * Worker Phase Tasks: (A) CPU Batch Ed25519, (B) Parallel DAG Exec, (C) CPU LtHash
  * ============================================================================ */
 
+static void *
+wave_aligned_zalloc( ulong align,
+                     ulong sz ) {
+  void * p = NULL;
+  ulong  a = align < sizeof(void *) ? sizeof(void *) : align;
+  if( posix_memalign( &p, (size_t)a, (size_t)sz ) != 0 || !p ) return NULL;
+  memset( p, 0, (size_t)sz );
+  return p;
+}
+
+/* A verifier of its own for each thread that checks signatures.  The
+   cache of signers pays only where signatures are checked one by one. */
+#define FD_WAVE_VERIFIER_CACHE ( FD_ED25519_VERIFIER_GROUP>1UL ? FD_ED25519_VERIFIER_CACHE_OFF : FD_ED25519_VERIFIER_CACHE_DEFAULT )
+
+static fd_ed25519_verifier_t *
+wave_verifier_new( void ) {
+  void * mem = wave_aligned_zalloc( fd_ed25519_verifier_align(), fd_ed25519_verifier_footprint( FD_WAVE_VERIFIER_CACHE ) );
+  return mem ? fd_ed25519_verifier_join( fd_ed25519_verifier_new( mem, FD_WAVE_VERIFIER_CACHE, (ulong)fd_tickcount() ) ) : NULL;
+}
+
+/* Signatures collected for one call of the verifier, which checks a full
+   set at once where the CPU has the instructions for it.  The set
+   points into the transactions. */
+struct fd_wave_sig_set {
+  fd_ed25519_verifier_t * verifier;
+  ulong                   cnt;
+  uchar const *           msgs       [ FD_ED25519_VERIFIER_BATCH ];
+  ulong                   msg_szs    [ FD_ED25519_VERIFIER_BATCH ];
+  uchar const *           sigs       [ FD_ED25519_VERIFIER_BATCH ];
+  uchar const *           public_keys[ FD_ED25519_VERIFIER_BATCH ];
+};
+typedef struct fd_wave_sig_set fd_wave_sig_set_t;
+
+/* Verifies what the set holds and empties it.  Returns 1 if every
+   signature is valid. */
+static int
+wave_sig_set_flush( fd_wave_sig_set_t * set ) {
+  int results[ FD_ED25519_VERIFIER_BATCH ];
+  ulong cnt = set->cnt;
+  if( FD_UNLIKELY( !cnt ) ) return 1;
+  set->cnt = 0UL;
+  fd_ed25519_verifier_verify_sigs( set->verifier, set->msgs, set->msg_szs, set->sigs, set->public_keys, results, cnt );
+  int ok = 1;
+  for( ulong j = 0UL; j < cnt; j++ ) ok &= (results[ j ] == FD_ED25519_SUCCESS);
+  return ok;
+}
+
+/* Adds the signatures of a transaction, verifying each time the set is
+   full.  Returns 0 if one of those verified was invalid. */
+static inline int
+wave_sig_set_add_txn( fd_wave_sig_set_t * set,
+                      fd_txn_p_t const *  txn_p ) {
+  fd_txn_t const * txn    = TXN( txn_p );
+  uchar const *    msg    = txn_p->payload + txn->message_off;
+  ulong            msg_sz = fd_txn_msg_sz( txn, txn_p->payload_sz );
+  for( ulong s = 0UL; s < txn->signature_cnt; s++ ) {
+    ulong j = set->cnt++;
+    set->msgs       [ j ] = msg;
+    set->msg_szs    [ j ] = msg_sz;
+    set->sigs       [ j ] = txn_p->payload + txn->signature_off + 64UL * s;
+    set->public_keys[ j ] = txn_p->payload + txn->acct_addr_off + 32UL * s;
+    if( set->cnt == FD_ED25519_VERIFIER_BATCH && FD_UNLIKELY( !wave_sig_set_flush( set ) ) ) return 0;
+  }
+  return 1;
+}
+
 static void
 wave_worker_run_sigverify( fd_wave_worker_t * w ) {
   fd_exec_wave_pool_t * pool = w->pool;
-  ulong const n = pool->cur_sig_cnt;
-  for(;;) {
-    if( __atomic_load_n( &pool->sig_any_invalid, __ATOMIC_RELAXED ) ) break;
+  ulong const           n    = pool->sig_txn_cnt;
+  fd_wave_sig_set_t     set;
+  set.verifier = w->verifier;
+  set.cnt      = 0UL;
+  int ok = 1;
+  while( ok && !__atomic_load_n( &pool->sig_any_invalid, __ATOMIC_RELAXED ) ) {
     ulong base = __atomic_fetch_add( &pool->sig_cursor, 16UL, __ATOMIC_RELAXED );
-    if( base >= n ) break;
-    ulong end = (base + 16UL < n) ? (base + 16UL) : n;
-    for( ulong k = base; k < end; k++ ) {
-      fd_gpu_ed25519_item_t const * it = &pool->sig_items[ k ];
-      int ok = (fd_ed25519_verify( pool->sig_msg_arena + it->msg_off,
-                                   (ulong)it->msg_len,
-                                   it->sig,
-                                   it->pubkey,
-                                   w->sha512 ) == FD_ED25519_SUCCESS);
-      pool->sig_valid_flags[ k ] = (uchar)ok;
-      if( FD_UNLIKELY( !ok ) ) {
-        __atomic_store_n( &pool->sig_any_invalid, 1, __ATOMIC_RELEASE );
-        break;
-      }
+    if( base >= n ) {
+      ok = wave_sig_set_flush( &set );
+      break;
     }
+    ulong end = fd_ulong_min( base + 16UL, n );
+    for( ulong i = base; ok && i < end; i++ ) ok = wave_sig_set_add_txn( &set, &pool->sig_txns[ i ] );
   }
+  if( FD_UNLIKELY( !ok ) ) __atomic_store_n( &pool->sig_any_invalid, 1, __ATOMIC_RELEASE );
 }
 
 /* The GPU path knows nothing of credits. */
@@ -1289,7 +1402,7 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
       } else {
         if( oob ) {
           ulong seq = __atomic_fetch_add( &pool->prestate_seq, 1UL, __ATOMIC_RELAXED );
-          wave_capture_txn_prestates_tab( tab, seq, out );
+          wave_capture_txn_prestates_tab( pool, tab, seq, out );
         }
         if( FD_UNLIKELY( res != 0 && !out->err.is_noop ) ) {
           /* Non-payer writable locks a failed transaction held for nothing */
@@ -1350,17 +1463,70 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
   }
 }
 
-static uchar const wave_zero_owner[ 32 ] = {0};
-
 /* Dirty accounts a worker claims and acquires from accdb per step of the
    slot-end fold. */
 #define FD_WAVE_LT_CHUNK (8UL)
 
+/* What is left of a worker's pairs of large accounts, hashed together */
+struct fd_wave_lt_pend {
+  ulong               cnt;
+  uchar const *       pk[ FD_BLAKE3_XN_MAX ];
+  uchar const *       ow[ FD_BLAKE3_XN_MAX ];
+  ulong               la[ FD_BLAKE3_XN_MAX ];
+  int                 ex[ FD_BLAKE3_XN_MAX ];
+  uchar const *       da[ FD_BLAKE3_XN_MAX ];
+  ulong               dl[ FD_BLAKE3_XN_MAX ];
+  fd_lthash_value_t * to[ FD_BLAKE3_XN_MAX ]; /* the sum it belongs to */
+};
+typedef struct fd_wave_lt_pend fd_wave_lt_pend_t;
+
+static void
+wave_lt_flush( fd_wave_lt_pend_t * q ) {
+  fd_lthash_value_t   h [ FD_BLAKE3_XN_MAX ];
+  fd_lthash_value_t * ho[ FD_BLAKE3_XN_MAX ];
+  for( ulong j = 0UL; j < FD_BLAKE3_XN_MAX; j++ ) ho[ j ] = &h[ j ];
+  if( FD_LIKELY( q->cnt ) ) fd_hashes_account_lthash_xn( q->cnt, q->pk, q->ow, q->la, q->ex, q->da, q->dl, ho );
+  for( ulong j = 0UL; j < q->cnt; j++ ) fd_lthash_add( q->to[ j ], &h[ j ] );
+  q->cnt = 0UL;
+}
+
+/* Adds the lthash of one account state to sum.  Accounts that fit one
+   blake3 chunk go through adder, which hashes them many at a time.  The
+   others wait in q, and their data has to stay until it is flushed. */
+static void
+wave_lt_push( fd_wave_lt_pend_t * q,
+              fd_lthash_adder_t * adder,
+              fd_lthash_value_t * sum,
+              uchar const *       pubkey,
+              uchar const *       owner,
+              ulong               lamports,
+              int                 executable,
+              uchar const *       data,
+              ulong               data_len ) {
+  if( FD_UNLIKELY( !lamports ) ) return;
+  if( FD_LIKELY( data_len + 73UL <= FD_BLAKE3_CHUNK_SZ ) ) {
+    fd_lthash_adder_push_solana_account( adder, sum, pubkey, data, data_len, lamports, (uchar)!!executable, owner );
+    return;
+  }
+  ulong j = q->cnt++;
+  q->pk[ j ] = pubkey;     q->ow[ j ] = owner;
+  q->la[ j ] = lamports;   q->ex[ j ] = executable;
+  q->da[ j ] = data;       q->dl[ j ] = data_len;
+  q->to[ j ] = sum;
+  if( q->cnt == FD_BLAKE3_XN_MAX ) wave_lt_flush( q );
+}
+
 static void
 wave_worker_run_cpu_lthash( fd_wave_worker_t * w ) {
-  fd_exec_wave_pool_t * pool      = w->pool;
-  fd_lthash_value_t *   acc_delta = &w->lthash_delta;
-  fd_lthash_zero( acc_delta );
+  fd_exec_wave_pool_t * pool = w->pool;
+  fd_lthash_adder_t     adder[2];
+  fd_lthash_value_t     sum  [2]; /* states before the slot, states after it */
+  fd_wave_lt_pend_t     q[1];
+  for( ulong i = 0UL; i < 2UL; i++ ) {
+    fd_lthash_adder_new( &adder[ i ] );
+    fd_lthash_zero( &sum[ i ] );
+  }
+  q->cnt = 0UL;
 
   ulong const n = pool->dirty_cnt;
   for(;;) {
@@ -1379,59 +1545,39 @@ wave_worker_run_cpu_lthash( fd_wave_worker_t * w ) {
     }
     fd_accdb_acquire( w->accdb, pool->cur_bank->accdb_fork_id, cnt, pks, wr, post );
 
-    /* Accounts whose final state differs from their pre-slot state, hashed
-       FD_WAVE_LT_BATCH at a time (a prev and a post hash each). */
-    ulong pend[ FD_WAVE_LT_BATCH ];
-    ulong pend_cnt = 0UL;
-    for( ulong k = 0UL; k <= cnt; k++ ) {
-      if( k < cnt ) {
-        fd_wave_dirty_ref_t const *  r = &pool->dirty_refs[ base + k ];
-        fd_wave_dirty_acct_t const * d = r->acct;
-        fd_acc_t const *             a = &post[ k ];
-        ulong post_dlen = a->lamports ? a->data_len : 0UL;
-        if( a->lamports == d->prev_lamports &&
-            post_dlen   == (ulong)d->prev_data_len &&
-            (!a->lamports || ((!!a->executable) == (int)d->prev_executable &&
-                              !memcmp( a->owner, d->prev_owner, 32UL ) &&
-                              (!post_dlen || !memcmp( a->data, r->prev_data, (size_t)post_dlen )))) ) {
-          continue; /* byte-identical: contributes nothing */
-        }
-        pend[ pend_cnt++ ] = k;
-        if( pend_cnt < FD_WAVE_LT_BATCH ) continue;
+    for( ulong k = 0UL; k < cnt; k++ ) {
+      fd_wave_dirty_ref_t const *  r = &pool->dirty_refs[ base + k ];
+      fd_wave_dirty_acct_t const * d = r->acct;
+      fd_acc_t const *             a = &post[ k ];
+      ulong post_dlen = a->lamports ? a->data_len : 0UL;
+      if( !d->prev_hashed &&
+          a->lamports == d->prev_lamports &&
+          post_dlen   == (ulong)d->prev_data_len &&
+          (!a->lamports || ((!!a->executable) == (int)d->prev_executable &&
+                            !memcmp( a->owner, d->prev_owner, 32UL ) &&
+                            (!post_dlen || !memcmp( a->data, r->prev, (size_t)post_dlen )))) ) {
+        continue; /* byte-identical: contributes nothing */
       }
-      if( !pend_cnt ) continue;
-
-      fd_lthash_value_t   h [ 2UL * FD_WAVE_LT_BATCH ];
-      uchar const *       pk[ 2UL * FD_WAVE_LT_BATCH ];
-      uchar const *       ow[ 2UL * FD_WAVE_LT_BATCH ];
-      ulong               la[ 2UL * FD_WAVE_LT_BATCH ];
-      int                 ex[ 2UL * FD_WAVE_LT_BATCH ];
-      uchar const *       da[ 2UL * FD_WAVE_LT_BATCH ];
-      ulong               dl[ 2UL * FD_WAVE_LT_BATCH ];
-      fd_lthash_value_t * ho[ 2UL * FD_WAVE_LT_BATCH ];
-      for( ulong j = 0UL; j < pend_cnt; j++ ) {
-        fd_wave_dirty_ref_t const *  r = &pool->dirty_refs[ base + pend[ j ] ];
-        fd_wave_dirty_acct_t const * d = r->acct;
-        fd_acc_t const *             a = &post[ pend[ j ] ];
-        ulong p = 2UL * j, q = p + 1UL;
-        pk[ p ] = d->pubkey.uc;              pk[ q ] = d->pubkey.uc;
-        ow[ p ] = d->prev_owner;             ow[ q ] = a->lamports ? a->owner : wave_zero_owner;
-        la[ p ] = d->prev_lamports;          la[ q ] = a->lamports;
-        ex[ p ] = (int)d->prev_executable;   ex[ q ] = a->lamports ? !!a->executable : 0;
-        da[ p ] = r->prev_data;              da[ q ] = a->lamports ? a->data : NULL;
-        dl[ p ] = (ulong)d->prev_data_len;   dl[ q ] = a->lamports ? a->data_len : 0UL;
-        ho[ p ] = &h[ p ];                   ho[ q ] = &h[ q ];
+      if( FD_UNLIKELY( d->prev_hashed ) ) {
+        fd_lthash_value_t h[1];
+        memcpy( h, r->prev, sizeof(fd_lthash_value_t) );
+        fd_lthash_add( &sum[ 0 ], h );
+      } else {
+        wave_lt_push( q, &adder[ 0 ], &sum[ 0 ], d->pubkey.uc, d->prev_owner, d->prev_lamports, (int)d->prev_executable, r->prev, (ulong)d->prev_data_len );
       }
-      fd_hashes_account_lthash_xn( 2UL * pend_cnt, pk, ow, la, ex, da, dl, ho );
-      for( ulong j = 0UL; j < pend_cnt; j++ ) {
-        fd_lthash_add( acc_delta, &h[ 2UL * j + 1UL ] );
-        fd_lthash_sub( acc_delta, &h[ 2UL * j ] );
-      }
-      pend_cnt = 0UL;
+      wave_lt_push( q, &adder[ 1 ], &sum[ 1 ], d->pubkey.uc, a->owner, a->lamports, a->executable, a->data, post_dlen );
     }
 
+    wave_lt_flush( q ); /* it points into what is released here */
     fd_accdb_release( w->accdb, cnt, post );
   }
+
+  for( ulong i = 0UL; i < 2UL; i++ ) {
+    fd_lthash_adder_flush( &adder[ i ], &sum[ i ] );
+    fd_lthash_adder_delete( &adder[ i ] );
+  }
+  w->lthash_delta = sum[ 1 ];
+  fd_lthash_sub( &w->lthash_delta, &sum[ 0 ] );
 }
 
 static void *
@@ -1587,7 +1733,7 @@ wave_set_background_affinity( fd_exec_wave_pool_t * pool ) {
    thread with e in state BUSY, so nothing else touches e. */
 static void
 wave_prefetch_process( fd_wave_sig_prefetch_ent_t * e,
-                       fd_sha512_t *                sha ) {
+                       fd_ed25519_verifier_t *      verifier ) {
   uchar const * buf = e->wire_buf;
   ulong         len = e->wire_len;
 
@@ -1642,17 +1788,13 @@ wave_prefetch_process( fd_wave_sig_prefetch_ent_t * e,
     return;
   }
 
+  fd_wave_sig_set_t set;
+  set.verifier = verifier;
+  set.cnt      = 0UL;
   for( ulong i = 0UL; i < txn_cnt; i++ ) {
-    fd_txn_t const * tx  = TXN( &e->parsed[i] );
-    uchar const *    msg = e->parsed[i].payload + tx->message_off;
-    ulong            msz = fd_txn_msg_sz( tx, e->parsed[i].payload_sz );
-    for( ulong s = 0UL; s < tx->signature_cnt; s++ ) {
-      if( fd_ed25519_verify( msg, msz,
-                             e->parsed[i].payload + tx->signature_off + 64UL * s,
-                             e->parsed[i].payload + tx->acct_addr_off + 32UL * s,
-                             sha ) != FD_ED25519_SUCCESS ) return;
-    }
+    if( FD_UNLIKELY( !wave_sig_set_add_txn( &set, &e->parsed[i] ) ) ) return;
   }
+  if( FD_UNLIKELY( !wave_sig_set_flush( &set ) ) ) return;
   e->all_valid = 1;
 }
 
@@ -1660,8 +1802,6 @@ static void *
 wave_prefetch_thread_main( void * arg ) {
   fd_exec_wave_pool_t *    pool = (fd_exec_wave_pool_t *)arg;
   fd_wave_sig_prefetch_t * pf   = &pool->prefetch;
-  fd_sha512_t _sha[1];
-  fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
 
   wave_set_background_affinity( pool );
 
@@ -1680,7 +1820,7 @@ wave_prefetch_thread_main( void * arg ) {
     e->state = FD_WAVE_PF_BUSY;
     pthread_mutex_unlock( &pf->lock );
 
-    wave_prefetch_process( e, sha );
+    wave_prefetch_process( e, pf->verifier );
 
     pthread_mutex_lock( &pf->lock );
     e->state = FD_WAVE_PF_READY;
@@ -1709,7 +1849,8 @@ fd_exec_wave_prefetch_wire_file( fd_exec_wave_pool_t * pool,
   fd_wave_sig_prefetch_t * pf = &pool->prefetch;
   pthread_mutex_lock( &pf->lock );
   if( !pf->thread_started ) {
-    if( pthread_create( &pf->thread, NULL, wave_prefetch_thread_main, pool ) != 0 ) {
+    if( !pf->verifier ) pf->verifier = wave_verifier_new();
+    if( !pf->verifier || pthread_create( &pf->thread, NULL, wave_prefetch_thread_main, pool ) != 0 ) {
       pthread_mutex_unlock( &pf->lock );
       free( wire );
       return -1;
@@ -1797,13 +1938,8 @@ wave_verify_block_signatures( fd_exec_wave_pool_t * pool,
     pthread_mutex_unlock( &pf->lock );
   }
 
-  ulong sig_cnt    = 0UL;
-  ulong msg_tot_sz = 0UL;
-  for( ulong i = 0UL; i < txn_cnt; i++ ) {
-    fd_txn_t const * tx = TXN( &txn_ptrs[i] );
-    sig_cnt    += tx->signature_cnt;
-    msg_tot_sz += fd_txn_msg_sz( tx, txn_ptrs[i].payload_sz );
-  }
+  ulong sig_cnt = 0UL;
+  for( ulong i = 0UL; i < txn_cnt; i++ ) sig_cnt += TXN( &txn_ptrs[i] )->signature_cnt;
   *out_sig_cnt = sig_cnt;
   if( sig_cnt == 0UL ) return 1;
 
@@ -1818,42 +1954,11 @@ wave_verify_block_signatures( fd_exec_wave_pool_t * pool,
   }
 
   /* 3. The CPU worker pool. */
-  if( sig_cnt > pool->sig_items_cap ) {
-    fd_gpu_ed25519_item_t * ni = (fd_gpu_ed25519_item_t *)realloc(
-        pool->sig_items, (size_t)sig_cnt * sizeof(fd_gpu_ed25519_item_t) );
-    if( ni ) pool->sig_items = ni;
-    uchar * vf = (uchar *)realloc( pool->sig_valid_flags, (size_t)sig_cnt );
-    if( vf ) pool->sig_valid_flags = vf;
-    if( !ni || !vf ) return 0;
-    pool->sig_items_cap = sig_cnt;
-  }
-  if( msg_tot_sz > pool->sig_arena_cap ) {
-    uchar * ma = (uchar *)realloc( pool->sig_msg_arena, (size_t)msg_tot_sz );
-    if( !ma ) return 0;
-    pool->sig_msg_arena = ma;
-    pool->sig_arena_cap = msg_tot_sz;
-  }
-
-  ulong cur_s = 0UL, m_off = 0UL;
-  for( ulong i = 0UL; i < txn_cnt; i++ ) {
-    fd_txn_t const * tx  = TXN( &txn_ptrs[i] );
-    ulong            msz = fd_txn_msg_sz( tx, txn_ptrs[i].payload_sz );
-    uint this_off        = (uint)m_off;
-    memcpy( pool->sig_msg_arena + m_off, txn_ptrs[i].payload + tx->message_off, (size_t)msz );
-    m_off += msz;
-    for( ulong s = 0UL; s < tx->signature_cnt; s++ ) {
-      memcpy( pool->sig_items[ cur_s ].sig,    txn_ptrs[i].payload + tx->signature_off + 64UL * s, 64UL );
-      memcpy( pool->sig_items[ cur_s ].pubkey, txn_ptrs[i].payload + tx->acct_addr_off + 32UL * s, 32UL );
-      pool->sig_items[ cur_s ].msg_off = this_off;
-      pool->sig_items[ cur_s ].msg_len = (uint)msz;
-      cur_s++;
-    }
-  }
-
-  pool->cur_sig_cnt     = cur_s;
+  pool->sig_txns        = txn_ptrs;
+  pool->sig_txn_cnt     = txn_cnt;
   pool->sig_cursor      = 0UL;
   pool->sig_any_invalid = 0;
-  wave_run_phase( pool, FD_WAVE_PHASE_SIGVERIFY, cur_s >= 64UL );
+  wave_run_phase( pool, FD_WAVE_PHASE_SIGVERIFY, sig_cnt >= 64UL );
   return !pool->sig_any_invalid;
 }
 
@@ -1881,16 +1986,6 @@ wave_finalize_telescoped_lthash( fd_exec_wave_pool_t * pool,
 /* ============================================================================
  * Pool Lifecycle & Public Block Executor Entrypoint
  * ============================================================================ */
-
-static void *
-wave_aligned_zalloc( ulong align,
-                     ulong sz ) {
-  void * p = NULL;
-  ulong  a = align < sizeof(void *) ? sizeof(void *) : align;
-  if( posix_memalign( &p, (size_t)a, (size_t)sz ) != 0 || !p ) return NULL;
-  memset( p, 0, (size_t)sz );
-  return p;
-}
 
 static void
 wave_parse_cpu_pins( int  out_pins[ FD_WAVE_MAX_WORKERS ],
@@ -1948,6 +2043,7 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   pthread_mutex_init( &pool->sched_lock,    NULL );
   pthread_cond_init ( &pool->ready_cv,      NULL );
   pthread_mutex_init( &pool->foreign_lock,  NULL );
+  pthread_mutex_init( &pool->hashed_lock,   NULL );
   pthread_mutex_init( &pool->prefetch.lock, NULL );
   pthread_cond_init ( &pool->prefetch.cv,   NULL );
 
@@ -1982,9 +2078,8 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   w0->txncache  = main_runtime->status_cache;
   w0->txn_out   = (fd_txn_out_t *)wave_aligned_zalloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
   w0->log       = (fd_log_collector_t *)wave_aligned_zalloc( alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
-  void * sha0   = wave_aligned_zalloc( fd_sha512_align(), fd_sha512_footprint() );
-  w0->sha512    = sha0 ? fd_sha512_join( fd_sha512_new( sha0 ) ) : NULL;
-  if( !w0->txn_out || !w0->log || !w0->sha512 ) {
+  w0->verifier  = wave_verifier_new();
+  if( !w0->txn_out || !w0->log || !w0->verifier ) {
     fd_exec_wave_pool_destroy( pool );
     return NULL;
   }
@@ -2022,11 +2117,10 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
     w->runtime        = (fd_runtime_t *)wave_aligned_zalloc( alignof(fd_runtime_t), sizeof(fd_runtime_t) );
     w->txn_out        = (fd_txn_out_t *)wave_aligned_zalloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
     w->log            = (fd_log_collector_t *)wave_aligned_zalloc( alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
-    void * sham       = wave_aligned_zalloc( fd_sha512_align(), fd_sha512_footprint() );
-    w->sha512         = sham ? fd_sha512_join( fd_sha512_new( sham ) ) : NULL;
+    w->verifier       = wave_verifier_new();
 
     if( !w->accdb_join_mem || !w->pcache_scratch || !w->bpf_join_mem ||
-        !w->runtime || !w->txn_out || !w->log || !w->sha512 ) {
+        !w->runtime || !w->txn_out || !w->log || !w->verifier ) {
       fd_exec_wave_pool_destroy( pool );
       return NULL;
     }
@@ -2091,6 +2185,7 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
     free( pool->prefetch.ent[ k ].wire_buf );
     free( pool->prefetch.ent[ k ].parsed );
   }
+  free( pool->prefetch.verifier );
 
   if( pool->spawned_workers > 0U ) {
     pthread_mutex_lock( &pool->phase_lock );
@@ -2118,11 +2213,13 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
     }
     free( w->txn_out );
     free( w->log );
-    free( w->sha512 );
+    free( w->verifier );
   }
   for( uint i = 0U; i <= FD_WAVE_MAX_WORKERS; i++ ) wave_dirty_tab_free( &pool->dirty_tabs[ i ] );
   wave_dirty_tab_free( &pool->merge_tab );
   free( pool->dirty_refs );
+  free( pool->hashed_keys );
+  pthread_mutex_destroy( &pool->hashed_lock );
   free( pool->prewarm_keys );
   fd_exec_par_dag_delete( pool->dag );
   fd_exec_cpi_scan_delete( pool->cpi_scan );
@@ -2143,9 +2240,6 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
   free( pool->gpu_exec_err );
   free( pool->gpu_custom_err );
   free( pool->gpu_cu_used );
-  free( pool->sig_items );
-  free( pool->sig_msg_arena );
-  free( pool->sig_valid_flags );
   if( pool->census ) fd_exec_census_delete( pool->census );
   fd_exec_credit_delete( pool->credit );
   free( pool );
@@ -2287,6 +2381,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
     bank->lthash_mode       = FD_BANK_LTHASH_MODE_OOB_SKIP;
     pool->oob_lthash_active = 1;
     pool->prestate_seq      = 0UL;
+    pool->hashed_cnt        = 0UL;
     for( uint i = 0U; i <= FD_WAVE_MAX_WORKERS; i++ ) wave_dirty_tab_reset( &pool->dirty_tabs[ i ] );
   }
 
@@ -2573,11 +2668,11 @@ fd_exec_wave_pool_record_prestate( fd_exec_wave_pool_t * pool,
   ulong                 seq = __atomic_fetch_add( &pool->prestate_seq, 1UL, __ATOMIC_RELAXED );
   fd_wave_dirty_tab_t * own = wave_own_dirty_tab( pool );
   if( FD_LIKELY( own ) ) {
-    wave_dirty_record( own, seq, pubkey, acc );
+    wave_dirty_record( pool, own, seq, pubkey, acc );
     return;
   }
   pthread_mutex_lock( &pool->foreign_lock );
-  wave_dirty_record( &pool->dirty_tabs[ FD_WAVE_MAX_WORKERS ], seq, pubkey, acc );
+  wave_dirty_record( pool, &pool->dirty_tabs[ FD_WAVE_MAX_WORKERS ], seq, pubkey, acc );
   pthread_mutex_unlock( &pool->foreign_lock );
 }
 
@@ -2587,11 +2682,11 @@ fd_exec_wave_pool_capture_txn_prestates( fd_exec_wave_pool_t * pool,
   ulong                 seq = __atomic_fetch_add( &pool->prestate_seq, 1UL, __ATOMIC_RELAXED );
   fd_wave_dirty_tab_t * own = wave_own_dirty_tab( pool );
   if( FD_LIKELY( own ) ) {
-    wave_capture_txn_prestates_tab( own, seq, txn_out );
+    wave_capture_txn_prestates_tab( pool, own, seq, txn_out );
     return;
   }
   pthread_mutex_lock( &pool->foreign_lock );
-  wave_capture_txn_prestates_tab( &pool->dirty_tabs[ FD_WAVE_MAX_WORKERS ], seq, txn_out );
+  wave_capture_txn_prestates_tab( pool, &pool->dirty_tabs[ FD_WAVE_MAX_WORKERS ], seq, txn_out );
   pthread_mutex_unlock( &pool->foreign_lock );
 }
 
