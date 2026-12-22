@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_exec_wave.h"
 #include "fd_exec_census.h"
+#include "fd_exec_credit.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_opt_vault.h"
 #include "fd_exec_par_dag.h"
@@ -436,6 +437,8 @@ struct fd_exec_wave_pool {
 
   /* EMBERDANCER_EDGE_CENSUS: see fd_exec_census.h */
   fd_exec_census_t *          census;
+
+  fd_exec_credit_t *          credit;
 };
 
 /* The dirty table of the calling thread when it is a worker of some
@@ -828,6 +831,8 @@ wave_resolve_txn( void *               ctx,
   m->is_barrier        = 0U;
   m->is_sbpf_candidate = 0U;
   m->gpu_deferred      = 0U;
+  m->credit_sync       = 0U;
+  m->credit_cnt        = 0U;
 
   ushort static_cnt = txn->acct_addr_cnt;
   if( FD_UNLIKELY( (ulong)static_cnt + (ulong)txn->addr_table_adtl_cnt > FD_TXN_ACCT_ADDR_MAX ) ) {
@@ -859,6 +864,7 @@ wave_resolve_txn( void *               ctx,
   for( ushort j = 0U; j < m->acct_cnt; j++ ) {
     m->is_writable[ j ] = (uchar)fd_runtime_account_is_writable_idx_flat( j, &m->keys[ j ], txn, bpf_upg );
   }
+  if( FD_LIKELY( !m->is_barrier ) ) fd_exec_credit_mark( pool->credit, pool->workers[ thr_idx ].accdb, &pool->cur_txns[ txn_idx ], m );
 }
 
 /* Builds the block's DAG and its prewarm queue.  Returns 0 only if
@@ -878,6 +884,8 @@ wave_build_conflict_dag( fd_exec_wave_pool_t *    pool,
   pool->main_runtime->sysvar_bank_seq = 0UL;
   fd_runtime_sysvar_cache_refresh( pool->main_runtime, bank );
   pool->dag_has_slot_hashes = !!fd_sysvar_cache_slot_hashes_view( pool->main_runtime->sysvar_cache, pool->dag_slot_hashes );
+
+  fd_exec_credit_block_begin( pool->credit, bank, pool->main_accdb, fd_exec_opt_vault_get_enabled() );
 
   /* The block engines do not expect repeated accounts, and a transaction
      that has them fails to load, so it may as well run alone. */
@@ -943,6 +951,13 @@ wave_worker_run_sigverify( fd_wave_worker_t * w ) {
   }
 }
 
+/* The GPU path knows nothing of credits. */
+static inline int
+wave_gpu_candidate( fd_exec_wave_pool_t const * pool,
+                    fd_exec_wave_txn_t const *  m ) {
+  return pool->cur_gpu_on && m->is_sbpf_candidate && !m->gpu_deferred && !m->credit_cnt && !m->credit_sync;
+}
+
 /* Routes a runnable transaction to the queue it executes from.  sBPF
    candidates wait for the GPU frontier while the GPU path is on and has
    not already declined them. */
@@ -950,8 +965,7 @@ static inline void
 wave_ready_push_locked( fd_exec_wave_pool_t * pool,
                         uint                  tx ) {
   fd_exec_wave_txn_t const * m = &pool->txn_meta[ tx ];
-  if( pool->cur_gpu_on && m->is_sbpf_candidate && !m->gpu_deferred ) wave_heap_push( &pool->ready_gpu, tx );
-  else                                                               wave_heap_push( &pool->ready_cpu, tx );
+  wave_heap_push( wave_gpu_candidate( pool, m ) ? &pool->ready_gpu : &pool->ready_cpu, tx );
 }
 
 /* Lowest-index transaction a CPU worker may run, or UINT_MAX.  In forced
@@ -996,7 +1010,7 @@ wave_complete_locked( fd_exec_wave_pool_t * pool,
     }
     if( out_chain ) {
       fd_exec_wave_txn_t const * m = &pool->txn_meta[ succ ];
-      if( !(pool->cur_gpu_on && m->is_sbpf_candidate && !m->gpu_deferred) ) {
+      if( !wave_gpu_candidate( pool, m ) ) {
         if( chain == UINT_MAX ) { chain = succ; continue; }
         if( succ < chain )      { uint t = chain; chain = succ; succ = t; }
       }
@@ -1189,7 +1203,10 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
       };
       out->err.is_committable = 1;
       if( FD_UNLIKELY( pool->census ) ) fd_exec_census_txn_begin( pool->census, tx, out );
+      if( FD_UNLIKELY( m->credit_sync | m->is_barrier ) ) fd_exec_credit_sync( pool->credit, rt, m );
+      if( FD_UNLIKELY( m->credit_cnt ) ) fd_exec_credit_txn_begin( pool->credit, w->worker_id, rt, m );
       fd_runtime_prepare_and_execute_txn( rt, bank, &txn_in, out );
+      if( FD_UNLIKELY( m->credit_cnt ) ) fd_exec_credit_txn_end( pool->credit, w->worker_id, out );
       long t1 = fd_tickcount();
       if( FD_UNLIKELY( pool->census ) ) {
         fd_exec_census_txn_end( pool->census, tx, rt, out );
@@ -1924,6 +1941,12 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   }
 #endif
 
+  pool->credit = fd_exec_credit_new( pool, n_workers );
+  if( FD_UNLIKELY( !pool->credit ) ) {
+    fd_exec_wave_pool_destroy( pool );
+    return NULL;
+  }
+
   /* Workers 1 .. n_workers-1 each get their own accdb, progcache and
      bpf_frames join. */
   for( uint idx = 1U; idx < n_workers; idx++ ) {
@@ -2051,6 +2074,7 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
   free( pool->sig_msg_arena );
   free( pool->sig_valid_flags );
   if( pool->census ) fd_exec_census_delete( pool->census );
+  fd_exec_credit_delete( pool->credit );
   free( pool );
 }
 
@@ -2229,7 +2253,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   ulong engine_vm_ticks = 0UL; /* reported through the runtime metrics below */
   if( !gpu_forced ) {
     double t_probe0 = wave_now_ms();
-    used_engine = fd_exec_opt_vault_try_execute_block(
+    if( !fd_exec_credit_acct_cnt( pool->credit ) ) used_engine = fd_exec_opt_vault_try_execute_block(
         pool, bank, txn_ptrs, txn_cnt, pool->txn_meta, pool->summaries,
         &engine_cpu_txns, &engine_arb, &engine_vm_ticks, &engine_all_comm );
     if( !used_engine ) {
@@ -2256,6 +2280,7 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
     /* A pure dependency chain has nothing to share: run it on the caller
        and leave the other workers asleep. */
     wave_run_phase( pool, FD_WAVE_PHASE_DAG_EXEC, max_width > 1UL || pool->prewarm_cnt > 1UL );
+    fd_exec_credit_block_end( pool->credit, pool->main_runtime );
   }
 
   long   tsc_dt     = fd_tickcount() - tsc0;

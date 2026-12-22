@@ -11,8 +11,8 @@
 #define CHUNK_REF_MAX (CHUNK*FD_TXN_ACCT_ADDR_MAX)
 
 /* A transaction's reference to an account.  tag is the reference's index
-   in the transaction shifted left by one, with the low bit set if the
-   account is written. */
+   in the transaction shifted left by two, with bit 0 set if the account
+   is written and bit 1 if it is only credited (see fd_exec_credit.h). */
 struct par_dag_ref {
   ulong hash;
   uint  txn_idx;
@@ -34,6 +34,8 @@ struct par_dag_acct {
   uint  last_writer;
   uint  reader_head;
   uint  ro_listed;
+  uint  credited;    /* some transaction so far credits it */
+  uint  list_credit; /* reader_head lists transactions that credit it instead */
 };
 typedef struct par_dag_acct par_dag_acct_t;
 
@@ -261,6 +263,7 @@ resolve_chunk( fd_exec_par_dag_t * dag,
     for( ulong j=0UL; j<txn->acct_cnt; j++ ) {
       ulong hash = fd_siphash13_fini_x32( dag->sip, txn->keys[ j ].uc );
       uint  wr   = (uint)( !j || txn->is_writable[ j ] );
+      for( ulong c=0UL; c<txn->credit_cnt; c++ ) if( txn->credit[ c ].acct_idx==j ) wr = 2U;
       ulong bit  = hash & 1023UL;
       if( FD_UNLIKELY( (seen[ bit>>6 ]>>(bit&63UL))&1UL ) ) {
         ulong k = first;
@@ -272,7 +275,7 @@ resolve_chunk( fd_exec_par_dag_t * dag,
         }
       }
       seen[ bit>>6 ] |= 1UL<<(bit&63UL);
-      tmp[ cnt++ ] = (par_dag_ref_t){ .hash = hash, .txn_idx = (uint)t, .tag = ((uint)j<<1)|wr };
+      tmp[ cnt++ ] = (par_dag_ref_t){ .hash = hash, .txn_idx = (uint)t, .tag = ((uint)j<<2)|wr };
     }
     if( FD_UNLIKELY( dup ) ) {
       thr->dup_cnt++;
@@ -389,7 +392,15 @@ walk_shard( fd_exec_par_dag_t * dag,
       uint writer = a->last_writer;
       if( FD_UNLIKELY( writer!=UINT_MAX && writer<min ) ) writer = UINT_MAX;
 
-      if( r->tag & 1U ) {
+      /* Credits (tag bit 1) do not conflict with each other and do with
+         everything else, just as reads do.  The list since the last
+         writer holds one or the other: whoever is of the other kind
+         takes the writer's part. */
+      uint credit = r->tag & 2U;
+      if( FD_UNLIKELY( credit ) ) a->credited = 1U;
+      else if( FD_UNLIKELY( a->credited ) ) __atomic_store_n( &dag->txns[ t ].credit_sync, 1U, __ATOMIC_RELAXED );
+
+      if( ( r->tag & 1U ) || ( a->reader_head!=UINT_MAX && a->list_credit!=credit ) ) {
         if( a->reader_head!=UINT_MAX ) {
           for( uint n=a->reader_head; n!=UINT_MAX && reader[ n ].txn_idx>=min; n=reader[ n ].next ) {
             edge[ edge_cnt++ ] = (par_dag_edge_t){ .pred = reader[ n ].txn_idx, .succ = t };
@@ -403,9 +414,10 @@ walk_shard( fd_exec_par_dag_t * dag,
         if( writer!=UINT_MAX ) edge[ edge_cnt++ ] = (par_dag_edge_t){ .pred = writer, .succ = t };
         reader[ reader_cnt ] = (par_dag_reader_t){ .txn_idx = t, .next = a->reader_head };
         a->reader_head = reader_cnt++;
-        if( !a->ro_listed ) {
+        a->list_credit = credit;
+        if( !a->ro_listed && !credit ) {
           a->ro_listed   = 1U;
-          ro[ ro_cnt++ ] = (par_dag_ro_acct_t){ .hash = r->hash, .ref = { .txn_idx = t, .key_idx = r->tag>>1 } };
+          ro[ ro_cnt++ ] = (par_dag_ro_acct_t){ .hash = r->hash, .ref = { .txn_idx = t, .key_idx = r->tag>>2 } };
         }
       }
     }

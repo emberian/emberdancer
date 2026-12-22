@@ -6,6 +6,7 @@
 #include "../fd_exec_gpu.h"
 #include "../fd_exec_wave.h"
 #include "../fd_exec_opt_vault.h"
+#include "../fd_exec_credit.h"
 #include "../../vm/syscall/fd_vm_syscall.h"
 #include "../fd_zk_sidecar.h"
 #include "../fd_runtime_helpers.h"
@@ -720,6 +721,13 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
                runner->bank->f.slot, ov->opt_blocks, ov->opt_waves, ov->speculative_txns_run, ov->parallel_committed_txns,
                ov->unchanged_checks_ok, ov->credit_merges, ov->debit_merges, ov->changed_fallbacks, ov->stale_fallbacks,
                ov->serial_txns_run, ov->tracked_vms, pda_hit, pda_miss, pda_skip );
+
+      fd_exec_credit_stats_t cr[1];
+      fd_exec_credit_get_stats( cr );
+      if( cr->blocks ) {
+        fprintf( stderr, "credit_stats slot %lu blocks %lu accts %lu txns %lu credits %lu flushes %lu taint_execs %lu taint_loads %lu taint_compares %lu\n",
+                 runner->bank->f.slot, cr->blocks, cr->accts, cr->txns, cr->credits, cr->flushes, cr->taint_execs, cr->taint_loads, cr->taint_compares );
+      }
     }
 
     return !has_err;

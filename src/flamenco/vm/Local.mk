@@ -1,5 +1,5 @@
-$(call add-hdrs,fd_vm_base.h fd_vm.h fd_vm_private.h fd_vm_trjitt.h fd_vm_gpu.h fd_vm_memfd.h fd_vm_jitcode.h) # FIXME: PRIVATE TEMPORARILY HERE DUE TO SOME MESSINESS IN FD_VM_SYSCALL.H
-$(call add-objs,fd_vm fd_vm_interp fd_vm_trace fd_vm_trjitt fd_vm_gpu fd_vm_memfd fd_vm_jitcode,fd_flamenco)
+$(call add-hdrs,fd_vm_base.h fd_vm.h fd_vm_private.h fd_vm_trjitt.h fd_vm_gpu.h fd_vm_memfd.h fd_vm_jitcode.h fd_vm_taint.h) # FIXME: PRIVATE TEMPORARILY HERE DUE TO SOME MESSINESS IN FD_VM_SYSCALL.H
+$(call add-objs,fd_vm fd_vm_interp fd_vm_trace fd_vm_trjitt fd_vm_gpu fd_vm_memfd fd_vm_jitcode fd_vm_taint,fd_flamenco)
 $(OBJDIR)/obj/flamenco/vm/fd_vm_interp.o: CFLAGS+=-falign-loops=64
 
 ifdef FD_HAS_HOSTED
@@ -14,6 +14,9 @@ $(call run-unit-test,test_vm_trjitt)
 
 $(call make-unit-test,test_vm_jitcode,test_vm_jitcode,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_vm_jitcode)
+
+$(call make-unit-test,test_vm_taint,test_vm_taint,fd_flamenco fd_ballet fd_util,$(BLST_LIBS))
+$(call run-unit-test,test_vm_taint)
 
 $(call make-unit-test,test_vm_gpu,test_vm_gpu,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco,$(BLST_LIBS))
 $(call run-unit-test,test_vm_gpu)

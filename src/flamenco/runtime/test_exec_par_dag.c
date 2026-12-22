@@ -15,6 +15,7 @@
 #define TXN_MAX (16384UL)
 #define THR_MAX (16UL)
 #define REF_MAX FD_TXN_ACCT_ADDR_MAX
+#define CREDIT  (2) /* wr: neither read nor written, only credited */
 
 struct gen_txn {
   uint  acct[ REF_MAX ];
@@ -40,7 +41,12 @@ resolve( void *               ctx,
   txn->acct_cnt   = (ushort)g->cnt;
   for( ulong j=0UL; j<g->cnt; j++ ) {
     txn->keys       [ j ] = key_tab[ g->acct[ j ] ];
-    txn->is_writable[ j ] = g->wr[ j ];
+    txn->is_writable[ j ] = !!g->wr[ j ];
+  }
+  txn->credit_sync = 0U;
+  txn->credit_cnt  = 0U;
+  for( ulong j=1UL; j<g->cnt && txn->credit_cnt<FD_EXEC_CREDIT_TXN_MAX; j++ ) {
+    if( g->wr[ j ]==CREDIT ) txn->credit[ txn->credit_cnt++ ].acct_idx = (uchar)j;
   }
 }
 
@@ -394,6 +400,74 @@ test_shapes( fd_exec_par_dag_t ** dags,
   build_and_check( dags, dag_cnt, 200UL, 1, "only barriers" );
 }
 
+/* Credits of an account do not conflict with each other and do with any
+   other use.  The builder may order more pairs than that, so this checks
+   that every conflicting pair is ordered, that creditors alone are not,
+   and that whoever uses an account otherwise after a credit is told. */
+
+static void
+test_credit( fd_exec_par_dag_t ** dags,
+             ulong                dag_cnt,
+             fd_rng_t *           rng ) {
+  fd_exec_par_dag_view_t view[1];
+
+  for( ulong t=0UL; t<1000UL; t++ ) { set_txn( t, 3UL ); set_ref( t, 0UL, (uint)(1000UL+t), 1 ); set_ref( t, 1UL, (uint)(t%8UL), CREDIT ); set_ref( t, 2UL, (uint)(8UL+t%8UL), CREDIT ); }
+  for( ulong i=0UL; i<dag_cnt; i++ ) {
+    build( dags[ i ], view, 1000UL, 1UL<<i, 1 );
+    FD_TEST( view->level_cnt==1UL && !view->edge_cnt && view->level_width==1000UL );
+  }
+
+  /* 100 credits, a reader, 100 credits, a writer, 100 credits */
+  for( ulong t=0UL; t<302UL; t++ ) { set_txn( t, 2UL ); set_ref( t, 0UL, (uint)(1000UL+t), 1 ); set_ref( t, 1UL, 7U, t==100UL ? 0 : t==201UL ? 1 : CREDIT ); }
+  for( ulong i=0UL; i<dag_cnt; i++ ) {
+    build( dags[ i ], view, 302UL, 1UL<<i, 1 );
+    FD_TEST( view->level_cnt==5UL && view->edge_cnt==400UL && view->level_width==100UL );
+    for( ulong t=0UL; t<302UL; t++ ) FD_TEST( txns[ t ].credit_sync==( t==100UL || t==201UL ) );
+  }
+
+  ulong pairs = 0UL, free_pairs = 0UL;
+  for( ulong iter=0UL; iter<400UL; iter++ ) {
+    ulong txn_cnt = 2UL+fd_rng_ulong_roll( rng, 255UL );
+    uint  credit  = fd_rng_uint_roll( rng, 101U );
+    for( ulong t=0UL; t<txn_cnt; t++ ) {
+      set_txn( t, 1UL+fd_rng_ulong_roll( rng, 4UL ) );
+      gen[ t ].barrier = fd_rng_uint_roll( rng, 100U )==0U;
+      set_ref( t, 0UL, (uint)(1000UL+t), 1 );
+      for( ulong j=1UL; j<gen[ t ].cnt; j++ ) set_ref( t, j, (uint)(10UL*j+fd_rng_ulong_roll( rng, 10UL )), fd_rng_uint_roll( rng, 100U )<credit ? CREDIT : (int)fd_rng_uint_roll( rng, 2U ) );
+    }
+    build( dags[ iter%dag_cnt ], view, txn_cnt, 1UL<<(iter%dag_cnt), 1 );
+    static ulong have[ CLOSURE_MAX ][ CLOSURE_MAX/64UL ];
+    memset( have, 0, sizeof(have) );
+    for( ulong t=txn_cnt; t-->0UL; ) {
+      for( uint e=view->succ_head[ t ]; e!=UINT_MAX; e=view->edge_next[ e ] ) {
+        uint s = view->edge_to[ e ];
+        FD_TEST( s>t );
+        have[ t ][ s>>6 ] |= 1UL<<(s&63UL);
+        for( ulong w=0UL; w<CLOSURE_MAX/64UL; w++ ) have[ t ][ w ] |= have[ s ][ w ];
+      }
+      int sync = 0;
+      for( ulong s=0UL; s<txn_cnt; s++ ) {
+        if( s==t ) continue;
+        int clash = gen[ t ].barrier || gen[ s ].barrier;
+        for( ulong i=1UL; i<gen[ t ].cnt; i++ ) for( ulong j=1UL; j<gen[ s ].cnt; j++ ) {
+          if( gen[ t ].acct[ i ]!=gen[ s ].acct[ j ] ) continue;
+          int a = gen[ t ].wr[ i ], b = gen[ s ].wr[ j ];
+          clash |= a!=b || a==1;
+          sync  |= s<t && b==CREDIT && a!=CREDIT && !gen[ s ].barrier;
+        }
+        if( s<t ) continue;
+        pairs++;
+        int ordered = (int)( ( have[ t ][ s>>6 ]>>(s&63UL) ) & 1UL );
+        if( clash ) FD_TEST( ordered );
+        else        free_pairs += !ordered;
+      }
+      if( !gen[ t ].barrier ) FD_TEST( txns[ t ].credit_sync==sync );
+    }
+  }
+  FD_TEST( free_pairs );
+  FD_LOG_NOTICE(( "credits: %lu pairs checked, %lu free to run side by side", pairs, free_pairs ));
+}
+
 /* The checks above are worth something only if they notice a wrong DAG. */
 
 static void
@@ -509,6 +583,7 @@ main( int     argc,
   for( ulong i=1UL; i<THR_MAX; i++ ) FD_TEST( !pthread_create( &helper[ i ].thread, NULL, crew_main, (void *)i ) );
 
   test_shapes( dags, dag_cnt );
+  test_credit( dags, dag_cnt, rng );
   test_cpi_scan( dags[ 0 ] );
   test_checker( dags[ 0 ], rng );
 

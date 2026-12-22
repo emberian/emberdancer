@@ -38,6 +38,8 @@
 #include "fd_bank.h"
 #include "../alpenglow/fd_block_marker.h"
 
+#define FD_EXEC_CREDIT_TXN_MAX (4UL)
+
 struct fd_exec_wave_txn {
   uint        txn_idx;           /* 0-indexed position in block [0, txn_cnt) */
   uint        wave_idx;          /* Longest dependency chain ending here      */
@@ -45,6 +47,9 @@ struct fd_exec_wave_txn {
   uchar       is_barrier;        /* 1 if serial barrier (ALUT err / upgrade) */
   uchar       is_sbpf_candidate; /* 1 if invokes non-builtin sBPF contract   */
   uchar       gpu_deferred;      /* 1 if deferred from GPU back to CPU       */
+  uchar       credit_sync;       /* 1 if it uses an account that earlier transactions credited, in another way (see fd_exec_credit.h) */
+  uchar       credit_cnt;        /* accounts it only credits */
+  struct { uchar acct_idx; ushort ent_idx; } credit[ FD_EXEC_CREDIT_TXN_MAX ];
   fd_pubkey_t keys[ FD_TXN_ACCT_ADDR_MAX ];
   uchar       is_writable[ FD_TXN_ACCT_ADDR_MAX ];
 };

@@ -1,6 +1,7 @@
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
 #include "fd_vm_trjitt.h"
+#include "fd_vm_taint.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../runtime/tests/fd_dump_pb.h"
 
@@ -24,8 +25,30 @@ fd_vm_exec_notrace_interp( fd_vm_t * vm ) {
   return err;
 }
 
+static int
+fd_vm_exec_taint( fd_vm_t * vm ) {
+
+# undef FD_VM_INTERP_EXE_TRACING_ENABLED
+# define FD_VM_INTERP_TAINT_ENABLED 1
+
+  ulong const * FD_RESTRICT text  = vm->text;
+  fd_vm_taint_t *           taint = fd_vm_taint_tls;
+
+  int err = FD_VM_SUCCESS;
+
+  fd_vm_taint_begin( taint, vm );
+
+# include "fd_vm_interp_core.c"
+
+# undef FD_VM_INTERP_TAINT_ENABLED
+
+  return err;
+}
+
 int
 fd_vm_exec_mvcc_tracked( fd_vm_t * vm ) {
+
+  if( FD_UNLIKELY( fd_vm_taint_tls ) ) return fd_vm_exec_taint( vm );
 
 # undef FD_VM_INTERP_EXE_TRACING_ENABLED
 # define FD_VM_INTERP_MVCC_TRACKING_ENABLED 1

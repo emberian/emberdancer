@@ -253,6 +253,9 @@ interp_dispatch:
 # endif
 
   instr = text[ pc ];                                /* Guaranteed in-bounds */
+# ifdef FD_VM_INTERP_TAINT_ENABLED
+  fd_vm_taint_step( taint, vm, pc, instr );
+# endif
   goto *version_interp_jump_table[ instr & 255UL ];  /* Guaranteed in-bounds */
 
   /* 0x00 - 0x0f ******************************************************/
