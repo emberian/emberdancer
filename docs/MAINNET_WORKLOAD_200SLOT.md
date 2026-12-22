@@ -498,10 +498,13 @@ reproduced the 200 signed bank hashes, or in the tiles the same last one:
 | 8 workers, all, wall ms | 4 | 9,070 | 8,034 |
 | commit, summed over workers, ms | 4 | 1,736 | 796 |
 | loading accounts, summed, ms | 4 | 1,683 | 1,280 |
-| 8 execution tiles, no kept paths, wall ms | 3 | 4,208 | 3,470 |
+| 8 execution tiles, no kept paths, wall ms | 4 | 4,114 | 3,453 |
+| 8 execution tiles, kept paths, wall ms | 5 and 4 | 2,755 | 2,462 |
 
 One worker ran on an isolated Zen 5 core at 4 GHz, the others on the
-EPYC server. The two versions alternated, in changing order. Time in the
+EPYC server. The two versions alternated, in changing order. Tile runs in
+which other jobs kept a tile from its CPU for 200 ms or more are left
+out: 4 before, 5 after. Time in the
 virtual machine went from 5,805 to 5,871 ms with one worker, which is
 less than it differs from run to run, so the calls for the first store to
 each chunk cost 1% at most.
