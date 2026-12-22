@@ -4,7 +4,7 @@ Emberdancer is a set of execution-layer additions on top of Firedancer.
 
 Three of them are wired into the validator's own tiles: the memo of
 program-derived addresses (on), native execution of sBPF programs and
-the direct SPL Token transfer (both off until configured, see
+direct SPL Token and Token-2022 instructions (both off until configured, see
 `[development.emberdancer]` in `default.toml`). Everything else runs
 only in the block harness (`libfd_exec_sol_compat.so`) and in unit
 tests. Nothing here has run in a validator on a live network.

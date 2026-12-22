@@ -50,6 +50,24 @@ transaction on the serial block.
 block in which everything swaps on one pool: 26,600 swaps/s. More
 workers do not help.
 
+Those runs compile programs in the background while the block runs, so
+some of its first calls are interpreted. How many depends on when the
+compiler finishes: on the venues block the same build took 562, 777 and
+820 ms. To compare builds, compile everything first
+(`EMBERDANCER_VM_MODE=full`). Same core, best of three rounds, at most 2%
+apart. The builds of serial and venues were timed in two sessions, with
+a third build in both that repeated within 1%:
+
+| Block | `5ec839e` | Now | |
+|---|---:|---:|---:|
+| serial | 37.0 us/tx | **35.7** (28,000 tx/s) | -3% |
+| lattice | 75.4 | **70.6** | -6% |
+| venues | 62.5 | **56.8** (17,600 tx/s) | -9% |
+
+Nearly all of it comes from derived addresses (below). The rest, about
+1%, is from remembering which account region an address was in, which
+`sol_memcmp` and `sol_memcpy` used to search for on each call.
+
 ### Wrapped SOL pools: width 8 to 256
 
 By account locks alone the shared fee accounts let 256 unrelated pools
@@ -160,6 +178,16 @@ sampling itself adds about 1 us):
   the seeds an inner call is signed with.
 - The searches that remain are for each trader's own accounts. Every
   trader here is new, so there is nothing to remember.
+- **What a new address costs is the curve check.** On a 4th generation
+  EPYC the check takes 1.65 us, already 2.7 times faster than the usual
+  exponentiation. Hashing takes 0.07 us, and two bump seeds are now
+  hashed in the time of one. A version of the check without
+  unpredictable branches was no faster.
+- **Threads now share what they derive.** Over the 200 captured slots with
+  6 workers, derivations fall from 96,992 calls to 48,428.
+- Tried and dropped: opening less of a program's stack and heap to stores,
+  so that less has to be zeroed after it. The extra callbacks cost more
+  than they saved (1 to 2% slower).
 - **Compiled code is now more than half of a hop.** What is left of the
   host is spread thin; the next items, entering system calls (1.4 us)
   and copying memory (0.6), are many small calls each.
@@ -167,24 +195,46 @@ sampling itself adds about 1 us):
 ## Token instructions that run directly
 
 `conveyor_try_token_fastpath_core` runs an instruction of the canonical
-SPL Token or Token-2022 program without the VM when its cost is a
-constant. Of the 169,870 token program calls in 200 mainnet slots:
+SPL Token or Token-2022 program without the VM when it is certain to
+succeed and its cost is known exactly. Of the 169,870 token program calls
+in 200 mainnet slots:
 
-| | At first | `12b4635` | Now |
-|---|---:|---:|---:|
-| Transfers | 17,827 | 77,629 | 77,629 |
-| Account creation, sync and close | 0 | 0 | 72,051 |
-| Left to the VM | 152,043 | 92,241 | 20,190 |
+| | At first | `12b4635` | `5ec839e` | Now |
+|---|---:|---:|---:|---:|
+| Transfers | 17,827 | 77,629 | 77,629 | 85,443 |
+| Account creation, sync, close, burn, freeze and thaw | 0 | 0 | 72,051 | 78,705 |
+| Left to the VM | 152,043 | 92,241 | 20,190 | 5,722 |
 
-This does nothing for the swap blocks above, which make no such calls.
+The swap blocks above gain nothing from the last step: all their token
+calls were direct before.
+
+**What Token-2022 charges follows one rule.** It finds an extension by
+walking the list from the start, 54 units per entry it passes. The cost
+of an instruction is then a constant, plus 54 units per step of each
+lookup, plus a constant for each extension it was looking for and found.
+So any order of the known extensions is covered, and not a list of
+layouts seen so far:
+
+| Lookup | Units when found |
+|---|---:|
+| Transfer: fee, pause switch, permanent delegate, hook | 260, 68, 80, 73 |
+| Transfer: CPI guard on the source, memo switch on the destination | 86, 68 |
+| Burn: pause switch, permanent delegate, CPI guard | 68, 80, 86 |
+
+A transfer fee adds:
+
+- 192 units to compute it, 1 less if the maximum applies;
+- 8 more if `amount * basis points + 9,999` is below 2^14, no longer than
+  the divisor;
+- 111 and 54 per step to add it to the destination's withheld amount.
 
 Left to the VM on purpose:
 
-- **Transfers under a mint with a transfer fee.** Their cost depends on
-  the amount (3,916 to 3,945 units for one mint), so there is no
-  constant to charge.
-- Mints with a transfer hook and other rarer extensions, multisig
-  authorities, and anything that would fail.
+- Fees on a dividend of 2^64 or more. They go through a wide division
+  whose cost varies.
+- Extensions that are switched on: a hook with a program, a paused mint,
+  required memos, a CPI guard. Also confidential accounts, multisig
+  authorities, transfers to oneself, and anything that would fail.
 
 Found by checking against the program and not by reading about it:
 `SyncNative` computes the rent reserve from the current rent and
@@ -194,7 +244,7 @@ replaces the one stored in the account.
 
 - **Mainnet**: 200 of 200 signed bank hashes with credits, remembered
   addresses and direct token instructions all on and all verified. That
-  is 149,680 token instructions also run in the VM, 227,859 remembered
+  is 164,148 token instructions also run in the VM, 275,133 remembered
   addresses derived again, and 3,110 program executions in which the
   balance of a credited account was tracked. Block effects are
   byte-identical to the interpreter's.
@@ -210,8 +260,16 @@ replaces the one stored in the account.
   transfer, reads it, or names an account in its place that was closed
   and made into something larger. The last one stopped an earlier
   version of the code.
-- `token_fastpath_fuzz.py`: 80,000 random instructions, 32,873 taken
-  directly, all equal to the VM.
+- `token_fastpath_fuzz.py`: 204,000 random instructions, 133,089 taken
+  directly, all equal to the VM in result, units, accounts and logs
+  (earlier versions said they compared logs, but logging was off). Half
+  of them have made up extension lists. Five wrong versions of the rules
+  were all caught: no check for a paused mint, for a hook, or for
+  overflow of the withheld amount, the fee schedule switching an epoch
+  late, and the 8 units charged below a product of 10,000.
+- `test_vm_syscall_pda` has eight threads overwrite and read one set of
+  the shared table. Without the second look at the sequence number it
+  fails at once.
 - `test_exec_par_dag` compares the DAG with every pair of conflicting
   uses, credits included. `test_vm_taint` covers the tracker.
 
