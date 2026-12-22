@@ -138,6 +138,15 @@ sol_compat_shred_parse_v1( uchar *       out,
                            uchar const * in,
                            ulong         in_sz );
 
+/* Number of token transfers since start that ran both directly and in
+   the VM (EMBERDANCER_VERIFY_TOKEN_FASTPATH) with equal results. */
+ulong
+sol_compat_token_fastpath_verified_v1( void );
+
+/* Waits until every program queued for compilation is compiled. */
+void
+sol_compat_jit_wait_idle_v1( void );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_tests_fd_sol_compat_h */

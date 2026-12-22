@@ -243,9 +243,9 @@ fd_bpf_execute_vm_only( fd_exec_instr_ctx_t *            instr_ctx,
                         struct fd_progcache_rec const *  cache_entry,
                         uchar                            is_deprecated );
 
-/* Attempt guard-checked canonical SPL Token (Tokenkeg...) or Standard
-   Token-2022 (TokenzQd... base / ImmutableOwner / TransferFeeConfig) native
-   Transfer (tag 3) or TransferChecked (tag 12).
+/* Attempt a native Transfer or TransferChecked of the canonical SPL Token
+   program, or a native TransferChecked of the canonical Token-2022
+   program under a mint without extensions that affect transfers.
    Returns 1 if handled (writing the exact instruction result to *out_instr_err),
    or 0 to fall through immediately to normal fd_bpf_execute_vm_only. */
 int

@@ -1,6 +1,8 @@
 #include "fd_solfuzz.h"
 #include "fd_solfuzz_private.h"
 #include "fd_sol_compat.h"
+#include "fd_jit_harness.h"
+#include "../fd_exec_conveyor.h"
 #include "../fd_exec_wave.h"
 #include "../fd_zk_sidecar.h"
 #include "../../capture/fd_solcap_writer.h"
@@ -380,4 +382,16 @@ sol_compat_prefetch_wire_v1( ulong        next_slot,
                              char const * wire_path ) {
   if( !runner || !runner->wave_pool ) return -1;
   return fd_exec_wave_prefetch_wire_file( runner->wave_pool, next_slot, wire_path );
+}
+
+ulong
+sol_compat_token_fastpath_verified_v1( void ) {
+  fd_exec_conveyor_stats_t stats[1];
+  fd_exec_conveyor_get_stats( stats );
+  return stats->token_fastpath_verified;
+}
+
+void
+sol_compat_jit_wait_idle_v1( void ) {
+  if( runner && runner->jit ) fd_jit_harness_wait_idle( runner->jit );
 }

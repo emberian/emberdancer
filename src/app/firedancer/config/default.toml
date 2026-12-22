@@ -2511,7 +2511,8 @@ telemetry = true
         jit_store_path = ""
         jit_store_size_mib = 4096
 
-        # Run plain SPL Token transfers directly instead of in the VM.
-        # Applies only to the known program binary, in cases whose
-        # compute unit cost is a constant, and has the same effects.
+        # Run plain SPL Token and Token-2022 transfers directly instead
+        # of in the VM.  Applies only to the known program binaries, in
+        # cases whose compute unit cost is a constant, and has the same
+        # effects.
         token_cpi_fastpath = false

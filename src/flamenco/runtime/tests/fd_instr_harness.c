@@ -35,6 +35,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   ctx->txn_in  = txn_in;
 
   fd_memset( txn_out->accounts.keys,       0, sizeof(fd_pubkey_t)*MAX_TX_ACCOUNT_LOCKS );
+  fd_memset( txn_out->accounts.touched,    0, sizeof(txn_out->accounts.touched) );
   fd_memset( runtime->accounts.account,    0, sizeof(fd_acc_t)*MAX_TX_ACCOUNT_LOCKS );
   fd_memset( runtime->accounts.executable, 0, sizeof(fd_acc_t)*MAX_TX_ACCOUNT_LOCKS );
   for( ulong j=0UL; j<MAX_TX_ACCOUNT_LOCKS; j++ ) {

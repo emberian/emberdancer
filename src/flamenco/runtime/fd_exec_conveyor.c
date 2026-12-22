@@ -72,16 +72,28 @@ static int g_env_verify_fastpath = 0;
 
 static fd_exec_conveyor_stats_t g_conveyor_stats;
 
-/* Compute units canonical spl_token_2022.so charges for TransferChecked
-   between two accounts of the same layout, with a base mint that is
-   writable in the instruction and a read-only authority.  Constants of
-   that one program image, whose hash is checked before they are used.
-   Every other Token-2022 transfer runs in the VM: its cost depends on
-   the fee arithmetic and the extension layout, and a cost learned from
-   whichever transaction came first would let two validators charge the
-   same transaction differently. */
-#define FD_T22_CU_BASE            (1791UL) /* both accounts 165 bytes */
-#define FD_T22_CU_IMMUTABLE_OWNER (2031UL) /* both accounts 170 bytes, ImmutableOwner */
+/* Compute units a successful transfer costs in the canonical program
+   images.  They are constants of those images, whose hashes are checked
+   before they are used; token_fastpath_fuzz.py (contrib/emberdancer-bench)
+   checks each of them against the VM.  A transfer whose cost depends on anything else runs in the
+   VM: a cost learned from whichever transaction came first would let two
+   validators charge the same transaction differently.
+
+   spl_token.so: Transfer or TransferChecked, plus a term when both
+   accounts hold wrapped SOL and one when the source has a delegate that
+   is not the authority. */
+#define FD_SPL_CU_TRANSFER         ( 76UL)
+#define FD_SPL_CU_TRANSFER_CHECKED (105UL)
+#define FD_SPL_CU_NATIVE           (  7UL)
+#define FD_SPL_CU_DELEGATE         (  2UL)
+
+/* spl_token_2022.so TransferChecked: a term for the extensions of the
+   mint (t22_mint_cu), one for each of the two accounts that carries
+   ImmutableOwner, and one unit less when the authority is writable.
+   The writable flag of the mint and the size of the authority's data do
+   not matter. */
+#define FD_T22_CU_IMMUTABLE_OWNER    (120UL)
+#define FD_T22_CU_WRITABLE_AUTHORITY (  1UL)
 
 static int
 conveyor_env_bool( char const * name,
@@ -323,6 +335,51 @@ t22_classify_acct_tlv( uchar const * data,
   return (tag == 7U && len == 0U) ? 1 : -1;
 }
 
+#define FD_T22_EXT_MINT_CLOSE_AUTHORITY (3U)
+#define FD_T22_EXT_METADATA_POINTER     (18U)
+#define FD_T22_EXT_TOKEN_METADATA       (19U)
+
+/* Compute units of a TransferChecked under this Token-2022 mint, or 0
+   if its layout is not one the fast path knows.  The program walks the
+   extension list a fixed number of times, so the cost is a function of
+   the sequence of extension types and not of their lengths or contents
+   (for these types, none of which affects a transfer). */
+static inline ulong
+t22_mint_cu( uchar const * data,
+             ulong         dlen ) {
+  static uchar const zero[ 83 ] = {0};
+  if( dlen == 82UL ) return 1791UL;
+  if( dlen < 170UL || data[ 165 ] != 1U || memcmp( data + 82UL, zero, 83UL ) ) return 0UL;
+
+  uint  seq = 0U; /* extension types in order, one byte each */
+  ulong off = 166UL;
+  while( off < dlen ) {
+    if( FD_UNLIKELY( dlen - off < 4UL || seq >> 24 ) ) return 0UL;
+    uint const  type = FD_LOAD( ushort, data + off );
+    ulong const len  = FD_LOAD( ushort, data + off + 2UL );
+    if( FD_UNLIKELY( len > dlen - off - 4UL ) ) return 0UL;
+    switch( type ) {
+    case FD_T22_EXT_MINT_CLOSE_AUTHORITY: if( len != 32UL ) return 0UL; break;
+    case FD_T22_EXT_METADATA_POINTER:     if( len != 64UL ) return 0UL; break;
+    case FD_T22_EXT_TOKEN_METADATA:       break;
+    default:                              return 0UL;
+    }
+    seq  = ( seq << 8 ) | type;
+    off += 4UL + len;
+  }
+
+  switch( seq ) {
+  case FD_T22_EXT_METADATA_POINTER:
+    return 2521UL;
+  case ( FD_T22_EXT_METADATA_POINTER << 8 ) | FD_T22_EXT_TOKEN_METADATA:
+    return 2737UL;
+  case ( FD_T22_EXT_METADATA_POINTER << 16 ) | ( FD_T22_EXT_MINT_CLOSE_AUTHORITY << 8 ) | FD_T22_EXT_TOKEN_METADATA:
+    return 2953UL;
+  default:
+    return 0UL;
+  }
+}
+
 /* Execute the guard-checked native fast-path without modifying state if any
    precondition fails (returns 0 on fallthrough, 1 if handled). */
 static int
@@ -401,11 +458,18 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   ulong const   dst_len  = fd_borrowed_account_get_data_len( &dst_b );
   ulong const   auth_len = fd_borrowed_account_get_data_len( &auth_b );
 
-  /* ---- Case 1: Canonical SPL Token (p-token: 76 CU Transfer, 105 CU TransferChecked) ---- */
+  /* ---- Case 1: canonical SPL Token ---- */
   if( prog_kind == FD_TOKEN_KIND_SPL ) {
     if( FD_UNLIKELY( src_len != 165UL || dst_len != 165UL || auth_len == 355UL ) ) return 0;
     if( FD_UNLIKELY( src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
-    if( FD_UNLIKELY( src_data[  72 ] == 1U || src_data[ 109 ] == 1U ) ) return 0;
+
+    /* A delegate that is, or shares its first 8 bytes with, the
+       authority costs a different amount. */
+    uint const src_delegate = FD_LOAD( uint, src_data +  72UL );
+    uint const src_native   = FD_LOAD( uint, src_data + 109UL );
+    if( FD_UNLIKELY( src_delegate > 1U || src_native > 1U || src_native != FD_LOAD( uint, dst_data + 109UL ) ) ) return 0;
+    if( FD_UNLIKELY( src_delegate && FD_LOAD( ulong, src_data + 76UL ) == FD_LOAD( ulong, auth_b.acc->pubkey ) ) ) return 0;
+    if( src_native && FD_UNLIKELY( src_b.acc->lamports < amount || dst_b.acc->lamports + amount < amount ) ) return 0;
 
     ulong src_amt = 0UL, dst_amt = 0UL;
     memcpy( &src_amt, src_data + 64UL, 8UL );
@@ -417,7 +481,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     ulong vm_cus = 0UL;
     if( tag == 3U ) {
       if( FD_UNLIKELY( memcmp( src_data, dst_data, 32UL ) != 0 ) ) return 0;
-      vm_cus = 76UL;
+      vm_cus = FD_SPL_CU_TRANSFER;
     } else {
       uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
       ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
@@ -428,8 +492,10 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
                        memcmp( dst_data, mint_b.acc->pubkey, 32UL ) != 0 ) ) {
         return 0;
       }
-      vm_cus = 105UL;
+      vm_cus = FD_SPL_CU_TRANSFER_CHECKED;
     }
+    if( src_native   ) vm_cus += FD_SPL_CU_NATIVE;
+    if( src_delegate ) vm_cus += FD_SPL_CU_DELEGATE;
 
     if( FD_UNLIKELY( pre_insn_cus < heap_cost + vm_cus ) ) return 0;
 
@@ -444,6 +510,10 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     ulong new_dst = dst_amt + amount; /* modular u64 per SplToken.lean */
     memcpy( src_mut + 64UL, &new_src, 8UL );
     memcpy( dst_mut + 64UL, &new_dst, 8UL );
+    if( src_native ) {
+      FD_TEST( !fd_borrowed_account_checked_sub_lamports( &src_b, amount ) );
+      FD_TEST( !fd_borrowed_account_checked_add_lamports( &dst_b, amount ) );
+    }
 
     fd_borrowed_account_drop( &auth_b );
     fd_borrowed_account_drop( &dst_b  );
@@ -464,20 +534,15 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     return 1;
   }
 
-  /* ---- Case 2: canonical Token-2022 TransferChecked, base mint, both
-     accounts of the same known layout (tag 12 was checked above) ---- */
+  /* ---- Case 2: canonical Token-2022 TransferChecked (tag 12 was
+     checked above) ---- */
   if( FD_UNLIKELY( fd_instr_acc_is_signer_idx( instr, (uchar)src_idx,  NULL ) ||
                    fd_instr_acc_is_signer_idx( instr, (uchar)dst_idx,  NULL ) ||
                    fd_instr_acc_is_signer_idx( instr, (uchar)mint_idx, NULL ) ) ) {
     return 0;
   }
-  if( FD_UNLIKELY( !fd_instr_acc_is_writable_idx( instr, (uchar)mint_idx ) ||
-                    fd_instr_acc_is_writable_idx( instr, (uchar)auth_idx ) ) ) {
-    return 0;
-  }
 
-  /* Ordinary wallet/PDA signer authority (0B data, non-Token owner w0) */
-  if( FD_UNLIKELY( auth_len != 0UL ) ) return 0;
+  /* An authority owned by a token program could be a multisig */
   ulong auth_owner_w0 = 0UL;
   memcpy( &auth_owner_w0, auth_b.acc->owner, 8UL );
   if( FD_UNLIKELY( auth_owner_w0 == g_spl_token_w0 || auth_owner_w0 == g_token_2022_w0 ) ) return 0;
@@ -488,9 +553,9 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   memcpy( &dst_pk_w0, dst_b.acc->pubkey, 8UL );
   if( FD_UNLIKELY( src_pk_w0 == dst_pk_w0 ) ) return 0;
 
-  int const shape = t22_classify_acct_tlv( src_data, src_len );
-  if( FD_UNLIKELY( shape < 0 || shape != t22_classify_acct_tlv( dst_data, dst_len ) ) ) return 0;
-  ulong const vm_cus = shape ? FD_T22_CU_IMMUTABLE_OWNER : FD_T22_CU_BASE;
+  int const src_shape = t22_classify_acct_tlv( src_data, src_len );
+  int const dst_shape = t22_classify_acct_tlv( dst_data, dst_len );
+  if( FD_UNLIKELY( src_shape < 0 || dst_shape < 0 ) ) return 0;
 
   if( FD_UNLIKELY( src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
   uint src_del_tag = 0U, src_nat_tag = 0U, dst_nat_tag = 0U;
@@ -509,7 +574,11 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   if( FD_UNLIKELY( memcmp( mint_b.acc->owner, g_token_2022_id.uc, 32UL ) != 0 ) ) return 0;
   uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
   ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
-  if( FD_UNLIKELY( mint_len != 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) return 0;
+  if( FD_UNLIKELY( mint_len < 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) return 0;
+  ulong const   mint_cus  = t22_mint_cu( mint_data, mint_len );
+  if( FD_UNLIKELY( !mint_cus ) ) return 0;
+  ulong const   vm_cus    = mint_cus + FD_T22_CU_IMMUTABLE_OWNER * (ulong)( src_shape + dst_shape ) -
+                            ( fd_instr_acc_is_writable_idx( instr, (uchar)auth_idx ) ? FD_T22_CU_WRITABLE_AUTHORITY : 0UL );
   if( FD_UNLIKELY( memcmp( src_data, mint_b.acc->pubkey, 32UL ) != 0 ||
                    memcmp( dst_data, mint_b.acc->pubkey, 32UL ) != 0 ) ) {
     return 0;
@@ -549,15 +618,16 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   return 1;
 }
 
-/* Differential verification snapshot for EMBERDANCER_VERIFY_TOKEN_FASTPATH=1
-   (handles accounts up to 512 B; Token fast-path accounts are <= 278 B). */
+/* Differential verification snapshot for EMBERDANCER_VERIFY_TOKEN_FASTPATH=1.
+   data holds the first bytes of the account.  The two token accounts fit
+   whole; a longer mint or authority is one the program cannot write. */
 struct fd_fastpath_verify_acc_snap {
   ushort idx_in_txn;
   ulong  lamports;
   ulong  data_len;
   uchar  owner[ 32 ];
   uchar  touched;
-  uchar  data[ 512 ];
+  uchar  data[ 1024 ];
 };
 typedef struct fd_fastpath_verify_acc_snap fd_fastpath_verify_acc_snap_t;
 
@@ -661,17 +731,13 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     ushort tidx = instr->accounts[ k ].index_in_transaction;
     if( tidx >= txn_out->accounts.cnt || !txn_out->accounts.account[ tidx ] ) return 0;
     fd_acc_t const * a = txn_out->accounts.account[ tidx ];
-    if( a->data_len > sizeof(pre_acc[0].data) ) {
-      __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
-      return 0;
-    }
     pre_acc[ k ].idx_in_txn = tidx;
     pre_acc[ k ].lamports   = a->lamports;
     pre_acc[ k ].data_len   = a->data_len;
     memcpy( pre_acc[ k ].owner, a->owner, 32UL );
     pre_acc[ k ].touched    = txn_out->accounts.touched[ tidx ];
     if( a->data_len > 0UL && a->data ) {
-      memcpy( pre_acc[ k ].data, a->data, a->data_len );
+      memcpy( pre_acc[ k ].data, a->data, fd_ulong_min( a->data_len, sizeof(pre_acc[ k ].data) ) );
     }
   }
 
@@ -716,7 +782,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     memcpy( fast_acc[ k ].owner, a->owner, 32UL );
     fast_acc[ k ].touched    = txn_out->accounts.touched[ tidx ];
     if( a->data_len > 0UL && a->data ) {
-      memcpy( fast_acc[ k ].data, a->data, a->data_len );
+      memcpy( fast_acc[ k ].data, a->data, fd_ulong_min( a->data_len, sizeof(fast_acc[ k ].data) ) );
     }
   }
 
@@ -729,7 +795,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     memcpy( a->owner, pre_acc[ k ].owner, 32UL );
     txn_out->accounts.touched[ tidx ] = pre_acc[ k ].touched;
     if( pre_acc[ k ].data_len > 0UL && a->data ) {
-      memcpy( a->data, pre_acc[ k ].data, pre_acc[ k ].data_len );
+      memcpy( a->data, pre_acc[ k ].data, fd_ulong_min( pre_acc[ k ].data_len, sizeof(pre_acc[ k ].data) ) );
     }
   }
   txn_out->details.compute_budget.compute_meter  = pre_cu;
@@ -768,7 +834,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     FD_TEST( !memcmp( fast_acc[ k ].owner, a->owner, 32UL ) );
     FD_TEST( fast_acc[ k ].touched == txn_out->accounts.touched[ tidx ] );
     if( a->data_len > 0UL ) {
-      FD_TEST( !memcmp( fast_acc[ k ].data, a->data, a->data_len ) );
+      FD_TEST( !memcmp( fast_acc[ k ].data, a->data, fd_ulong_min( a->data_len, sizeof(fast_acc[ k ].data) ) ) );
     }
   }
   if( log && !log->disabled ) {
