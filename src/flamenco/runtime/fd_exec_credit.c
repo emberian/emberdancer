@@ -19,7 +19,7 @@
 #define SLOT_CNT  (4096UL) /* power of 2 */
 #define DATA_SZ   (FD_OPT_VAULT_SPL_TOKEN_LEN)
 #define AMT_OFF   (FD_OPT_VAULT_SPL_AMT_OFF)
-#define COPY_CAP  (FD_ULONG_ALIGN_UP( DATA_SZ+MAX_PERMITTED_DATA_INCREASE+4096UL, 4096UL ))
+#define COPY_CAP  (FD_ULONG_ALIGN_UP( FD_RUNTIME_ACC_SZ_MAX+MAX_PERMITTED_DATA_INCREASE+4096UL, 4096UL )) /* address space, hardly any of it touched */
 
 /* Known programs *****************************************************/
 
@@ -100,7 +100,9 @@ struct __attribute__((aligned(128))) credit_acct {
      kind of use, and stable while creditors run. */
   int         lock;
   int         fresh;
-  uchar       data[ DATA_SZ ];
+  uchar *     data;      /* buf, or big if it is longer */
+  uchar       buf[ DATA_SZ ];
+  uchar *     big;
   ulong       data_len;
   ulong       lamports;
   uchar       owner[ 32 ];
@@ -181,7 +183,7 @@ fd_exec_credit_new( fd_exec_wave_pool_t * pool,
 
   for( uint w=0U; w<worker_cnt; w++ ) {
     /* Native code takes account data below 2^47 only. */
-    void * m = mmap( (void *)( 0x230000000000UL+((ulong)w<<32) ), FD_EXEC_CREDIT_TXN_MAX*COPY_CAP, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+    void * m = mmap( (void *)( 0x230000000000UL+((ulong)w<<32) ), FD_EXEC_CREDIT_TXN_MAX*COPY_CAP, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
     c->worker[ w ].copy = m==MAP_FAILED ? NULL : m;
     if( c->verify ) c->worker[ w ].taint = calloc( 1UL, sizeof(fd_vm_taint_t) );
     if( FD_UNLIKELY( m==MAP_FAILED || ( c->verify && !c->worker[ w ].taint ) ) ) { fd_exec_credit_delete( c ); return NULL; }
@@ -196,6 +198,7 @@ fd_exec_credit_delete( fd_exec_credit_t * c ) {
     if( c->worker[ w ].copy ) munmap( c->worker[ w ].copy, FD_EXEC_CREDIT_TXN_MAX*COPY_CAP );
     free( c->worker[ w ].taint );
   }
+  for( ulong i=0UL; i<ACCT_MAX; i++ ) free( c->acct[ i ].big );
   free( c->acct );
   free( c->worker );
   free( c );
@@ -385,7 +388,7 @@ settle( fd_exec_credit_t * c,
   int           wr    = 1;
   fd_acc_t      rw[1];
   fd_accdb_acquire( runtime->accdb, bank->accdb_fork_id, 1UL, &key, &wr, rw );
-  FD_TEST( rw->data_len==DATA_SZ && rw->lamports==a->lamports && !memcmp( rw->data, a->data, DATA_SZ ) );
+  FD_TEST( a->is_token && rw->data_len==DATA_SZ && rw->lamports==a->lamports && !memcmp( rw->data, a->data, DATA_SZ ) );
 
   if( fd_exec_wave_pool_oob_lthash_active( c->pool ) ) fd_exec_wave_pool_record_prestate( c->pool, &a->key, rw );
 
@@ -452,14 +455,19 @@ rest( fd_exec_credit_t * c,
   if( !a->fresh ) {
     fd_acc_t ro = fd_accdb_read_one( accdb, c->bank->accdb_fork_id, a->key.uc );
     a->is_token   = payable( c, &ro );
-    /* An earlier transaction may have closed the account.  Then nothing
-       can pay into it, and creditors find it gone. */
-    if( FD_UNLIKELY( ro.lamports && ro.data_len>DATA_SZ ) ) FD_LOG_ERR(( "credit: an account changed size within the block" ));
+    /* An earlier transaction may have closed the account, or closed it
+       and made something else of it.  Then nothing can pay into it, and
+       creditors see what is there. */
     a->lamports   = ro.lamports;
     a->data_len   = ro.lamports ? ro.data_len : 0UL;
     a->executable = ro.executable;
     memcpy( a->owner, ro.owner, 32UL );
-    memset( a->data, 0, DATA_SZ );
+    a->data       = a->buf;
+    if( FD_UNLIKELY( a->data_len>DATA_SZ ) ) {
+      free( a->big );
+      a->data = a->big = malloc( a->data_len );
+      if( FD_UNLIKELY( !a->big ) ) FD_LOG_ERR(( "credit: out of memory" ));
+    }
     if( a->data_len ) memcpy( a->data, ro.data, a->data_len );
     a->is_native  = a->is_token && FD_LOAD( uint, a->data+109UL )==1U;
     fd_accdb_unread_one( accdb, &ro );
@@ -521,9 +529,9 @@ fd_exec_credit_txn_begin( fd_exec_credit_t *         c,
     w->acct[ s ] = a;
 
     uchar * copy = w->copy+s*COPY_CAP;
-    if( FD_UNLIKELY( w->tail[ s ]>DATA_SZ ) ) memset( copy+DATA_SZ, 0, w->tail[ s ]-DATA_SZ );
-    memcpy( copy, a->data, DATA_SZ );
-    w->tail[ s ] = DATA_SZ;
+    if( FD_UNLIKELY( w->tail[ s ]>a->data_len ) ) memset( copy+a->data_len, 0, w->tail[ s ]-a->data_len );
+    if( FD_LIKELY( a->data_len ) ) memcpy( copy, a->data, a->data_len );
+    w->tail[ s ] = a->data_len;
 
     fd_acc_t * acc = &w->staged[ s ];
     memset( acc, 0, sizeof(fd_acc_t) );

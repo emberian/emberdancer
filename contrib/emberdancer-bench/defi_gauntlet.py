@@ -750,6 +750,8 @@ def _make(i):
     fee_alt = g["fee_alts"][i % len(g["fee_alts"])]
     if topo == "venues":
         return _make_venues(i, seed, user, accs, revert)
+    if g["disturb"] and i % g["disturb"] == g["disturb"] - 1:
+        return _make_disturbance(i, seed, user, accs, fee_alt)
     if topo == "lattice":
         a, b = lattice_pair(i, n)
         legs = [(pools[a], True), (pools[b], False)]
@@ -766,6 +768,48 @@ def _make(i):
         ixs.append(leg(p, sell, i, user, fee_alt, revert and j == len(legs) - 1))
     tab_key, tab_idx = g["tables"][i % len(g["tables"])]
     pb, wire = build_txn([seed], [user], ixs, g["blockhash"], tab_key, tab_idx)
+    return pb, wire, [(k, encode_account(k, a)) for k, a in accs.items()]
+
+
+def decoy():
+    """(seed, address) of a token account that disturbances close and make into something else"""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    seed = hashlib.sha256(b"gauntlet decoy").digest()
+    return seed, Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+
+
+def _make_disturbance(i, seed, user, accs, fee_alt):
+    """Uses a protocol fee account in some other way than to pay a fee into it, or
+    names an account in its place that is a token account at the start of the
+    block, closed later on, and then larger and no token account."""
+    g = _G
+    shared = [v for k, v in sorted(fee_alt.items()) if k in g["fee_atas"]]
+    acc = shared[i // g["disturb"] // 5 % len(shared)]
+    dseed, dkey = decoy()
+    p = g["pools"][i % len(g["pools"])]
+    seeds, signers = [seed], [user]
+    kind = i // g["disturb"] % 5
+    if kind == 0:  # lamports, then make the token amount agree
+        ixs = [(SYSTEM, [(user, True), (acc, True)], b"\x02\0\0\0" + (1000 + i).to_bytes(8, "little")), (TOKEN, [(acc, True)], b"\x11")]
+    elif kind == 1:  # an ordinary transfer
+        mine = ata(user, WSOL, TOKEN)
+        accs[mine] = token_account(g["cap"].get(p.proto.buy[0][POOL_QUOTE]), WSOL, user, 10**6, True)
+        ixs = [(TOKEN, [(mine, True), (acc, True), (user, True)], b"\x03" + (77 + i).to_bytes(8, "little"))]
+    elif kind == 2:  # only looks at it
+        ixs = [(SYSTEM, [(user, True), (user, True)], b"\x02\0\0\0" + bytes(8)), (TOKEN, [(acc, False)], b"\x11")]
+    elif kind == 3:
+        seeds, signers = [seed, dseed], [user, dkey]
+        ixs = [(TOKEN, [(dkey, True), (user, True), (dkey, True)], b"\x09"),
+               (SYSTEM, [(user, True), (dkey, True)], b"\0\0\0\0" + (10**7).to_bytes(8, "little") + (400).to_bytes(8, "little") + TOKEN22)]
+    else:
+        for k, v in trader_accounts(g["cap"], p, p.buy, user, p.base_reserve // 1000, p.quote_reserve // 100).items():
+            accs.setdefault(k, v)
+        prog, metas, d = leg(p, False, i, user, fee_alt, False)
+        metas[FEE_RCPT_ATA] = (dkey, True)
+        ixs = [(prog, metas, d)]
+    tab_key, tab_idx = g["tables"][i % len(g["tables"])]
+    pb, wire = build_txn(seeds, signers, [BUDGET_IX, *ixs], g["blockhash"], tab_key, tab_idx)
     return pb, wire, [(k, encode_account(k, a)) for k, a in accs.items()]
 
 
@@ -880,6 +924,10 @@ def gen_main(args):
         if len(a.data) == 36:
             world[a.data[4:36]] = cap.get(a.data[4:36])
 
+    if args.disturb:
+        seed, key = decoy()
+        world[key] = token_account(cap.get(pools[0].proto.buy[0][POOL_QUOTE]), WSOL, key, 0, True)
+    _G.update(disturb=args.disturb, fee_atas={ata(k, WSOL, TOKEN) for k in fee_alts[0]})
     _G.update(cap=cap, pools=pools, topology=args.topology, blockhash=blockhash, tables=tabs,
               fee_alts=fee_alts, revert_every=args.revert_every, accumulator=find_accumulator(cap))
     accounts = {k: pb_bytes(2, v) for k, v in base_accounts.items()}
@@ -1087,6 +1135,7 @@ def main():
     g.add_argument("--pools", type=int, default=0)
     g.add_argument("--pool", default="", help="template pool address")
     g.add_argument("--revert-every", type=int, default=6, help="every Nth swap fails its price limit; 0 for none")
+    g.add_argument("--disturb", type=int, default=0, help="wide-wsol: every Nth transaction uses a shared fee account in another way")
     g.add_argument("--jobs", type=int, default=6)
     g.set_defaults(fn=gen_main)
     r = sub.add_parser("run")

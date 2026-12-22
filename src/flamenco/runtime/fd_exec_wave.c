@@ -1204,9 +1204,10 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
       out->err.is_committable = 1;
       if( FD_UNLIKELY( pool->census ) ) fd_exec_census_txn_begin( pool->census, tx, out );
       if( FD_UNLIKELY( m->credit_sync | m->is_barrier ) ) fd_exec_credit_sync( pool->credit, rt, m );
-      if( FD_UNLIKELY( m->credit_cnt ) ) fd_exec_credit_txn_begin( pool->credit, w->worker_id, rt, m );
+      int const credits = m->credit_cnt && !m->is_barrier; /* what comes after a barrier is not told of its credits */
+      if( FD_UNLIKELY( credits ) ) fd_exec_credit_txn_begin( pool->credit, w->worker_id, rt, m );
       fd_runtime_prepare_and_execute_txn( rt, bank, &txn_in, out );
-      if( FD_UNLIKELY( m->credit_cnt ) ) fd_exec_credit_txn_end( pool->credit, w->worker_id, out );
+      if( FD_UNLIKELY( credits ) ) fd_exec_credit_txn_end( pool->credit, w->worker_id, out );
       long t1 = fd_tickcount();
       if( FD_UNLIKELY( pool->census ) ) {
         fd_exec_census_txn_end( pool->census, tx, rt, out );
