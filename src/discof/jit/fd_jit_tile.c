@@ -164,6 +164,10 @@ unprivileged_init( fd_topo_t const *      topo,
   compiler_env();
   FD_TEST( fd_vm_jitcode_svc_init( ctx->svc, fd_topo_obj_laddr( topo, code_obj_id ), fd_topo_obj_laddr( topo, ctl_obj_id ),
                                    ctx->progcache, ctx->compiler, ctx->store ) );
+  if( ctx->store ) {
+    ulong cnt = fd_vm_jitcode_svc_preload( ctx->svc );
+    FD_LOG_NOTICE(( "%lu programs start with native code from an earlier run", cnt ));
+  }
 }
 
 static ulong

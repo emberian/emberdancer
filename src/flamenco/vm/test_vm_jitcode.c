@@ -370,7 +370,7 @@ test_store( void ) {
   /* A damaged byte of code is noticed when it is used */
   struct stat st; FD_TEST( !stat( path, &st ) );
   int fd = open( path, O_RDWR ); FD_TEST( fd>=0 );
-  uchar b; FD_TEST( pread( fd, &b, 1UL, 64L+80L+3L )==1L ); b ^= 1; FD_TEST( pwrite( fd, &b, 1UL, 64L+80L+3L )==1L );
+  uchar b; FD_TEST( pread( fd, &b, 1UL, 64L+104L+3L )==1L ); b ^= 1; FD_TEST( pwrite( fd, &b, 1UL, 64L+104L+3L )==1L );
   FD_TEST( store_run( path, id1, 1UL, NULL )==1UL );
   FD_TEST( store_run( path, id1, 2UL, NULL )==0UL );
   /* A torn tail is cut off, the rest stays */
@@ -386,6 +386,72 @@ test_store( void ) {
   FD_TEST( !fchmod( fd, 0620 ) );
   FD_TEST( !fd_vm_jitcode_store_open( path, id1, 1UL<<20 ) );
   FD_TEST( !close( fd ) && !unlink( path ) && !rmdir( dir ) );
+}
+
+/* Two compilers with a store each.  After a restart the region holds
+   what either compiled, in the best tier either has, whichever of them a
+   request goes to. */
+static void
+test_preload( void ) {
+  char dir[] = "/tmp/test_vm_jitcode.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  uchar const id[ 32 ] = { 1 };
+  char path[ 2 ][ 64 ];
+  fd_vm_jitcode_store_t * store[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( fd_cstr_printf_check( path[ i ], sizeof(path[ i ]), NULL, "%s/store.%lu", dir, i ) );
+    FD_TEST( (store[ i ]=fd_vm_jitcode_store_open( path[ i ], id, 1UL<<20 )) );
+  }
+
+  /* 1 Quick and Full by the first, 2 Quick by the first and Full by the
+     second, 3 Quick by the second */
+  env_t env[1]; env_new( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, store[ 0 ] );
+  fd_vm_jitcode_svc_t svc2[1];
+  FD_TEST( fd_vm_jitcode_svc_init( svc2, env->code, env->ctl, g_pc, &g_compiler, store[ 1 ] ) );
+  FD_TEST( !fd_vm_jitcode_svc_preload( env->svc ) );
+  for( ulong p=1UL; p<=3UL; p++ ) {
+    fd_progcache_rec_t * a = rec_load( 0UL, p );
+    FD_TEST( !lookup_check( env->exec, a, p, 1UL ) );
+    FD_TEST( fd_vm_jitcode_svc_poll( p<3UL ? env->svc : svc2 ) );
+    FD_TEST( lookup_check( env->exec, a, p, p<3UL ? 100000000UL : 1UL )==FD_VM_JITCODE_TIER_QUICK );
+    if( p<3UL ) {
+      FD_TEST( fd_vm_jitcode_svc_poll( p==1UL ? env->svc : svc2 ) );
+      FD_TEST( lookup_check( env->exec, a, p, 1UL )==FD_VM_JITCODE_TIER_FULL );
+    }
+    rec_unload( a );
+  }
+  fd_vm_jitcode_svc_fini( svc2 );
+  env_delete( env );
+  for( ulong i=0UL; i<2UL; i++ ) fd_vm_jitcode_store_close( store[ i ] );
+
+  for( ulong order=0UL; order<2UL; order++ ) {
+    for( ulong i=0UL; i<2UL; i++ ) FD_TEST( (store[ i ]=fd_vm_jitcode_store_open( path[ i ], id, 1UL<<20 )) );
+    env_new( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, store[ order ] );
+    FD_TEST( fd_vm_jitcode_svc_init( svc2, env->code, env->ctl, g_pc, &g_compiler, store[ order^1UL ] ) );
+    ulong first = fd_vm_jitcode_svc_preload( env->svc );
+    ulong then  = fd_vm_jitcode_svc_preload( svc2 );
+    FD_TEST( first==2UL && then==( order ? 1UL : 2UL ) ); /* order 0 upgrades 2 and adds 3 */
+    FD_TEST( env->svc->code->stats.entry_cnt==3UL );
+    g_compile_cnt = 0UL;
+    for( ulong p=1UL; p<=3UL; p++ ) {
+      fd_progcache_rec_t * a = rec_load( 0UL, p );
+      FD_TEST( !lookup_check( env->exec, a, p, 1UL ) );
+      FD_TEST( fd_vm_jitcode_svc_poll( p&1UL ? env->svc : svc2 ) );
+      FD_TEST( lookup_check( env->exec, a, p, 1UL )==( p<3UL ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK ) );
+      rec_unload( a );
+    }
+    FD_TEST( !g_compile_cnt );
+    fd_vm_jitcode_svc_fini( svc2 );
+    env_delete( env );
+
+    /* A region without room for it keeps a quarter free */
+    env_new( env, 4UL, FD_VM_JITCODE_POLICY_TIERED, store[ 0 ] );
+    fd_vm_jitcode_svc_preload( env->svc );
+    FD_TEST( env->svc->code->page_used<=3UL && !env->svc->code->stats.evictions );
+    env_delete( env );
+    for( ulong i=0UL; i<2UL; i++ ) fd_vm_jitcode_store_close( store[ i ] );
+  }
+  FD_TEST( !unlink( path[ 0 ] ) && !unlink( path[ 1 ] ) && !rmdir( dir ) );
 }
 
 int
@@ -408,6 +474,7 @@ main( int     argc,
   test_recycled_record();
   test_queue_full();
   test_store();
+  test_preload();
   test_race( race_ms*1000000L );
 
   FD_LOG_NOTICE(( "pass" ));

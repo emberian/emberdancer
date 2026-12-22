@@ -585,11 +585,12 @@ store_get( fd_vm_jitcode_svc_t * svc,
            ulong *               code_sz );
 
 static void
-store_put( fd_vm_jitcode_store_t * store,
-           uchar const             key[ static 32 ],
-           uint                    tier,
-           uchar const *           code,
-           ulong                   code_sz );
+store_put( fd_vm_jitcode_store_t *      store,
+           fd_vm_jitcode_prog_t const * prog,
+           uchar const                  key[ static 32 ],
+           uint                         tier,
+           uchar const *                code,
+           ulong                        code_sz );
 
 /* Machine code for prog from the store or the compiler.  *out_handle is
    non-NULL if it must be freed. */
@@ -609,9 +610,38 @@ obtain( fd_vm_jitcode_svc_t *        svc,
   void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
   if( FD_UNLIKELY( !h ) ) return 0;
   __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );
-  if( svc->store ) store_put( svc->store, key, tier, *out_code, *out_sz );
+  if( svc->store ) store_put( svc->store, prog, key, tier, *out_code, *out_sz );
   *out_handle = h;
   return 1;
+}
+
+/* Replaces the Quick code of live entry e by Full code.  Caller holds
+   the lock. */
+static void
+dir_promote( fd_vm_jitcode_t *       code,
+             fd_vm_jitcode_ctl_t *   ctl,
+             fd_vm_jitcode_entry_t * e,
+             uchar const *           src,
+             ulong                   sz ) {
+  /* Placing the code may evict, and must not evict e */
+  uint gen = e->gen;
+  ctl->heat[ e-code->entry ].ref = 1U;
+  ulong page0, page_cnt;
+  ulong off = code_place( code, ctl, src, sz, &page0, &page_cnt );
+  if( FD_UNLIKELY( !off ) ) return;
+  if( FD_UNLIKELY( !e->live || e->gen!=gen ) ) {
+    pages_mark( code, page0, page_cnt, 0 ); /* evicted to make room for itself */
+    return;
+  }
+  ulong old_page0 = e->page0, old_cnt = e->page_cnt;
+  code->stats.code_bytes += sz-e->code_sz;
+  e->page0    = page0;
+  e->page_cnt = page_cnt;
+  e->code_sz  = sz;
+  __atomic_store_n( &e->tier,     FD_VM_JITCODE_TIER_FULL, __ATOMIC_RELAXED );
+  __atomic_store_n( &e->code_off, off,                     __ATOMIC_SEQ_CST );
+  quiesce( ctl );
+  pages_mark( code, old_page0, old_cnt, 0 );
 }
 
 /* Answers req with an entry that already exists.  Releases the lock. */
@@ -705,25 +735,7 @@ serve_promotion( fd_vm_jitcode_svc_t *       svc,
 
   fd_rwlock_write( &code->lock );
   if( FD_LIKELY( e->live && e->gen==gen && e->tier==FD_VM_JITCODE_TIER_QUICK && !memcmp( e->key, key, 32UL ) ) ) {
-    /* Placing the code may evict, and must not evict e */
-    svc->ctl->heat[ idx ].ref = 1U;
-    ulong page0, page_cnt;
-    ulong off = code_place( code, svc->ctl, src, sz, &page0, &page_cnt );
-    if( FD_LIKELY( off ) ) {
-      if( FD_LIKELY( e->live && e->gen==gen ) ) {
-        ulong old_page0 = e->page0, old_cnt = e->page_cnt;
-        code->stats.code_bytes += sz-e->code_sz;
-        e->page0    = page0;
-        e->page_cnt = page_cnt;
-        e->code_sz  = sz;
-        __atomic_store_n( &e->tier,     FD_VM_JITCODE_TIER_FULL, __ATOMIC_RELAXED );
-        __atomic_store_n( &e->code_off, off,                     __ATOMIC_SEQ_CST );
-        quiesce( svc->ctl );
-        pages_mark( code, old_page0, old_cnt, 0 );
-      } else {
-        pages_mark( code, page0, page_cnt, 0 ); /* evicted to make room for itself */
-      }
-    }
+    dir_promote( code, svc->ctl, e, src, sz );
   }
   fd_rwlock_unwrite( &code->lock );
   if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
@@ -741,7 +753,7 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
 
 /* On-disk store ******************************************************/
 
-#define STORE_MAGIC     (0x3130454443544a46UL) /* "FJTCDE01" */
+#define STORE_MAGIC     (0x3230454443544a46UL) /* "FJTCDE02" */
 #define STORE_REC_MAGIC (0x31304345524a4645UL)
 
 struct store_hdr {
@@ -755,11 +767,17 @@ struct store_rec {
   uint  tier;
   uint  code_sz;
   uchar key [ 32 ];
-  uchar hash[ 32 ]; /* SHA-256 of the 48 bytes above, then the code */
+  uint  text_cnt; /* these five as in fd_vm_jitcode_entry_t */
+  uint  text_off;
+  uint  entry_pc;
+  uint  sbpf_version;
+  uint  syscall_set;
+  uint  pad;
+  uchar hash[ 32 ]; /* SHA-256 of the 72 bytes above, then the code */
 };
 
 FD_STATIC_ASSERT( sizeof(struct store_hdr)==64UL, layout );
-FD_STATIC_ASSERT( sizeof(struct store_rec)==80UL, layout );
+FD_STATIC_ASSERT( sizeof(struct store_rec)==104UL, layout );
 
 struct store_idx {
   uchar key[ 32 ];
@@ -916,6 +934,25 @@ fd_vm_jitcode_store_close( fd_vm_jitcode_store_t * store ) {
   free( store );
 }
 
+/* Reads and checks a record and the code behind it.  Valid until the
+   next call. */
+static struct store_rec const *
+store_read( fd_vm_jitcode_svc_t *    svc,
+            struct store_idx const * i ) {
+  ulong   tot = sizeof(struct store_rec)+(ulong)i->code_sz;
+  uchar * buf = buf_reserve( &svc->code_buf, &svc->code_buf_sz, tot );
+  if( FD_UNLIKELY( !buf || !pread_all( svc->store->fd, buf, tot, i->off ) ) ) return NULL;
+  struct store_rec const * rec = (struct store_rec const *)buf;
+  if( FD_UNLIKELY( rec->magic!=STORE_REC_MAGIC || rec->tier!=i->tier || rec->code_sz!=i->code_sz || memcmp( rec->key, i->key, 32UL ) ) ) return NULL;
+  uchar hash[ 32 ];
+  store_rec_hash( rec, (uchar const *)( rec+1 ), hash );
+  if( FD_UNLIKELY( memcmp( hash, rec->hash, 32UL ) ) ) {
+    FD_LOG_WARNING(( "native code at offset %lu of the store is damaged; compiling instead", i->off ));
+    return NULL;
+  }
+  return rec;
+}
+
 static int
 store_get( fd_vm_jitcode_svc_t * svc,
            uchar const           key[ static 32 ],
@@ -926,28 +963,64 @@ store_get( fd_vm_jitcode_svc_t * svc,
   if( !store ) return 0;
   struct store_idx const * i = store_query( store, key, tier );
   if( !i ) return 0;
-  ulong   tot = sizeof(struct store_rec)+(ulong)i->code_sz;
-  uchar * buf = buf_reserve( &svc->code_buf, &svc->code_buf_sz, tot );
-  if( FD_UNLIKELY( !buf || !pread_all( store->fd, buf, tot, i->off ) ) ) return 0;
-  struct store_rec const * rec = (struct store_rec const *)buf;
-  uchar hash[ 32 ];
-  if( FD_UNLIKELY( rec->magic!=STORE_REC_MAGIC || rec->tier!=tier || rec->code_sz!=i->code_sz || memcmp( rec->key, key, 32UL ) ) ) return 0;
-  store_rec_hash( rec, buf+sizeof(struct store_rec), hash );
-  if( FD_UNLIKELY( memcmp( hash, rec->hash, 32UL ) ) ) {
-    FD_LOG_WARNING(( "native code at offset %lu of the store is damaged; compiling instead", i->off ));
-    return 0;
-  }
-  *code    = buf+sizeof(struct store_rec);
+  struct store_rec const * rec = store_read( svc, i );
+  if( FD_UNLIKELY( !rec ) ) return 0;
+  *code    = (uchar const *)( rec+1 );
   *code_sz = i->code_sz;
   return 1;
 }
 
+ulong
+fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
+  fd_vm_jitcode_t *       code  = svc->code;
+  fd_vm_jitcode_store_t * store = svc->store;
+  if( !store ) return 0UL;
+
+  uint want = code->policy==FD_VM_JITCODE_POLICY_QUICK ? FD_VM_JITCODE_TIER_QUICK : FD_VM_JITCODE_TIER_FULL;
+  ulong cnt = 0UL;
+  for( ulong k=0UL; k<store->idx_cnt; k++ ) {
+    struct store_idx const * i = &store->idx[ k ];
+    if( i->tier!=want ) {
+      /* Quick code only if policy tiers and there is nothing better */
+      if( code->policy!=FD_VM_JITCODE_POLICY_TIERED || store_query( store, i->key, FD_VM_JITCODE_TIER_FULL ) ) continue;
+    }
+    struct store_rec const * rec = store_read( svc, i );
+    if( FD_UNLIKELY( !rec ) ) continue;
+    fd_vm_jitcode_prog_t prog[1] = {{ .text_sz=8UL*(ulong)rec->text_cnt, .text_off=rec->text_off, .entry_pc=rec->entry_pc,
+                                      .sbpf_version=rec->sbpf_version,   .syscall_set=rec->syscall_set }};
+    uchar const * src      = (uchar const *)( rec+1 );
+    ulong         sz       = i->code_sz;
+    ulong         page_cnt = fd_ulong_align_up( sz, FD_VM_JITCODE_PAGE_SZ )/FD_VM_JITCODE_PAGE_SZ;
+
+    fd_rwlock_write( &code->lock );
+    /* Programs seen since the start come first: a quarter of the region
+       stays free for them, and nothing is evicted. */
+    if( code->page_used+page_cnt<=code->page_cnt-code->page_cnt/4UL && code->stats.entry_cnt<FD_VM_JITCODE_ENTRY_MAX/2UL ) {
+      fd_vm_jitcode_entry_t * e = dir_query( code, i->key );
+      if( !e ) {
+        e = dir_insert( code, svc->ctl, prog, i->key, i->tier, src, sz );
+        if( FD_LIKELY( e ) ) {
+          svc->ctl->heat[ e-code->entry ].ref = 0U; /* not used yet: evict it before what is */
+          cnt++;
+        }
+      } else if( e->tier==FD_VM_JITCODE_TIER_QUICK && i->tier==FD_VM_JITCODE_TIER_FULL ) { /* from another tile's store */
+        dir_promote( code, svc->ctl, e, src, sz );
+        cnt++;
+      }
+    }
+    fd_rwlock_unwrite( &code->lock );
+  }
+  __atomic_fetch_add( &code->stats.store_hits, cnt, __ATOMIC_RELAXED );
+  return cnt;
+}
+
 static void
-store_put( fd_vm_jitcode_store_t * store,
-           uchar const             key[ static 32 ],
-           uint                    tier,
-           uchar const *           code,
-           ulong                   code_sz ) {
+store_put( fd_vm_jitcode_store_t *      store,
+           fd_vm_jitcode_prog_t const * prog,
+           uchar const                  key[ static 32 ],
+           uint                         tier,
+           uchar const *                code,
+           ulong                        code_sz ) {
   if( FD_UNLIKELY( code_sz>UINT_MAX || store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) return;
   if( FD_UNLIKELY( store_query( store, key, tier ) ) ) return;
   struct store_rec rec[1];
@@ -956,6 +1029,11 @@ store_put( fd_vm_jitcode_store_t * store,
   rec->tier    = tier;
   rec->code_sz = (uint)code_sz;
   memcpy( rec->key, key, 32UL );
+  rec->text_cnt     = (uint)( prog->text_sz/8UL );
+  rec->text_off     = (uint)prog->text_off;
+  rec->entry_pc     = (uint)prog->entry_pc;
+  rec->sbpf_version = (uint)prog->sbpf_version;
+  rec->syscall_set  = prog->syscall_set;
   store_rec_hash( rec, code, rec->hash );
   /* Code first: a crash in between leaves no valid record header */
   if( FD_UNLIKELY( !pwrite_all( store->fd, code, code_sz, store->sz+sizeof(struct store_rec) ) ||

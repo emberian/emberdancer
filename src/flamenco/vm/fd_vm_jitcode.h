@@ -92,7 +92,7 @@ struct fd_vm_jitcode_stats {
   ulong full_compiles;
   ulong rejects;
   ulong shared_hits;     /* requests served by code another record already had */
-  ulong store_hits;      /* requests served from the on-disk store            */
+  ulong store_hits;      /* programs taken from the on-disk store             */
   ulong stale_requests;  /* the record was recycled before or while compiling  */
   ulong evictions;
   ulong code_bytes;      /* machine code live in the region */
@@ -305,6 +305,16 @@ fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
 
 void
 fd_vm_jitcode_svc_fini( fd_vm_jitcode_svc_t * svc );
+
+/* fd_vm_jitcode_svc_preload places the code in svc's store into the
+   region, best tier first where there are two, until the region is three
+   quarters full.  Call it once, before serving requests.  Every compiler
+   writes a store of its own and requests go to any of them, so this is
+   also how one compiler gets at what another one compiled in an earlier
+   run.  Only needs pread64.  Returns the number of programs placed or
+   upgraded. */
+ulong
+fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc );
 
 /* fd_vm_jitcode_svc_poll serves at most one request, first compiles
    before promotions except for every eighth.  Returns 1 if it served one, 0 if there was none. */

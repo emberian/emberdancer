@@ -2499,13 +2499,15 @@ telemetry = true
         jit_tile_count = 1
 
         # Memory for native code.  The least recently used programs are
-        # evicted when it is full.  500 programs, about what mainnet
-        # uses within a few minutes, take up to 900 MiB.
-        jit_code_size_mib = 1024
+        # evicted when it is full.  The 700 programs that 200 mainnet
+        # slots use take 1050 MiB.  After a restart, stored programs
+        # fill at most three quarters of it.
+        jit_code_size_mib = 1536
 
         # File that keeps compiled programs across restarts, so that a
         # restarted validator does not compile them again.  Each jit
-        # tile appends its index to the name.  Empty disables it.  The
+        # tile appends its index to the name, and loads its file for all
+        # of them before the first program runs.  Empty disables it.  The
         # contents are executed: the file must not be writable by other
         # users.
         jit_store_path = ""
