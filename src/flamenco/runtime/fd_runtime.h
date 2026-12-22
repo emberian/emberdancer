@@ -467,6 +467,19 @@ ulong
 fd_runtime_add_txn_totals( fd_bank_t *                     bank,
                            fd_runtime_txn_totals_t const * totals );
 
+/* fd_runtime_account_data_equal returns 1 if acc, of unchanged size,
+   has the data it was acquired with. */
+
+static inline int
+fd_runtime_account_data_equal( fd_acc_t const * acc ) {
+  if( acc->data==acc->prior_data ) return 1;
+  if( FD_LIKELY( !acc->_dirty_shift ) ) return !memcmp( acc->data, acc->prior_data, acc->data_len );
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) {
+    if( memcmp( acc->data+lo, acc->prior_data+lo, hi-lo ) ) return 0;
+  }
+  return 1;
+}
+
 /* fd_runtime_account_changed returns 1 if acc, acquired for writing, is
    not what it was when it was acquired: another balance, or, if it is
    not empty of lamports before and after, other data, owner or
@@ -483,7 +496,7 @@ fd_runtime_account_changed( fd_acc_t * acc ) {
   acc->same = acc->data_len==acc->prior_data_len &&
               (!!acc->executable)==(!!acc->prior_executable) &&
               !memcmp( acc->owner, acc->prior_owner, 32UL ) &&
-              ( acc->data==acc->prior_data || !memcmp( acc->data, acc->prior_data, acc->data_len ) );
+              fd_runtime_account_data_equal( acc );
   return !acc->same;
 }
 

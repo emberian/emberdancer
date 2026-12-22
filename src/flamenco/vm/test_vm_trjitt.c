@@ -445,6 +445,210 @@ test_data_moves_at_first_store( fd_exec_instr_ctx_t * instr_ctx ) {
 # undef LEN
 }
 
+struct mem_result {
+  int   err;
+  int   exec_err;
+  ulong r0;
+  ulong cu;
+};
+
+/* 2c. Large accounts of which the chunks written are tracked
+   (fd_accdb_acc_own_range): random programs that load and store around
+   the ends of chunks, one access at a time, several from one base
+   register, in loops and by syscalls, and past the end of an account.
+   Interpreted on accounts that are not tracked they say what is right.
+   Interpreted and native on tracked accounts have to agree with that,
+   and no byte outside of the marked chunks may have changed. */
+
+#define TRK_ACCT_CNT (3UL)
+#define TRK_OP_CNT   (24UL)
+#define TRK_PROG_MAX (512UL)
+#define TRK_ROOM     (16384UL)
+
+/* 516 KiB and a bit; one that is copied at the first store and can grow;
+   one that is read only */
+static ulong const trk_sz [ TRK_ACCT_CNT ] = { (516UL<<10)+5UL, 40000UL, 4096UL };
+static ulong const trk_off[ TRK_ACCT_CNT ] = { 64UL, 1UL<<20, 1UL<<21 };
+
+struct trk_world {
+  uchar                   head[ 64 ] __attribute__((aligned(16)));
+  uchar *                 data [ TRK_ACCT_CNT ];
+  uchar *                 prior[ TRK_ACCT_CNT ];
+  uchar                   touched[ TRK_ACCT_CNT ];
+  fd_acc_t                acc[ TRK_ACCT_CNT ];
+  fd_vm_acc_region_meta_t metas[ TRK_ACCT_CNT ];
+  fd_vm_input_region_t    regions[ TRK_ACCT_CNT+1UL ];
+};
+typedef struct trk_world trk_world_t;
+
+static void
+trk_world_init( trk_world_t * w,
+                int           track ) {
+  for( ulong a=0UL; a<TRK_ACCT_CNT; a++ ) {
+    if( !w->data[ a ] ) {
+      w->data [ a ] = aligned_alloc( 64UL, fd_ulong_align_up( trk_sz[ a ]+TRK_ROOM, 64UL ) );
+      w->prior[ a ] = aligned_alloc( 64UL, fd_ulong_align_up( trk_sz[ a ]+TRK_ROOM, 64UL ) );
+      FD_TEST( w->data[ a ] && w->prior[ a ] );
+      for( ulong i=0UL; i<trk_sz[ a ]; i++ ) w->prior[ a ][ i ] = (uchar)( fd_ulong_hash( i+(a<<32) )>>7 );
+    }
+    memcpy( w->data[ a ], w->prior[ a ], trk_sz[ a ] );
+    memset( w->data[ a ]+trk_sz[ a ], 0xEE, TRK_ROOM );
+    int lazy = a==1UL;
+    fd_acc_t * acc = &w->acc[ a ];
+    memset( acc, 0, sizeof(fd_acc_t) );
+    acc->prior_data     = w->prior[ a ];
+    acc->data           = lazy ? w->prior[ a ] : w->data[ a ];
+    acc->_own           = w->data[ a ];
+    acc->_lazy          = lazy ? FD_ACCDB_LAZY_UNOWN : FD_ACCDB_LAZY_NONE;
+    acc->data_len       = acc->prior_data_len = trk_sz[ a ];
+    acc->_dirty_shift   = track && a<2UL ? 12U : 0U;
+    w->touched[ a ]     = 0;
+    w->metas  [ a ]     = (fd_vm_acc_region_meta_t){ .acc = acc, .touched = &w->touched[ a ] };
+    w->regions[ a+1UL ] = (fd_vm_input_region_t){
+      .vaddr_offset = trk_off[ a ], .haddr = (ulong)acc->data, .region_sz = (uint)trk_sz[ a ],
+      .address_space_reserved = trk_sz[ a ]+( a==1UL ? 10240UL : 0UL ), .is_writable = a<2UL, .acc_region_meta_idx = a };
+  }
+  memset( w->head, 0, sizeof(w->head) );
+  w->regions[ 0 ] = (fd_vm_input_region_t){ .haddr = (ulong)w->head, .region_sz = 64U, .address_space_reserved = 64UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+}
+
+/* An offset in the input region: mostly near the end of one of a few
+   chunks, or near the end of the account */
+static ulong
+trk_addr( fd_rng_t * rng,
+          int        store ) {
+  static ulong const chunk[ 8 ] = { 0UL, 1UL, 2UL, 3UL, 63UL, 64UL, 73UL, 128UL };
+  ulong a   = fd_rng_uint_roll( rng, 10U );
+  a         = a<7UL ? 0UL : a<9UL || store ? 1UL : 2UL; /* stores to the last one fail */
+  ulong cnt = trk_sz[ a ]>>12;
+  ulong at  = 4096UL*( chunk[ fd_rng_ulong_roll( rng, 8UL ) ]%cnt )+fd_rng_ulong_roll( rng, 40UL );
+  if( !fd_rng_uint_roll( rng, 4U  ) ) at += 1000UL;
+  if( !fd_rng_uint_roll( rng, 20U  ) ) at = trk_sz[ a ]-80UL+fd_rng_ulong_roll( rng, 12UL );
+  if( !fd_rng_uint_roll( rng, 200U ) ) at = trk_sz[ a ]-10UL+fd_rng_ulong_roll( rng, 20UL );
+  return trk_off[ a ]+fd_ulong_max( at, 24UL );
+}
+
+static ulong
+trk_prog( fd_rng_t * rng,
+          ulong *    p ) {
+  static uchar const ldx[ 4 ] = { FD_SBPF_OP_LDXB, FD_SBPF_OP_LDXH, FD_SBPF_OP_LDXW, FD_SBPF_OP_LDXDW };
+  static uchar const stx[ 4 ] = { FD_SBPF_OP_STXB, FD_SBPF_OP_STXH, FD_SBPF_OP_STXW, FD_SBPF_OP_STXDW };
+  ulong n = 0UL;
+# define I( op, d, s, o, i ) p[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+  I( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  );
+  I( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U );
+  I( FD_SBPF_OP_MOV64_IMM, 9UL, 0UL, 0, 1U  ); /* r9 depends on everything loaded */
+  for( ulong k=0UL; k<TRK_OP_CNT; k++ ) {
+    uint kind = fd_rng_uint_roll( rng, 10U );
+    if( kind<8U ) {
+      ulong cnt = 1UL+fd_rng_ulong_roll( rng, 6UL );
+      I( FD_SBPF_OP_MOV64_REG, 7UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, trk_addr( rng, !!fd_rng_uint_roll( rng, 40U ) ) );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        ulong w   = fd_rng_uint_roll( rng, 2U ) ? 3UL : fd_rng_ulong_roll( rng, 4UL );
+        long  off = (long)fd_rng_ulong_roll( rng, 40UL )-20L;
+        if( fd_rng_uint_roll( rng, 2U ) ) off = (long)( 8UL*i );
+        if( fd_rng_uint_roll( rng, 5U )<3U ) {
+          I( ldx[ w ],             1UL, 7UL, off, 0U );
+          I( FD_SBPF_OP_ADD64_REG, 9UL, 9UL, 0,   0U );
+          I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0,   0U );
+        } else {
+          I( FD_SBPF_OP_ADD64_IMM, 9UL, 0UL, 0, 1U+fd_rng_uint_roll( rng, 1000000U ) );
+          I( stx[ w ],             7UL, 9UL, off, 0U );
+        }
+      }
+    } else if( kind==8U ) {
+      /* Copy words in a loop */
+      I( FD_SBPF_OP_MOV64_REG, 7UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, trk_addr( rng, 0 )-24UL );
+      I( FD_SBPF_OP_MOV64_REG, 8UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 8UL, 0UL, 0, trk_addr( rng, 1 )-24UL );
+      I( FD_SBPF_OP_MOV64_IMM, 4UL, 0UL, 0, 1U+fd_rng_uint_roll( rng, 9U ) );
+      I( FD_SBPF_OP_LDXDW,     1UL, 7UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0, 0U );
+      I( FD_SBPF_OP_STXDW,     8UL, 9UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, 8U );
+      I( FD_SBPF_OP_ADD64_IMM, 8UL, 0UL, 0, 8U );
+      I( FD_SBPF_OP_ADD64_IMM, 4UL, 0UL, 0, -1 );
+      I( FD_SBPF_OP_JNE_IMM,   4UL, 0UL, -7, 0U );
+    } else {
+      int   set = !fd_rng_uint_roll( rng, 3U );
+      ulong len = fd_rng_uint_roll( rng, 6U ) ? 1UL+fd_rng_ulong_roll( rng, 60UL ) : 1UL+fd_rng_ulong_roll( rng, 9000UL );
+      I( FD_SBPF_OP_MOV64_REG, 1UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 1UL, 0UL, 0, trk_addr( rng, 1 )-24UL );
+      I( FD_SBPF_OP_MOV64_REG, 2UL, set ? 9UL : 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 2UL, 0UL, 0, trk_addr( rng, 0 )-24UL );
+      I( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL, 0, len );
+      I( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, set ? 0x3770fb22U : 0x434371f8U ); /* sol_memset_, sol_memmove_ */
+    }
+  }
+  I( FD_SBPF_OP_MOV64_REG, 0UL, 9UL, 0, 0U );
+  I( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+# undef I
+  FD_TEST( n<=TRK_PROG_MAX );
+  return n;
+}
+
+static struct mem_result
+trk_run( fd_exec_instr_ctx_t * instr_ctx,
+         trk_world_t *         w,
+         ulong const *         prog,
+         ulong                 prog_cnt,
+         ulong                 id,
+         int                   native );
+
+static void
+test_tracked_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
+# define PROGS (400UL)
+  static ulong       prog[ PROGS ][ TRK_PROG_MAX ];
+  static ulong       cnt [ PROGS ];
+  static trk_world_t w[ 2 ];
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 77U, 0UL ) );
+  for( ulong i=0UL; i<PROGS; i++ ) cnt[ i ] = trk_prog( rng, prog[ i ] );
+  fd_rng_delete( fd_rng_leave( rng ) );
+
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+  ulong ok = 0UL, partly = 0UL, marked = 0UL;
+  for( ulong round=0UL; round<4UL; round++ ) {
+    for( ulong i=0UL; i<PROGS; i++ ) {
+      trk_world_init( &w[ 0 ], 0 );
+      trk_world_init( &w[ 1 ], 1 );
+      struct mem_result want = trk_run( instr_ctx, &w[ 0 ], prog[ i ], cnt[ i ], i, 0 );
+      struct mem_result got  = trk_run( instr_ctx, &w[ 1 ], prog[ i ], cnt[ i ], i, round>0UL );
+      int same = want.err==got.err && want.exec_err==got.exec_err && ( want.err || ( want.r0==got.r0 && want.cu==got.cu ) );
+      if( FD_UNLIKELY( !same ) ) {
+        FD_LOG_ERR(( "program %lu round %lu: err %d and %d (%d and %d), r0 %lx and %lx, left %lu and %lu", i, round,
+                     want.err, got.err, want.exec_err, got.exec_err, want.r0, got.r0, want.cu, got.cu ));
+      }
+      ok += !want.err;
+      for( ulong a=0UL; a<TRK_ACCT_CNT; a++ ) {
+        fd_acc_t const * x = &w[ 0 ].acc[ a ];
+        fd_acc_t const * y = &w[ 1 ].acc[ a ];
+        if( FD_UNLIKELY( x->data_len!=y->data_len || w[ 0 ].touched[ a ]!=w[ 1 ].touched[ a ] || memcmp( x->data, y->data, x->data_len ) ) ) {
+          FD_LOG_ERR(( "program %lu round %lu: account %lu differs", i, round, a ));
+        }
+        for( ulong k=0UL; k<trk_sz[ a ]; k+=997UL ) FD_TEST( y->prior_data[ k ]==(uchar)( fd_ulong_hash( k+(a<<32) )>>7 ) );
+        if( !y->_dirty_shift ) continue;
+        ulong end = 0UL;
+        for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( y, &lo, &hi ); ) {
+          FD_TEST( !memcmp( y->data+end, y->prior_data+end, lo-end ) );
+          marked += hi-lo; end = hi;
+        }
+        if( FD_UNLIKELY( memcmp( y->data+end, y->prior_data+end, trk_sz[ a ]-end ) ) ) FD_LOG_ERR(( "program %lu round %lu: account %lu written without a mark", i, round, a ));
+        partly += !!end;
+      }
+    }
+    if( round<=1UL ) fd_vm_trjitt_wait_idle( 60000UL );
+  }
+  fd_vm_trjitt_get_stats( &st1 );
+  if( FD_UNLIKELY( ok<=2UL*PROGS || ok>=4UL*PROGS || partly<=PROGS ) ) FD_LOG_ERR(( "%lu of %lu runs without error, %lu accounts written in part", ok, 4UL*PROGS, partly ));
+  if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP ) FD_TEST( st1.native_calls-st0.native_calls>=PROGS );
+  FD_LOG_NOTICE(( "PASS: test_tracked_chunks (%lu of %lu runs without error, %lu native, %lu accounts written in part, %lu bytes marked each)",
+                  ok, 4UL*PROGS, st1.native_calls-st0.native_calls, partly, marked/partly ));
+# undef PROGS
+}
+
 /* 3. Memory syscalls: native code, which answers most of them from its
       region table, against the interpreter, which always runs the
       syscall.  The program is one call, its operands are the initial
@@ -492,13 +696,6 @@ mem_world_init( mem_world_t * w,
   fd_rng_delete( fd_rng_leave( rng ) );
 }
 
-struct mem_result {
-  int   err;
-  int   exec_err;
-  ulong r0;
-  ulong cu;
-};
-
 static struct mem_result
 mem_run( fd_exec_instr_ctx_t * instr_ctx,
          mem_world_t *         w,
@@ -523,6 +720,32 @@ mem_run( fd_exec_instr_ctx_t * instr_ctx,
   ulong regs[ FD_VM_REG_CNT ] = { 0UL, arg[ 0 ], arg[ 1 ], arg[ 2 ], arg[ 3 ] };
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, cu, (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
                        0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, (uint)( MEM_ACCT_CNT+1UL ), w->metas, 0, 0, regs ) );
+  struct mem_result r;
+  r.err      = native ? fd_vm_exec_cached( vm, &rec ) : fd_vm_exec_notrace_interp( vm );
+  r.exec_err = out->err.exec_err;
+  r.r0       = vm->reg[ 0 ];
+  r.cu       = vm->cu;
+  return r;
+}
+
+static struct mem_result
+trk_run( fd_exec_instr_ctx_t * instr_ctx,
+         trk_world_t *         w,
+         ulong const *         prog,
+         ulong                 prog_cnt,
+         ulong                 id,
+         int                   native ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x770000UL+id, 0x7UL, 40UL );
+  fd_txn_out_t * out = instr_ctx->txn_out;
+  out->details.accounts_resize_delta = 0L;
+  out->err.exec_err      = 0;
+  out->err.exec_err_kind = FD_EXECUTOR_ERR_KIND_NONE;
+  ulong regs[ FD_VM_REG_CNT ] = {0};
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100000UL, (uchar const *)prog, prog_cnt*8UL, prog, prog_cnt, 0UL, prog_cnt*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, (uint)( TRK_ACCT_CNT+1UL ), w->metas, 0, 0, regs ) );
   struct mem_result r;
   r.err      = native ? fd_vm_exec_cached( vm, &rec ) : fd_vm_exec_notrace_interp( vm );
   r.exec_err = out->err.exec_err;
@@ -965,6 +1188,7 @@ main( int     argc,
   test_cow_region0_and_syscall_account_growth( instr_ctx );
   test_data_moves_at_first_store( instr_ctx );
   test_memory_syscalls( instr_ctx );
+  test_tracked_chunks( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

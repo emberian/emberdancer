@@ -107,6 +107,21 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
    change the mapping of the account for it. */
 #define LAZY_SZ_MIN (1024UL)
 
+/* Accounts of at least TRACK_SZ_MIN that acquire_a hands out keep track
+   of the chunks written (fd_accdb_acc_own_range).  Chunks have
+   1<<TRACK_SHIFT_MIN bytes, or more if the account has more than 256 of
+   those.  With TRACK_CHECK, every byte of an account is compared where
+   the marks say that it is equal. */
+#ifndef TRACK_SZ_MIN
+#define TRACK_SZ_MIN (32768UL)
+#endif
+#ifndef TRACK_SHIFT_MIN
+#define TRACK_SHIFT_MIN (12U)
+#endif
+#ifndef TRACK_CHECK
+#define TRACK_CHECK FD_TMPL_USE_HANDHOLDING
+#endif
+
 struct resident {
   uint  acc;          /* version committed, UINT_MAX if the entry is empty */
   uint  cidx;         /* line it was bound to */
@@ -2790,6 +2805,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     out->same      = 0;
     out->pd_write  = 0;
     out->_lazy     = FD_ACCDB_LAZY_NONE;
+    out->_dirty_shift = 0U;
     out->_writable = writable[ i ];
     out->_acc      = acc[ i ];
     out->_cidx     = FD_ACCDB_ACC_CIDX_INVAL;
@@ -2859,6 +2875,9 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
       out->data = (uchar *)( line_at( accdb, staging[ i ] )+1UL );
       if( FD_UNLIKELY( r && r->cidx==c && r->line_seq==FD_VOLATILE_CONST( l->seq ) && r->data_len==out->data_len ) ) {
         accdb->metrics->bytes_resident += out->data_len;
+#if TRACK_CHECK
+        FD_TEST( !memcmp( out->data, l+1UL, out->data_len ) );
+#endif
       } else if( reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA && out->data_len>=LAZY_SZ_MIN ) {
         out->_own  = out->data;
         out->_lazy = FD_ACCDB_LAZY_UNOWN;
@@ -2866,6 +2885,12 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
       } else {
         fd_memcpy( out->data, l+1UL, out->data_len );
         accdb->metrics->bytes_copied += out->data_len;
+      }
+      if( FD_UNLIKELY( reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA && out->data_len>=TRACK_SZ_MIN ) ) {
+        uint shift = TRACK_SHIFT_MIN;
+        while( ( out->data_len-1UL )>>shift>=256UL ) shift++;
+        out->_dirty_shift = shift;
+        memset( out->_dirty, 0, sizeof(out->_dirty) );
       }
     }
   }
@@ -2977,6 +3002,28 @@ fd_accdb_acc_own_private( fd_acc_t * acc ) {
   fd_accdb_own_cnt++;
 }
 
+/* dirty_copy copies the chunks that may differ between the data and the
+   prior data of a from src to dst.  One of these is the staging line of
+   a, the other the line held for it, and after this they are equal. */
+
+static void
+dirty_copy( fd_accdb_t *     accdb,
+            fd_acc_t const * a,
+            uchar *          dst,
+            uchar const *    src ) {
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( a, &lo, &hi ); ) {
+    fd_memcpy( dst+lo, src+lo, hi-lo );
+    accdb->metrics->bytes_copied += hi-lo;
+  }
+#if TRACK_CHECK
+  if( FD_UNLIKELY( memcmp( dst, src, a->prior_data_len ) ) ) {
+    ulong i = 0UL; while( dst[ i ]==src[ i ] ) i++;
+    FD_BASE58_ENCODE_32_BYTES( a->pubkey, key );
+    FD_LOG_CRIT(( "account %s: byte %lu of %lu was written without a mark", key, i, a->prior_data_len ));
+  }
+#endif
+}
+
 /* release_inner commits or discards one group of acquired accounts. */
 
 static void
@@ -2998,7 +3045,14 @@ release_inner( fd_accdb_t * accdb,
     if( FD_UNLIKELY( a->_lazy==FD_ACCDB_LAZY_OWN ) ) accdb->metrics->bytes_copied += a->prior_data_len;
     if( FD_LIKELY( !a->commit ) ) {
       if( FD_UNLIKELY( a->same && a->_lazy!=FD_ACCDB_LAZY_UNOWN && a->_cidx!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
+#if TRACK_CHECK
+        FD_TEST( !memcmp( line_at( accdb, s )+1UL, line_at( accdb, a->_cidx )+1UL, a->data_len ) );
+#endif
         resident_free( accdb, s, a->_cidx, a->_acc, a->data_len );
+      } else if( FD_UNLIKELY( a->_dirty_shift && a->_lazy!=FD_ACCDB_LAZY_UNOWN ) ) {
+        /* Undo what the transaction wrote, for the next writer */
+        dirty_copy( accdb, a, (uchar *)( line_at( accdb, s )+1UL ), (uchar const *)( line_at( accdb, a->_cidx )+1UL ) );
+        resident_free( accdb, s, a->_cidx, a->_acc, a->prior_data_len );
       } else {
         line_free( accdb, s );
       }
@@ -3010,9 +3064,11 @@ release_inner( fd_accdb_t * accdb,
 
     /* The data to commit: in the staging line, or, if only other fields
        changed, still in the line we hold.  The largest class takes over
-       the staging line, so it has to be there. */
-    ulong c = fd_accdb_cache_class( a->data_len );
-    if( FD_UNLIKELY( c==FD_ACCDB_CACHE_CLASS_CNT-1UL ) ) fd_accdb_acc_own( a );
+       the staging line, so it has to be there, unless we may get to
+       write only the chunks that changed. */
+    ulong c     = fd_accdb_cache_class( a->data_len );
+    int   parts = a->_overwrite && a->_dirty_shift && a->data_len<=a->prior_data_len;
+    if( FD_UNLIKELY( c==FD_ACCDB_CACHE_CLASS_CNT-1UL && !parts ) ) fd_accdb_acc_own( a );
     int           unown = a->_lazy==FD_ACCDB_LAZY_UNOWN;
     uchar const * src   = (uchar const *)( line_at( accdb, unown ? a->_cidx : s )+1UL );
     uint  es = FD_ACCDB_SIZE_PACK( (uint)a->data_len, a->executable )
@@ -3031,16 +3087,19 @@ release_inner( fd_accdb_t * accdb,
       accdb->metrics->accounts_committed_overwrite_per_class[ c ]++;
 
       /* Rewrite the line in place if no evictor has it, else move.  The
-         largest class always moves: its staging line is adopted as is
-         (commit_dst), which saves copying up to 10 MiB. */
+         largest class moves unless it is known what changed: its
+         staging line is adopted as is (commit_dst), which saves copying
+         up to 10 MiB, but leaves the next writer without a copy. */
       uint                    og = a->_cidx;
       fd_accdb_cache_line_t * L  = line_at( accdb, og );
       uint                    D;
-      if( c!=FD_ACCDB_CACHE_CLASS_CNT-1UL && FD_ACCDB_ACC_CIDX_CLASS( og )==c && FD_VOLATILE_CONST( L->state )==FD_ACCDB_LINE_SHARED ) {
+      if( ( c!=FD_ACCDB_CACHE_CLASS_CNT-1UL || parts ) && FD_ACCDB_ACC_CIDX_CLASS( og )==c && FD_VOLATILE_CONST( L->state )==FD_ACCDB_LINE_SHARED ) {
         D = og;
         line_seq_open( L );
         fd_memcpy( L->owner, a->owner, 32UL );
-        if( FD_LIKELY( !unown ) ) {
+        if( FD_UNLIKELY( parts ) ) {
+          if( FD_LIKELY( !unown ) ) dirty_copy( accdb, a, (uchar *)( L+1UL ), src );
+        } else if( FD_LIKELY( !unown ) ) {
           fd_memcpy( L+1UL, src, a->data_len );
           accdb->metrics->bytes_copied += a->data_len;
         }
@@ -3049,6 +3108,7 @@ release_inner( fd_accdb_t * accdb,
         else                      line_free( accdb, s );
       } else {
         D = commit_dst( accdb, c, s );
+        if( FD_UNLIKELY( D==s && unown ) ) { fd_accdb_acc_own( a ); unown = 0; }
         if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
           /* No line: commit to disk, then unbind (og is now an orphan) */
           fd_accdb_acc_own( a );

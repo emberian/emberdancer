@@ -2670,6 +2670,7 @@ wave_fiber_detach_accounts( fd_runtime_t * rt, fd_bank_t * bank, fd_txn_out_t * 
     if( cap > a->data_len ) memset( dcopy + a->data_len, 0, cap - a->data_len );
     saved_acc[i].data  = dcopy;
     saved_acc[i]._lazy = FD_ACCDB_LAZY_NONE; /* dcopy is ours to write */
+    saved_acc[i]._dirty_shift = 0U;
 
     if( a->prior_data ) {
       uchar * pcopy = fiber_arena_alloc( f, a->prior_data_len ? a->prior_data_len : 16UL );

@@ -1714,16 +1714,18 @@ test_shared_account_first_write( fd_svm_mini_t * mini ) {
    fd_accdb_acc_own).  The caller has the account mapped, and has used
    the mapping: after the CPI its loads see what the callee wrote, its
    stores go to the same place, and the data the account had before is
-   as it was.  A callee that writes nothing moves nothing. */
+   as it was.  A callee that writes nothing moves nothing.  Both mark
+   the chunks they write, if those are tracked. */
 static void
 test_callee_first_write_moves_data( fd_svm_mini_t * mini ) {
   static uchar own[ 65536 ] __attribute__((aligned(16)));
   for( int abi=0; abi<2; abi++ ) {
-    for( int writes=0; writes<2; writes++ ) {
+    for( int writes=0; writes<4; writes++ ) {
+      int track = writes>>1;
       cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
       cfg->accts[0].dlen      = 64UL;
       cfg->accts[0].data_fill = 0x5AU;
-      if( writes ) cfg->text_sz = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
+      if( writes&1 ) cfg->text_sz = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
 
       env_build( mini, cfg );
       fd_vm_t * vm = mini->vm;
@@ -1732,6 +1734,8 @@ test_callee_first_write_moves_data( fd_svm_mini_t * mini ) {
       else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
 
       fd_acc_t * acc    = g_acct_entries[0];
+      acc->_dirty_shift   = track ? 4U : 0U;
+      memset( acc->_dirty, 0, sizeof(acc->_dirty) );
       uchar *    before = acc->data;
       acc->prior_data     = before;
       acc->prior_data_len = acc->data_len;
@@ -1760,10 +1764,11 @@ test_callee_first_write_moves_data( fd_svm_mini_t * mini ) {
       cpi_syscall_fn_t fn = (abi==0) ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
       FD_TEST( fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL )==FD_VM_SUCCESS );
 
-      uchar const * now = writes ? own : before;
+      uchar const * now = writes&1 ? own : before;
       FD_TEST( acc->data==now );
       FD_TEST( fd_vm_mem_haddr( vm, va, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL )==(ulong)now );
-      if( writes ) {
+      if( track ) FD_TEST( acc->_dirty_shift==4U && acc->_dirty[ 0 ]==(ulong)( writes&1 ) );
+      if( writes&1 ) {
         FD_TEST( vm->region_changed_cnt );
         FD_TEST( own[ 0 ]==0xAB && own[ 7 ]==0xAB && own[ 8 ]==0x5A && own[ 63 ]==0x5A );
       }
@@ -1771,6 +1776,7 @@ test_callee_first_write_moves_data( fd_svm_mini_t * mini ) {
       FD_TEST( fd_vm_mem_haddr( vm, va+16UL, 8UL, vm->region_haddr, vm->region_st_sz, 1, 0UL )==(ulong)( own+16UL ) );
       FD_TEST( fd_vm_mem_haddr( vm, va,      8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL )==(ulong)own );
       FD_TEST( acc->data==own );
+      if( track ) FD_TEST( acc->_dirty_shift==4U && acc->_dirty[ 0 ]==( 2UL|(ulong)( writes&1 ) ) );
       for( ulong i=0UL; i<64UL; i++ ) FD_TEST( before[ i ]==0x5A );
     }
   }

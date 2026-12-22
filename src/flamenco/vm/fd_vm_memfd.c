@@ -1224,6 +1224,11 @@ memfd_syscall_trampoline( memfd_native_ctx_t * c ) {
       c->exit_code = MEMFD_TRJITT_EXIT_ACCESS_VIOL;
       return (int64_t)MEMFD_TRJITT_EXIT_ACCESS_VIOL;
     }
+    /* Everything after this store is not seen here */
+    fd_vm_input_region_t * r = &v->input_mem_regions[ v->input_cur_idx ];
+    if( v->acc_region_metas && r->acc_region_meta_idx!=ULONG_MAX && r->is_writable && v->acc_region_metas[ r->acc_region_meta_idx ].acc ) {
+      fd_vm_input_region_own( r, v->acc_region_metas[ r->acc_region_meta_idx ].acc );
+    }
     memfd_refresh_regions( inv );
     c->fault_vaddr = 0UL;
     c->fault_len   = 0U;

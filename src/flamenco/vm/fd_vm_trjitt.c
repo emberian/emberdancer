@@ -1864,6 +1864,9 @@ trjitt_synthetic_key( fd_vm_t const * v,
 /* Region table entries ahead of the input regions: stack and heap */
 #define FD_TRJITT_REGION_LEAD (2U)
 
+/* Entries of the table that has large accounts in pieces */
+#define FD_TRJITT_SPLIT_MAX (256U)
+
 struct fd_vm_trjitt_inv {
   TrjittNativeCtx   ctx; /* MUST stay at offset 0! */
   void *            host_sp; /* stack of the caller of native code, for its callbacks */
@@ -1875,8 +1878,10 @@ struct fd_vm_trjitt_inv {
   uint              bounded;  /* stores to stack and heap are tracked: see trjitt_exec_native_prog */
   uint              mem_direct;    /* memory syscalls may be answered from the region table: see trjitt_mem_syscall */
   uint              mem_hint[ 3 ]; /* input region each operand of the last memory syscall was in */
+  uint              has_split;     /* an account may be in pieces: see trjitt_publish_regions */
   TrjittExtRegion * regions;  /* regions[i] describes input region i; FD_TRJITT_REGION_LEAD entries precede it */
   TrjittExtRegion   inline_regions[ FD_TRJITT_REGION_LEAD + FD_TRJITT_INLINE_REGIONS_MAX ];
+  TrjittExtRegion   split[ FD_TRJITT_SPLIT_MAX ];
 };
 typedef struct fd_vm_trjitt_inv fd_vm_trjitt_inv_t;
 
@@ -2027,6 +2032,113 @@ trjitt_make_ext_region( fd_vm_t const *              v,
   };
 }
 
+/* The account of input region j if the chunks written in it are tracked
+   (fd_accdb_acc_own_range) and it may be stored to, else NULL */
+static inline fd_acc_t *
+trjitt_tracked_acc( fd_vm_t const * v,
+                    uint            j ) {
+  fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+  if( !r->is_writable || !v->acc_region_metas || r->acc_region_meta_idx == ULONG_MAX ) return NULL;
+  fd_vm_acc_region_meta_t const * meta = &v->acc_region_metas[ r->acc_region_meta_idx ];
+  if( FD_LIKELY( !meta->acc || !meta->acc->_dirty_shift ) ) return NULL;
+  return meta->touched && *meta->touched && meta->acc->_lazy != FD_ACCDB_LAZY_UNOWN ? meta->acc : NULL;
+}
+
+/* A load or store native code makes at once has at most 8 bytes */
+#define FD_TRJITT_ACCESS_OVER (7UL)
+
+/* Writes the entries of input region j, whose account is acc, to out,
+   which has room for max.  Returns how many, or 0 if there are more.
+
+   inv->regions has a tracked account in one entry that sends every store
+   to the host.  Here each run of chunks that are marked already gets an
+   entry that can be stored to directly, so that only the first store to
+   a chunk goes to the host.  Native code uses the last entry that starts
+   at or below an address, and needs all of the access to be inside it.
+   There is no callback for a load that is not, so no load may cross the
+   end of its entry:
+
+     - Entries that cannot be stored to go on to the end of the account,
+       over what follows.  All entries map an address to the same place.
+
+     - The last bytes of a run, where an access may cross its end, are in
+       an entry that cannot be stored to.  A store there marks the next
+       chunk too (trjitt_callback_general), which moves the end. */
+static uint
+trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
+                     uint                       j,
+                     fd_acc_t const *           acc,
+                     TrjittExtRegion *          out,
+                     uint                       max ) {
+  fd_vm_input_region_t const * in  = &inv->vm->input_mem_regions[ j ];
+  TrjittExtRegion const *      r   = &inv->regions[ j ];
+  ulong const                  len = r->len;
+  uint const                   wr  = TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
+  uint                         n   = 0U;
+# define PUT( at, end, fl ) do {                                                                                                    \
+    if( FD_UNLIKELY( n >= max ) ) return 0U;                                                                                        \
+    out[ n++ ] = (TrjittExtRegion){ .vm_addr = r->vm_addr + (at), .len = (end) - (at), .host_ptr = r->host_ptr + (at), .flags = (fl), .region_index = j }; \
+  } while(0)
+  ulong at = 0UL; /* where the next entry that cannot be stored to starts */
+  for( ulong lo, hi = 0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ) && lo < len; ) {
+    ulong end = fd_ulong_min( hi, len );
+    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW );
+    PUT( lo, end, end == len ? wr : TRJITT_EXT_REGION_WRITABLE );
+    at = end == len ? len : end - FD_TRJITT_ACCESS_OVER;
+  }
+  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW );
+# undef PUT
+  return n;
+}
+
+/* Points native code at the region table: inv->regions, or a copy of it
+   that has accounts of which some chunks can be stored to in pieces */
+static void
+trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
+  TrjittNativeCtx * c    = &inv->ctx;
+  fd_vm_t const *   v    = inv->vm;
+  uint              n    = v->input_mem_regions_cnt;
+  uint              lead = inv->bounded ? FD_TRJITT_REGION_LEAD : 0U;
+  uint              skip = inv->bounded || inv->region0_in_ext ? 0U : 1U;
+
+  if( FD_UNLIKELY( inv->has_split ) ) {
+    inv->has_split = 0U;
+    uint cnt  = 0U;
+    int  fits = lead + n <= FD_TRJITT_SPLIT_MAX;
+    if( FD_LIKELY( fits ) ) {
+      for( uint i = 0U; i < lead; i++ ) inv->split[ cnt++ ] = inv->regions[ (int)i - (int)lead ];
+    }
+    for( uint j = skip; j < n; j++ ) {
+      fd_acc_t * acc = trjitt_tracked_acc( v, j );
+      if( FD_LIKELY( !acc ) ) {
+        if( FD_LIKELY( fits ) ) inv->split[ cnt++ ] = inv->regions[ j ];
+        continue;
+      }
+      uint k = 0U;
+      if( FD_LIKELY( fits ) ) k = trjitt_split_region( inv, j, acc, inv->split + cnt, FD_TRJITT_SPLIT_MAX - cnt - ( n - j - 1U ) );
+      if( FD_UNLIKELY( !k ) ) {
+        /* No room: give up on tracking it */
+        fd_accdb_acc_own( acc );
+        uint cow = 0U;
+        inv->regions[ j ] = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, &cow, &inv->la48_ok );
+        if( FD_LIKELY( inv->cow_cnt ) ) inv->cow_cnt--;
+        if( FD_LIKELY( fits ) ) inv->split[ cnt++ ] = inv->regions[ j ];
+        continue;
+      }
+      cnt += k;
+      inv->has_split = 1U;
+    }
+    if( FD_LIKELY( inv->has_split ) ) {
+      c->ext_regions_ptr   = inv->split;
+      c->ext_regions_count = cnt;
+      return;
+    }
+  }
+
+  c->ext_regions_count = lead ? (uint64_t)n + lead : (uint64_t)( n > skip ? n - skip : 0U );
+  c->ext_regions_ptr   = c->ext_regions_count ? inv->regions + skip - lead : NULL;
+}
+
 static void
 trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   TrjittNativeCtx * c = &inv->ctx;
@@ -2034,10 +2146,12 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   uint              n = v->input_mem_regions_cnt;
   inv->cow_cnt        = 0U;
   inv->region0_in_ext = 0U;
+  inv->has_split      = 0U;
 
   for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
         v, &v->input_mem_regions[ j ], j, &inv->cow_cnt, &inv->la48_ok );
+    if( FD_UNLIKELY( (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
   }
 
   c->input_ptr  = NULL;
@@ -2070,13 +2184,8 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
     TrjittExtRegion * lead = inv->regions - FD_TRJITT_REGION_LEAD;
     lead[ 0 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_STACK_REGION_START, .len = c->stack_len, .host_ptr = c->stack_ptr, .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
     lead[ 1 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_HEAP_REGION_START,  .len = c->heap_len,  .host_ptr = c->heap_ptr,  .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
-    c->ext_regions_ptr   = lead;
-    c->ext_regions_count = (uint64_t)n + FD_TRJITT_REGION_LEAD;
-  } else {
-    uint skip = !inv->region0_in_ext;
-    c->ext_regions_ptr   = (n > skip) ? (inv->regions + skip) : NULL;
-    c->ext_regions_count = (n > skip) ? (uint64_t)(n - skip)  : 0UL;
   }
+  trjitt_publish_regions( inv );
 }
 
 /* O(1) single-region refresh after a COW or account-growth fault on input region j! */
@@ -2094,6 +2203,8 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
       v, &v->input_mem_regions[ j ], j, &new_cow, &inv->la48_ok );
   if( was_cow && !new_cow && inv->cow_cnt > 0U ) inv->cow_cnt--;
   else if( !was_cow && new_cow )                 inv->cow_cnt++;
+  if( FD_UNLIKELY( new_cow && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
+  if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
 
   if( FD_UNLIKELY( j == 0U && !inv->region0_in_ext ) ) {
     TrjittExtRegion const * r0 = &inv->regions[ 0 ];
@@ -2194,7 +2305,11 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
     }
     ulong rel = va - r->vm_addr;
     if( FD_UNLIKELY( va < r->vm_addr || sz > r->len || rel > r->len - sz ) ) return NULL;
-    if( store && FD_UNLIKELY( (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != TRJITT_EXT_REGION_WRITABLE ) ) return NULL;
+    if( store && FD_UNLIKELY( (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != TRJITT_EXT_REGION_WRITABLE ) ) {
+      fd_acc_t * acc = trjitt_tracked_acc( inv->vm, r->region_index );
+      if( !acc ) return NULL;
+      fd_accdb_acc_own_range( acc, rel, sz );
+    }
     return r->host_ptr + rel;
   }
   default:
@@ -2338,6 +2453,15 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
             (uchar)(c->fault_kind == TRJITT_FAULT_STORE_AV), 0UL ) ) {
       c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
       return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+    }
+    if( FD_LIKELY( c->fault_kind == TRJITT_FAULT_STORE_AV ) ) {
+      /* See trjitt_split_region for the bytes past the store */
+      uint       j   = v->input_cur_idx;
+      fd_acc_t * acc = trjitt_tracked_acc( v, j );
+      if( FD_UNLIKELY( acc ) ) {
+        ulong off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset;
+        fd_accdb_acc_own_range( acc, off, fd_ulong_min( (ulong)c->fault_len + FD_TRJITT_ACCESS_OVER, (ulong)v->input_mem_regions[ j ].region_sz - off ) );
+      }
     }
     trjitt_refresh_one_region( inv, v->input_cur_idx );
     c->fault_vaddr = 0UL;

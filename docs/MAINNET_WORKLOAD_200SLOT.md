@@ -370,12 +370,12 @@ That is the case the fission engine is made for.
   237,967 calls 212,008 (89%) changed no size and no write permission,
   and native code goes on with the translations it had. The others
   refresh only the regions that changed.
-- **Committing the ring copies all of it** to change 4 KB. The copies in
-  and out of the accounts database are 8% of execution samples. Other
+- **Committing the ring copied all of it** to change 4 KB. The copies in
+  and out of the accounts database were 8% of execution samples. Other
   ways to copy (AVX-512, `rep movsb`, streaming, writing only lines that
   differ) are no faster on this machine: 9 us warm and 12 us when
   something else used the cache, 18 us streaming. Only knowing which part
-  changed would help. Not done.
+  changed helps. See "Copying only the chunks that were written".
 - **Most accounts locked for writing are never written.** See the next
   section for what is copied, compared and hashed because of locks.
 - Compiled program code is about half of the execution samples. No other
@@ -471,6 +471,41 @@ In the validator's tiles, which hash each account twice a block and are
 held up by the longest chain, the time of the 200 slots is the same as
 before.
 
+### Copying only the chunks that were written
+
+Accounts of 32 KiB and more keep a mark for each 4 KiB chunk that is
+written, larger chunks above 1 MiB. What committing them copies, eight
+workers:
+
+| Accounts of 32 KiB and more | Times | MB |
+|---|---:|---:|
+| Committed by chunks | 28,653 | 386 |
+| Committed whole, over the old version | 239 | 47 |
+| Committed whole, as the first version on a fork | 906 | 257 |
+| Copied at the first write | 2,890 | 1,784 |
+
+An update of the ring now copies 12 KB at commit instead of 516. The next
+writer finds the rest in place. The copies at the first write that are
+left are mostly one per account and slot, by the first writer.
+
+Before is the version without the marks. All medians; every run
+reproduced the 200 signed bank hashes, or in the tiles the same last one:
+
+| | Runs each | Before | After |
+|---|---:|---:|---:|
+| 1 worker, all, wall ms | 5 | 9,380 | 8,684 |
+| of which commit, ms | 5 | 597 | 259 |
+| 8 workers, all, wall ms | 4 | 9,070 | 8,034 |
+| commit, summed over workers, ms | 4 | 1,736 | 796 |
+| loading accounts, summed, ms | 4 | 1,683 | 1,280 |
+| 8 execution tiles, no kept paths, wall ms | 3 | 4,208 | 3,470 |
+
+One worker ran on an isolated Zen 5 core at 4 GHz, the others on the
+EPYC server. The two versions alternated, in changing order. Time in the
+virtual machine went from 5,805 to 5,871 ms with one worker, which is
+less than it differs from run to run, so the calls for the first store to
+each chunk cost 1% at most.
+
 ## Checks
 
 `EMBERDANCER_VERIFY_REGION_MEM=1` runs every memory system call both ways
@@ -483,6 +518,18 @@ nothing was left behind on its stack and heap.
 chosen and 20,000 random calls: overlap, empty operands, one unit too
 little, first writes, growth, the end of a region, misaligned results.
 Ten deliberately broken versions of the path all failed it.
+
+For the chunk marks, `fd_accdb.c` built with `TRACK_CHECK` compares every
+byte of each tracked account at every commit, failed transaction and
+reuse. The 200 slots pass with it in the block executor and in the tiles.
+They also pass with chunks of 32 bytes on all accounts from 64 bytes,
+which puts the end of a chunk nearly everywhere. `test_vm_trjitt` runs
+400 random programs that load, store, copy in loops and call memory
+system calls around the ends of chunks, native against interpreted.
+`test_accdb` writes parts of accounts at random, commits or not, and
+compares with a model. Eleven versions with one step broken on purpose:
+ten fail these tests, and the eleventh, committing a shortened account by
+chunks, turned out to be right and is now what the code does.
 
 The blocks also pass through the validator's own tiles in their
 sandboxes (`test_replay_multitile`, four execution and three jit tiles).

@@ -268,6 +268,21 @@ written could be stored to directly. Everything else, errors included,
 goes through the system call's own code. This is part of the glue and
 needs nothing from the compiler library, so it works in the tiles too.
 
+Large accounts: for accounts of 32 KiB and more, the glue notes which
+4 KiB chunks a transaction writes (`fd_accdb_acc_own_range`), and the
+accounts database copies those chunks at commit, or takes them back if
+the transaction fails, instead of the whole account. Chunks are larger
+for accounts above 1 MiB. Native code knows nothing of this. The region
+table it looks addresses up in shows such an account in pieces, and only
+chunks already noted can be stored to directly, so the first store to
+each of the others calls the glue. Whoever writes an account and does
+not say where (`fd_accdb_acc_own`), or grows it, gets the whole account
+copied. In the pieces, entries of the table overlap, always mapping an
+address to the same place, so that a load over the end of a piece finds
+an entry that holds all of it. The compiler library's proofs about that
+lookup assume entries that do not overlap, so they do not cover these
+tables. The tests below do.
+
 After each run the program's stack and heap must be zero again. Instead
 of scanning all of both, the glue bounds what can be dirty: they are open
 to stores only up to what the program used in earlier runs, a store past
@@ -362,11 +377,11 @@ slower now and then.
   The means are made by few.
 - **Four fifths of the commit time is one program**, the market maker
   `dammHkt7`: a quarter of the transactions after slot 64, 19 us each. A
-  commit copies the whole account, several hundred KiB, while on average
+  commit copied the whole account, several hundred KiB, while on average
   ten cache lines of a large account changed, spread over a third of it.
-  These transactions are also the longest chain of most blocks. Copying
-  less needs the VM to note which parts of an account were stored to.
-  It now notes only whether any was.
+  These transactions are also the longest chain of most blocks. Since
+  these figures were taken, commits copy only the 4 KiB chunks that were
+  written (see "Large accounts" above).
 - **More than four execution tiles bring little**, because the blocks
   have no more parallelism, and with eight a transaction waits twice as
   long for replay, which is one core.
@@ -614,7 +629,7 @@ Claims that did not survive measurement:
   often a pool stayed on its tile nor the time to load it.
 - "Compare before copying a large account back, only ten cache lines of
   it changed." Reading both copies takes as long as writing one: 19.0 us
-  against 19.0 us.
+  against 19.0 us. Knowing which chunks were written is what helped.
 
 ## Configuration
 

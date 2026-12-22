@@ -3786,6 +3786,172 @@ test_lazy_acquire( void ) {
 # undef N
 }
 
+/* What a transaction that writes the cursor and a record of a large
+   ring costs: the chunks they are in, whether it commits or fails.  If
+   it fails, neither the account nor what the next writer finds has
+   changed. */
+
+static void
+test_tracked_copies( ulong sz ) {
+  int fd;
+  fd_accdb_t *       accdb = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 1UL, 0UL );
+  fd_accdb_fork_id_t root  = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f     = fd_accdb_attach_child( accdb, root );
+  uchar *            want  = malloc( sz );
+  uchar              pk[ 32 ] = { 0x51 };
+  uchar const *      pks[ 1 ] = { pk };
+  int                wr [ 1 ] = { 1 };
+  fd_acc_t           acc[ 1 ], none[ 1 ];
+  FD_TEST( want );
+  for( ulong i=0UL; i<sz; i++ ) want[ i ] = (uchar)( i*31UL+( i>>10 ) );
+  for( ulong r=0UL; r<8UL; r++ ) {
+    int fails = r==2UL || r==5UL || r==6UL;
+    fd_accdb_acquire_a( accdb, f, 1UL, pks, wr, acc );
+    fd_accdb_acquire_b( accdb, root, 1UL, 0UL, NULL, none );
+    if( !r ) {
+      fd_accdb_acc_own( acc );
+      fd_memcpy( acc->data, want, sz );
+      acc->data_len = sz;
+      acc->lamports = 1UL;
+      acc->commit   = 1;
+      fd_accdb_release_ab( accdb, 1UL, acc, 0UL, none );
+      continue;
+    }
+    ulong copied = fd_accdb_metrics( accdb )->bytes_copied;
+    /* Over 1 MiB, the line of a new version is the one it was written in */
+    int whole = r==1UL && sz>1048576UL;
+    FD_TEST( acc->data_len==sz && acc->_lazy==( whole ? FD_ACCDB_LAZY_UNOWN : FD_ACCDB_LAZY_NONE ) && !memcmp( acc->data, want, sz ) );
+    /* The cursor, and a record over the end of a chunk */
+    ulong at[ 3 ] = { 8UL, 73UL*4096UL-4UL, 73UL*4096UL-4UL+(r&1UL)*4096UL };
+    ulong n [ 3 ] = { 16UL, 100UL, 1UL };
+    for( ulong k=0UL; k<3UL; k++ ) {
+      fd_accdb_acc_own_range( acc, at[ k ], n[ k ] );
+      for( ulong i=0UL; i<n[ k ]; i++ ) {
+        acc->data[ at[ k ]+i ]++;
+        if( !fails ) want[ at[ k ]+i ]++;
+      }
+    }
+    ulong marked = 0UL;
+    for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) marked += hi-lo;
+    FD_TEST( marked<=3UL<<acc->_dirty_shift && ( sz>1048576UL || marked==3UL*4096UL ) );
+    acc->commit = !fails;
+    fd_accdb_release_ab( accdb, 1UL, acc, 0UL, none );
+    FD_TEST( fd_accdb_metrics( accdb )->bytes_copied-copied==marked+( whole ? sz : 0UL ) );
+    fd_acc_t ro = fd_accdb_read_one( accdb, f, pk );
+    FD_TEST( ro.data_len==sz && !memcmp( ro.data, want, sz ) );
+    fd_accdb_unread_one( accdb, &ro );
+  }
+  free( want );
+  test_teardown( accdb, fd );
+}
+
+/* Random use of fd_accdb_acc_own_range, on two joins, byte for byte
+   against a model: writes of parts, over chunk ends and at the end of
+   the account, mixed with fd_accdb_acc_own, accounts cut short, grown,
+   and given back unchanged, in transactions that commit or do not. */
+
+static void
+test_tracked_acquire( void ) {
+# define N (4UL)
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, 1024UL, 64UL, 65536UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 11U, 0UL ) );
+  ulong const max = 1200000UL;
+  uchar * now[ N ]; uchar * old[ N ]; uchar * up = malloc( max );
+  ulong   now_sz[ N ], old_sz[ N ];
+  ulong const start[ N ] = { 516UL<<10, 32768UL, 131073UL, 1100001UL };
+  uchar keys[ N ][ 32 ];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  fd_accdb_fork_id_t f      = fd_accdb_attach_child( j[ 0 ], parent );
+  for( ulong i=0UL; i<N; i++ ) {
+    now[ i ] = malloc( max ); old[ i ] = malloc( max );
+    FD_TEST( up && now[ i ] && old[ i ] );
+    for( ulong k=0UL; k<max; k++ ) now[ i ][ k ] = fd_rng_uchar( rng );
+    memset( keys[ i ], 0x60+(int)i, 32UL );
+    now_sz[ i ] = start[ i ]; old_sz[ i ] = 0UL;
+    fd_acc_t w = fd_accdb_write_one( j[ 0 ], f, keys[ i ] );
+    fd_memcpy( w.data, now[ i ], start[ i ] );
+    w.data_len = start[ i ]; w.lamports = 1UL; w.commit = 1;
+    fd_accdb_unwrite_one( j[ 0 ], &w );
+  }
+  ulong forks = 0UL, tracked = 0UL, undone = 0UL;
+  for( ulong r=0UL; r<6000UL; r++ ) {
+    if( FD_UNLIKELY( !fd_rng_ulong_roll( rng, 200UL ) && forks<40UL ) ) {
+      parent = f; forks++;
+      for( ulong i=0UL; i<N; i++ ) { fd_memcpy( old[ i ], now[ i ], now_sz[ i ] ); old_sz[ i ] = now_sz[ i ]; }
+      f = fd_accdb_attach_child( j[ 0 ], f );
+    }
+    fd_accdb_t *  accdb = j[ !fd_rng_uint_roll( rng, 6U ) ];
+    ulong         n     = fd_rng_uint_roll( rng, 2U ) ? 0UL : fd_rng_ulong_roll( rng, N );
+    uchar const * pks[ 1 ] = { keys[ n ] };
+    int           wr [ 1 ] = { 1 };
+    fd_acc_t      acc[ 1 ], none[ 1 ];
+    fd_accdb_acquire_a( accdb, f, 1UL, pks, wr, acc );
+    fd_accdb_acquire_b( accdb, parent, 1UL, 0UL, NULL, none );
+    ulong sz = now_sz[ n ];
+    FD_TEST( acc->data_len==sz && !memcmp( acc->data, now[ n ], sz ) );
+    fd_memcpy( up, now[ n ], sz );
+    ulong new_sz = sz;
+
+    uint what = fd_rng_uint_roll( rng, 16U );
+    if( what==0U ) {         /* anywhere, without saying */
+      fd_accdb_acc_own( acc );
+      for( ulong k=0UL; k<20UL; k++ ) { ulong at = fd_rng_ulong_roll( rng, sz ); up[ at ] = acc->data[ at ] = fd_rng_uchar( rng ); }
+    } else if( what==1U ) {  /* grown */
+      new_sz = fd_ulong_min( sz+1UL+fd_rng_ulong_roll( rng, 9000UL ), start[ n ]+50000UL );
+      if( new_sz>sz ) {
+        fd_accdb_acc_own( acc );
+        memset( acc->data+sz, 7, new_sz-sz ); memset( up+sz, 7, new_sz-sz );
+        acc->data_len = new_sz;
+      } else new_sz = sz;
+    } else if( what==2U && sz>40000UL ) { /* cut short */
+      new_sz = acc->data_len = sz-1UL-fd_rng_ulong_roll( rng, 6000UL );
+    }
+    ulong writes = what==3U ? 0UL : fd_rng_ulong_roll( rng, 5UL );
+    for( ulong k=0UL; k<writes; k++ ) {
+      ulong len = 1UL+fd_rng_ulong_roll( rng, fd_rng_uint_roll( rng, 4U ) ? 64UL : 20000UL );
+      ulong at  = fd_rng_ulong_roll( rng, new_sz );
+      if( fd_rng_uint_roll( rng, 2U ) ) at = fd_ulong_sat_sub( fd_ulong_align_dn( at, 4096UL ), fd_rng_ulong_roll( rng, 9UL ) );
+      if( !fd_rng_uint_roll( rng, 8U ) ) at = fd_ulong_sat_sub( new_sz, len );
+      len = fd_ulong_min( len, new_sz-at );
+      int change = !!fd_rng_uint_roll( rng, 5U );
+      fd_accdb_acc_own_range( acc, at, len );
+      for( ulong i=0UL; i<len; i++ ) {
+        if( change ) up[ at+i ] = (uchar)( up[ at+i ]+1U+(uint)k );
+        acc->data[ at+i ] = up[ at+i ];
+      }
+    }
+    FD_TEST( !memcmp( acc->data, up, new_sz ) );
+    tracked += acc->_dirty_shift && writes;
+    if( new_sz==sz && !memcmp( acc->data, now[ n ], sz ) ) {
+      acc->same = !!fd_rng_uint_roll( rng, 2U );
+    } else if( fd_rng_uint_roll( rng, 4U ) ) {
+      acc->commit = 1;
+      fd_swap( now[ n ], up );
+      now_sz[ n ] = new_sz;
+    } else undone++;
+    fd_accdb_release_ab( accdb, 1UL, acc, 0UL, none );
+
+    if( !( r&15UL ) ) {
+      ulong    k  = fd_rng_ulong_roll( rng, N );
+      fd_acc_t ro = fd_accdb_read_one( j[ 1 ], parent, keys[ k ] );
+      FD_TEST( ( ro.lamports ? ro.data_len : 0UL )==old_sz[ k ] && ( !old_sz[ k ] || !memcmp( ro.data, old[ k ], old_sz[ k ] ) ) );
+      fd_accdb_unread_one( j[ 1 ], &ro );
+    }
+    if( !( r&63UL ) ) drain_background( j[ 0 ] );
+  }
+  FD_TEST( tracked>1000UL && undone>500UL );
+  FD_LOG_NOTICE(( "%lu transactions wrote parts of an account, %lu did not commit", tracked, undone ));
+  for( ulong i=0UL; i<N; i++ ) { free( now[ i ] ); free( old[ i ] ); }
+  free( up );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+# undef N
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3938,6 +4104,12 @@ main( int     argc,
   test_resident_staging_random();
   FD_LOG_NOTICE(( "test_lazy_acquire ..." ));
   test_lazy_acquire();
+  FD_LOG_NOTICE(( "test_tracked_copies ..." ));
+  test_tracked_copies(  516UL<<10 );
+  test_tracked_copies( 1622064UL  );
+  test_tracked_copies(   10UL<<20 );
+  FD_LOG_NOTICE(( "test_tracked_acquire ..." ));
+  test_tracked_acquire();
   FD_LOG_NOTICE(( "test_free_lists_evict ..." ));
   test_free_lists_evict();
   FD_LOG_NOTICE(( "test_preevict_handoff ..." ));

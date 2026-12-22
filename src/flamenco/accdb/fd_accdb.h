@@ -55,6 +55,12 @@ struct fd_accdb_entry {
      makes */
   int     _lazy;
   uchar * _own;
+
+  /* Which chunks of a large account's data may differ from prior_data
+     (see fd_accdb_acc_own_range): bit i for the bytes from
+     i<<_dirty_shift.  Not known if _dirty_shift is 0. */
+  uint    _dirty_shift;
+  ulong   _dirty[ 4 ];
 };
 
 typedef struct fd_accdb_entry fd_acc_t;
@@ -80,11 +86,55 @@ fd_accdb_acc_own_private( fd_acc_t * acc );
    be reading, and most accounts that are locked for writing are never
    written.  To be called before each write of or past data, by whoever
    writes.  Changes acc->data if it copies.  Pointers into the old data
-   stay readable until release, and do not see what is written. */
+   stay readable until release, and do not see what is written.
+
+   fd_accdb_acc_own_range does the same for a caller that is only going
+   to write the sz bytes at off.  If all writers of a large account say
+   so, release copies the chunks written instead of the whole account.
+   After fd_accdb_acc_own any byte may be written until release.  Every
+   change of data_len other than to a smaller value needs that one. */
 
 static inline void
 fd_accdb_acc_own( fd_acc_t * acc ) {
   if( FD_UNLIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) fd_accdb_acc_own_private( acc );
+  acc->_dirty_shift = 0U;
+}
+
+static inline void
+fd_accdb_acc_own_range( fd_acc_t * acc,
+                        ulong      off,
+                        ulong      sz ) {
+  if( FD_UNLIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) fd_accdb_acc_own_private( acc );
+  uint shift = acc->_dirty_shift;
+  if( FD_LIKELY( !shift || !sz ) ) return;
+  if( FD_UNLIKELY( off>acc->prior_data_len || sz>acc->prior_data_len-off ) ) { acc->_dirty_shift = 0U; return; }
+  for( ulong c=off>>shift; c<=( off+sz-1UL )>>shift; c++ ) acc->_dirty[ c>>6 ] |= 1UL<<( c&63UL );
+}
+
+/* fd_accdb_acc_dirty_next finds the next run of data that may differ
+   from prior_data in an account with _dirty_shift not 0, at or after
+   *hi.  Sets [*lo,*hi) to it and returns 1, or returns 0 if there is
+   none.  Start with *hi 0.  Everything outside of the runs is equal, up
+   to the smaller of data_len and prior_data_len. */
+
+static inline int
+fd_accdb_acc_dirty_next( fd_acc_t const * acc,
+                         ulong *          lo,
+                         ulong *          hi ) {
+  uint  shift = acc->_dirty_shift;
+  ulong mask  = ( 1UL<<shift )-1UL;
+  ulong cnt   = ( acc->prior_data_len+mask )>>shift;
+  ulong c     = ( *hi+mask )>>shift;
+  while( c<cnt ) {
+    ulong w = acc->_dirty[ c>>6 ]>>( c&63UL );
+    if( w ) { c += (ulong)fd_ulong_find_lsb( w ); break; }
+    c = ( c|63UL )+1UL;
+  }
+  if( c>=cnt ) return 0;
+  *lo = c<<shift;
+  while( c<cnt && ( ( acc->_dirty[ c>>6 ]>>( c&63UL ) )&1UL ) ) c++;
+  *hi = fd_ulong_min( c<<shift, acc->prior_data_len );
+  return 1;
 }
 
 FD_FN_CONST ulong
