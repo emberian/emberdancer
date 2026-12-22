@@ -242,7 +242,10 @@ threads, new mappings, executable memory. So it does not compile.
 - Code is reclaimed only after every execution tile that could be
   running it has left it (reader epochs in the `jitctl` workspace).
 - `jit_store_path` keeps compiled code across restarts, keyed by the
-  program, the compiler library's hash and the CPU's features.
+  program, the compiler library's hash and the CPU's features. Each jit
+  tile writes a file of its own and places all of its code in the shared
+  region before the first request, so what one tile compiled serves all
+  of them after a restart, however requests are spread then.
 - The library's runtime starts a thread and opens files on first use.
   The jit tile starts it before its sandbox and continues in a forked
   child, which has neither. Its policy allows heap management, the store
@@ -262,6 +265,12 @@ that extends it, and the depth
 of the program's calls is read off the native stack it ran on. This
 depends on how the library lays out call frames, which is checked when
 the library is loaded; if the check fails, everything is scanned.
+
+Derived addresses are shared the same way. Behind the memo of its own, a
+tile looks into a table of 32,768 entries in the `pda_cache` workspace,
+which all execution tiles map. An entry holds the whole derivation, and
+a sequence number keeps a reader from using one that is being written.
+Nobody waits and no system call is made.
 
 `test_vm_jitcode` covers the shared region with a stand-in compiler,
 including a race test. `test_sandbox_tile_exec --jit-lib <library>` runs
@@ -294,41 +303,71 @@ so the finding about in-band LtHash below is about the block harness and
 not about the validator.
 
 The same 200 slots as below, 136,961 transactions, on 16 virtual cores
-of an EPYC Genoa server, otherwise nearly idle, tiles pinned. Eight
-blocks are published ahead. Programs start uncompiled. Ranges are over
-the runs in the last column; every run reproduced all 200 signed bank
-hashes.
+of an EPYC Genoa server that other jobs use too, tiles pinned, three jit
+tiles, direct token instructions, workspaces on huge pages where the
+kernel had some. Eight blocks are published ahead. Accounts start in the
+cache. *Cold* starts with no program compiled, *warm* with the store of
+an earlier run, as a restarted validator does. Every run reproduced all
+200 signed bank hashes. The table has all of them, disturbed ones
+included.
 
-| Execution tiles | Programs | Jit tiles | Total | p50 per slot | Execute, mean per transaction | Runs |
-|---:|---|---:|---:|---:|---:|---:|
-| 1 | interpreter | | 27.9 - 28.1 s | 136 - 140 ms | 144 - 146 us | 3 |
-| 1 | tiered | 1 | 18.3 s | 84 - 85 ms | 74 us | 3 |
-| 1 | tiered, direct token instructions | 1 | 17.7 - 18.0 s | 81 - 82 ms | 70 - 71 us | 3 |
-| 4 | interpreter | | 11.2 s | 64 ms | 147 - 148 us | 3 |
-| 4 | tiered | 1 | 7.6 - 7.8 s | 30 - 31 ms | 95 - 97 us | 3 |
-| 4 | tiered, direct token instructions | 1 | 7.2 - 8.1 s | 25 - 31 ms | 80 - 97 us | 4 |
-| 4 | tiered, direct token instructions | 3 | 5.6 - 7.6 s, median 5.7 s | 24 - 32 ms | 67 - 83 us | 13 |
+| Execution tiles | Programs | Total, median (range) | p50 per slot | Execute, mean per transaction | Runs |
+|---:|---|---:|---:|---:|---:|
+| 1 | interpreter | 26.4 s | 132 ms | 141 us | 1 |
+| 1 | cold | 15.0 s | 70 - 71 ms | 58 us | 2 |
+| 1 | warm | 13.7 s (13.6 - 13.7) | 66 - 67 ms | 48 us | 2 |
+| 4 | interpreter | 10.3 s | 62 ms | 142 us | 1 |
+| 4 | cold | 5.6 s (5.4 - 6.0) | 23 - 27 ms | 77 us | 3 |
+| 4 | warm | 4.3 s (4.2 - 5.6) | 21 - 26 ms | 50 - 53 us | 4 |
+| 8 | interpreter | 10.1 s | 63 ms | 144 us | 1 |
+| 8 | cold | 5.4 s (5.0 - 5.8) | 21 - 23 ms | 78 - 82 us | 3 |
+| 8 | warm | 4.1 s (3.7 - 10.4) | 20 - 48 ms | 52 - 144 us | 6 |
 
-Loading a transaction's accounts takes 13 us with one execution tile and
-21 us with four, a commit 6 and 8 us, and the way between the tiles and
-back 2 and 5 us.
+Mean cost per transaction outside of execution, in microseconds, with
+programs and accounts warm (median of the runs):
 
-- **Native code is worth 1.5x here, direct token instructions a few
-  percent on top**: 1.03x with one execution tile, less than the spread
-  between runs with four.
-- **Four execution tiles are 2.4x as fast as one**, the parallelism the
-  blocks have.
-- **One jit tile does not keep up at this speed.** 200 slots pass in 6 to
-  8 seconds instead of 80, and execution with four tiles is slower per
-  transaction than with one because more of it is still interpreted.
-  Three jit tiles make up for it.
-- **Growing the accounts database stalls commits.** A new partition is
-  allocated with `fallocate` inside the commit that needs it, and others
-  wait. That is stock code. On tmpfs, which clears the memory, it takes
-  240 ms per GiB; on the disk used here it did not show.
-- **Now and then a run is 1 to 3 s slower**, execution included and also
-  with the accounts on tmpfs. The likely reason is other load on the
-  host; this was not established.
+| | 1 execution tile | 4 | 8 |
+|---|---:|---:|---:|
+| Load accounts | 8.5 | 9.9 | 11.7 |
+| Check age, duplicates, fee payer | 2.2 | 2.3 | 2.4 |
+| Commit | 5.2 | 5.9 | 6.3 |
+| Between replay and the tile, both ways | 2.0 | 4.3 | 9.6 |
+
+An earlier version of this section had 21 us to load and 8 us to commit
+with four tiles. Much of that was the test's own doing, and is fixed in
+the test: it left gigabytes of modified accounts in the cache, which
+execution then had to write out, it paid a page fault for each 4 KiB
+page of its workspaces, and a memory limit made the kernel take the
+tiles' code away and read it back. The last, together with other
+jobs on the machine, probably also explains the runs that were 1 to 3 s
+slower now and then.
+
+- **Half of the transactions load in under 7 us and commit in about 2.**
+  The means are made by few.
+- **Four fifths of the commit time is one program**, the market maker
+  `dammHkt7`: a quarter of the transactions after slot 64, 19 us each. A
+  commit copies the whole account, several hundred KiB, while on average
+  ten cache lines of a large account changed, spread over a third of it.
+  These transactions are also the longest chain of most blocks. Copying
+  less needs the VM to note which parts of an account were stored to.
+  It now notes only whether any was.
+- **More than four execution tiles bring little**, because the blocks
+  have no more parallelism, and with eight a transaction waits twice as
+  long for replay, which is one core.
+- **Shared derived addresses** answer half of the 96,000 derivations that
+  a tile's own table does not have.
+- **Vote rewards and certificates are not a bottleneck of replay**: the
+  tiles already apply and verify them in slices, with the hash of each
+  vote account's previous image remembered. That was missing only in
+  the block harness.
+- **Reading accounts from disk first** adds 5 us per transaction with
+  four tiles and little to the total: 4.4 s.
+- **With eight tiles a run is sometimes slower, unexplained.** In about
+  a quarter of the runs execution takes twice as long per transaction,
+  mostly in those that create token accounts, on all tiles and from the
+  first block to the last. Such a run looks up, derives and compiles
+  exactly what a fast one does, all programs have native code and none
+  was spilled from the program cache. It was not seen with one or four.
 
 With `--dup` the test appends to a block a copy of a transaction that
 was processed earlier in the same block or in its parent, with valid
@@ -430,6 +469,12 @@ Claims that did not survive measurement:
   kilobytes of flags and `fd_log_collector_init` four fields.
 - "DAG construction is quadratic." It is linear, 1.2 - 1.5 ms per slot.
   The quadratic cost was the ready-list scan.
+- "A result finds the accounts in the caches of the tile that finished
+  last, so give that tile the next transaction." It changed neither how
+  often a pool stayed on its tile nor the time to load it.
+- "Compare before copying a large account back, only ten cache lines of
+  it changed." Reading both copies takes as long as writing one: 19.0 us
+  against 19.0 us.
 
 ## Configuration
 
