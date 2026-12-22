@@ -847,7 +847,7 @@ config_build( char const * work_dir,
     "[gossip]\n    entrypoints = [ \"127.0.0.1:8001\" ]\n" /* boot from a snapshot, not from genesis */
     "[layout]\n    affinity = \"f63\"\n    execrp_tile_count = %lu\n"
     "[accounts]\n    max_accounts = 1000000\n    cache_size_gib = 7\n"
-    "[runtime]\n    max_live_slots = 32\n    program_cache_size_mib = 1024\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = 128\n"
+    "[runtime]\n    max_live_slots = 32\n    program_cache_size_mib = 2048\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = 128\n"
     "[tiles]\n    [tiles.gui]\n        enabled = false\n    [tiles.rpc]\n        enabled = false\n    [tiles.shred]\n        shred_cache_size_mib = 256\n"
     "[development]\n"
     "    [development.genesis]\n        max_file_size_mib = 1\n"
@@ -961,6 +961,33 @@ tile_metric( char const * name,
     if( !strcmp( topo->tiles[ i ].name, name ) ) sum += FD_VOLATILE_CONST( fd_metrics_tile( topo->tiles[ i ].metrics )[ off ] );
   }
   return sum;
+}
+
+/* Looks at every program in the program cache.  By the end of a run the
+   jit tiles have answered all requests, so one that is not ready is
+   either new or was interpreted all along. */
+static void
+native_check( void ) {
+  fd_topo_t *           topo = &config->topo;
+  fd_progcache_join_t   pc[ 1 ];
+  FD_TEST( fd_progcache_shmem_join( pc, fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX ) ) ) );
+  fd_vm_jitcode_t const * code = fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "jitcode", ULONG_MAX ) );
+  ulong ready = 0UL, quick = 0UL, none = 0UL;
+  for( ulong i=0UL; i<pc->rec.max; i++ ) {
+    fd_progcache_rec_t const * rec = pc->rec.ele+i;
+    if( !rec->exists || !rec->text_cnt ) continue;
+    uint native = FD_VOLATILE_CONST( rec->native );
+    if( ( native & FD_VM_JITCODE_NATIVE_TAG )==FD_VM_JITCODE_NATIVE_READY ) {
+      fd_vm_jitcode_entry_t const * e = &code->entry[ native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ];
+      uint gen = ( native & ~FD_VM_JITCODE_NATIVE_TAG )>>FD_VM_JITCODE_IDX_BITS;
+      ready++;
+      quick += e->tier==FD_VM_JITCODE_TIER_QUICK;
+      if( FD_LIKELY( e->live && e->gen==gen && e->code_off && e->text_cnt==rec->text_cnt && e->entry_pc==rec->entry_pc && e->sbpf_version==(uint)rec->sbpf_version ) ) continue;
+    } else none++;
+    FD_BASE58_ENCODE_32_BYTES( rec->pair.prog.uc, prog_b58 );
+    FD_LOG_INFO(( "no native code: program %s, record %lu, native word %x, %u instructions, lock %x", prog_b58, i, native, rec->text_cnt, (uint)rec->lock.value ));
+  }
+  FD_LOG_NOTICE(( "native code: %lu programs, %lu of them by the quick compiler; %lu without", ready, quick, none ));
 }
 
 /* Replay *************************************************************/
@@ -1303,6 +1330,18 @@ main( int     argc,
   FD_TEST( boot->slot==bb->parent_slot && !memcmp( boot->bank_hash.uc, bb->parent_bank_hash, 32UL ) );
   FD_LOG_NOTICE(( "booted at slot %lu", boot->slot ));
 
+  /* A validator loads a snapshot for longer than any tile takes to start,
+     but here a jit tile may still be reading its store. */
+  long up_deadline = fd_log_wallclock()+(long)30e9;
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    if( !tile_wanted( &topo->tiles[ i ] ) ) continue;
+    while( FD_VOLATILE_CONST( fd_metrics_tile( topo->tiles[ i ].metrics )[ FD_METRICS_GAUGE_TILE_STATE_OFF ] )!=FD_METRICS_ENUM_TILE_STATE_V_RUNNING_IDX ) {
+      childs_check();
+      if( FD_UNLIKELY( fd_log_wallclock()>up_deadline ) ) FD_LOG_ERR(( "tile %s:%lu did not start", topo->tiles[ i ].name, topo->tiles[ i ].kind_id ));
+      FD_SPIN_PAUSE();
+    }
+  }
+
   /* Replay */
 
   static double ms[ SLOT_MAX ];
@@ -1382,6 +1421,12 @@ main( int     argc,
   FD_LOG_NOTICE(( "derived addresses: %lu from the tile's own table, %lu from the shared one, %lu computed",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_REMEMBERED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_SHARED_OFF ),
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_DERIVED_OFF ) ));
+  /* A spilled program is loaded again and interpreted at every use */
+  ulong spilled = 0UL;
+  for( ulong i=0UL; i<FD_METRICS_ENUM_PROGCACHE_CLASS_CNT; i++ ) spilled += tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PROGCACHE_SPILLED_OFF+i );
+  FD_LOG_NOTICE(( "program cache: %lu lookups, %lu misses, %lu loads in %.1f ms, %lu spilled",
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PROGCACHE_LOOKED_UP_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PROGCACHE_MISS_OFF ),
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PROGCACHE_LOADED_OFF ), EXEC_MS( PROGCACHE_LOAD_DURATION_NANOS ), spilled ));
 # define ACCDB_CLASSES( m ) tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF     )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+1UL )+ \
                             tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+2UL )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+3UL )+ \
                             tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+4UL )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+5UL ), \
@@ -1401,6 +1446,7 @@ main( int     argc,
     FD_LOG_NOTICE(( "jit: %lu compiles, %lu from the store, %lu rejected, %lu evicted, %lu MiB", compiled, loaded, jit[ FD_METRICS_COUNTER_JIT_REJECTED_OFF ],
                     jit[ FD_METRICS_COUNTER_JIT_EVICTED_OFF ], jit[ FD_METRICS_GAUGE_JIT_CODE_USED_BYTES_OFF ]>>20 ));
     FD_TEST( compiled || loaded );
+    native_check();
   }
 
   if( threads ) { /* counted in the memory of the execution tiles */
