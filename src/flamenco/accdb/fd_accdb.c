@@ -3208,7 +3208,7 @@ fd_accdb_acc_version( fd_accdb_t *     accdb,
   ulong seq = FD_VOLATILE_CONST( line_at( accdb, acc->_cidx )->seq );
   if( FD_UNLIKELY( seq&1UL ) ) return 0;
   *line     = acc->_cidx;
-  *line_seq = seq;
+  *line_seq = seq + ( FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt )<<44 );
   return 1;
 }
 

@@ -871,9 +871,10 @@ fd_accdb_cache_class_thresholds( fd_accdb_t * accdb,
 
 /* fd_accdb_acc_version names the bytes of an account that is acquired
    for reading: the cache line that holds its owner and data, and the
-   line's seq.  A line's bytes only change after its seq has, and seq
-   never goes back (except in fd_accdb_reset), so whoever finds an
-   account with the same two values later finds the same owner and data.
+   line's seq with the number of resets in the high bits.  A line's
+   bytes only change after its seq has, and seq never goes back except
+   in fd_accdb_reset, so whoever finds an account with the same two
+   values later finds the same owner and data.
    The values are good until acc is released, given that no one writes
    the account on its fork meanwhile (see fd_accdb_acquire).  Returns 1
    and sets both, or 0 if acc is held in no line (there is no such
