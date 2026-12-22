@@ -502,6 +502,12 @@ fd_vm_mem_haddr_slow( fd_vm_t *     vm,
                       uchar         write,           /* 1 if the access is a write, 0 if it is a read */
                       ulong         sentinel );
 
+extern FD_TL void (*fd_vm_mvcc_tls_access_hook)( ulong haddr, ulong sz, uchar is_write );
+extern FD_TL int  fd_vm_mvcc_tls_runtime_access;
+
+int
+fd_vm_exec_mvcc_tracked( fd_vm_t * vm );
+
 ulong
 fd_vm_mem_haddr_ld_slow( fd_vm_t * vm,
                          ulong     vaddr,
@@ -526,10 +532,18 @@ fd_vm_mem_haddr( fd_vm_t *       vm,
     ulong rel       = (ulong)((uint)offset - vm->region_voff[ region ]);
     ulong region_sz = (ulong)vm_region_sz[ region ];
     if( FD_LIKELY( sz && sz<=region_sz && rel<=region_sz - sz ) ) {
-      return vm_region_haddr[ region ] + offset;
+      ulong haddr = vm_region_haddr[ region ] + offset;
+      if( FD_UNLIKELY( region==FD_VM_INPUT_REGION && fd_vm_mvcc_tls_access_hook!=NULL ) ) {
+        fd_vm_mvcc_tls_access_hook( haddr, sz, write );
+      }
+      return haddr;
     }
   }
-  return fd_vm_mem_haddr_slow( vm, vaddr, sz, vm_region_haddr, vm_region_sz, write, sentinel );
+  ulong haddr = fd_vm_mem_haddr_slow( vm, vaddr, sz, vm_region_haddr, vm_region_sz, write, sentinel );
+  if( FD_UNLIKELY( region==FD_VM_INPUT_REGION && sz && haddr!=sentinel && fd_vm_mvcc_tls_access_hook!=NULL ) ) {
+    fd_vm_mvcc_tls_access_hook( haddr, sz, write );
+  }
+  return haddr;
 }
 
 

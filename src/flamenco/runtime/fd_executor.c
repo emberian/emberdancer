@@ -1,4 +1,6 @@
 #include "fd_executor.h"
+#include "fd_exec_conveyor.h"
+#include "fd_exec_gpu.h"
 #include "fd_runtime.h"
 #include "fd_runtime_helpers.h"
 #include "fd_compute_budget_details.h"
@@ -1299,6 +1301,19 @@ fd_executor_txn_will_fail( fd_runtime_t *       runtime,
   ulong lamports[ MAX_TX_ACCOUNT_LOCKS ];
   uint  data_len[ MAX_TX_ACCOUNT_LOCKS ];
   fd_accdb_read_batch_meta( accdb, fork_id, txn_out->accounts.cnt, txn_out->accounts.keys, lamports, data_len );
+  fd_exec_spec_bind_t const * spec_ro = fd_exec_spec_tls_bind;
+  if( FD_UNLIKELY( spec_ro ) ) {
+    for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
+      for( uint s=0U; s<spec_ro->cnt; s++ ) {
+        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &spec_ro->acct[ s ].key ) ) {
+          fd_acc_t const * staged = spec_ro->acct[ s ].staged;
+          lamports[ i ] = staged->prior_lamports;
+          data_len[ i ] = (uint)(staged->prior_lamports ? staged->prior_data_len : 0UL);
+          break;
+        }
+      }
+    }
+  }
 
   /* First, validate the fee payer */
   ulong fee_payer_lamp = lamports[ FD_FEE_PAYER_TXN_IDX ];
@@ -1360,6 +1375,11 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   ulong            nonce_idx = (txn->instr_cnt && txn->instr[ 0 ].acct_cnt) ? fd_txn_get_instr_accts( &txn->instr[ 0 ], txn_in->txn->payload )[ 0 ] : 0UL;
 
   /* Resolve all transaction accounts and queue them for acquisition. */
+  fd_exec_spec_bind_t * spec_bind = fd_exec_spec_tls_bind;
+  if( FD_UNLIKELY( spec_bind ) ) {
+    spec_bind->bound_cnt = 0U;
+    for( uint s=0U; s<spec_bind->cnt; s++ ) spec_bind->acct[ s ].idx_in_txn = -1;
+  }
 
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
     txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
@@ -1367,6 +1387,24 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     txn_out->accounts.account[ i ]          = NULL;
     runtime->accounts.refcnt[ i ]           = 0UL;
     if( FD_UNLIKELY( will_fail && i!=FD_FEE_PAYER_TXN_IDX && i!=nonce_idx ) ) continue;
+
+    if( FD_UNLIKELY( spec_bind ) ) {
+      uint s = 0U;
+      for( ; s<spec_bind->cnt; s++ ) {
+        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &spec_bind->acct[ s ].key ) ) break;
+      }
+      if( s<spec_bind->cnt ) {
+        fd_acc_t * staged = spec_bind->acct[ s ].staged;
+        spec_bind->acct[ s ].idx_in_txn          = (int)i;
+        spec_bind->bound_cnt++;
+        txn_out->accounts.account[ i ]           = staged;
+        txn_out->accounts.account_acquired[ i ]  = 0U;
+        txn_out->accounts.starting_lamports[ i ] = staged->prior_lamports;
+        txn_out->accounts.starting_data_len[ i ] = staged->prior_data_len;
+        memcpy( &txn_out->accounts.starting_owner[ i ], staged->prior_owner, sizeof(fd_pubkey_t) );
+        continue;
+      }
+    }
 
     FD_TEST( runtime->accounts.account_cnt+acquire_cnt<FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS );
     acquire_idx[ acquire_cnt ]      = i;
@@ -1390,7 +1428,11 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
      reservations, and release the extras back to the pool in the second
      phase. */
 
-  if( FD_LIKELY( acquire_cnt ) ) {
+  /* Phase A runs even with nothing to acquire (a transaction that
+     will fail loads only its fee payer and nonce account, and both may
+     be speculative overrides): acquire_b below and the release that
+     ends the transaction expect the acquire to be open. */
+  {
     fd_acc_t * acquire_base = &runtime->accounts.account[ runtime->accounts.account_cnt ];
     fd_accdb_acquire_a( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, acquire_writable, acquire_base );
 
@@ -1524,6 +1566,7 @@ fd_executor_txn_verify( fd_ed25519_verifier_t *  verifier,
   ulong sig_cnt = 0UL;
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_p_t const * txn_p = txns[ i ];
+    if( fd_exec_gpu_txn_sig_is_verified( txn_p ) ) continue;
     fd_txn_t const *   txn   = TXN( txn_p );
     uchar const *      msg   = txn_p->payload + txn->message_off;
     ulong              msg_sz = fd_txn_msg_sz( txn, txn_p->payload_sz );
@@ -1536,7 +1579,7 @@ fd_executor_txn_verify( fd_ed25519_verifier_t *  verifier,
       sig_cnt++;
     }
   }
-  FD_TEST( sig_cnt );
+  if( !sig_cnt ) return FD_RUNTIME_EXECUTE_SUCCESS;
 
   fd_ed25519_verifier_verify_sigs( verifier, msgs, msg_szs, sigs, public_keys, results, sig_cnt );
   for( ulong k=0UL; k<sig_cnt; k++ ) {

@@ -2476,3 +2476,12 @@ telemetry = true
         # failure mode where Firedancer cannot boot because the
         # hugepages are in use by another process.
         min_size = true
+
+    # Pre-sandbox Emberdancer native sBPF JIT & verified CPI configuration
+    # propagated across fork+execve into execrp / execle tiles before
+    # fd_sandbox_enter clears filesystem access and installs seccomp.
+    [development.emberdancer]
+        trjitt_lib = ""
+        vm_mode = "interp"
+        jit_workers = 0
+        token_cpi_fastpath = false

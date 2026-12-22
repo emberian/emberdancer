@@ -8,6 +8,8 @@
 #include "../runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../runtime/sysvar/fd_sysvar_rent.h"
 #include "../runtime/fd_hashes.h"
+#include "../runtime/fd_exec_gpu.h"
+#include "../runtime/fd_zk_sidecar.h"
 #include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../stakes/fd_stakes.h"
 #include "../runtime/sysvar/fd_sysvar_stake_history.h"
@@ -1224,8 +1226,13 @@ distribute_epoch_reward_to_stake_acc( fd_bank_t *         bank,
   fd_pubkey_t const * stake_pubkey   = fd_type_pun_const(acc->pubkey);
   fd_stake_state_t    stake_state[1] = { *stake_state_orig };
 
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
+    fd_zk_sidecar_record_pre( bank, stake_pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len );
+  }
   if( lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_lthash_adder_push_solana_account( adder_pre, sum_pre, stake_pubkey->uc, acc->data, acc->data_len, acc->lamports, (uchar)!!acc->executable, acc->owner );
+  } else if( fd_exec_gpu_lthash_active( bank ) ) {
+    fd_exec_gpu_lthash_record_pre( bank, stake_pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len );
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.4.0-alpha.5/runtime/src/bank/partitioned_epoch_rewards/distribution.rs#L263-L268 */

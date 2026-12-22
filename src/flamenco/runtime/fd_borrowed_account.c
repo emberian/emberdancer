@@ -1,5 +1,6 @@
 #include "fd_borrowed_account.h"
 #include "fd_runtime.h"
+#include "fd_exec_conveyor.h"
 
 #if FD_HAS_AVX512
 #include "../../util/simd/fd_avx512.h"
@@ -134,6 +135,7 @@ fd_borrowed_account_set_lamports( fd_borrowed_account_t * borrowed_acct,
 
   *borrowed_acct->touched = 1;
 
+  fd_exec_spec_note_lamports( borrowed_acct->acc, lamports );
   borrowed_acct->acc->lamports = lamports;
   return FD_EXECUTOR_INSTR_SUCCESS;
 }

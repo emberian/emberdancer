@@ -5,6 +5,7 @@
 #include "../fd_bank.h"
 #include "../fd_runtime_stack_tmpl.h"
 #include "../fd_runtime.h"
+#include "../fd_exec_wave.h"
 #include "../../progcache/fd_progcache_admin.h"
 #include <errno.h>
 #include <sys/mman.h>
@@ -82,28 +83,40 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   int stake_delegations_fd = -1;
 
-  int const solcap_replay = ( getenv( "SOLCAP_DIR" )!=NULL || getenv( "EMBERDANCER_SOLCAP_REPLAY" )!=NULL );
+  int const solcap_replay = ( getenv( "SOLCAP_DIR" )!=NULL ||
+                              getenv( "EMBERDANCER_SOLCAP_REPLAY" )!=NULL ||
+                              getenv( "EMBERDANCER_SYNTH_CHAIN" )!=NULL );
+  int const wave_enabled  = ( getenv( "EMBERDANCER_EXEC_WORKERS" )!=NULL ||
+                              getenv( "EMBERDANCER_GPU" )!=NULL ||
+                              getenv( "EMBERDANCER_GPU_FORCE" )!=NULL ||
+                              getenv( "EMBERDANCER_WAVE_SCHED" )!=NULL );
+  int const wide_cap      = solcap_replay || wave_enabled;
 
   /* Allocate objects */
-  ulong const txn_max  = 16UL;
-  ulong const progcache_sz = solcap_replay ? (512UL<<20) : fd_progcache_shmem_min_sz( txn_max );
-  ulong const spad_max = 2300000000UL; /* 2.3GB: 128 accounts * ~10MB + 100MB execute_wrapper
-                                          out buf + 64MB cmp_binary_strict scratch + headroom
-                                          + 4 more VM trace buffers of 128MiB */
-  ulong const bank_max = 2UL;
+  ulong const txn_max          = 16UL;
+  /* Replay and multi-worker runs get the production default program
+     cache (program_cache_size_mib in default.toml).  A smaller one makes
+     the size classes fill, and every later use of a program that no
+     longer fits is a fresh ELF load under the global spill lock. */
+  ulong const progcache_sz     = wide_cap ? (2048UL<<20) : fd_progcache_shmem_min_sz( txn_max );
+  ulong const spad_max         = 2300000000UL; /* 2.3GB: 128 accounts * ~10MB + 100MB execute_wrapper
+                                                  out buf + 64MB cmp_binary_strict scratch + headroom
+                                                  + 4 more VM trace buffers of 128MiB */
+  ulong const bank_max         = 2UL;
 
-  ulong const max_accounts         = solcap_replay ? 131072UL : 1024UL;
-  ulong const max_live_slots       = txn_max;
-  ulong const writes_per_slot      = solcap_replay ? 131072UL : 1024UL;
-  ulong const partition_cnt        = 8192UL;
-  ulong const partition_sz         = (1UL<<30UL);
-  ulong const cache_footprint      = (9UL<<30UL);
-  ulong const acquire_acct_max     = fd_accdb_cache_acquire_acct_max( 1 );
+  ulong const max_exec_joiners = wide_cap ? 17UL : 1UL;
+  ulong const max_accounts     = wide_cap ? 524288UL : 1024UL;
+  ulong const max_live_slots   = txn_max;
+  ulong const writes_per_slot  = wide_cap ? 131072UL : 1024UL;
+  ulong const partition_cnt    = 8192UL;
+  ulong const partition_sz     = (1UL<<30UL);
+  ulong const cache_footprint  = (9UL<<30UL);
+  ulong const acquire_acct_max = fd_accdb_cache_acquire_acct_max( (int)max_exec_joiners );
 
   ulong accdb_shmem_sz = fd_accdb_shmem_footprint( max_accounts, max_live_slots,
                                                    writes_per_slot, partition_cnt,
-                                                   cache_footprint, acquire_acct_max, 1UL, 0UL );
-  ulong accdb_join_sz  = fd_accdb_footprint( max_live_slots, solcap_replay ? 1 : 0 );
+                                                   cache_footprint, acquire_acct_max, max_exec_joiners, 0UL );
+  ulong accdb_join_sz  = fd_accdb_footprint( max_live_slots, wide_cap ? 1 : 0 );
 
   fd_solfuzz_runner_t * runner       = fd_wksp_alloc_laddr( wksp, alignof(fd_solfuzz_runner_t), sizeof(fd_solfuzz_runner_t),                                 wksp_tag );
   void *                accdb_shmem  = fd_wksp_alloc_laddr( wksp, fd_accdb_shmem_align(),       accdb_shmem_sz,                                              wksp_tag );
@@ -135,11 +148,14 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
       fd_accdb_shmem_new( accdb_shmem, max_accounts, max_live_slots,
                           writes_per_slot, partition_cnt,
-                          partition_sz, cache_footprint, acquire_acct_max, 1, 42UL, 1UL, 0UL ) );
+                          partition_sz, cache_footprint, acquire_acct_max, 1, 42UL, max_exec_joiners, 0UL ) );
   if( FD_UNLIKELY( !shmem ) ) goto bail1;
-  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, solcap_replay ? 1 : 0 ) );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_join, shmem, accdb_fd, 0UL, NULL, NULL, 0UL, wide_cap ? 1 : 0 ) );
   if( FD_UNLIKELY( !accdb ) ) goto bail1;
-  runner->accdb = accdb;
+  runner->accdb       = accdb;
+  runner->accdb_shmem = shmem;
+  runner->accdb_fd    = accdb_fd;
+  runner->pcache_mem  = pcache_mem;
 
   /* Create root fork (sentinel parent) */
   runner->root_fork_id = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val=USHORT_MAX } );
@@ -150,15 +166,19 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
 
   runner->runtime = fd_wksp_alloc_laddr( wksp, alignof(fd_runtime_t), sizeof(fd_runtime_t), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime ) ) goto bail2;
+  fd_memset( runner->runtime, 0, sizeof(fd_runtime_t) );
+  runner->runtime->accdb                   = accdb;
+  runner->runtime->progcache               = runner->progcache;
   runner->runtime->accounts.executable_cnt = 0UL;
   runner->runtime->accounts.account_cnt    = 0UL;
   runner->runtime->sysvar_bank_seq         = 0UL;
   ulong  bpf_frames_local = 2UL;
-  ulong  bpf_frames_cnt   = FD_BPF_FRAMES_HELD_CNT( bpf_frames_local );
-  void * bpf_frames_shmem = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( bpf_frames_cnt, 1UL, bpf_frames_local ), wksp_tag );
-  void * bpf_frames_join  = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_align(),       fd_bpf_frames_footprint(),                                        wksp_tag );
+  ulong  bpf_frames_cnt   = FD_BPF_FRAMES_HELD_CNT( bpf_frames_local ) + (wide_cap ? 48UL : 0UL);
+  void * bpf_frames_shmem = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( bpf_frames_cnt, max_exec_joiners, bpf_frames_local ), wksp_tag );
+  void * bpf_frames_join  = fd_wksp_alloc_laddr( wksp, fd_bpf_frames_align(),       fd_bpf_frames_footprint(),                                                          wksp_tag );
   if( FD_UNLIKELY( !bpf_frames_shmem || !bpf_frames_join ) ) goto bail2;
-  runner->runtime->bpf_frames = fd_bpf_frames_join( bpf_frames_join, fd_bpf_frames_shmem_new( bpf_frames_shmem, bpf_frames_cnt, 1UL, bpf_frames_local ) );
+  runner->bpf_frames_shmem    = bpf_frames_shmem;
+  runner->runtime->bpf_frames = fd_bpf_frames_join( bpf_frames_join, fd_bpf_frames_shmem_new( bpf_frames_shmem, bpf_frames_cnt, max_exec_joiners, bpf_frames_local ) );
   if( FD_UNLIKELY( !runner->runtime->bpf_frames ) ) goto bail2;
   runner->runtime_stack = fd_wksp_alloc_laddr( wksp, fd_runtime_stack_align(), fd_runtime_stack_footprint( 2048UL, 2048UL, 2048UL ), wksp_tag );
   if( FD_UNLIKELY( !runner->runtime_stack ) ) goto bail2;
@@ -185,6 +205,12 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   runner->enable_vm_tracing = options->enable_vm_tracing;
   FD_TEST( runner->progcache->join->shmem );
 
+  if( wave_enabled ) {
+    runner->wave_pool = fd_exec_wave_pool_create(
+        shmem, accdb_fd, pcache_mem, bpf_frames_shmem, accdb, runner->runtime, 0U );
+    if( FD_UNLIKELY( !runner->wave_pool ) ) goto bail2;
+  }
+
   ulong tags[1] = { wksp_tag };
   fd_wksp_usage_t usage[1];
   fd_wksp_usage( wksp, tags, 1UL, usage );
@@ -210,6 +236,11 @@ bail1:
 
 void
 fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
+
+  if( runner->wave_pool ) {
+    fd_exec_wave_pool_destroy( runner->wave_pool );
+    runner->wave_pool = NULL;
+  }
 
   /* accdb cleanup is handled by the memfd close */
   /* TODO: proper accdb teardown if needed */

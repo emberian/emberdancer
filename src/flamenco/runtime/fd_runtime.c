@@ -5,6 +5,9 @@
 #include "../types/fd_cast.h"
 #include "fd_alut.h"
 #include "fd_executor.h"
+#include "fd_exec_conveyor.h"
+#include "fd_exec_gpu.h"
+#include "fd_zk_sidecar.h"
 #include "fd_hashes.h"
 #include "fd_runtime_stack.h"
 #include "fd_accdb_svm.h"
@@ -31,6 +34,8 @@
 #include "program/vote/fd_vote_state_versioned.h"
 
 FD_STATIC_ASSERT( MAX_STAKE_WEIGHTS==FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS, vat_stake_weights );
+
+extern FD_TL void (*fd_vm_gpu_tls_detach_hook)( fd_runtime_t * rt, fd_bank_t * bank, fd_txn_out_t * txn_out );
 
 /*
    https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank.rs#L1494-L1498
@@ -874,6 +879,10 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
                                   fd_runtime_stack_t * runtime_stack,
                                   fd_capture_ctx_t *   capture_ctx,
                                   int *                is_epoch_boundary ) {
+  /* Begin telescoping GPU slot-end LtHash accumulation when active. */
+  fd_exec_gpu_lthash_slot_begin( bank );
+  fd_zk_sidecar_slot_begin( bank );
+
   /* Cache the Alpenglow migration slot inside the bank so that we can
      read it inside transaction execution. */
   bank->f.alpenglow_migration_slot = fd_alpenglow_migration_slot( bank, accdb );
@@ -1056,7 +1065,8 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
   /* With a valid fee payer, setup only skips acquiring accounts if they
      are known to exceed the loaded accounts data size limit.
      https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L543-L549 */
-  if( FD_UNLIKELY( runtime->accounts.account_cnt<txn_out->accounts.cnt ) ) {
+  ulong spec_bound_cnt = fd_exec_spec_tls_bind ? (ulong)fd_exec_spec_tls_bind->bound_cnt : 0UL;
+  if( FD_UNLIKELY( runtime->accounts.account_cnt + spec_bound_cnt < txn_out->accounts.cnt ) ) {
     txn_out->details.loaded_accounts_data_size = txn_out->details.compute_budget.loaded_accounts_data_size_limit;
     err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
   } else {
@@ -1134,11 +1144,22 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
     memset( acc->owner, 0, sizeof(acc->owner) );
   }
 
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) && (acc->prior_lamports || acc->lamports) ) ) {
+    ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
+    fd_zk_sidecar_record_pre( bank, pubkey->uc, acc->prior_owner, prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
+  }
+
   /* Outside INBAND mode the account is not hashed here.  The in-band
      path captures an account iff prior_lamports or lamports is
      non-zero, and so does this. */
   if( FD_UNLIKELY( bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND ) ) {
-    if( FD_LIKELY( acc->prior_lamports || acc->lamports ) ) fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
+    if( FD_LIKELY( acc->prior_lamports || acc->lamports ) ) {
+      if( fd_exec_gpu_lthash_active( bank ) ) {
+        ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
+        fd_exec_gpu_lthash_record_pre( bank, pubkey->uc, acc->prior_owner, prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
+      }
+      fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
+    }
     return;
   }
 
@@ -1277,8 +1298,12 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
     }
 
     /* Now, we must only save the fee payer if the nonce account was not
-       the fee payer (because that was already saved above). */
-    if( FD_LIKELY( txn_out->accounts.nonce_idx_in_txn!=FD_FEE_PAYER_TXN_IDX ) ) {
+       the fee payer (because that was already saved above).  A fee
+       payer that is a speculative override (not acquired, outside a
+       bundle) is written back by the engine that installed it, from
+       fee_payer_rollback_lamports. */
+    if( FD_LIKELY( txn_out->accounts.nonce_idx_in_txn!=FD_FEE_PAYER_TXN_IDX &&
+                   ( txn_out->accounts.account_acquired[ FD_FEE_PAYER_TXN_IDX ] || txn_out->accounts.is_bundle ) ) ) {
       fd_acc_t * fee_payer_account = txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
       fd_memcpy( fee_payer_account->data, fee_payer_account->prior_data, fee_payer_account->prior_data_len );
       fee_payer_account->data_len = fee_payer_account->prior_data_len;
@@ -1432,6 +1457,9 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
   /* Transaction sanitization.  If a transaction can't be committed, is
      fees-only, or a no-op, we return early. */
   txn_out->err.txn_err = fd_runtime_pre_execute_check( runtime, bank, txn_in, txn_out );
+  if( FD_UNLIKELY( fd_vm_gpu_tls_detach_hook ) ) {
+    fd_vm_gpu_tls_detach_hook( runtime, bank, txn_out );
+  }
   if( FD_UNLIKELY( !txn_out->err.is_committable || txn_out->err.is_noop ) ) {
     /* No fees are collected from these transactions. */
     txn_out->details.execution_fee = 0UL;
@@ -1832,6 +1860,7 @@ fd_runtime_block_execute_finalize( fd_bank_t *               bank,
   if( FD_UNLIKELY( footer && apply_footer( bank, accdb, capture_ctx, footer, 1, shred_version, cache ) ) ) return -1;
   fd_runtime_freeze_sysvars( bank, accdb, capture_ctx );
   fd_runtime_freeze_fees( bank, accdb, capture_ctx );
+  fd_exec_gpu_lthash_slot_finalize( bank, accdb );
   fd_runtime_update_bank_hash( bank, capture_ctx );
   return 0;
 }
@@ -1858,7 +1887,9 @@ fd_runtime_block_footer_end( fd_bank_t *                         bank,
   fd_lthash_add( fd_bank_lthash_locking_modify( bank ), delta );
   fd_bank_lthash_end_locking_modify( bank );
   fd_runtime_freeze_fees( bank, accdb, NULL );
+  fd_exec_gpu_lthash_slot_finalize( bank, accdb );
   fd_runtime_update_bank_hash( bank, NULL );
+  fd_zk_sidecar_slot_finalize( bank, accdb, NULL, 0UL );
 }
 
 /* Mirrors Agave function solana_sdk::transaction_context::find_index_of_account
@@ -1960,7 +1991,7 @@ fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
   return 0U;
 }
 
-static inline int
+int
 fd_runtime_account_is_writable_idx_flat( const ushort        idx,
                                          const fd_pubkey_t * addr_at_idx,
                                          const fd_txn_t *    txn_descriptor,

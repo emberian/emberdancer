@@ -1,5 +1,7 @@
 #include "fd_hashes.h"
 #include "fd_bank.h"
+#include "fd_exec_gpu.h"
+#include "fd_zk_sidecar.h"
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../capture/fd_capture_ctx.h"
 
@@ -141,6 +143,9 @@ fd_hashes_update_pair( uchar const        pubkey[ static FD_HASH_FOOTPRINT ],
                        ulong              data_len,
                        fd_bank_t *        bank,
                        fd_capture_ctx_t * capture_ctx ) {
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
+    fd_zk_sidecar_record_pre( bank, pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len );
+  }
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_lthash_value_t   lthash_prev[1];
     fd_lthash_value_t   lthash_post[1];
@@ -155,6 +160,8 @@ fd_hashes_update_pair( uchar const        pubkey[ static FD_HASH_FOOTPRINT ],
     update_bank_lthash( bank, lthash_prev, lthash_post );
   } else if( bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_RECORD ) {
     fd_bank_lthash_record( bank, pubkey );
+  } else if( fd_exec_gpu_lthash_active( bank ) ) {
+    fd_exec_gpu_lthash_record_pre( bank, pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len );
   }
 
   fd_hashes_capture_account( pubkey, owner, lamports, executable, data, data_len, bank, capture_ctx );

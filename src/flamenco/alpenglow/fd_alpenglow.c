@@ -4,6 +4,8 @@
 #include "../stakes/fd_stakes.h"
 
 #include "../runtime/fd_hashes.h"
+#include "../runtime/fd_exec_gpu.h"
+#include "../runtime/fd_zk_sidecar.h"
 #include "../runtime/fd_pubkey_utils.h"
 #include "../runtime/program/vote/fd_vote_state_versioned.h"
 #include "../runtime/program/vote/fd_vote_codec_tmpl.h"
@@ -487,7 +489,17 @@ vote_account_store( fd_bank_t *                       bank,
   }
   acc->executable = 0;
 
-  fd_vote_queue_store( q, acc, memo );
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
+    ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
+    fd_zk_sidecar_record_pre( bank, acc->pubkey, acc->prior_owner, prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
+  }
+  if( fd_exec_gpu_lthash_active( bank ) ) {
+    ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
+    fd_exec_gpu_lthash_record_pre( bank, acc->pubkey, acc->prior_owner, prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
+    if( memo ) memo->lamports = 0UL;
+  } else {
+    fd_vote_queue_store( q, acc, memo );
+  }
   fd_hashes_capture_account( acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
 
   acc->commit = 1;

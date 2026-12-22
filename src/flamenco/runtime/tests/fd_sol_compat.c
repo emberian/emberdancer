@@ -1,6 +1,8 @@
 #include "fd_solfuzz.h"
 #include "fd_solfuzz_private.h"
 #include "fd_sol_compat.h"
+#include "../fd_exec_wave.h"
+#include "../fd_zk_sidecar.h"
 #include "../../capture/fd_solcap_writer.h"
 #include "fd_gossip_harness.h"
 
@@ -83,7 +85,13 @@ sol_compat_init( int log_level ) {
     FD_LOG_ERR(( "sol_compat_init() called multiple times" ));
   }
 
-  ulong footprint = 22UL<<30;
+  int const wide_wksp = ( getenv( "SOLCAP_DIR" )!=NULL ||
+                          getenv( "EMBERDANCER_SOLCAP_REPLAY" )!=NULL ||
+                          getenv( "EMBERDANCER_SYNTH_CHAIN" )!=NULL ||
+                          getenv( "EMBERDANCER_EXEC_WORKERS" )!=NULL ||
+                          getenv( "EMBERDANCER_GPU" )!=NULL ||
+                          getenv( "EMBERDANCER_GPU_FORCE" )!=NULL );
+  ulong footprint = wide_wksp ? (36UL<<30) : (22UL<<30);
   ulong part_max  = fd_wksp_part_max_est( footprint, 64UL<<10 );
   ulong data_max  = fd_wksp_data_max_est( footprint, part_max );
   wksp = fd_wksp_demand_paged_new( "sol_compat", 42U, part_max, data_max );
@@ -98,6 +106,7 @@ sol_compat_init( int log_level ) {
 
 void
 sol_compat_fini( void ) {
+  fd_zk_sidecar_flush();
   sol_compat_cleanup_runner( runner );
   fd_wksp_delete_anonymous( wksp );
   wksp   = NULL;
@@ -364,4 +373,11 @@ sol_compat_shred_parse_v1( uchar *       out,
 
   fd_solfuzz_runner_leak_check( runner );
   return ok;
+}
+
+int
+sol_compat_prefetch_wire_v1( ulong        next_slot,
+                             char const * wire_path ) {
+  if( !runner || !runner->wave_pool ) return -1;
+  return fd_exec_wave_prefetch_wire_file( runner->wave_pool, next_slot, wire_path );
 }

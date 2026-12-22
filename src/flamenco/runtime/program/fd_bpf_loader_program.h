@@ -520,6 +520,21 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 int
 fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * instr_ctx );
 
+/* fd_bpf_loader_program_prewarm loads program_id into the program cache
+   of bank's fork if it is a deployed BPF program that is visible in
+   bank's slot, exactly as the first instruction to invoke it would, and
+   does nothing otherwise.  It reads the program (and programdata)
+   account through runtime->accdb at bank's fork, so call it before the
+   block's transactions run and with no accdb acquire open on runtime.
+   Safe to call concurrently from threads with their own runtime: the
+   cache admits one loader per program revision and lets different
+   programs load in parallel. */
+
+void
+fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
+                               fd_bank_t *         bank,
+                               fd_pubkey_t const * program_id );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_program_fd_bpf_loader_program_h */

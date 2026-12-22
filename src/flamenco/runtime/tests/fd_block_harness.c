@@ -3,6 +3,11 @@
 #include "../fd_slot_params.h"
 #include "fd_txn_harness.h"
 #include "../fd_runtime.h"
+#include "../fd_exec_gpu.h"
+#include "../fd_exec_wave.h"
+#include "../fd_exec_opt_vault.h"
+#include "../../vm/syscall/fd_vm_syscall.h"
+#include "../fd_zk_sidecar.h"
 #include "../fd_runtime_helpers.h"
 #include "../fd_system_ids.h"
 #include "../fd_runtime_stack_tmpl.h"
@@ -43,7 +48,7 @@ static uchar             solcap_records[ FD_VOTOR_VAT_MAX ][ 121 ];
 
 static void
 solcap_before_slot( fd_exec_test_block_bank_t * b ) {
-  solcap_chain.enabled = getenv( "SOLCAP_CHAIN" ) != NULL;
+  solcap_chain.enabled = (getenv( "SOLCAP_CHAIN" ) != NULL) || (getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL);
   if( !solcap_chain.enabled ) return;
   if( !solcap_chain.slot ) {
     solcap_chain.count = b->blockhash_queue_count;
@@ -217,7 +222,7 @@ fd_solfuzz_pb_block_ctx_destroy( fd_solfuzz_runner_t * runner ) {
   runner->bank->stake_rewards_fork_id = USHORT_MAX;
   fd_stake_rewards_clear( fd_bank_stake_rewards_modify( runner->bank ) );
 
-  if( getenv( "SOLCAP_FOOTER" ) != NULL ) {
+  if( getenv( "SOLCAP_FOOTER" ) != NULL || getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL ) {
     fd_progcache_advance_root( runner->progcache->join, runner->bank->progcache_fork_id );
   } else {
     fd_progcache_reset( runner->progcache->join );
@@ -249,19 +254,23 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   fd_runtime_stack_t * runtime_stack = runner->runtime_stack;
 
   char const * solcap_footer = getenv( "SOLCAP_FOOTER" );
+  int const    synth_chain   = (getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL);
+  int const    chain_mode    = (solcap_footer != NULL) || synth_chain;
   if( solcap_footer != NULL ) {
     solcap_read_marker( solcap_footer );
+  }
+  if( chain_mode ) {
     solcap_before_slot( (fd_exec_test_block_bank_t *)(ulong)&test_ctx->bank );
   }
 
   fd_banks_clear_bank( banks, bank );
 
-  runner->bank->progcache_fork_id = (solcap_footer != NULL)
+  runner->bank->progcache_fork_id = chain_mode
     ? runner->progcache->join->shmem->txn.root
     : fd_progcache_attach_child( runner->progcache->join, fd_progcache_fork_id_initial() );
 
   /* Attach a fork off the runner's root for context loading */
-  fd_accdb_fork_id_t fork_id = (solcap_footer != NULL && solcap_chain.slot)
+  fd_accdb_fork_id_t fork_id = (chain_mode && solcap_chain.slot)
     ? solcap_chain.fork
     : fd_accdb_attach_child( accdb, runner->root_fork_id );
   bank->accdb_fork_id        = fork_id;
@@ -330,7 +339,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   FD_TEST( block_bank->has_features );
   fd_exec_test_feature_set_t const * feature_set = &block_bank->features;
   fd_features_t * features_bm = &bank->f.features;
-  if( !(solcap_footer != NULL && solcap_chain.slot) ) {
+  if( !(chain_mode && solcap_chain.slot) ) {
     fd_solfuzz_pb_create_feature_accounts( accdb, fork_id, feature_set, test_ctx->acct_states, test_ctx->acct_states_count );
   }
   FD_TEST( fd_solfuzz_pb_restore_features( features_bm, feature_set ) );
@@ -364,7 +373,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
   FD_TEST( block_bank->vote_accounts_t_1_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
   FD_TEST( block_bank->vote_accounts_t_2_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
 
-  if( solcap_footer != NULL ) {
+  if( chain_mode ) {
     for( uint j=0U; j<solcap_chain.stake_count; j++ ) {
       fd_solfuzz_block_register_stake_delegation( accdb, fork_id, stake_delegations, solcap_chain.stakes + j );
     }
@@ -376,7 +385,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
     /* Update the stake delegations cache for epoch T */
     fd_pubkey_t pubkey;
     memcpy( &pubkey, test_ctx->acct_states[i].address, sizeof(fd_pubkey_t) );
-    if( solcap_footer != NULL && solcap_chain.enabled &&
+    if( chain_mode && solcap_chain.enabled &&
         !memcmp( test_ctx->acct_states[i].owner, &fd_solana_stake_program_id, 32UL ) ) {
       FD_TEST( solcap_chain.stake_count < 2048U );
       solcap_chain.stakes[ solcap_chain.stake_count++ ] = pubkey;
@@ -536,12 +545,21 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       fd_solcap_writer_init( capture_ctx->capture, solcap_fd );
     }
 
+    fd_exec_gpu_stats_t gpu_st0 = {0};
+    if( fd_exec_gpu_is_enabled() ) {
+      fd_exec_gpu_get_stats( &gpu_st0 );
+      fd_exec_gpu_lthash_slot_begin( runner->bank );
+    }
+    fd_zk_sidecar_slot_begin( runner->bank );
+
     fd_rewards_recalculate_partitioned_rewards( runner->bank, runner->accdb, runner->runtime_stack, capture_ctx );
 
     /* Process new epoch may push a new spad frame onto the runtime spad. We should make sure this frame gets
        cleared (if it was allocated) before executing the block. */
-    int const solcap_mode = (getenv( "SOLCAP_FOOTER" ) != NULL);
-    int const solcap_tx_trace = solcap_mode && (getenv( "EMBERDANCER_QUIET_TX" ) == NULL);
+    int const solcap_mode   = (getenv( "SOLCAP_FOOTER" ) != NULL);
+    int const synth_chain   = (getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL);
+    int const bench_metrics = solcap_mode || synth_chain || (getenv( "EMBERDANCER_BENCH_METRICS" ) != NULL);
+    int const solcap_tx_trace = bench_metrics && (getenv( "EMBERDANCER_QUIET_TX" ) == NULL);
     if( solcap_mode ) {
       ulong const * restart = fd_sysvar_cache_last_restart_slot_read( runner->runtime->sysvar_cache );
       FD_TEST( restart );
@@ -567,46 +585,66 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       fclose( w );
     }
 
-    /* Sequential transaction execution.  Continue processing
-       transactions even if a prior one was uncommitable. */
     int has_err = 0;
-    /* fd_txn_out_t is ~10 MiB (inlined rollback/sysvar buffers), which
-       overflows a tile's 8 MiB stack (FD_TILE_PRIVATE_STACK_SZ) when run
-       under the multi-tile sol_compat harness.  Allocate it from the
-       per-runner spad instead (one buffer, reused each iteration).  Must
-       be the spad, not static, since runner tiles execute concurrently. */
-    fd_txn_out_t * txn_out = fd_spad_alloc( runner->spad, alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
-    for( ulong i=0UL; i<txn_cnt; i++ ) {
-      fd_txn_p_t * txn = &txn_ptrs[i];
+    fd_exec_wave_stats_t wstats;
+    memset( &wstats, 0, sizeof(wstats) );
+    int used_wave = 0;
 
-      /* Execute the transaction against the runtime */
-      res = FD_RUNTIME_EXECUTE_SUCCESS;
-      fd_txn_in_t  txn_in = { .txn = txn, .bundle.is_bundle = 0 };
-      fd_runtime_t * runtime = runner->runtime;
-      fd_log_collector_t log[1];
-      runtime->log.log_collector = log;
-      fd_solfuzz_txn_ctx_exec( runner, runtime, &txn_in, &res, txn_out, 1 );
-      if( solcap_tx_trace ) {
-        fprintf( stderr, "tx %lu %d %d %u %lu\n", i, res, txn_out->err.exec_err,
-                 res ? txn_out->err.custom_err : 0U,
-                 txn_out->details.compute_budget.compute_unit_limit -
-                 txn_out->details.compute_budget.compute_meter );
+    if( runner->wave_pool != NULL ) {
+      used_wave = 1;
+      fd_exec_wave_tx_summary_t * sums = solcap_tx_trace && txn_cnt
+        ? fd_spad_alloc( runner->spad, alignof(fd_exec_wave_tx_summary_t), txn_cnt * sizeof(fd_exec_wave_tx_summary_t) )
+        : NULL;
+      int all_ok = fd_exec_wave_execute_block( runner->wave_pool, runner->bank, txn_ptrs, txn_cnt, sums, &wstats );
+      has_err = !all_ok;
+      if( sums ) {
+        for( ulong i=0UL; i<txn_cnt; i++ ) {
+          fprintf( stderr, "tx %lu %d %d %u %lu\n",
+                   i, sums[i].res, sums[i].exec_err, sums[i].custom_err, sums[i].cu_used );
+          if( !sums[i].committable ) {
+            fprintf( stderr, "cancel %lu err %d\n", i, sums[i].res );
+          }
+        }
       }
-      txn_out->err.exec_err = res;
-
-      if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
-        if( solcap_tx_trace ) fprintf( stderr, "cancel %lu err %d\n", i, res );
-        fd_runtime_cancel_txn( runtime, NULL, NULL, txn_out );
-        has_err = 1;
-        continue;
+    } else {
+      if( fd_exec_gpu_is_enabled() && (solcap_mode || getenv( "EMBERDANCER_SIGVERIFY" ) != NULL) ) {
+        int all_sigs_ok = 1;
+        (void)fd_exec_gpu_verify_block_txns( txn_ptrs, txn_cnt, &all_sigs_ok );
+        if( getenv( "EMBERDANCER_SIGVERIFY" ) != NULL && !all_sigs_ok ) return 0;
       }
+      /* Sequential transaction execution.  Continue processing
+         transactions even if a prior one was uncommitable. */
+      fd_txn_out_t * txn_out = fd_spad_alloc( runner->spad, alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
+      for( ulong i=0UL; i<txn_cnt; i++ ) {
+        fd_txn_p_t * txn = &txn_ptrs[i];
 
-      /* Finalize the transaction */
-      fd_runtime_commit_txn( runtime, runner->bank, NULL, txn_out );
+        res = FD_RUNTIME_EXECUTE_SUCCESS;
+        fd_txn_in_t  txn_in = { .txn = txn, .bundle.is_bundle = 0 };
+        fd_runtime_t * runtime = runner->runtime;
+        fd_log_collector_t log[1];
+        runtime->log.log_collector = log;
+        fd_solfuzz_txn_ctx_exec( runner, runtime, &txn_in, &res, txn_out, 1 );
+        if( solcap_tx_trace ) {
+          fprintf( stderr, "tx %lu %d %d %u %lu\n", i, res, txn_out->err.exec_err,
+                   res ? txn_out->err.custom_err : 0U,
+                   txn_out->details.compute_budget.compute_unit_limit -
+                   txn_out->details.compute_budget.compute_meter );
+        }
+        txn_out->err.exec_err = res;
 
-      if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
-        has_err = 1;
-        continue;
+        if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
+          if( solcap_tx_trace ) fprintf( stderr, "cancel %lu err %d\n", i, res );
+          fd_runtime_cancel_txn( runtime, NULL, NULL, txn_out );
+          has_err = 1;
+          continue;
+        }
+
+        fd_runtime_commit_txn( runtime, runner->bank, NULL, txn_out );
+
+        if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
+          has_err = 1;
+          continue;
+        }
       }
     }
 
@@ -614,10 +652,68 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
        updated in the blockhash queue. */
     runner->bank->f.poh = *poh;
     /* Finalize the block */
+    long t_fin0 = bench_metrics ? fd_log_wallclock() : 0L;
     if( solcap_mode ) {
       FD_TEST( !fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, &solcap_marker.footer, solcap_version, NULL ) );
     } else {
       fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
+    }
+    fd_zk_sidecar_slot_finalize( runner->bank, runner->accdb, txn_ptrs, txn_cnt );
+    if( bench_metrics && used_wave ) {
+      double fin_ms = (double)(fd_log_wallclock() - t_fin0) / 1e6;
+      if( fd_exec_gpu_is_enabled() && !wstats.lthash_used_gpu ) {
+        fd_exec_gpu_stats_t gpu_st1 = {0};
+        fd_exec_gpu_get_stats( &gpu_st1 );
+        if( gpu_st1.lthash_slots > gpu_st0.lthash_slots ) {
+          ulong d_touches = gpu_st1.lthash_write_touches - gpu_st0.lthash_write_touches;
+          ulong d_unique  = gpu_st1.lthash_unique_accts  - gpu_st0.lthash_unique_accts;
+          wstats.lthash_used_gpu         = 1;
+          wstats.total_acct_commits      = d_touches;
+          wstats.unique_dirty_accts      = d_unique;
+          wstats.telescoped_writes_saved = d_touches >= d_unique ? (d_touches - d_unique) : 0UL;
+          wstats.lthash_ms               = (double)(gpu_st1.lthash_gpu_ns - gpu_st0.lthash_gpu_ns) / 1e6;
+        }
+      }
+      fprintf( stderr,
+               "wave_stats slot %lu tx %lu waves %lu max_w %lu sbpf %lu cpu_tx %lu gpu_tx %lu "
+               "sigs %lu sig_gpu %d sig_pipe %d lt_gpu %d dirty %lu/%lu saved %lu arb_dem %lu "
+               "sig_ms %.3f dag_ms %.3f exec_ms %.3f vm_cpu_ms %.3f vm_gpu_ms %.3f lt_ms %.3f fin_ms %.3f\n",
+               runner->bank->f.slot, wstats.txn_cnt, wstats.wave_cnt, wstats.max_wave_width,
+               wstats.sbpf_txn_cnt, wstats.cpu_txns_executed, wstats.gpu_txns_executed,
+               wstats.sig_cnt, wstats.sigverify_used_gpu, wstats.sigverify_pipelined_hit,
+               wstats.lthash_used_gpu, wstats.unique_dirty_accts, wstats.total_acct_commits,
+               wstats.telescoped_writes_saved, wstats.failed_arb_demoted_locks,
+               wstats.sigverify_ms, wstats.dag_ms, wstats.exec_wall_ms,
+               wstats.vm_cpu_cum_ms, wstats.vm_gpu_ms, wstats.lthash_ms, fin_ms );
+      fprintf( stderr,
+               "wave_stage slot %lu workers %u engine %d load_ms %.3f exec_ms %.3f commit_ms %.3f "
+               "sched_ms %.3f idle_ms %.3f vm_setup_ms %.3f vm_commit_ms %.3f cpi_setup_ms %.3f cpi_commit_ms %.3f cpu_ms %.3f "
+               "pc_pull_ms %.3f pc_load_ms %.3f pc_miss %lu pc_evict %lu crit_ms %.3f serial_ms %.3f "
+               "prewarm_ms %.3f prewarm_cnt %lu pc_spill %lu pc_class_full %lu engine_probe_ms %.3f\n",
+               runner->bank->f.slot, wstats.workers, wstats.used_block_engine,
+               wstats.load_cum_ms, wstats.exec_cum_ms, wstats.commit_cum_ms,
+               wstats.sched_cum_ms, wstats.idle_cum_ms, wstats.vm_setup_cum_ms,
+               wstats.vm_commit_cum_ms, wstats.cpi_setup_cum_ms, wstats.cpi_commit_cum_ms,
+               wstats.worker_cpu_cum_ms,
+               wstats.progcache_pull_cum_ms, wstats.progcache_load_cum_ms,
+               wstats.progcache_miss_cnt, wstats.progcache_evict_cnt,
+               wstats.crit_path_ms, wstats.serial_ms,
+               wstats.prewarm_ms, wstats.prewarm_cnt,
+               wstats.progcache_spill_cnt, wstats.progcache_class_full_cnt,
+               wstats.engine_probe_ms );
+
+      /* Shared-vault engine and PDA memo cache counters, cumulative
+         since process start */
+      fd_exec_opt_vault_stats_t ov[1];
+      ulong                     pda_hit, pda_miss, pda_skip;
+      fd_exec_opt_vault_get_stats( ov );
+      fd_vm_pda_cache_stats( &pda_hit, &pda_miss, &pda_skip );
+      fprintf( stderr,
+               "optv_stats slot %lu blocks %lu waves %lu spec %lu accepted %lu unchanged %lu credits %lu debits %lu "
+               "changed %lu stale %lu serial %lu tracked_vms %lu pda_hit %lu pda_miss %lu pda_skip %lu\n",
+               runner->bank->f.slot, ov->opt_blocks, ov->opt_waves, ov->speculative_txns_run, ov->parallel_committed_txns,
+               ov->unchanged_checks_ok, ov->credit_merges, ov->debit_merges, ov->changed_fallbacks, ov->stale_fallbacks,
+               ov->serial_txns_run, ov->tracked_vms, pda_hit, pda_miss, pda_skip );
     }
 
     return !has_err;
@@ -785,21 +881,25 @@ fd_solfuzz_pb_block_run( fd_solfuzz_runner_t * runner,
       return 0;
     }
 
-    int const solcap_mode = (getenv( "SOLCAP_FOOTER" ) != NULL);
-    long  started      = solcap_mode ? fd_log_wallclock() : 0L;
-    long  cycle        = solcap_mode ? fd_tickcount()     : 0L;
+    int const solcap_mode   = (getenv( "SOLCAP_FOOTER" ) != NULL);
+    int const synth_chain   = (getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL);
+    int const bench_metrics = solcap_mode || synth_chain || (getenv( "EMBERDANCER_BENCH_METRICS" ) != NULL);
+    long  started      = bench_metrics ? fd_log_wallclock() : 0L;
+    long  cycle        = bench_metrics ? fd_tickcount()     : 0L;
     ulong ticks_before = runner->runtime->metrics.vm_exec_cum_ticks;
 
     /* Execute the constructed block against the runtime. */
     int is_committable = fd_solfuzz_block_ctx_exec( runner, txn_ptrs, txn_cnt, &poh );
 
-    if( solcap_mode ) {
+    if( bench_metrics ) {
       long ns    = fd_log_wallclock() - started;
       long ticks = fd_tickcount()     - cycle;
       fprintf( stderr, "runtime %ld tsc %ld\n", ns, ticks );
       fprintf( stderr, "VM ticks %lu tx %lu\n",
                runner->runtime->metrics.vm_exec_cum_ticks - ticks_before, txn_cnt );
-      solcap_after_slot( runner->bank );
+      if( solcap_mode || synth_chain ) {
+        solcap_after_slot( runner->bank );
+      }
     }
 
     /* Start saving block exec results */

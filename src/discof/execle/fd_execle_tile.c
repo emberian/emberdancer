@@ -12,6 +12,8 @@
 #include "../../disco/metrics/generated/fd_metrics_enums.h"
 #include "../../discof/fd_startup.h"
 #include "../../flamenco/runtime/fd_runtime.h"
+#include "../../flamenco/runtime/fd_exec_conveyor.h"
+#include "../../flamenco/vm/fd_vm_trjitt.h"
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
@@ -780,6 +782,17 @@ privileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_execle_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_execle_tile_t), sizeof(fd_execle_tile_t) );
   FD_TEST( fd_rng_secure( &ctx->rebate_seed, sizeof(ctx->rebate_seed) ) );
+
+  char const * ed_lib  = fd_pod_query_cstr( topo->props, "emberdancer.trjitt_lib", NULL );
+  char const * ed_mode = fd_pod_query_cstr( topo->props, "emberdancer.vm_mode", "interp" );
+  uint         ed_wkrs = fd_pod_query_uint( topo->props, "emberdancer.jit_workers", 0U );
+  int          ed_fast = fd_pod_query_int ( topo->props, "emberdancer.token_cpi_fastpath", 0 );
+  if( FD_UNLIKELY( (ed_lib && ed_lib[0]) || (ed_mode && strcmp( ed_mode, "interp" )!=0) ) ) {
+    (void)fd_vm_trjitt_init_pre_sandbox( ed_lib, ed_mode, ed_wkrs );
+  }
+  if( FD_UNLIKELY( ed_fast ) ) {
+    fd_exec_conveyor_set_token_fastpath( 1 );
+  }
 }
 
 static void

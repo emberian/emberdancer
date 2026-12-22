@@ -300,6 +300,11 @@ fd_config_extract_pod( uchar *       pod,
 
   CFG_POP      ( ulong,  development.accdb.partition_size_gib             );
 
+  CFG_POP      ( cstr,   development.emberdancer.trjitt_lib               );
+  CFG_POP      ( cstr,   development.emberdancer.vm_mode                  );
+  CFG_POP      ( uint,   development.emberdancer.jit_workers              );
+  CFG_POP      ( bool,   development.emberdancer.token_cpi_fastpath       );
+
   CFG_POP      ( bool,   development.hugetlbfs.min_size                   );
 
   if( FD_UNLIKELY( !fd_config_extract_podf( pod, &config->firedancer ) ) ) return NULL;

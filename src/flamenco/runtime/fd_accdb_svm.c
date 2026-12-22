@@ -1,6 +1,8 @@
 #include "fd_accdb_svm.h"
 #include "fd_hashes.h"
 #include "fd_bank.h"
+#include "fd_exec_gpu.h"
+#include "fd_zk_sidecar.h"
 #include "../capture/fd_capture_ctx.h"
 #include "../events/fd_event_runtime.h"
 
@@ -41,6 +43,9 @@ fd_accdb_svm_open_rw( fd_bank_t *             bank,
   update->skip_event_diff = 0;
   fd_memcpy( update->owner_before, acc.owner, 32UL );
 
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
+    fd_zk_sidecar_record_pre( bank, acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len );
+  }
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_lthash_value_t hash[1];
     fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, hash );
@@ -48,6 +53,8 @@ fd_accdb_svm_open_rw( fd_bank_t *             bank,
     fd_lthash_value_t * bank_lthash = fd_bank_lthash_locking_modify( bank );
     fd_lthash_sub( bank_lthash, hash );
     fd_bank_lthash_end_locking_modify( bank );
+  } else if( fd_exec_gpu_lthash_active( bank ) ) {
+    fd_exec_gpu_lthash_record_pre( bank, acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len );
   }
 
   return acc;
@@ -160,8 +167,13 @@ fd_accdb_svm_remove( fd_bank_t *         bank,
   ulong burned = acc.lamports;
 
   fd_lthash_value_t hash[1]; /* read by fd_hashes_update_simple only in INBAND mode */
+  if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
+    fd_zk_sidecar_record_pre( bank, acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len );
+  }
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, hash );
+  } else if( fd_exec_gpu_lthash_active( bank ) ) {
+    fd_exec_gpu_lthash_record_pre( bank, acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len );
   }
 
   bank->f.capitalization -= burned;

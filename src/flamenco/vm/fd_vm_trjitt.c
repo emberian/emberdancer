@@ -7,6 +7,7 @@
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
+#include "../../ballet/sha256/fd_sha256.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -183,12 +184,58 @@ struct fd_vm_trjitt_scratch {
 };
 typedef struct fd_vm_trjitt_scratch fd_vm_trjitt_scratch_t;
 
+#define FD_TRJITT_DIGEST_MEMO_SETS (512U)
+#define FD_TRJITT_DIGEST_MEMO_MASK (FD_TRJITT_DIGEST_MEMO_SETS - 1U)
+#define FD_TRJITT_DIGEST_MEMO_WAYS (4U)
+
+struct fd_vm_trjitt_entry;
+
+struct fd_vm_trjitt_digest_memo {
+  struct fd_progcache_rec const * rec;
+  fd_progcache_fork_id_t          xid;
+  fd_pubkey_t                     prog;
+  ulong                           deploy_slot;
+  ulong                           feature_slot;
+  ulong                           data_gaddr;
+  uchar const *                   rodata_ptr;
+  ulong                           rodata_sz;
+  ulong const *                   text_ptr;
+  ulong                           text_sz;
+  ulong                           text_off;
+  ulong                           entry_pc;
+  ulong                           sbpf_version;
+  uint                            syscall_set;
+  uint                            max_call_depth;
+  uchar                           check_align;
+  uchar                           check_size;
+  ulong                           canary0;
+  ulong                           canary1;
+  struct fd_vm_trjitt_entry *     cached_entry;
+  ulong                           cached_gen;
+  uchar                           sha256[ 32 ];
+};
+typedef struct fd_vm_trjitt_digest_memo fd_vm_trjitt_digest_memo_t;
+
 struct fd_vm_trjitt_tls {
-  ulong                     qs_seq;        /* even = quiescent, odd = active */
-  ulong                     depth;         /* current nested trjitt CPI depth */
-  ulong                     frames_cap;    /* allocated pointer slots */
-  fd_vm_trjitt_scratch_t ** frames;        /* independent per-depth frames */
-  struct fd_vm_trjitt_tls * next;          /* global intrusive list for RCU */
+  ulong                       qs_seq;        /* even = quiescent, odd = active RCU reader */
+  ulong                       rcu_depth;     /* outermost RCU reader guard nesting */
+  ulong                       depth;         /* current nested trjitt CPI scratch depth */
+  ulong                       frames_cap;    /* allocated pointer slots */
+  fd_vm_trjitt_scratch_t **   frames;        /* independent per-depth frames */
+  struct fd_vm_trjitt_tls *   rcu_next;      /* append-only global intrusive list for RCU */
+  struct fd_vm_trjitt_tls *   free_next;     /* recycled TLS pool link on thread exit */
+
+  /* Per-invocation counters live here, not in g_trjitt: a shared counter
+     bumped by every executor thread on every VM invocation keeps its
+     cache line bouncing between all of their cores.  Written only by
+     the owning thread; fd_vm_trjitt_get_stats sums them over tls_head. */
+  ulong                       stat_total_calls;
+  ulong                       stat_tier0_interp_calls;
+  ulong                       stat_native_calls;
+  ulong                       stat_scratch_clean_ticks; /* re-zeroing scratch stack/heap after native calls */
+  ulong                       stat_digest_ticks;        /* SHA-256 of program code on a digest-memo miss    */
+  uchar                       memo_hand[ FD_TRJITT_DIGEST_MEMO_SETS ];
+  fd_vm_trjitt_digest_memo_t  digest_memo[ FD_TRJITT_DIGEST_MEMO_SETS ][ FD_TRJITT_DIGEST_MEMO_WAYS ];
 };
 typedef struct fd_vm_trjitt_tls fd_vm_trjitt_tls_t;
 
@@ -321,6 +368,7 @@ trjitt_clean_zero_aligned( uchar * restrict buf,
 #define FD_TRJITT_SLOT_EMPTY       (0U)
 #define FD_TRJITT_SLOT_CLAIMING    (1U)
 #define FD_TRJITT_SLOT_READY       (2U)
+#define FD_TRJITT_SLOT_TOMBSTONE   (3U)
 
 #define FD_TRJITT_CSTATE_UNQUEUED     (0U)
 #define FD_TRJITT_CSTATE_QUEUED_QUICK (1U)
@@ -332,12 +380,18 @@ trjitt_clean_zero_aligned( uchar * restrict buf,
 struct __attribute__((aligned(64))) fd_vm_trjitt_entry {
   uint                slot_state;
   uint                compile_state;
+  uchar               clock_ref;
+  uchar               check_align;
+  uchar               check_size;
+  uchar               _pad0;
+  ulong               generation;
 
-  /* Immutable lookup key once slot_state == READY */
+  /* Full cryptographic & protocol identity once slot_state == READY */
   fd_pubkey_t         prog;
+  uchar               code_sha256[ 32 ];
   ulong               deploy_slot;
   ulong               feature_slot;
-  ulong               text_tag;
+  ulong               rodata_sz;
   ulong               text_sz;
   ulong               text_off;
   ulong               entry_pc;
@@ -362,9 +416,16 @@ typedef struct fd_vm_trjitt_entry fd_vm_trjitt_entry_t;
 
 struct fd_vm_trjitt_job {
   fd_vm_trjitt_entry_t * entry;
+  ulong                  generation;
   int                    is_full_promo; /* 0 = Tier-1 Quick, 1 = Tier-2 Full */
 };
 typedef struct fd_vm_trjitt_job fd_vm_trjitt_job_t;
+
+struct fd_vm_trjitt_retired {
+  TrjittHostProgram *           prog;
+  struct fd_vm_trjitt_retired * next;
+};
+typedef struct fd_vm_trjitt_retired fd_vm_trjitt_retired_t;
 
 #define FD_TRJITT_MAX_WORKERS (32U)
 
@@ -372,6 +433,7 @@ struct fd_vm_trjitt_global {
   int                           mode;
   int                           lib_loaded;
   int                           shutting_down;
+  int                           sealed;        /* set by fd_vm_trjitt_seal_for_sandbox: no further compilation */
   int                           exec_cpu;
   uint                          max_call_depth;
   ulong                         max_cpi_depth;
@@ -391,8 +453,12 @@ struct fd_vm_trjitt_global {
   fn_lean_fini_thread_t         fn_lean_fini_thread;
   fn_lean_abi_ver_t             fn_lean_abi_ver;
 
-  /* Open-addressed lock-free program table */
+  /* Open-addressed lock-free program table + Clock eviction & RCU retirement */
   fd_vm_trjitt_entry_t          table[ FD_TRJITT_TABLE_CAP ];
+  uint                          clock_hand;
+  pthread_mutex_t               evict_lock;
+  pthread_mutex_t               retire_lock;
+  fd_vm_trjitt_retired_t *      retired_head;
   pthread_mutex_t               sync_compile_lock;
 
   /* Background compiler queue (never blocks the executor thread!) */
@@ -406,20 +472,27 @@ struct fd_vm_trjitt_global {
   uint                          num_workers;
   pthread_t                     workers[ FD_TRJITT_MAX_WORKERS ];
 
-  /* Intrusive TLS list for lock-free quiescent-state RCU & teardown */
+  /* Intrusive TLS list for lock-free quiescent-state RCU & thread-churn recycling */
   pthread_key_t                 tls_key;
   int                           tls_key_ok;
   fd_vm_trjitt_tls_t *          tls_head;
+  pthread_mutex_t               tls_pool_lock;
+  fd_vm_trjitt_tls_t *          free_tls_head;
+  ulong                         free_tls_cnt;
 
   /* Atomic telemetry */
   ulong                         stat_total_calls;
   ulong                         stat_tier0_interp_calls;
   ulong                         stat_native_calls;
+  ulong                         stat_scratch_clean_ticks; /* always 0: kept per thread, summed by TRJITT_STAT_SUM */
+  ulong                         stat_digest_ticks;        /* likewise */
   ulong                         stat_quick_compiles;
   ulong                         stat_full_compiles;
   ulong                         stat_other_compiles;
   ulong                         stat_tier2_promotions;
   ulong                         stat_queue_drops;
+  ulong                         stat_evictions;
+  ulong                         stat_tls_recycled;
   ulong                         stat_code_bytes;
   ulong                         stat_max_exec_stall_ns;
 };
@@ -477,21 +550,102 @@ trjitt_atomic_max( ulong * dst,
   }
 }
 
+/* Bumps a per-invocation counter.  tls is NULL only when its allocation
+   failed, in which case the shared counter is the fallback. */
+#define TRJITT_COUNT( tls, field ) do {                                                    \
+    fd_vm_trjitt_tls_t * _tls = (tls);                                                     \
+    if( FD_LIKELY( _tls ) ) __atomic_store_n( &_tls->field, _tls->field + 1UL, __ATOMIC_RELAXED ); \
+    else                    __atomic_fetch_add( &g_trjitt.field, 1UL, __ATOMIC_RELAXED );  \
+  } while(0)
+
+/* Shared fallback counter plus every thread's own. */
+#define TRJITT_STAT_SUM( field ) __extension__({                                           \
+    ulong _sum = __atomic_load_n( &g_trjitt.field, __ATOMIC_RELAXED );                     \
+    for( fd_vm_trjitt_tls_t * _t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE ); \
+         _t; _t = _t->rcu_next ) _sum += __atomic_load_n( &_t->field, __ATOMIC_RELAXED );  \
+    _sum; })
+
+static inline void
+trjitt_rcu_read_enter( fd_vm_trjitt_tls_t * tls ) {
+  if( FD_LIKELY( tls != NULL ) ) {
+    if( tls->rcu_depth == 0UL ) {
+      ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
+      __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_SEQ_CST );
+    }
+    tls->rcu_depth++;
+  }
+}
+
+static inline void
+trjitt_rcu_read_leave( fd_vm_trjitt_tls_t * tls ) {
+  if( FD_LIKELY( tls != NULL ) ) {
+    tls->rcu_depth--;
+    if( tls->rcu_depth == 0UL ) {
+      ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
+      __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_RELEASE );
+    }
+  }
+}
+
 static void
 trjitt_tls_destructor( void * ptr ) {
-  /* TLS nodes remain linked in g_trjitt.tls_head so lock-free RCU traversal is
-     never invalidated during process lifetime; mark quiescent and release maps
-     if desired at process teardown. */
+  /* TLS nodes remain linked in g_trjitt.tls_head (via rcu_next) so lock-free RCU
+     traversal is never invalidated; on thread exit we mark quiescence, release
+     deep or excess mmap scratch frames back to the OS, and recycle the TLS node
+     onto g_trjitt.free_tls_head so dynamic thread churn leaks 0 bytes! */
   fd_vm_trjitt_tls_t * tls = (fd_vm_trjitt_tls_t *)ptr;
   if( !tls ) return;
+  t_trjitt_tls   = NULL;
+  tls->rcu_depth = 0UL;
+  tls->depth     = 0UL;
+  memset( tls->digest_memo, 0, sizeof(tls->digest_memo) );
   ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
   if( s & 1UL ) __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_RELEASE );
+
+  pthread_mutex_lock( &g_trjitt.tls_pool_lock );
+  int const keep_warm = (g_trjitt.free_tls_cnt < 16UL);
+  for( ulong d = 0UL; d < tls->frames_cap; d++ ) {
+    fd_vm_trjitt_scratch_t * sc = tls->frames[ d ];
+    if( !sc ) continue;
+    if( !keep_warm || d >= 2UL ) {
+      trjitt_munmap_la48( sc->stack, sc->stack_cap );
+      trjitt_munmap_la48( sc->heap,  sc->heap_cap  );
+      free( sc );
+      tls->frames[ d ] = NULL;
+    } else {
+      if( sc->stack && sc->stack_cap ) trjitt_clean_zero_aligned( sc->stack, sc->stack_cap );
+      if( sc->heap  && sc->heap_cap  ) trjitt_clean_zero_aligned( sc->heap,  sc->heap_cap  );
+    }
+  }
+  tls->free_next         = g_trjitt.free_tls_head;
+  g_trjitt.free_tls_head = tls;
+  g_trjitt.free_tls_cnt++;
+  pthread_mutex_unlock( &g_trjitt.tls_pool_lock );
 }
 
 static fd_vm_trjitt_tls_t *
 trjitt_get_tls( void ) {
   fd_vm_trjitt_tls_t * tls = t_trjitt_tls;
   if( FD_LIKELY( tls != NULL ) ) return tls;
+
+  pthread_mutex_lock( &g_trjitt.tls_pool_lock );
+  if( g_trjitt.free_tls_head != NULL ) {
+    tls                    = g_trjitt.free_tls_head;
+    g_trjitt.free_tls_head = tls->free_next;
+    tls->free_next         = NULL;
+    if( g_trjitt.free_tls_cnt > 0UL ) g_trjitt.free_tls_cnt--;
+    pthread_mutex_unlock( &g_trjitt.tls_pool_lock );
+
+    tls->rcu_depth = 0UL;
+    tls->depth     = 0UL;
+    if( g_trjitt.tls_key_ok ) {
+      (void)pthread_setspecific( g_trjitt.tls_key, tls );
+    }
+    __atomic_fetch_add( &g_trjitt.stat_tls_recycled, 1UL, __ATOMIC_RELAXED );
+    t_trjitt_tls = tls;
+    return tls;
+  }
+  pthread_mutex_unlock( &g_trjitt.tls_pool_lock );
 
   tls = (fd_vm_trjitt_tls_t *)calloc( 1UL, sizeof(fd_vm_trjitt_tls_t) );
   if( FD_UNLIKELY( !tls ) ) return NULL;
@@ -512,7 +666,7 @@ trjitt_get_tls( void ) {
   /* Lock-free prepend to g_trjitt.tls_head for quiescent-state RCU */
   fd_vm_trjitt_tls_t * head = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_RELAXED );
   do {
-    tls->next = head;
+    tls->rcu_next = head;
   } while( !__atomic_compare_exchange_n( &g_trjitt.tls_head, &head, tls, 1,
                                          __ATOMIC_RELEASE, __ATOMIC_RELAXED ) );
 
@@ -577,13 +731,44 @@ trjitt_rcu_synchronize( void ) {
   __atomic_thread_fence( __ATOMIC_SEQ_CST );
   for( fd_vm_trjitt_tls_t * t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE );
        t != NULL;
-       t = t->next ) {
+       t = t->rcu_next ) {
     ulong s0 = __atomic_load_n( &t->qs_seq, __ATOMIC_ACQUIRE );
     if( !(s0 & 1UL) ) continue; /* already quiescent */
     while( __atomic_load_n( &t->qs_seq, __ATOMIC_ACQUIRE ) == s0 ) {
       struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000L }; /* 50 us */
       nanosleep( &ts, NULL );
     }
+  }
+}
+
+static void
+trjitt_retire_prog_rcu( TrjittHostProgram * old_prog ) {
+  if( !old_prog || !g_trjitt.fn_free ) return;
+  fd_vm_trjitt_retired_t * node = (fd_vm_trjitt_retired_t *)malloc( sizeof(fd_vm_trjitt_retired_t) );
+  if( FD_UNLIKELY( !node ) ) return;
+  node->prog = old_prog;
+  pthread_mutex_lock( &g_trjitt.retire_lock );
+  node->next            = g_trjitt.retired_head;
+  g_trjitt.retired_head = node;
+  pthread_mutex_unlock( &g_trjitt.retire_lock );
+}
+
+static void
+trjitt_reap_retired_rcu( void ) {
+  pthread_mutex_lock( &g_trjitt.retire_lock );
+  fd_vm_trjitt_retired_t * list = g_trjitt.retired_head;
+  g_trjitt.retired_head         = NULL;
+  pthread_mutex_unlock( &g_trjitt.retire_lock );
+  if( !list ) return;
+
+  trjitt_rcu_synchronize();
+  while( list ) {
+    fd_vm_trjitt_retired_t * nxt = list->next;
+    if( list->prog && g_trjitt.fn_free ) {
+      g_trjitt.fn_free( list->prog );
+    }
+    free( list );
+    list = nxt;
   }
 }
 
@@ -741,6 +926,7 @@ trjitt_compile_from_snapshot( fd_vm_trjitt_entry_t * e,
 
 static void
 trjitt_enqueue_bg_nonblocking( fd_vm_trjitt_entry_t * e,
+                               ulong                  generation,
                                int                    is_full_promo ) {
   /* Use trylock so an executor thread NEVER waits on a background worker! */
   if( pthread_mutex_trylock( &g_trjitt.q_lock ) != 0 ) {
@@ -760,6 +946,7 @@ trjitt_enqueue_bg_nonblocking( fd_vm_trjitt_entry_t * e,
 
   g_trjitt.q_buf[ g_trjitt.q_cnt++ ] = (fd_vm_trjitt_job_t){
     .entry         = e,
+    .generation    = generation, /* the one the caller validated, so a recycled entry drops the job */
     .is_full_promo = is_full_promo,
   };
   /* Broadcast so non-fast-lane workers wake when worker 0 skips a Full promo job! */
@@ -790,7 +977,7 @@ trjitt_parse_cpulist( char const * spec,
       p = end;
     }
     for( long c = a; c <= b; c++ ) {
-      CPU_SET( (int)c, out );
+      CPU_SET( (size_t)c, out );
       added++;
     }
   }
@@ -806,7 +993,7 @@ trjitt_pin_bg_worker_off_exec_cpu( ulong worker_idx ) {
 
   if( env_cpus && *env_cpus && trjitt_parse_cpulist( env_cpus, &desired ) ) {
     for( int c = 0; c < 64 && c < CPU_SETSIZE; c++ ) {
-      if( CPU_ISSET( c, &desired ) ) allowed[ found++ ] = c;
+      if( CPU_ISSET( (size_t)c, &desired ) ) allowed[ found++ ] = c;
     }
   } else {
     /* Probe all CPUs allowed in our cgroup cpuset excluding exec_cpu. */
@@ -815,7 +1002,7 @@ trjitt_pin_bg_worker_off_exec_cpu( ulong worker_idx ) {
       if( c == exec_cpu ) continue;
       cpu_set_t probe;
       CPU_ZERO( &probe );
-      CPU_SET( c, &probe );
+      CPU_SET( (size_t)c, &probe );
       if( sched_setaffinity( 0, sizeof(probe), &probe ) == 0 ) {
         allowed[ found++ ] = c;
       }
@@ -830,14 +1017,14 @@ trjitt_pin_bg_worker_off_exec_cpu( ulong worker_idx ) {
        from piling onto the lowest-numbered core in the mask! */
     if( found <= (int)g_trjitt.num_workers || found <= 4 ) {
       int target_cpu = allowed[ worker_idx % (ulong)found ];
-      CPU_SET( target_cpu, &desired );
+      CPU_SET( (size_t)target_cpu, &desired );
     } else {
-      for( int i = 0; i < found; i++ ) CPU_SET( allowed[i], &desired );
+      for( int i = 0; i < found; i++ ) CPU_SET( (size_t)allowed[i], &desired );
     }
     (void)sched_setaffinity( 0, sizeof(desired), &desired );
   } else if( g_trjitt.exec_cpu >= 0 && g_trjitt.exec_cpu < CPU_SETSIZE ) {
     CPU_ZERO( &desired );
-    CPU_SET( g_trjitt.exec_cpu, &desired );
+    CPU_SET( (size_t)g_trjitt.exec_cpu, &desired );
     (void)sched_setaffinity( 0, sizeof(desired), &desired );
   }
 }
@@ -902,47 +1089,72 @@ trjitt_bg_worker_main( void * arg ) {
     pthread_mutex_unlock( &g_trjitt.q_lock );
 
     fd_vm_trjitt_entry_t * e = job.entry;
+    if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != job.generation ||
+                     __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_SLOT_READY ) ) {
+      trjitt_reap_retired_rcu();
+      pthread_mutex_lock( &g_trjitt.q_lock );
+      g_trjitt.in_flight--;
+      if( g_trjitt.q_cnt == 0U && g_trjitt.in_flight == 0U ) {
+        pthread_cond_broadcast( &g_trjitt.q_idle_cv );
+      }
+      pthread_mutex_unlock( &g_trjitt.q_lock );
+      continue;
+    }
     if( !job.is_full_promo ) {
       TrjittHostProgram * quick_prog = trjitt_compile_from_snapshot( e, TRJITT_HOST_FLAG_QUICK );
       if( FD_LIKELY( quick_prog != NULL ) ) {
-        ulong clen = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( quick_prog ) : 0UL;
-        __atomic_store_n( &e->active_prog, quick_prog, __ATOMIC_RELEASE );
-        __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_QUICK_READY, __ATOMIC_RELEASE );
-        __atomic_fetch_add( &g_trjitt.stat_quick_compiles, 1UL,  __ATOMIC_RELAXED );
-        __atomic_fetch_add( &g_trjitt.stat_code_bytes,     clen, __ATOMIC_RELAXED );
+        if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != job.generation ||
+                         __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_SLOT_READY ) ) {
+          if( g_trjitt.fn_free ) g_trjitt.fn_free( quick_prog );
+        } else {
+          ulong clen = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( quick_prog ) : 0UL;
+          __atomic_store_n( &e->active_prog, quick_prog, __ATOMIC_RELEASE );
+          __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_QUICK_READY, __ATOMIC_RELEASE );
+          __atomic_fetch_add( &g_trjitt.stat_quick_compiles, 1UL,  __ATOMIC_RELAXED );
+          __atomic_fetch_add( &g_trjitt.stat_code_bytes,     clen, __ATOMIC_RELAXED );
+        }
       } else {
-        __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_REJECTED, __ATOMIC_RELEASE );
-        trjitt_free_entry_snapshot( e );
+        if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == job.generation ) {
+          __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_REJECTED, __ATOMIC_RELEASE );
+          trjitt_free_entry_snapshot( e );
+        }
       }
     } else {
       TrjittHostProgram * full_prog = trjitt_compile_from_snapshot( e, 0U /* FULL */ );
       if( FD_LIKELY( full_prog != NULL ) ) {
-        TrjittHostProgram * old_prog = __atomic_load_n( &e->active_prog, __ATOMIC_RELAXED );
-        ulong old_len = (old_prog && g_trjitt.fn_code_len) ? g_trjitt.fn_code_len( old_prog ) : 0UL;
-        ulong new_len = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( full_prog ) : 0UL;
-
-        __atomic_store_n( &e->active_prog, full_prog, __ATOMIC_RELEASE );
-        __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_FULL_READY, __ATOMIC_RELEASE );
-        __atomic_fetch_add( &g_trjitt.stat_full_compiles,    1UL, __ATOMIC_RELAXED );
-        __atomic_fetch_add( &g_trjitt.stat_tier2_promotions, 1UL, __ATOMIC_RELAXED );
-        if( new_len >= old_len ) {
-          __atomic_fetch_add( &g_trjitt.stat_code_bytes, new_len - old_len, __ATOMIC_RELAXED );
+        if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != job.generation ||
+                         __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_SLOT_READY ) ) {
+          if( g_trjitt.fn_free ) g_trjitt.fn_free( full_prog );
         } else {
-          __atomic_fetch_sub( &g_trjitt.stat_code_bytes, old_len - new_len, __ATOMIC_RELAXED );
-        }
+          TrjittHostProgram * old_prog = __atomic_load_n( &e->active_prog, __ATOMIC_RELAXED );
+          ulong old_len = (old_prog && g_trjitt.fn_code_len) ? g_trjitt.fn_code_len( old_prog ) : 0UL;
+          ulong new_len = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( full_prog ) : 0UL;
 
-        /* Free snapshot memory immediately, drain quiescent readers, and release Quick W^X map! */
-        trjitt_free_entry_snapshot( e );
-        if( old_prog && g_trjitt.fn_free ) {
-          trjitt_rcu_synchronize();
-          g_trjitt.fn_free( old_prog );
+          __atomic_store_n( &e->active_prog, full_prog, __ATOMIC_RELEASE );
+          __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_FULL_READY, __ATOMIC_RELEASE );
+          __atomic_fetch_add( &g_trjitt.stat_full_compiles,    1UL, __ATOMIC_RELAXED );
+          __atomic_fetch_add( &g_trjitt.stat_tier2_promotions, 1UL, __ATOMIC_RELAXED );
+          if( new_len >= old_len ) {
+            __atomic_fetch_add( &g_trjitt.stat_code_bytes, new_len - old_len, __ATOMIC_RELAXED );
+          } else {
+            __atomic_fetch_sub( &g_trjitt.stat_code_bytes, old_len - new_len, __ATOMIC_RELAXED );
+          }
+
+          /* Free snapshot memory immediately, drain quiescent readers, and release Quick W^X map! */
+          trjitt_free_entry_snapshot( e );
+          if( old_prog ) {
+            trjitt_retire_prog_rcu( old_prog );
+          }
         }
       } else {
         /* Keep running existing Quick program if Full promotion failed */
-        __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_FULL_READY, __ATOMIC_RELEASE );
-        trjitt_free_entry_snapshot( e );
+        if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == job.generation ) {
+          __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_FULL_READY, __ATOMIC_RELEASE );
+          trjitt_free_entry_snapshot( e );
+        }
       }
     }
+    trjitt_reap_retired_rcu();
 
     pthread_mutex_lock( &g_trjitt.q_lock );
     g_trjitt.in_flight--;
@@ -978,6 +1190,9 @@ trjitt_parse_mode_str( char const * s,
 static void
 trjitt_init_once( void ) {
   memset( &g_trjitt, 0, sizeof(g_trjitt) );
+  pthread_mutex_init( &g_trjitt.evict_lock, NULL );
+  pthread_mutex_init( &g_trjitt.retire_lock, NULL );
+  pthread_mutex_init( &g_trjitt.tls_pool_lock, NULL );
   pthread_mutex_init( &g_trjitt.sync_compile_lock, NULL );
   pthread_mutex_init( &g_trjitt.q_lock, NULL );
   pthread_cond_init(  &g_trjitt.q_cv, NULL );
@@ -1114,9 +1329,12 @@ trjitt_teardown( void ) {
                      __atomic_load_n( &g_trjitt.stat_full_compiles,  __ATOMIC_RELAXED ) +
                      __atomic_load_n( &g_trjitt.stat_other_compiles, __ATOMIC_RELAXED );
     fprintf( stderr,
-             "native calls %lu interp_tier0 %lu compiles %lu (quick %lu full %lu promo %lu drops %lu) bytes %lu\n",
-             __atomic_load_n( &g_trjitt.stat_native_calls,       __ATOMIC_RELAXED ),
-             __atomic_load_n( &g_trjitt.stat_tier0_interp_calls, __ATOMIC_RELAXED ),
+             "native calls %lu interp_tier0 %lu scratch_clean_ticks %lu digest_ticks %lu "
+             "compiles %lu (quick %lu full %lu promo %lu drops %lu) bytes %lu\n",
+             TRJITT_STAT_SUM( stat_native_calls ),
+             TRJITT_STAT_SUM( stat_tier0_interp_calls ),
+             TRJITT_STAT_SUM( stat_scratch_clean_ticks ),
+             TRJITT_STAT_SUM( stat_digest_ticks ),
              compiles,
              __atomic_load_n( &g_trjitt.stat_quick_compiles,     __ATOMIC_RELAXED ),
              __atomic_load_n( &g_trjitt.stat_full_compiles,      __ATOMIC_RELAXED ),
@@ -1125,6 +1343,7 @@ trjitt_teardown( void ) {
              __atomic_load_n( &g_trjitt.stat_code_bytes,         __ATOMIC_RELAXED ) );
   }
 
+  trjitt_reap_retired_rcu();
   for( uint i = 0U; i < FD_TRJITT_TABLE_CAP; i++ ) {
     fd_vm_trjitt_entry_t * e = &g_trjitt.table[i];
     if( e->active_prog && g_trjitt.fn_free ) {
@@ -1151,119 +1370,396 @@ trjitt_mix64( ulong x ) {
   return x ^ (x >> 31);
 }
 
-/* O(1) bytecode content fingerprint (~4 ns on 400 KiB contracts, exact full-word
-   hash on <= 512 B programs) so fuzzers and unit tests that overwrite a program
-   account in-place at the same (pubkey, deploy_slot, text_sz) never collide. */
-static inline ulong
-trjitt_compute_text_tag( fd_vm_t const * v ) {
-  ulong n = v->text_cnt;
-  ulong h = 0x9e3779b97f4a7c15UL ^ v->text_sz;
-  if( FD_UNLIKELY( !v->text || !n ) ) return h;
-  if( n <= 64UL ) {
-    for( ulong i = 0UL; i < n; i++ ) {
-      h = trjitt_mix64( h ^ v->text[i] );
+/* Full 256-bit SHA-256 identity over 100% of relocated .rodata + .text +
+   sBPF v0..v2 calldests bitmap (zero sampled-word holes!).
+   When `rec != NULL` (live progcache record), memoizes per-TLS keyed on the
+   immutable progcache record revision & arena address + spot canary words. */
+static inline void
+trjitt_spot_canaries( fd_vm_t const * v,
+                      ulong *         out_c0,
+                      ulong *         out_c1 ) {
+  ulong c0 = v->text_cnt ? v->text[0] : 0UL;
+  ulong c1 = v->text_cnt ? (v->text[ v->text_cnt >> 1 ] ^ v->text[ v->text_cnt - 1UL ]) : 0UL;
+  if( v->rodata && v->rodata_sz >= 8UL ) {
+    ulong r0 = 0UL, r1 = 0UL;
+    memcpy( &r0, v->rodata, 8UL );
+    memcpy( &r1, v->rodata + (v->rodata_sz - 8UL), 8UL );
+    c0 ^= r0;
+    c1 ^= r1;
+  }
+  *out_c0 = c0;
+  *out_c1 = c1;
+}
+
+static fd_vm_trjitt_digest_memo_t *
+trjitt_compute_code_sha256( fd_vm_t const *                 v,
+                            struct fd_progcache_rec const * rec,
+                            fd_vm_trjitt_tls_t *            tls,
+                            uint                            max_call_depth,
+                            uchar                           out_sha256[ static 32 ],
+                            fd_vm_trjitt_entry_t **         out_fast_entry,
+                            ulong *                         out_fast_gen ) {
+  *out_fast_entry = NULL;
+  *out_fast_gen   = 0UL;
+  ulong can0 = 0UL, can1 = 0UL;
+  trjitt_spot_canaries( v, &can0, &can1 );
+  uchar const chk_align = (uchar)!v->is_deprecated;
+  uchar const chk_size  = (uchar)!v->is_deprecated;
+
+  fd_vm_trjitt_digest_memo_t * memo = NULL;
+  if( FD_LIKELY( rec != NULL && tls != NULL ) ) {
+    ulong mh  = trjitt_mix64( (ulong)(uintptr_t)rec ^ rec->data_gaddr ^ rec->deploy_slot );
+    uint  set = (uint)mh & FD_TRJITT_DIGEST_MEMO_MASK;
+    for( uint w = 0U; w < FD_TRJITT_DIGEST_MEMO_WAYS; w++ ) {
+      fd_vm_trjitt_digest_memo_t * m = &tls->digest_memo[ set ][ w ];
+      if( m->rec          == rec             &&
+          m->xid          == rec->pair.xid   &&
+          m->deploy_slot  == rec->deploy_slot &&
+          m->feature_slot == rec->feature_slot &&
+          m->data_gaddr   == rec->data_gaddr &&
+          m->rodata_ptr   == v->rodata       &&
+          m->rodata_sz    == v->rodata_sz    &&
+          m->text_ptr     == v->text         &&
+          m->text_sz      == v->text_sz      &&
+          m->canary0      == can0            &&
+          m->canary1      == can1            &&
+          fd_pubkey_eq( &m->prog, &rec->pair.prog ) ) {
+        memcpy( out_sha256, m->sha256, 32UL );
+        fd_vm_trjitt_entry_t * ce = m->cached_entry;
+        if( FD_LIKELY( ce != NULL &&
+                       m->text_off       == v->text_off     &&
+                       m->entry_pc       == v->entry_pc     &&
+                       m->sbpf_version   == v->sbpf_version &&
+                       m->syscall_set    == v->syscall_set  &&
+                       m->max_call_depth == max_call_depth  &&
+                       m->check_align    == chk_align       &&
+                       m->check_size     == chk_size        &&
+                       __atomic_load_n( &ce->slot_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_SLOT_READY &&
+                       __atomic_load_n( &ce->generation, __ATOMIC_ACQUIRE ) == m->cached_gen ) ) {
+          if( FD_UNLIKELY( !__atomic_load_n( &ce->clock_ref, __ATOMIC_RELAXED ) ) ) {
+            __atomic_store_n( &ce->clock_ref, 1U, __ATOMIC_RELAXED );
+          }
+          *out_fast_entry = ce;
+          *out_fast_gen   = m->cached_gen;
+        }
+        return m;
+      }
     }
-    return h;
+    uint victim = tls->memo_hand[ set ] & (FD_TRJITT_DIGEST_MEMO_WAYS - 1U);
+    tls->memo_hand[ set ] = (uchar)((victim + 1U) & (FD_TRJITT_DIGEST_MEMO_WAYS - 1U));
+    memo = &tls->digest_memo[ set ][ victim ];
   }
-  ulong step = n >> 4; /* 16 evenly-spaced samples across large contracts */
-  for( ulong k = 0UL; k < 16UL; k++ ) {
-    h = trjitt_mix64( h ^ v->text[ k * step ] );
+
+  long digest_t0 = fd_tickcount();
+  fd_sha256_t sha[1];
+  fd_sha256_init( sha );
+  if( v->rodata && v->rodata_sz ) {
+    fd_sha256_append( sha, v->rodata, v->rodata_sz );
   }
-  h = trjitt_mix64( h ^ v->text[ 1UL ] ^ v->text[ n - 1UL ] );
-  return h;
+  /* Also hash v->text whenever v->text lies outside [v->rodata, v->rodata + v->rodata_sz) */
+  int text_in_rodata = (v->rodata != NULL && v->text != NULL &&
+                        (uchar const *)v->text >= v->rodata &&
+                        (uchar const *)v->text + v->text_sz <= v->rodata + v->rodata_sz);
+  if( !text_in_rodata && v->text && v->text_sz ) {
+    fd_sha256_append( sha, v->text, v->text_sz );
+  }
+  if( v->sbpf_version < 3UL && v->calldests ) {
+    for( ulong pc = fd_sbpf_calldests_const_iter_init( v->calldests );
+         !fd_sbpf_calldests_const_iter_done( pc );
+         pc = fd_sbpf_calldests_const_iter_next( v->calldests, pc ) ) {
+      fd_sha256_append( sha, &pc, sizeof(pc) );
+    }
+  }
+  fd_sha256_fini( sha, out_sha256 );
+  if( FD_LIKELY( tls ) ) tls->stat_digest_ticks += (ulong)(fd_tickcount() - digest_t0);
+
+  if( memo != NULL ) {
+    memo->rec            = rec;
+    memo->xid            = rec->pair.xid;
+    memo->prog           = rec->pair.prog;
+    memo->deploy_slot    = rec->deploy_slot;
+    memo->feature_slot   = rec->feature_slot;
+    memo->data_gaddr     = rec->data_gaddr;
+    memo->rodata_ptr     = v->rodata;
+    memo->rodata_sz      = v->rodata_sz;
+    memo->text_ptr       = v->text;
+    memo->text_sz        = v->text_sz;
+    memo->text_off       = v->text_off;
+    memo->entry_pc       = v->entry_pc;
+    memo->sbpf_version   = v->sbpf_version;
+    memo->syscall_set    = v->syscall_set;
+    memo->max_call_depth = max_call_depth;
+    memo->check_align    = chk_align;
+    memo->check_size     = chk_size;
+    memo->canary0        = can0;
+    memo->canary1        = can1;
+    memo->cached_entry   = NULL;
+    memo->cached_gen     = 0UL;
+    memcpy( memo->sha256, out_sha256, 32UL );
+  }
+  return memo;
 }
 
 static inline ulong
 trjitt_hash_key( fd_pubkey_t const * prog,
+                 uchar const         code_sha256[ static 32 ],
                  ulong               deploy_slot,
                  ulong               feature_slot,
-                 ulong               text_tag,
+                 ulong               rodata_sz,
                  ulong               text_sz,
                  ulong               text_off,
                  ulong               entry_pc,
                  ulong               sbpf_version,
                  uint                syscall_set,
-                 uint                max_call_depth ) {
-  ulong w0, w1, w2, w3;
-  memcpy( &w0, prog->uc +  0UL, 8UL );
-  memcpy( &w1, prog->uc +  8UL, 8UL );
-  memcpy( &w2, prog->uc + 16UL, 8UL );
-  memcpy( &w3, prog->uc + 24UL, 8UL );
-  ulong h = w0 ^ trjitt_mix64( w1 ^ text_tag ) ^ trjitt_mix64( w2 ^ deploy_slot ) ^
-            trjitt_mix64( w3 ^ feature_slot );
-  h ^= trjitt_mix64( text_sz ^ (text_off << 16) ^ (entry_pc << 32) );
-  h ^= trjitt_mix64( sbpf_version ^ ((ulong)syscall_set << 8) ^ ((ulong)max_call_depth << 24) );
+                 uint                max_call_depth,
+                 uchar               check_align,
+                 uchar               check_size ) {
+  ulong w0, w1, c0, c1, c2, c3;
+  memcpy( &w0, prog->uc    +  0UL, 8UL );
+  memcpy( &w1, prog->uc    + 16UL, 8UL );
+  memcpy( &c0, code_sha256 +  0UL, 8UL );
+  memcpy( &c1, code_sha256 +  8UL, 8UL );
+  memcpy( &c2, code_sha256 + 16UL, 8UL );
+  memcpy( &c3, code_sha256 + 24UL, 8UL );
+  ulong h = trjitt_mix64( w0 ^ c0 ) ^ trjitt_mix64( w1 ^ c1 ) ^
+            trjitt_mix64( c2 ^ deploy_slot ) ^ trjitt_mix64( c3 ^ feature_slot );
+  h ^= trjitt_mix64( rodata_sz ^ (text_sz << 11) ^ (text_off << 23) ^ (entry_pc << 35) );
+  h ^= trjitt_mix64( sbpf_version ^ ((ulong)syscall_set << 8) ^
+                     ((ulong)max_call_depth << 24) ^ ((ulong)check_align << 40) ^ ((ulong)check_size << 41) );
   return h;
 }
 
-static fd_vm_trjitt_entry_t *
-trjitt_table_find_or_insert( fd_pubkey_t const * prog,
-                             ulong               deploy_slot,
-                             ulong               feature_slot,
-                             fd_vm_t const *     v,
-                             uint                max_call_depth ) {
-  ulong text_tag = trjitt_compute_text_tag( v );
-  ulong h = trjitt_hash_key( prog, deploy_slot, feature_slot, text_tag,
-                             v->text_sz, v->text_off, v->entry_pc,
-                             v->sbpf_version, v->syscall_set, max_call_depth );
-  uint idx = (uint)h & FD_TRJITT_TABLE_MASK;
+/* Initializes an entry the caller holds in CLAIMING and publishes it.
+   Returns the entry's generation for this identity.  Nobody else can
+   change the generation while the caller holds the claim. */
+static inline ulong
+trjitt_init_claimed_entry( fd_vm_trjitt_entry_t * e,
+                           fd_pubkey_t const *    prog,
+                           uchar const            code_sha256[ static 32 ],
+                           ulong                  deploy_slot,
+                           ulong                  feature_slot,
+                           fd_vm_t const *        v,
+                           uint                   max_call_depth ) {
+  ulong const gen = __atomic_add_fetch( &e->generation, 1UL, __ATOMIC_ACQ_REL );
+  e->prog           = *prog;
+  memcpy( e->code_sha256, code_sha256, 32UL );
+  e->deploy_slot    = deploy_slot;
+  e->feature_slot   = feature_slot;
+  e->rodata_sz      = v->rodata_sz;
+  e->text_sz        = v->text_sz;
+  e->text_off       = v->text_off;
+  e->entry_pc       = v->entry_pc;
+  e->sbpf_version   = v->sbpf_version;
+  e->syscall_set    = v->syscall_set;
+  e->max_call_depth = max_call_depth;
+  e->check_align    = (uchar)!v->is_deprecated;
+  e->check_size     = (uchar)!v->is_deprecated;
+  e->clock_ref      = 1U;
+  e->active_prog    = NULL;
+  e->cum_cu         = 0UL;
+  e->call_cnt       = 0UL;
+  __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_UNQUEUED, __ATOMIC_RELEASE );
+  __atomic_store_n( &e->slot_state,    FD_TRJITT_SLOT_READY,      __ATOMIC_RELEASE );
+  return gen;
+}
 
-  for( uint probe = 0U; probe < FD_TRJITT_TABLE_CAP; probe++ ) {
+/* Second-chance Clock eviction when all 8,192 slots are occupied:
+   evicts a cold terminal entry, pushes its native mapping onto the
+   RCU-deferred retirement list (0.00 us reader/eviction stall!), and
+   leaves a TOMBSTONE slot ready for immediate probe-chain reuse. */
+static int
+trjitt_table_evict_one_clock( void ) {
+  pthread_mutex_lock( &g_trjitt.evict_lock );
+  /* Two sweeps max: first sweep clears clock_ref bits, second sweep evicts */
+  uint const max_steps = 2U * FD_TRJITT_TABLE_CAP;
+  for( uint step = 0U; step < max_steps; step++ ) {
+    uint idx = g_trjitt.clock_hand & FD_TRJITT_TABLE_MASK;
+    g_trjitt.clock_hand = (idx + 1U) & FD_TRJITT_TABLE_MASK;
     fd_vm_trjitt_entry_t * e = &g_trjitt.table[ idx ];
+
     uint st = __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE );
+    if( st == FD_TRJITT_SLOT_EMPTY || st == FD_TRJITT_SLOT_TOMBSTONE ) {
+      pthread_mutex_unlock( &g_trjitt.evict_lock );
+      return 1;
+    }
+    if( st != FD_TRJITT_SLOT_READY ) continue;
 
-    if( FD_LIKELY( st == FD_TRJITT_SLOT_READY ) ) {
-      if( e->text_tag       == text_tag &&
-          fd_pubkey_eq( &e->prog, prog ) &&
-          e->deploy_slot    == deploy_slot &&
-          e->feature_slot   == feature_slot &&
-          e->text_sz        == v->text_sz &&
-          e->text_off       == v->text_off &&
-          e->entry_pc       == v->entry_pc &&
-          e->sbpf_version   == v->sbpf_version &&
-          e->syscall_set    == v->syscall_set &&
-          e->max_call_depth == max_call_depth ) {
-        return e;
-      }
-      idx = (idx + 1U) & FD_TRJITT_TABLE_MASK;
+    /* Never evict an entry currently queued/compiling on a background worker */
+    uint cst = __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE );
+    if( cst == FD_TRJITT_CSTATE_QUEUED_QUICK || cst == FD_TRJITT_CSTATE_QUEUED_FULL ) {
       continue;
     }
 
-    if( st == FD_TRJITT_SLOT_EMPTY ) {
-      uint expected = FD_TRJITT_SLOT_EMPTY;
-      if( __atomic_compare_exchange_n( &e->slot_state, &expected, FD_TRJITT_SLOT_CLAIMING, 0,
-                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
-        e->prog           = *prog;
-        e->deploy_slot    = deploy_slot;
-        e->feature_slot   = feature_slot;
-        e->text_tag       = text_tag;
-        e->text_sz        = v->text_sz;
-        e->text_off       = v->text_off;
-        e->entry_pc       = v->entry_pc;
-        e->sbpf_version   = v->sbpf_version;
-        e->syscall_set    = v->syscall_set;
-        e->max_call_depth = max_call_depth;
-        e->active_prog    = NULL;
-        e->cum_cu         = 0UL;
-        e->call_cnt       = 0UL;
-        __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_UNQUEUED, __ATOMIC_RELEASE );
-        __atomic_store_n( &e->slot_state,    FD_TRJITT_SLOT_READY,      __ATOMIC_RELEASE );
-        return e;
-      }
-      /* Lost CAS race on this slot: re-check the same idx! */
+    if( __atomic_load_n( &e->clock_ref, __ATOMIC_RELAXED ) != 0U ) {
+      __atomic_store_n( &e->clock_ref, 0U, __ATOMIC_RELAXED );
       continue;
     }
 
-    /* st == FD_TRJITT_SLOT_CLAIMING: brief ~10 ns spin until publisher finishes */
-    while( __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_SLOT_CLAIMING ) {
+    uint expected = FD_TRJITT_SLOT_READY;
+    if( __atomic_compare_exchange_n( &e->slot_state, &expected, FD_TRJITT_SLOT_CLAIMING, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
+      __atomic_fetch_add( &e->generation, 1UL, __ATOMIC_ACQ_REL );
+      TrjittHostProgram * old_prog = __atomic_exchange_n( &e->active_prog, NULL, __ATOMIC_ACQ_REL );
+      trjitt_free_entry_snapshot( e );
+      if( old_prog ) {
+        ulong old_len = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( old_prog ) : 0UL;
+        if( old_len ) __atomic_fetch_sub( &g_trjitt.stat_code_bytes, old_len, __ATOMIC_RELAXED );
+        trjitt_retire_prog_rcu( old_prog );
+      }
+      __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_UNQUEUED,  __ATOMIC_RELEASE );
+      __atomic_store_n( &e->slot_state,    FD_TRJITT_SLOT_TOMBSTONE, __ATOMIC_RELEASE );
+      __atomic_fetch_add( &g_trjitt.stat_evictions, 1UL, __ATOMIC_RELAXED );
+      pthread_mutex_unlock( &g_trjitt.evict_lock );
+      return 1;
+    }
+  }
+  pthread_mutex_unlock( &g_trjitt.evict_lock );
+  return 0;
+}
+
+static inline void
+trjitt_bind_memo_entry( fd_vm_trjitt_digest_memo_t * memo,
+                        fd_vm_trjitt_entry_t *       e,
+                        ulong                        gen,
+                        fd_vm_t const *              v,
+                        uint                         max_call_depth,
+                        uchar                        chk_align,
+                        uchar                        chk_size ) {
+  if( memo != NULL && e != NULL ) {
+    memo->text_off       = v->text_off;
+    memo->entry_pc       = v->entry_pc;
+    memo->sbpf_version   = v->sbpf_version;
+    memo->syscall_set    = v->syscall_set;
+    memo->max_call_depth = max_call_depth;
+    memo->check_align    = chk_align;
+    memo->check_size     = chk_size;
+    memo->cached_gen     = gen; /* never a fresh read: the entry may already belong to another program */
+    memo->cached_entry   = e;
+  }
+}
+
+static fd_vm_trjitt_entry_t *
+trjitt_table_find_or_insert( fd_pubkey_t const *             prog,
+                             struct fd_progcache_rec const * rec,
+                             fd_vm_trjitt_tls_t *            tls,
+                             ulong                           deploy_slot,
+                             ulong                           feature_slot,
+                             fd_vm_t const *                 v,
+                             uint                            max_call_depth,
+                             ulong *                         out_gen ) {
+  /* *out_gen is the generation under which the returned entry was seen
+     to hold this program's identity.  The entry can be evicted and
+     claimed for another program at any moment after that, which bumps
+     the generation, so every later use of the entry that matters
+     (loading active_prog, queueing a compile) re-checks it. */
+  uchar code_sha256[ 32 ];
+  fd_vm_trjitt_entry_t * fast_entry = NULL;
+  fd_vm_trjitt_digest_memo_t * memo =
+      trjitt_compute_code_sha256( v, rec, tls, max_call_depth, code_sha256, &fast_entry, out_gen );
+  if( FD_LIKELY( fast_entry != NULL ) ) return fast_entry;
+
+  uchar const chk_align = (uchar)!v->is_deprecated;
+  uchar const chk_size  = (uchar)!v->is_deprecated;
+
+  ulong h = trjitt_hash_key( prog, code_sha256, deploy_slot, feature_slot,
+                             v->rodata_sz, v->text_sz, v->text_off, v->entry_pc,
+                             v->sbpf_version, v->syscall_set, max_call_depth,
+                             chk_align, chk_size );
+
+  for( uint attempt = 0U; attempt < 2U; attempt++ ) {
+    uint idx        = (uint)h & FD_TRJITT_TABLE_MASK;
+    uint first_tomb = UINT_MAX;
+
+    for( uint probe = 0U; probe < FD_TRJITT_TABLE_CAP; probe++ ) {
+      fd_vm_trjitt_entry_t * e = &g_trjitt.table[ idx ];
+      ulong gen = __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE );
+      uint  st  = __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE );
+
+      if( FD_LIKELY( st == FD_TRJITT_SLOT_READY ) ) {
+        if( e->deploy_slot    == deploy_slot    &&
+            e->feature_slot   == feature_slot   &&
+            e->rodata_sz      == v->rodata_sz   &&
+            e->text_sz        == v->text_sz     &&
+            e->text_off       == v->text_off    &&
+            e->entry_pc       == v->entry_pc    &&
+            e->sbpf_version   == v->sbpf_version &&
+            e->syscall_set    == v->syscall_set &&
+            e->max_call_depth == max_call_depth &&
+            e->check_align    == chk_align      &&
+            e->check_size     == chk_size       &&
+            fd_pubkey_eq( &e->prog, prog )      &&
+            !memcmp( e->code_sha256, code_sha256, 32UL ) ) {
+          /* The identity fields were read without a lock.  They are this
+             program's only if the entry was not recycled meanwhile. */
+          if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != gen ) ) {
+            if( probe > 0U ) probe--;
+            continue; /* look at the same slot again */
+          }
+          if( FD_UNLIKELY( !__atomic_load_n( &e->clock_ref, __ATOMIC_RELAXED ) ) ) {
+            __atomic_store_n( &e->clock_ref, 1U, __ATOMIC_RELAXED );
+          }
+          trjitt_bind_memo_entry( memo, e, gen, v, max_call_depth, chk_align, chk_size );
+          *out_gen = gen;
+          return e;
+        }
+        idx = (idx + 1U) & FD_TRJITT_TABLE_MASK;
+        continue;
+      }
+
+      if( st == FD_TRJITT_SLOT_TOMBSTONE ) {
+        if( first_tomb == UINT_MAX ) first_tomb = idx;
+        idx = (idx + 1U) & FD_TRJITT_TABLE_MASK;
+        continue;
+      }
+
+      if( st == FD_TRJITT_SLOT_EMPTY ) {
+        if( first_tomb != UINT_MAX ) {
+          fd_vm_trjitt_entry_t * te = &g_trjitt.table[ first_tomb ];
+          uint exp_t = FD_TRJITT_SLOT_TOMBSTONE;
+          if( __atomic_compare_exchange_n( &te->slot_state, &exp_t, FD_TRJITT_SLOT_CLAIMING, 0,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
+            *out_gen = trjitt_init_claimed_entry( te, prog, code_sha256, deploy_slot, feature_slot, v, max_call_depth );
+            trjitt_bind_memo_entry( memo, te, *out_gen, v, max_call_depth, chk_align, chk_size );
+            return te;
+          }
+          first_tomb = UINT_MAX;
+        }
+        uint expected = FD_TRJITT_SLOT_EMPTY;
+        if( __atomic_compare_exchange_n( &e->slot_state, &expected, FD_TRJITT_SLOT_CLAIMING, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
+          *out_gen = trjitt_init_claimed_entry( e, prog, code_sha256, deploy_slot, feature_slot, v, max_call_depth );
+          trjitt_bind_memo_entry( memo, e, *out_gen, v, max_call_depth, chk_align, chk_size );
+          return e;
+        }
+        continue; /* Lost CAS race on this slot: re-check the same idx! */
+      }
+
+      /* st == FD_TRJITT_SLOT_CLAIMING: brief ~10 ns spin until publisher finishes */
+      while( __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_SLOT_CLAIMING ) {
 #if defined(__x86_64__)
-      __builtin_ia32_pause();
+        __builtin_ia32_pause();
 #endif
+      }
+      /* Re-evaluate same slot (do not advance idx/probe mismatch — decrement probe) */
+      if( probe > 0U ) probe--;
     }
-    /* Re-evaluate same slot now that it is READY */
+
+    if( first_tomb != UINT_MAX ) {
+      fd_vm_trjitt_entry_t * te = &g_trjitt.table[ first_tomb ];
+      uint exp_t = FD_TRJITT_SLOT_TOMBSTONE;
+      if( __atomic_compare_exchange_n( &te->slot_state, &exp_t, FD_TRJITT_SLOT_CLAIMING, 0,
+                                       __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
+        *out_gen = trjitt_init_claimed_entry( te, prog, code_sha256, deploy_slot, feature_slot, v, max_call_depth );
+        trjitt_bind_memo_entry( memo, te, *out_gen, v, max_call_depth, chk_align, chk_size );
+        return te;
+      }
+    }
+
+    /* All 8,192 slots are occupied: evict a cold entry via Clock and retry once! */
+    if( attempt == 0U && !trjitt_table_evict_one_clock() ) break;
   }
 
-  return NULL; /* Table completely full: caller safely runs Tier-0 interpreter */
+  return NULL; /* Only reachable if all 8,192 slots are actively compiling simultaneously */
 }
 
 /* Content hash key used only when fd_vm_exec_notrace(vm) is called directly
@@ -1838,11 +2334,9 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     (void)g_trjitt.fn_enable_inline_mem( &inv.ctx );
   }
 
+  /* RCU reader guard is already held across handle lookup + invocation by
+     trjitt_dispatch_keyed (P0.3); tls->depth tracks CPI scratch frame index. */
   if( FD_LIKELY( tls != NULL ) ) {
-    if( tls->depth == 0UL ) {
-      ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
-      __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_RELEASE );
-    }
     tls->depth++;
   }
 
@@ -1856,10 +2350,6 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 
   if( FD_LIKELY( tls != NULL ) ) {
     tls->depth--;
-    if( tls->depth == 0UL ) {
-      ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
-      __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_RELEASE );
-    }
   }
 
   if( FD_UNLIKELY( inv.regions != inv.inline_regions ) ) {
@@ -1869,8 +2359,10 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   /* Restore all-zero invariant on per-depth scratch buffers using AVX-512/AVX2
      dirty-cacheline skip-zeroing, and restore vm->region_haddr pointers. */
   if( FD_LIKELY( sc != NULL ) ) {
+    long clean_t0 = fd_tickcount();
     trjitt_clean_zero_aligned( sc->stack, stack_sz );
     trjitt_clean_zero_aligned( sc->heap,  heap_sz  );
+    if( FD_LIKELY( tls ) ) tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
     v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
     v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U;
     v->region_st_sz[ FD_VM_STACK_REGION ] = 0U;
@@ -1887,7 +2379,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     return fd_vm_exec_notrace_interp( v );
   }
 
-  __atomic_fetch_add( &g_trjitt.stat_native_calls, 1UL, __ATOMIC_RELAXED );
+  TRJITT_COUNT( tls, stat_native_calls );
 
   memcpy( v->reg, inv.ctx.regs, FD_VM_REG_CNT * sizeof(ulong) );
   v->cu = inv.ctx.cu > 0 ? (ulong)inv.ctx.cu : 0UL;
@@ -1952,27 +2444,47 @@ trjitt_mode_to_flags( int mode ) {
   }
 }
 
+static inline void
+trjitt_rcu_leave_and_maybe_reap( fd_vm_trjitt_tls_t * tls ) {
+  trjitt_rcu_read_leave( tls );
+  if( FD_UNLIKELY( g_trjitt.num_workers == 0U &&
+                   (!tls || tls->rcu_depth == 0UL) &&
+                   __atomic_load_n( &g_trjitt.retired_head, __ATOMIC_RELAXED ) != NULL ) ) {
+    trjitt_reap_retired_rcu();
+  }
+}
+
 static int
-trjitt_dispatch_keyed( fd_vm_t *           v,
-                       fd_pubkey_t const * prog_key,
-                       ulong               deploy_slot,
-                       ulong               feature_slot ) {
+trjitt_dispatch_keyed( fd_vm_t *                       v,
+                       struct fd_progcache_rec const * rec,
+                       fd_pubkey_t const *             prog_key,
+                       ulong                           deploy_slot,
+                       ulong                           feature_slot ) {
   int const mode = trjitt_ensure_init();
   if( mode == FD_VM_TRJITT_MODE_INTERP ) {
     return fd_vm_exec_notrace_interp( v );
   }
 
-  __atomic_fetch_add( &g_trjitt.stat_total_calls, 1UL, __ATOMIC_RELAXED );
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  TRJITT_COUNT( tls, stat_total_calls );
 
   if( FD_UNLIKELY( !trjitt_can_run_native( v ) ) ) {
-    __atomic_fetch_add( &g_trjitt.stat_tier0_interp_calls, 1UL, __ATOMIC_RELAXED );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
     return fd_vm_exec_notrace_interp( v );
   }
 
-  fd_vm_trjitt_entry_t * e = trjitt_table_find_or_insert(
-      prog_key, deploy_slot, feature_slot, v, g_trjitt.max_call_depth );
+  /* The RCU reader epoch is entered before the table lookup and before
+     e->active_prog is read, and left only after native execution
+     returns, so a retired mapping cannot be freed under a running call. */
+  trjitt_rcu_read_enter( tls );
+
+  uint const max_call_depth = g_trjitt.max_call_depth;
+  ulong                  e_gen = 0UL;
+  fd_vm_trjitt_entry_t * e     = trjitt_table_find_or_insert(
+      prog_key, rec, tls, deploy_slot, feature_slot, v, max_call_depth, &e_gen );
   if( FD_UNLIKELY( !e ) ) {
-    __atomic_fetch_add( &g_trjitt.stat_tier0_interp_calls, 1UL, __ATOMIC_RELAXED );
+    trjitt_rcu_leave_and_maybe_reap( tls );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
     return fd_vm_exec_notrace_interp( v );
   }
 
@@ -1981,37 +2493,53 @@ trjitt_dispatch_keyed( fd_vm_t *           v,
   /* ---- ZERO-STALL 3-TIER MODE (PRODUCTION DEFAULT) ---- */
   if( FD_LIKELY( mode == FD_VM_TRJITT_MODE_TIERED ) ) {
     TrjittHostProgram * prog = __atomic_load_n( &e->active_prog, __ATOMIC_ACQUIRE );
+    /* prog is this program's code only if the entry still carries the
+       generation the lookup validated.  Eviction bumps the generation
+       before it detaches active_prog, so an unchanged generation here
+       means prog was loaded before any recycling began, and the RCU
+       guard keeps it mapped until this call returns. */
+    if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != e_gen ) ) {
+      trjitt_rcu_leave_and_maybe_reap( tls );
+      TRJITT_COUNT( tls, stat_tier0_interp_calls );
+      return fd_vm_exec_notrace_interp( v );
+    }
     if( FD_LIKELY( prog != NULL ) ) {
-      fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
       int err = trjitt_exec_native_prog( v, prog, tls );
 
-      ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
-      ulong tot_cu  = __atomic_add_fetch( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
-      ulong calls   = __atomic_add_fetch( &e->call_cnt, 1UL,     __ATOMIC_RELAXED );
-
-      /* Non-blocking background promotion Quick -> Full once hot! */
-      if( FD_UNLIKELY( (tot_cu >= g_trjitt.tier2_cu_threshold ||
-                        calls  >= g_trjitt.tier2_calls_threshold) &&
-                       __atomic_load_n( &e->compile_state, __ATOMIC_RELAXED ) == FD_TRJITT_CSTATE_QUICK_READY ) ) {
-        uint expected = FD_TRJITT_CSTATE_QUICK_READY;
-        if( __atomic_compare_exchange_n( &e->compile_state, &expected, FD_TRJITT_CSTATE_QUEUED_FULL, 0,
-                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
-          trjitt_enqueue_bg_nonblocking( e, 1 /* is_full_promo */ );
+      /* Once promoted to Tier-2 FULL_READY, keep the entry cache line 100%
+         MESI-Shared across all worker cores with zero atomic RMW writes! */
+      if( FD_UNLIKELY( __atomic_load_n( &e->compile_state, __ATOMIC_RELAXED ) == FD_TRJITT_CSTATE_QUICK_READY ) ) {
+        ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
+        ulong tot_cu  = __atomic_add_fetch( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
+        ulong calls   = __atomic_add_fetch( &e->call_cnt, 1UL,     __ATOMIC_RELAXED );
+        if( g_trjitt.num_workers > 0U &&
+            (tot_cu >= g_trjitt.tier2_cu_threshold ||
+             calls  >= g_trjitt.tier2_calls_threshold) ) {
+          uint expected = FD_TRJITT_CSTATE_QUICK_READY;
+          if( __atomic_compare_exchange_n( &e->compile_state, &expected, FD_TRJITT_CSTATE_QUEUED_FULL, 0,
+                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+            trjitt_enqueue_bg_nonblocking( e, e_gen, 1 /* is_full_promo */ );
+          }
         }
       }
+      trjitt_rcu_leave_and_maybe_reap( tls );
       return err;
     }
 
     /* Cold Tier-0 hit: enqueue non-blocking background Quick compile (0.00 us stall!)
        and execute immediately on Firedancer's C interpreter! */
     uint cstate = __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE );
-    if( cstate == FD_TRJITT_CSTATE_UNQUEUED ) {
+    if( g_trjitt.num_workers > 0U && cstate == FD_TRJITT_CSTATE_UNQUEUED ) {
       ulong t0 = trjitt_wall_ns();
       uint expected = FD_TRJITT_CSTATE_UNQUEUED;
       if( __atomic_compare_exchange_n( &e->compile_state, &expected, FD_TRJITT_CSTATE_QUEUED_QUICK, 0,
                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
-        if( trjitt_capture_entry_snapshot( e, v ) ) {
-          trjitt_enqueue_bg_nonblocking( e, 0 /* Quick */ );
+        /* Capture this VM's bytecode into the entry only while the entry
+           is still this program's: a recycled entry would otherwise get
+           another program's code compiled under its name. */
+        if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == e_gen &&
+            trjitt_capture_entry_snapshot( e, v ) ) {
+          trjitt_enqueue_bg_nonblocking( e, e_gen, 0 /* Quick */ );
         } else {
           __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_UNQUEUED, __ATOMIC_RELEASE );
         }
@@ -2020,7 +2548,8 @@ trjitt_dispatch_keyed( fd_vm_t *           v,
       trjitt_atomic_max( &g_trjitt.stat_max_exec_stall_ns, stall_ns );
     }
 
-    __atomic_fetch_add( &g_trjitt.stat_tier0_interp_calls, 1UL, __ATOMIC_RELAXED );
+    trjitt_rcu_leave_and_maybe_reap( tls );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
     int err = fd_vm_exec_notrace_interp( v );
     ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
     __atomic_fetch_add( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
@@ -2030,14 +2559,24 @@ trjitt_dispatch_keyed( fd_vm_t *           v,
 
   /* ---- SYNCHRONOUS BENCHMARK MODES (quick / compact / lazy / full) ---- */
   TrjittHostProgram * prog = __atomic_load_n( &e->active_prog, __ATOMIC_ACQUIRE );
+  if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != e_gen ) ) {
+    trjitt_rcu_leave_and_maybe_reap( tls );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
+    return fd_vm_exec_notrace_interp( v );
+  }
   if( FD_UNLIKELY( !prog ) ) {
-    if( __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_CSTATE_REJECTED ) {
-      __atomic_fetch_add( &g_trjitt.stat_tier0_interp_calls, 1UL, __ATOMIC_RELAXED );
+    if( __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_CSTATE_REJECTED ||
+        FD_UNLIKELY( g_trjitt.sealed ) ) {
+      trjitt_rcu_leave_and_maybe_reap( tls );
+      TRJITT_COUNT( tls, stat_tier0_interp_calls );
       return fd_vm_exec_notrace_interp( v );
     }
+    ulong const entry_gen = e_gen;
     pthread_mutex_lock( &g_trjitt.sync_compile_lock );
     prog = __atomic_load_n( &e->active_prog, __ATOMIC_ACQUIRE );
-    if( !prog && __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_CSTATE_REJECTED ) {
+    if( !prog &&
+        __atomic_load_n( &e->generation,    __ATOMIC_ACQUIRE ) == entry_gen &&
+        __atomic_load_n( &e->compile_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_CSTATE_REJECTED ) {
       ulong t0 = trjitt_wall_ns();
       if( trjitt_capture_entry_snapshot( e, v ) ) {
         prog = trjitt_compile_from_snapshot( e, trjitt_mode_to_flags( mode ) );
@@ -2065,16 +2604,17 @@ trjitt_dispatch_keyed( fd_vm_t *           v,
     pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
 
     if( FD_UNLIKELY( !prog ) ) {
-      __atomic_fetch_add( &g_trjitt.stat_tier0_interp_calls, 1UL, __ATOMIC_RELAXED );
+      trjitt_rcu_leave_and_maybe_reap( tls );
+      TRJITT_COUNT( tls, stat_tier0_interp_calls );
       return fd_vm_exec_notrace_interp( v );
     }
   }
 
-  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
   int err = trjitt_exec_native_prog( v, prog, tls );
   ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
   __atomic_fetch_add( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
   __atomic_fetch_add( &e->call_cnt, 1UL,     __ATOMIC_RELAXED );
+  trjitt_rcu_leave_and_maybe_reap( tls );
   return err;
 }
 
@@ -2086,7 +2626,7 @@ int
 fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
                              struct fd_progcache_rec const * rec ) {
   if( FD_UNLIKELY( !rec ) ) return fd_vm_trjitt_exec_notrace( vm );
-  return trjitt_dispatch_keyed( vm, &rec->pair.prog, rec->deploy_slot, rec->feature_slot );
+  return trjitt_dispatch_keyed( vm, rec, &rec->pair.prog, rec->deploy_slot, rec->feature_slot );
 }
 
 int
@@ -2096,7 +2636,107 @@ fd_vm_trjitt_exec_notrace( fd_vm_t * vm ) {
   }
   fd_pubkey_t syn_key;
   trjitt_synthetic_key( vm, &syn_key );
-  return trjitt_dispatch_keyed( vm, &syn_key, ULONG_MAX, ULONG_MAX );
+  return trjitt_dispatch_keyed( vm, NULL, &syn_key, ULONG_MAX, ULONG_MAX );
+}
+
+int
+fd_vm_trjitt_init_pre_sandbox( char const * lib_path,
+                               char const * mode_str,
+                               uint         workers ) {
+  (void)trjitt_ensure_init();
+
+  int desired_mode = trjitt_parse_mode_str(
+      mode_str,
+      (lib_path && *lib_path) ? FD_VM_TRJITT_MODE_TIERED : FD_VM_TRJITT_MODE_INTERP );
+
+  pthread_mutex_lock( &g_trjitt.sync_compile_lock );
+
+  if( desired_mode == FD_VM_TRJITT_MODE_INTERP ) {
+    g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
+    pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+    return 0;
+  }
+
+  if( !g_trjitt.lib_loaded ) {
+    void * handle = NULL;
+    if( lib_path && *lib_path ) {
+      handle = dlopen( lib_path, RTLD_NOW | RTLD_LOCAL );
+      if( !handle ) {
+        FD_LOG_WARNING(( "fd_vm_trjitt_init_pre_sandbox: dlopen('%s') failed (%s); falling back to C interpreter",
+                         lib_path, dlerror() ));
+        g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
+        pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+        return -1;
+      }
+    } else if( dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) != NULL ) {
+      handle = RTLD_DEFAULT;
+    } else {
+      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
+      pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+      return -1;
+    }
+
+    int syms_ok =
+      trjitt_load_sym( &g_trjitt.fn_ctx_size,          sizeof(g_trjitt.fn_ctx_size),          handle, "trjitt_host_ctx_size"                ) &&
+      trjitt_load_sym( &g_trjitt.fn_compile_reg,       sizeof(g_trjitt.fn_compile_reg),       handle, "trjitt_host_compile_with_registries" ) &&
+      trjitt_load_sym( &g_trjitt.fn_exec,              sizeof(g_trjitt.fn_exec),              handle, "trjitt_host_exec"                    ) &&
+      trjitt_load_sym( &g_trjitt.fn_free,              sizeof(g_trjitt.fn_free),              handle, "trjitt_host_free"                    ) &&
+      trjitt_load_sym( &g_trjitt.fn_code_len,          sizeof(g_trjitt.fn_code_len),          handle, "trjitt_host_code_len"                ) &&
+      trjitt_load_sym( &g_trjitt.fn_active_preset,     sizeof(g_trjitt.fn_active_preset),     handle, "trjitt_host_active_preset"           ) &&
+      trjitt_load_sym( &g_trjitt.fn_enable_inline_mem, sizeof(g_trjitt.fn_enable_inline_mem), handle, "trjitt_host_enable_inline_mem"       );
+
+    (void)trjitt_load_sym( &g_trjitt.fn_fn_ptr,           sizeof(g_trjitt.fn_fn_ptr),           handle, "trjitt_host_fn_ptr"       );
+    (void)trjitt_load_sym( &g_trjitt.fn_lean_init_thread, sizeof(g_trjitt.fn_lean_init_thread), handle, "lean_initialize_thread"   );
+    (void)trjitt_load_sym( &g_trjitt.fn_lean_fini_thread, sizeof(g_trjitt.fn_lean_fini_thread), handle, "lean_finalize_thread"     );
+    (void)trjitt_load_sym( &g_trjitt.fn_lean_abi_ver,     sizeof(g_trjitt.fn_lean_abi_ver),     handle, "lean_svm_jit_abi_version" );
+
+    if( FD_UNLIKELY( !syms_ok || g_trjitt.fn_ctx_size() != sizeof(TrjittNativeCtx) ) ) {
+      FD_LOG_WARNING(( "fd_vm_trjitt_init_pre_sandbox: ABI mismatch or missing symbol in '%s'; falling back to C interpreter",
+                       lib_path ? lib_path : "RTLD_DEFAULT" ));
+      if( handle && handle != RTLD_DEFAULT ) dlclose( handle );
+      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
+      pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+      return -1;
+    }
+
+    g_trjitt.dl_handle  = handle;
+    g_trjitt.lib_loaded = 1;
+  }
+
+  g_trjitt.mode = desired_mode;
+
+  if( desired_mode == FD_VM_TRJITT_MODE_TIERED && workers > 0U && g_trjitt.num_workers == 0U ) {
+    if( !g_trjitt.q_buf ) {
+      uint q_cap = (uint)trjitt_env_ulong( "EMBERDANCER_JIT_QUEUE_CAP", 2048UL, 16UL, 65536UL );
+      g_trjitt.q_buf = (fd_vm_trjitt_job_t *)calloc( (size_t)q_cap, sizeof(fd_vm_trjitt_job_t) );
+      if( g_trjitt.q_buf ) g_trjitt.q_cap = q_cap;
+    }
+    if( g_trjitt.q_buf ) {
+      uint n_w     = workers > FD_TRJITT_MAX_WORKERS ? FD_TRJITT_MAX_WORKERS : workers;
+      uint spawned = 0U;
+      for( uint w = 0U; w < n_w; w++ ) {
+        if( pthread_create( &g_trjitt.workers[ spawned ], NULL, trjitt_bg_worker_main,
+                            (void *)(uintptr_t)spawned ) == 0 ) {
+          spawned++;
+        }
+      }
+      g_trjitt.num_workers = spawned;
+    }
+  }
+
+  /* Pre-allocate calling tile thread's TLS node + LA48 stack/heap mappings across
+     all SIMD-0268 CPI depths (0..9) before fd_sandbox_enter installs seccomp! */
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  if( tls ) {
+    ulong prealloc_depths = 10UL;
+    if( prealloc_depths > g_trjitt.max_cpi_depth ) prealloc_depths = g_trjitt.max_cpi_depth;
+    for( ulong d = 0UL; d < prealloc_depths; d++ ) {
+      (void)trjitt_acquire_scratch( tls, d, FD_VM_STACK_MAX, FD_VM_HEAP_MAX );
+    }
+  }
+
+  pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+  return 0;
 }
 
 int
@@ -2111,16 +2751,20 @@ fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out ) {
   out->mode               = g_trjitt.mode;
   out->lib_loaded         = g_trjitt.lib_loaded;
   out->bg_workers         = g_trjitt.num_workers;
-  out->total_calls        = __atomic_load_n( &g_trjitt.stat_total_calls,        __ATOMIC_RELAXED );
-  out->tier0_interp_calls = __atomic_load_n( &g_trjitt.stat_tier0_interp_calls, __ATOMIC_RELAXED );
-  out->native_calls       = __atomic_load_n( &g_trjitt.stat_native_calls,       __ATOMIC_RELAXED );
+  out->total_calls        = TRJITT_STAT_SUM( stat_total_calls );
+  out->tier0_interp_calls = TRJITT_STAT_SUM( stat_tier0_interp_calls );
+  out->native_calls       = TRJITT_STAT_SUM( stat_native_calls );
   out->quick_compiles     = __atomic_load_n( &g_trjitt.stat_quick_compiles,     __ATOMIC_RELAXED );
   out->full_compiles      = __atomic_load_n( &g_trjitt.stat_full_compiles,      __ATOMIC_RELAXED );
   out->other_compiles     = __atomic_load_n( &g_trjitt.stat_other_compiles,     __ATOMIC_RELAXED );
   out->tier2_promotions   = __atomic_load_n( &g_trjitt.stat_tier2_promotions,   __ATOMIC_RELAXED );
   out->queue_drops        = __atomic_load_n( &g_trjitt.stat_queue_drops,        __ATOMIC_RELAXED );
+  out->evictions          = __atomic_load_n( &g_trjitt.stat_evictions,          __ATOMIC_RELAXED );
+  out->tls_recycled       = __atomic_load_n( &g_trjitt.stat_tls_recycled,       __ATOMIC_RELAXED );
   out->code_bytes         = __atomic_load_n( &g_trjitt.stat_code_bytes,         __ATOMIC_RELAXED );
   out->max_exec_stall_ns  = __atomic_load_n( &g_trjitt.stat_max_exec_stall_ns,  __ATOMIC_RELAXED );
+  out->scratch_clean_ticks = TRJITT_STAT_SUM( stat_scratch_clean_ticks );
+  out->digest_ticks        = TRJITT_STAT_SUM( stat_digest_ticks );
 }
 
 void
@@ -2130,6 +2774,35 @@ fd_vm_trjitt_reset_stats( void ) {
   __atomic_store_n( &g_trjitt.stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_native_calls,       0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_max_exec_stall_ns,  0UL, __ATOMIC_RELAXED );
+  /* Racy against a thread that is executing right now, like every other
+     reset of a live counter: call it between runs. */
+  for( fd_vm_trjitt_tls_t * t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE ); t; t = t->rcu_next ) {
+    __atomic_store_n( &t->stat_total_calls,        0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_native_calls,       0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_scratch_clean_ticks, 0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_digest_ticks,        0UL, __ATOMIC_RELAXED );
+  }
+}
+
+void
+fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms ) {
+  if( trjitt_ensure_init() == FD_VM_TRJITT_MODE_INTERP ) return;
+
+  fd_vm_trjitt_wait_idle( drain_timeout_ms );
+
+  if( g_trjitt.num_workers > 0U ) {
+    pthread_mutex_lock( &g_trjitt.q_lock );
+    g_trjitt.shutting_down = 1;
+    g_trjitt.q_cnt         = 0U; /* anything still queued stays on the interpreter */
+    pthread_cond_broadcast( &g_trjitt.q_cv );
+    pthread_mutex_unlock( &g_trjitt.q_lock );
+    for( uint w = 0U; w < g_trjitt.num_workers; w++ ) {
+      (void)pthread_join( g_trjitt.workers[ w ], NULL );
+    }
+    g_trjitt.num_workers = 0U;
+  }
+  g_trjitt.sealed = 1;
 }
 
 void

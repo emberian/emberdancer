@@ -176,6 +176,13 @@
    region_voff[4] and pre-biased region_haddr[4] = haddr - voff);
    non-NULL haddr is guaranteed on the fast path. */
 
+# ifdef FD_VM_INTERP_MVCC_TRACKING_ENABLED
+# define INTERP_MVCC_TRACK( region, haddr, sz, is_wr ) \
+  do { if( (region)==FD_VM_INPUT_REGION && fd_vm_mvcc_tls_access_hook ) fd_vm_mvcc_tls_access_hook( (haddr), (sz), (is_wr) ); } while(0)
+# else
+# define INTERP_MVCC_TRACK( region, haddr, sz, is_wr ) do {} while(0)
+# endif
+
 # define INTERP_LD(opcode, sz, ld_fn)                                                                                                \
   INTERP_INSTR_BEGIN(opcode) {                                                                                                       \
     ulong _vaddr  = REG_SRC + INS_OFF;                                                                                               \
@@ -188,6 +195,7 @@
       _haddr = fd_vm_mem_haddr_ld_slow( vm, _vaddr, (sz) );                                                                          \
       if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
     }                                                                                                                                \
+    INTERP_MVCC_TRACK( _region, _haddr, (sz), 0U );                                                                                  \
     REG_DST = ld_fn( _haddr );                                                                                                       \
   } INTERP_INSTR_END
 
@@ -203,6 +211,7 @@
       _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                                                                          \
       if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
     }                                                                                                                                \
+    INTERP_MVCC_TRACK( _region, _haddr, (sz), 1U );                                                                                  \
     st_fn( _haddr, (val_expr) );                                                                                                     \
   } INTERP_INSTR_END
 
@@ -218,6 +227,7 @@
       _haddr = fd_vm_mem_haddr_st_slow( vm, _vaddr, (sz) );                                                                          \
       if( FD_UNLIKELY( !_haddr ) ) goto sigsegv;                                                                                     \
     }                                                                                                                                \
+    INTERP_MVCC_TRACK( _region, _haddr, (sz), 1U );                                                                                  \
     st_fn( _haddr, (cast_t)REG_SRC );                                                                                                \
   } INTERP_INSTR_END
 
@@ -615,6 +625,7 @@ interp_halt:
 # undef INTERP_ST_REG
 # undef INTERP_ST_IMM
 # undef INTERP_LD
+# undef INTERP_MVCC_TRACK
 # undef INTERP_STACK_PUSH
 # undef INTERP_FAULT
 # undef INTERP_BRANCH_END

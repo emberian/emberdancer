@@ -1503,6 +1503,35 @@ fd_topo_initialize( config_t * config ) {
     topo->user_config_json_len     = fd_config_user_toml_to_json( config, topo->user_config_json, sizeof(topo->user_config_json) );
   }
 
+  {
+    char const * ed_lib  = config->development.emberdancer.trjitt_lib;
+    char const * ed_mode = config->development.emberdancer.vm_mode;
+    uint         ed_wkrs = config->development.emberdancer.jit_workers;
+    int          ed_fast = config->development.emberdancer.token_cpi_fastpath;
+
+    if( !ed_lib[0] ) {
+      char const * env_lib = getenv( "EMBERDANCER_TRJITT_LIB" );
+      if( !env_lib || !*env_lib ) env_lib = getenv( "TRJITT_LIB" );
+      if( env_lib && *env_lib ) {
+        ed_lib = env_lib;
+        char const * env_mode = getenv( "EMBERDANCER_VM_MODE" );
+        if( !env_mode || !*env_mode ) env_mode = getenv( "TRJITT_OPT_PRESET" );
+        if( env_mode && *env_mode ) ed_mode = env_mode;
+        else if( !strcmp( ed_mode, "interp" ) ) ed_mode = "tiered";
+      }
+    }
+    if( config->development.sandbox && ed_wkrs > 0U ) {
+      FD_LOG_WARNING(( "[development.emberdancer.jit_workers]=%u clamped to 0 under [development.sandbox]=true (unshare(CLONE_NEWUSER) requires single-threaded privileged_init)", ed_wkrs ));
+      ed_wkrs = 0U;
+    }
+    if( ed_lib[0] ) {
+      FD_TEST( fd_pod_insert_cstr( topo->props, "emberdancer.trjitt_lib", ed_lib ) );
+    }
+    FD_TEST( fd_pod_insert_cstr( topo->props, "emberdancer.vm_mode",            ed_mode[0] ? ed_mode : "interp" ) );
+    FD_TEST( fd_pod_insert_uint( topo->props, "emberdancer.jit_workers",        ed_wkrs ) );
+    FD_TEST( fd_pod_insert_int ( topo->props, "emberdancer.token_cpi_fastpath", ed_fast ) );
+  }
+
   FOR(net_tile_cnt) fd_topos_net_tile_finish( topo, i );
   fd_topob_finish( topo, CALLBACKS );
   config->topo = *topo;

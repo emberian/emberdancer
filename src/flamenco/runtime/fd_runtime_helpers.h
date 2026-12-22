@@ -166,6 +166,22 @@ fd_runtime_account_is_writable_idx( fd_txn_in_t const *  txn_in,
                                     fd_txn_out_t const * txn_out,
                                     ushort               idx );
 
+/* fd_runtime_account_is_writable_idx_flat is the same predicate over a
+   bare resolved key and transaction descriptor (no fd_txn_out_t), for
+   callers that classify accounts before a transaction is set up.
+   bpf_upgradeable_in_txn is the result of
+   fd_txn_account_has_bpf_loader_upgradeable over the resolved keys. */
+
+uint
+fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
+                                           ulong               accounts_cnt );
+
+int
+fd_runtime_account_is_writable_idx_flat( ushort              idx,
+                                         fd_pubkey_t const * addr_at_idx,
+                                         fd_txn_t const *    txn_descriptor,
+                                         uint                bpf_upgradeable_in_txn );
+
 /* Account pre-condition filtering functions
 
    Used to filter accounts based on pre-conditions such as existence, is_writable, etc.

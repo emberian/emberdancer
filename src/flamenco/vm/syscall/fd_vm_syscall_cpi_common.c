@@ -128,6 +128,19 @@ Parameters:
 - callee_acc: borrowed callee account
 - out_must_update_caller: set when caller metadata must be updated after CPI
 */
+/* fd_vm_syscall_cpi_translate_lamports_{abi} translates the address of
+   the caller's lamports for acc_info.  Returns FD_VM_SUCCESS with the
+   host address in *out_haddr, or the translation's error. */
+#define VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC FD_EXPAND_THEN_CONCAT2(fd_vm_syscall_cpi_translate_lamports_, VM_SYSCALL_CPI_ABI)
+static int
+VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC( fd_vm_t *                         vm,
+                                        VM_SYSCALL_CPI_ACC_INFO_T const * acc_info,
+                                        void * *                          out_haddr ) {
+  VM_SYSCALL_CPI_ACC_INFO_LAMPORTS( vm, acc_info, lamports_haddr );
+  *out_haddr = lamports_haddr;
+  return FD_VM_SUCCESS;
+}
+
 #define VM_SYCALL_CPI_UPDATE_CALLEE_ACC_FUNC FD_EXPAND_THEN_CONCAT2(fd_vm_syscall_cpi_update_callee_acc_, VM_SYSCALL_CPI_ABI)
 static int
 VM_SYCALL_CPI_UPDATE_CALLEE_ACC_FUNC( fd_vm_t *                          vm,
@@ -305,8 +318,16 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
       VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54(vm, lamports_vaddr, expected_lamports_vaddr, "lamports");
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L407
-       */
-      VM_SYSCALL_CPI_ACC_INFO_LAMPORTS( vm, (account_infos + j), lamports_haddr );
+         The address was just checked to be this account's own
+         serialized lamports.  The runtime reads it to bring the account
+         up to date before the call and writes it back after; the
+         program sees neither value through this translation, so an
+         access tracker is told it is the runtime's. */
+      void * lamports_haddr;
+      fd_vm_mvcc_tls_runtime_access = 1;
+      int lamports_err = VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC( vm, account_infos + j, &lamports_haddr );
+      fd_vm_mvcc_tls_runtime_access = 0;
+      if( FD_UNLIKELY( lamports_err ) ) return lamports_err;
       caller_account->lamports = lamports_haddr;
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L410-L414

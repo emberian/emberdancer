@@ -36,6 +36,11 @@ struct fd_solfuzz_runner {
   fd_progcache_t       progcache[1];
 
   fd_accdb_t *         accdb;
+  fd_accdb_shmem_t *   accdb_shmem;
+  int                  accdb_fd;
+  void *               pcache_mem;
+  void *               bpf_frames_shmem;
+  struct fd_exec_wave_pool * wave_pool;
   fd_accdb_fork_id_t   root_fork_id;
 
   fd_solcap_writer_t * solcap;

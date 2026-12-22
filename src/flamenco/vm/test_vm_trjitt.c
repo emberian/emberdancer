@@ -10,6 +10,7 @@
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -352,6 +353,130 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
   }
 }
 
+struct churn_arg {
+  fd_exec_instr_ctx_t * instr_ctx;
+  ulong const *         prog;
+  ulong                 prog_sz;
+  fd_progcache_rec_t *  rec;
+  ulong                 seed;
+};
+
+static void *
+churn_thread_fn( void * _arg ) {
+  struct churn_arg * a = (struct churn_arg *)_arg;
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+  ulong regs[ FD_VM_REG_CNT ] = { 0UL, a->seed };
+  FD_TEST( fd_vm_init( vm, a->instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                       (uchar const *)a->prog, a->prog_sz,
+                       (ulong *)a->prog, a->prog_sz / 8UL, 0UL, a->prog_sz,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, a->rec ) == FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0] == a->seed + 77UL );
+  return NULL;
+}
+
+/* 4. Hardening Audit Regression Tests (P0.3 RCU Reader Lifetime, P0.4 Full
+      SHA-256 Code+Relocation Identity, P1.2 Thread-Churn TLS Scratch
+      Recycling, and P1.3 Bounded 8,192-Entry Clock Eviction). */
+static void
+test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  /* A. P0.4: 256-word program mutated ONLY at interior index 37 (between old
+     16-sample stride points 0, 16, 32, 48...) at identical address & length! */
+  ulong deep_prog[ 256 ];
+  for( ulong i = 0UL; i < 255UL; i++ ) {
+    deep_prog[i] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 1U );
+  }
+  deep_prog[255] = fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U );
+
+  ulong regs[ FD_VM_REG_CNT ] = {0};
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 2000UL,
+                       (uchar const *)deep_prog, sizeof(deep_prog),
+                       deep_prog, 256UL, 0UL, sizeof(deep_prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+  FD_TEST( fd_vm_exec_notrace( vm ) == FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0] == 255UL );
+  fd_vm_trjitt_wait_idle( 5000UL );
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 2000UL,
+                       (uchar const *)deep_prog, sizeof(deep_prog),
+                       deep_prog, 256UL, 0UL, sizeof(deep_prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+  FD_TEST( fd_vm_exec_notrace( vm ) == FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0] == 255UL );
+
+  /* Mutate ONLY interior index 37 (+100 instead of +1) in-place! */
+  deep_prog[37] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 100U );
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 2000UL,
+                       (uchar const *)deep_prog, sizeof(deep_prog),
+                       deep_prog, 256UL, 0UL, sizeof(deep_prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+  FD_TEST( fd_vm_exec_notrace( vm ) == FD_VM_SUCCESS );
+  FD_TEST( vm->reg[0] == 354UL );
+
+  /* B. P1.2: 64 ephemeral pthread spawn/join cycles verifying TLS & scratch recycling */
+  ulong churn_prog[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 1UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 77U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U  ),
+  };
+  fd_progcache_rec_t churn_rec;
+  make_rec( &churn_rec, 0x7777UL, 0x7UL, 70UL );
+  regs[1] = 1UL;
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                       (uchar const *)churn_prog, sizeof(churn_prog),
+                       churn_prog, 3UL, 0UL, sizeof(churn_prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, &churn_rec ) == FD_VM_SUCCESS );
+  fd_vm_trjitt_wait_idle( 5000UL );
+
+  for( ulong t = 0UL; t < 64UL; t++ ) {
+    pthread_t th;
+    struct churn_arg carg = { instr_ctx, churn_prog, sizeof(churn_prog), &churn_rec, t * 13UL };
+    FD_TEST( pthread_create( &th, NULL, churn_thread_fn, &carg ) == 0 );
+    FD_TEST( pthread_join( th, NULL ) == 0 );
+  }
+  fd_vm_trjitt_stats_t st_churn;
+  fd_vm_trjitt_get_stats( &st_churn );
+  if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_INTERP ) {
+    FD_TEST( st_churn.tls_recycled >= 60UL );
+  }
+
+  /* C. P1.3: Overflow 8,192-slot table with 8,500 distinct contracts and verify
+     Clock eviction reclaims cold entries so contract #8,500 still JIT-compiles! */
+  fd_vm_trjitt_wait_idle( 5000UL );
+  for( uint k = 0U; k < 8500U; k++ ) {
+    ulong ev_prog[3] = {
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 10000U + k ),
+      fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 1UL, 0, 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U ),
+    };
+    fd_progcache_rec_t ev_rec;
+    make_rec( &ev_rec, 0xE00000UL + (ulong)k, 0xEEUL, 500UL + (ulong)k );
+    ev_rec.data_gaddr = 0x100000UL + (ulong)k * 64UL;
+    regs[1] = 5UL;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
+                         (uchar const *)ev_prog, sizeof(ev_prog),
+                         ev_prog, 3UL, 0UL, sizeof(ev_prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &ev_rec ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[0] == (ulong)(10000U + k) + 5UL );
+    if( (k & 1023U) == 1023U ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+  fd_vm_trjitt_wait_idle( 5000UL );
+  fd_vm_trjitt_stats_t st_ev;
+  fd_vm_trjitt_get_stats( &st_ev );
+  if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_INTERP ) {
+    FD_TEST( st_ev.evictions > 0UL );
+  }
+  FD_LOG_NOTICE(( "PASS: test_hardening_hash_churn_and_clock_eviction (tls_recycled=%lu evictions=%lu)",
+                  st_ev.tls_recycled, st_ev.evictions ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -368,6 +493,7 @@ main( int     argc,
   test_scratch_stack_and_256k_heap_isolation( instr_ctx );
   test_cow_region0_and_syscall_account_growth( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
+  test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 
   free( txn_out );
   free( bank );

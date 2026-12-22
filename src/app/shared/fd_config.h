@@ -366,6 +366,13 @@ struct fd_config {
     } accdb;
 
     struct {
+      char trjitt_lib[ PATH_MAX ];
+      char vm_mode[ 16 ];
+      uint jit_workers;
+      int  token_cpi_fastpath;
+    } emberdancer;
+
+    struct {
       int min_size;
     } hugetlbfs;
   } development;

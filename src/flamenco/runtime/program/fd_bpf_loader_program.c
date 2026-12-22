@@ -4,6 +4,8 @@
 /* For additional context see https://solana.com/docs/programs/deploying#state-accounts */
 
 #include "../../progcache/fd_progcache_user.h"
+#include "../../vm/fd_vm_gpu.h"
+#include "../fd_exec_conveyor.h"
 #include "../fd_runtime_helpers.h"
 #include "../fd_executor.h"
 #include "../tests/fd_dump_pb.h"
@@ -662,9 +664,9 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 }
 
 int
-fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
-                fd_progcache_rec_t const * cache_entry,
-                uchar                      is_deprecated ) {
+fd_bpf_execute_vm_only( fd_exec_instr_ctx_t *      instr_ctx,
+                        fd_progcache_rec_t const * cache_entry,
+                        uchar                      is_deprecated ) {
   /* Tiles holding frames can wait on the program cache spill lock, so
      its holder must never wait for a frame. */
   fd_runtime_t * runtime = instr_ctx->runtime;
@@ -673,6 +675,69 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   int err = bpf_execute( instr_ctx, cache_entry, is_deprecated );
   fd_bpf_frames_release( runtime->bpf_frames, frame );
   return err;
+}
+
+int
+fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
+                fd_progcache_rec_t const * cache_entry,
+                uchar                      is_deprecated ) {
+  int fast_err = FD_EXECUTOR_INSTR_SUCCESS;
+  if( fd_exec_conveyor_try_token_fastpath( instr_ctx, cache_entry, is_deprecated, &fast_err ) ) {
+    return fast_err;
+  }
+  return fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );
+}
+
+void
+fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
+                               fd_bank_t *         bank,
+                               fd_pubkey_t const * program_id ) {
+  fd_accdb_t *     accdb     = runtime->accdb;
+  fd_progcache_t * progcache = runtime->progcache;
+
+  fd_acc_t prog = fd_accdb_read_one( accdb, bank->accdb_fork_id, program_id->uc );
+  int upgradeable = prog.lamports && !memcmp( prog.owner, &fd_solana_bpf_loader_upgradeable_program_id, sizeof(fd_pubkey_t) );
+  int plain       = prog.lamports && ( !memcmp( prog.owner, &fd_solana_bpf_loader_program_id,            sizeof(fd_pubkey_t) ) ||
+                                       !memcmp( prog.owner, &fd_solana_bpf_loader_deprecated_program_id, sizeof(fd_pubkey_t) ) );
+
+  fd_prog_load_env_t load_env[1];
+  if( plain ) {
+    /* The program account holds the ELF itself. */
+    fd_prog_load_env_from_bank( load_env, bank );
+    fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &prog );
+    if( rec ) fd_progcache_rec_close( progcache, rec );
+    fd_accdb_unread_one( accdb, &prog );
+    return;
+  }
+
+  fd_pubkey_t programdata_key;
+  int         have_programdata = 0;
+  if( upgradeable ) {
+    fd_bpf_state_t state[1];
+    if( fd_bpf_loader_program_get_state( &prog, state )==FD_EXECUTOR_INSTR_SUCCESS &&
+        state->discriminant==FD_BPF_STATE_PROGRAM ) {
+      programdata_key  = state->inner.program.programdata_address;
+      have_programdata = 1;
+    }
+  }
+  fd_accdb_unread_one( accdb, &prog );
+  if( !have_programdata ) return;
+
+  /* Same gates as fd_bpf_loader_program_execute: a closed programdata
+     account or one deployed in this slot is not executable, so there is
+     nothing to load. */
+  fd_acc_t       programdata = fd_accdb_read_one( accdb, bank->accdb_fork_id, programdata_key.uc );
+  fd_bpf_state_t pd_state[1];
+  if( programdata.lamports &&
+      programdata.data_len>=PROGRAMDATA_METADATA_SIZE &&
+      fd_bpf_loader_program_get_state( &programdata, pd_state )==FD_EXECUTOR_INSTR_SUCCESS &&
+      pd_state->discriminant==FD_BPF_STATE_PROGRAM_DATA &&
+      pd_state->inner.program_data.slot<bank->f.slot ) {
+    fd_prog_load_env_from_bank( load_env, bank );
+    fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &programdata );
+    if( rec ) fd_progcache_rec_close( progcache, rec );
+  }
+  fd_accdb_unread_one( accdb, &programdata );
 }
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L894-L1090 */
@@ -1447,6 +1512,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
       /* Max msg_sz: 19 - 2 + 45 = 62 < 127 => we can use printf */
       fd_log_collector_printf_dangerous_max_127( instr_ctx, "Deployed program %s", program_b58 );
+      fd_vm_gpu_invalidate_program( program.acc->pubkey, instr_ctx->bank->f.slot );
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L433 */
       fd_borrowed_account_drop( &program );
@@ -1773,6 +1839,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       /* Max msg_sz: 19 - 2 + 45 = 62 < 127 => we can use printf */
       FD_BASE58_ENCODE_32_BYTES( new_program_id.uc, program_id_b58 );
       fd_log_collector_printf_dangerous_max_127( instr_ctx, "Upgraded program %s", program_id_b58 );
+      fd_vm_gpu_invalidate_program( new_program_id.uc, instr_ctx->bank->f.slot );
 
       break;
     }
@@ -2133,6 +2200,7 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
 
         /* Max msg_sz: 17 - 2 + 45 = 60 < 127 => we can use printf */
         FD_BASE58_ENCODE_32_BYTES( program_account.acc->pubkey, program_account_b58 );
+        fd_vm_gpu_invalidate_program( program_account.acc->pubkey, instr_ctx->bank->f.slot );
         fd_log_collector_printf_dangerous_max_127( instr_ctx, "Closed Program %s", program_account_b58 );
 
         /* program account is dropped when it goes out of scope */

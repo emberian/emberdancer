@@ -1,5 +1,6 @@
 #include "fd_precompiles.h"
 #include "../context/fd_exec_instr_ctx.h"
+#include "../fd_exec_gpu.h"
 #include "../fd_runtime.h"
 #include "../fd_system_ids.h"
 #include "../fd_system_ids_pp.h"
@@ -158,15 +159,16 @@ fd_precompile_ed25519_verify( fd_exec_instr_ctx_t * ctx ) {
     return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
   }
 
+  uchar const * sig_ptrs[ 256 ];
+  uchar const * pk_ptrs [ 256 ];
+  uchar const * msg_ptrs[ 256 ];
+  ushort        msg_szs [ 256 ];
+
   ulong off = SIGNATURE_OFFSETS_START;
   for( ulong i = 0; i < sig_cnt; ++i ) {
     fd_ed25519_signature_offsets_t const * sigoffs = (const fd_ed25519_signature_offsets_t *) (data + off);
     off += SIGNATURE_OFFSETS_SERIALIZED_SIZE;
 
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L35-L40 */
-    // ???
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L42-L49 */
     uchar const * sig = NULL;
     int err = fd_precompile_get_instr_data( ctx,
                                             sigoffs->sig_instr_idx,
@@ -178,11 +180,6 @@ fd_precompile_ed25519_verify( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L51-L59
-       Note: we parse the signature as part of fd_ed25519_verify.
-       Because of this, the return error code might be different from Agave in some edge cases. */
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L61-L68 */
     uchar const * pubkey = NULL;
     err = fd_precompile_get_instr_data( ctx,
                                         sigoffs->pubkey_instr_idx,
@@ -194,11 +191,6 @@ fd_precompile_ed25519_verify( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
     }
 
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L70-L71
-       Note: we parse the public key as part of fd_ed25519_verify.
-       Because of this, the return error code might be different from Agave in some edge cases. */
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L73-L80 */
     uchar const * msg = NULL;
     ushort msg_sz = sigoffs->msg_data_sz;
     err = fd_precompile_get_instr_data( ctx,
@@ -211,9 +203,23 @@ fd_precompile_ed25519_verify( fd_exec_instr_ctx_t * ctx ) {
       return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
     }
 
+    sig_ptrs[ i ] = sig;
+    pk_ptrs [ i ] = pubkey;
+    msg_ptrs[ i ] = msg;
+    msg_szs [ i ] = msg_sz;
+  }
+
+  /* Skip per-signature verification when every tuple of this instruction
+     was already verified valid in the block's batch (lookup only). */
+  if( ctx->txn_in && ctx->txn_in->txn &&
+      fd_exec_gpu_precompile_ed25519_is_verified( ctx->txn_in->txn, data, data_sz ) ) {
+    return FD_EXECUTOR_INSTR_SUCCESS;
+  }
+
+  for( ulong i = 0; i < sig_cnt; ++i ) {
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/precompiles/src/ed25519.rs#L81-L85 */
     fd_sha512_t sha[1];
-    if( FD_UNLIKELY( fd_ed25519_verify( msg, msg_sz, sig, pubkey, sha )!=FD_ED25519_SUCCESS ) ) {
+    if( FD_UNLIKELY( fd_ed25519_verify( msg_ptrs[i], msg_szs[i], sig_ptrs[i], pk_ptrs[i], sha )!=FD_ED25519_SUCCESS ) ) {
       ctx->txn_out->err.custom_err = FD_EXECUTOR_PRECOMPILE_ERR_SIGNATURE;
       return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
     }

@@ -400,11 +400,31 @@ fd_vm_exec( fd_vm_t * vm ) {
   else                           return fd_vm_exec_notrace( vm );
 }
 
+extern FD_TL int  (*fd_vm_gpu_tls_exec_hook)( fd_vm_t * vm, struct fd_progcache_rec const * rec );
+extern FD_TL void (*fd_vm_mvcc_tls_access_hook)( ulong haddr, ulong sz, uchar is_write );
+extern FD_TL int  (*fd_vm_mvcc_tls_filter_hook)( fd_vm_t const * vm );
+
+/* fd_vm_mvcc_tls_runtime_access is non-zero while the runtime
+   translates an input region address for a use of its own that the
+   program cannot see the result of (the lamports of a CPI caller
+   account, which the runtime copies to and from the account itself).
+   fd_vm_mvcc_tls_access_hook is still called; the hook can tell such
+   a translation from an access the program makes. */
+extern FD_TL int fd_vm_mvcc_tls_runtime_access;
+
+int
+fd_vm_exec_mvcc_tracked( fd_vm_t * vm );
+
 static inline int
 fd_vm_exec_cached( fd_vm_t *                       vm,
                    struct fd_progcache_rec const * rec ) {
-  if( FD_UNLIKELY( vm->trace ) ) return fd_vm_exec_trace             ( vm );
-  else                           return fd_vm_trjitt_exec_progcache  ( vm, rec );
+  if( FD_UNLIKELY( vm->trace ) )               return fd_vm_exec_trace             ( vm );
+  if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook &&
+                   (!fd_vm_mvcc_tls_filter_hook || fd_vm_mvcc_tls_filter_hook( vm )) ) ) {
+    return fd_vm_exec_mvcc_tracked( vm );
+  }
+  if( FD_UNLIKELY( fd_vm_gpu_tls_exec_hook ) ) return fd_vm_gpu_tls_exec_hook      ( vm, rec );
+  return fd_vm_trjitt_exec_progcache( vm, rec );
 }
 
 FD_PROTOTYPES_END
