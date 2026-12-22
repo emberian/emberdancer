@@ -18,6 +18,7 @@
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/alpenglow/fd_alpenglow.h"
 #include "../../flamenco/runtime/fd_bank.h"
+#include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../disco/events/generated/fd_event_gen.h"
@@ -283,6 +284,10 @@ struct fd_replay_tile {
   int drain_rotor_fecs;
 
   fd_sched_t * sched;
+
+  /* Chains for tiles that keep paths, NULL if there are none */
+  fd_exec_fission_shm_t *   fission;
+  fd_exec_fission_admit_t * fission_admit;
   ulong        in_cnt;
   ulong        execrp_idle_cnt;
 

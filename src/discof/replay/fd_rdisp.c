@@ -169,6 +169,10 @@ struct fd_rdisp_txn {
      execution is not very important. */
   float   score;
 
+  /* Or it is SCORE_CLAIMED if the transaction is a later member of a
+     chain (fd_rdisp_chain_claim): it goes from PENDING to DISPATCHED. */
+#define SCORE_CLAIMED (-1.0f)
+
   /* edge_cnt_etc:
      0xFFFF0000 (16 bits) for linear block number,
      0x0000C000 (2 bits) for concurrency lane,
@@ -1757,6 +1761,63 @@ fd_rdisp_get_next_ready( fd_rdisp_t           * disp,
 }
 
 void
+fd_rdisp_chain_claim( fd_rdisp_t * disp,
+                      ulong        txn_idx ) {
+  fd_rdisp_txn_t * rtxn = disp->pool + txn_idx;
+  FD_TEST( rtxn->in_degree && rtxn->in_degree<IN_DEGREE_ZOMBIE );
+  rtxn->score = SCORE_CLAIMED;
+}
+
+int
+fd_rdisp_chain_add( fd_rdisp_t const * disp,
+                    fd_rdisp_chain_t * chain,
+                    ulong              txn_idx ) {
+  fd_rdisp_txn_t const * rtxn = disp->pool + txn_idx;
+  ulong w_cnt = 1UL + ((rtxn->edge_cnt_etc    ) & 0x7FU);
+  ulong r_cnt =        (rtxn->edge_cnt_etc>> 7) & 0x7FU;
+  ulong lane  =        (rtxn->edge_cnt_etc>>14) & 0x3U;
+  fd_rdisp_blockinfo_t const * block = block_slist_ele_peek_head_const( disp->lanes[ lane ].block_ll, disp->block_pool );
+
+  for( uint i=0U; i<chain->ready_cnt; i++ ) if( chain->ready[ i ]==(uint)txn_idx ) { chain->ready[ i ] = chain->ready[ --chain->ready_cnt ]; break; }
+
+  /* Visits the edges that fd_rdisp_complete_txn takes away, and counts
+     them instead. */
+  ulong edge_idx = 0UL;
+  for( ulong i=0UL; i<w_cnt+r_cnt; i++ ) {
+    edge_t const e0 = rtxn->edges[ edge_idx ];
+    edge_idx += fd_ulong_if( i<w_cnt, 1UL, 3UL );
+    if( EDGE_IS_LAST( e0 ) ) continue;
+    edge_t next_e = e0;
+    while( 1 ) {
+      int child_is_writer;
+      edge_t         const * child_edge = FOLLOW_EDGE( disp, next_e, child_is_writer );
+      if( FD_LIKELY( !EDGE_IS_PTXN( next_e ) ) ) {
+        uint                   child     = next_e>>8;
+        fd_rdisp_txn_t const * child_txn = disp->pool + child;
+        ulong s = fd_uint_hash( child ) & ((1UL<<FD_RDISP_CHAIN_LG_SLOT)-1UL);
+        while( chain->slot[ s ].txn_idx && chain->slot[ s ].txn_idx!=child ) s = (s+1UL) & ((1UL<<FD_RDISP_CHAIN_LG_SLOT)-1UL);
+        if( !chain->slot[ s ].txn_idx ) {
+          if( FD_UNLIKELY( chain->slot_cnt>=(1U<<(FD_RDISP_CHAIN_LG_SLOT-1)) ) ) return 0;
+          chain->slot[ s ].txn_idx = child;
+          chain->slot_cnt++;
+        }
+        /* All that enters it comes from members, it is of the same
+           block, and no serializing transaction is in between. */
+        if( FD_UNLIKELY( ++chain->slot[ s ].edge_cnt==child_txn->in_degree &&
+                         (child_txn->edge_cnt_etc>>16)==(block->linear_block_number & 0xFFFFU) &&
+                         child_txn->score<(float)(block->completed_cnt+1U) ) ) {
+          if( FD_UNLIKELY( chain->ready_cnt==FD_RDISP_CHAIN_READY_MAX ) ) return 0;
+          chain->ready[ chain->ready_cnt++ ] = child;
+        }
+      }
+      if( child_is_writer || child_edge[ 1 ]==e0 ) break;
+      next_e = child_edge[ 1 ];
+    }
+  }
+  return 1;
+}
+
+void
 fd_rdisp_complete_txn( fd_rdisp_t * disp,
                        ulong        txn_idx,
                        int          reclaim ) {
@@ -1788,6 +1849,7 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
     ulong r_cnt = (rtxn->edge_cnt_etc>> 7) & 0x7FU;
     ulong lane  = (rtxn->edge_cnt_etc>>14) & 0x3U;
     uint  tail_linear_block_num = (uint)(disp->lanes[lane].linear_block_number);
+    uint  claimed_cnt = 0U;
     ulong edge_idx = 0UL;
     for( ulong i=0UL; i<w_cnt+r_cnt; i++ ) {
       edge_t const * e = rtxn->edges+edge_idx;
@@ -1856,7 +1918,10 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
           FD_TEST( child_txn->in_degree>0U                   );
           FD_TEST( child_txn->in_degree<IN_DEGREE_DISPATCHED );
 
-          if( FD_UNLIKELY( 0U==(--(child_txn->in_degree)) ) ) {
+          if( FD_UNLIKELY( 0U==(--(child_txn->in_degree)) && child_txn->score==SCORE_CLAIMED ) ) {
+            child_txn->in_degree = IN_DEGREE_DISPATCHED;
+            claimed_cnt++;
+          } else if( FD_UNLIKELY( !child_txn->in_degree ) ) {
             /* We need an operation something like
                fd_frag_meta_ts_decomp. child_txn has the low 16 bits,
                and tail_linear_block_num has the full 32 bits, except
@@ -1946,6 +2011,7 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
     }
     block = block_slist_ele_peek_head( disp->lanes[ lane ].block_ll, disp->block_pool );
     block->completed_cnt++;
+    block->dispatched_cnt += claimed_cnt;
   } else if( FD_LIKELY( rtxn->in_degree==IN_DEGREE_ZOMBIE ) ) {
     FD_TEST( reclaim );
     FD_TEST( !ptxn   );

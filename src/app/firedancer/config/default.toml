@@ -2519,3 +2519,16 @@ telemetry = true
         # program binaries, in cases whose compute unit cost is known
         # exactly, and has the same effects.
         token_cpi_fastpath = false
+
+        # Execute runs of transactions that wait for each other, like
+        # the quote updates of one market maker, on one execution tile
+        # as a unit, on paths recorded from earlier transactions of the
+        # same kind.  What a path gives is held against the runtime
+        # before it is used, and for one in 1024 transactions after
+        # that.  Needs jit tiles, the first of which records, and about
+        # 250 MiB of memory plus 60 MiB for each execution tile.
+        kept_paths = false
+
+        # Execute every transaction on a kept path in the runtime as
+        # well, and stop at a difference.  Slow.
+        kept_paths_verify = false

@@ -835,6 +835,136 @@ test_ready_pseudo_txn( fd_rng_t * rng ) {
   fd_rdisp_delete( fd_rdisp_leave( disp ) );
 }
 
+/* Chains.  Tiles take a transaction, or it and others that wait for it,
+   and complete them one after the other. */
+
+#define CHAIN_TXN_CNT  (280UL) /* fits verify_scratch */
+#define CHAIN_TILE_CNT (5UL)
+#define CHAIN_ACCT_CNT (7U)
+
+static void
+test_chain( fd_rng_t * rng,
+            ulong      iter_cnt ) {
+  ulong depth = CHAIN_TXN_CNT+2UL;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  static fd_rdisp_chain_t chain[ 1 ];
+
+  /* B and C wait for A alone, D for both.  When A is done nobody else
+     gets C, although it is B's turn. */
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+  ulong a = add_txn( disp, rng, tag( 0UL ), "x", "",  0 );
+  ulong b = add_txn( disp, rng, tag( 0UL ), "y", "x", 0 );
+  ulong c = add_txn( disp, rng, tag( 0UL ), "z", "x", 0 );
+  ulong d = add_txn( disp, rng, tag( 0UL ), "x", "",  0 );
+  ulong e = add_txn( disp, rng, tag( 0UL ), "w", "",  0 );
+  ulong f = add_txn( disp, rng, tag( 0UL ), "w", "x", 0 );
+  ulong first = fd_rdisp_get_next_ready( disp, tag( 0UL ) );
+  if( first==e ) { FD_TEST( fd_rdisp_get_next_ready( disp, tag( 0UL ) )==a ); }
+  else           { FD_TEST( first==a && fd_rdisp_get_next_ready( disp, tag( 0UL ) )==e ); }
+  fd_rdisp_chain_init( chain );
+  FD_TEST( fd_rdisp_chain_add( disp, chain, a ) && chain->ready_cnt==2U );
+  FD_TEST( chain->ready[ 0 ]+chain->ready[ 1 ]==b+c );
+  fd_rdisp_chain_claim( disp, b );
+  FD_TEST( fd_rdisp_chain_add( disp, chain, b ) && chain->ready_cnt==1U && chain->ready[ 0 ]==c );
+  fd_rdisp_chain_claim( disp, c );
+  FD_TEST( fd_rdisp_chain_add( disp, chain, c ) && chain->ready_cnt==1U && chain->ready[ 0 ]==d );
+  fd_rdisp_chain_claim( disp, d );
+  FD_TEST( fd_rdisp_chain_add( disp, chain, d ) && !chain->ready_cnt ); /* f waits for e too */
+  fd_rdisp_complete_txn( disp, a, 1 ); FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, b, 1 ); FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, c, 1 ); FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, d, 1 ); FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, e, 1 ); FD_TEST( fd_rdisp_get_next_ready( disp, tag( 0UL ) )==f );
+  fd_rdisp_complete_txn( disp, f, 1 );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+
+  static struct { uint w, r; int serializing; int block; int state; /* 0 waiting, 1 on a tile, 2 done */ } txn[ CHAIN_TXN_CNT ];
+  static ulong order_of[ CHAIN_TXN_CNT+2UL ];
+  static struct { ulong idx[ CHAIN_TXN_CNT ]; ulong cnt; ulong next; } tile[ CHAIN_TILE_CNT ];
+  ulong longest = 0UL, chained = 0UL;
+  for( ulong iter=0UL; iter<iter_cnt; iter++ ) {
+    disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED+iter ) );
+    FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+    memset( tile, 0, sizeof(tile) );
+    ulong added = 0UL, done = 0UL, done0 = 0UL, cnt0 = 0UL;
+    int   head  = 0; /* the block that is executing */
+    while( done<CHAIN_TXN_CNT ) {
+      uint what = fd_rng_uint_roll( rng, 8U );
+      if( added<CHAIN_TXN_CNT && what<3U ) {
+        if( added==CHAIN_TXN_CNT/2UL ) { FD_TEST( 0==fd_rdisp_add_block( disp, tag( 1UL ), 0UL ) ); cnt0 = added; }
+        int  block = added>=CHAIN_TXN_CNT/2UL;
+        char w[ CHAIN_ACCT_CNT+1U ], r[ CHAIN_ACCT_CNT+1U ];
+        ulong wn = 0UL, rn = 0UL;
+        uint wm = 0U, rm = 0U;
+        for( uint i=0U; i<CHAIN_ACCT_CNT; i++ ) {
+          uint x = fd_rng_uint_roll( rng, 10U );
+          if(      x<2U ) { w[ wn++ ] = (char)( 'a'+i ); wm |= 1U<<i; }
+          else if( x<5U ) { r[ rn++ ] = (char)( 'a'+i ); rm |= 1U<<i; }
+        }
+        w[ wn ] = '\0'; r[ rn ] = '\0';
+        int   serializing = !fd_rng_uint_roll( rng, 40U );
+        ulong idx         = add_txn( disp, rng, tag( (ulong)block ), w, r, serializing );
+        FD_TEST( idx );
+        order_of[ idx ]          = added;
+        txn[ added ].w           = wm;
+        txn[ added ].r           = rm;
+        txn[ added ].serializing = serializing;
+        txn[ added ].block       = block;
+        txn[ added ].state       = 0;
+        added++;
+        continue;
+      }
+      ulong t = fd_rng_ulong_roll( rng, CHAIN_TILE_CNT );
+      if( tile[ t ].cnt ) { /* completes one */
+        ulong idx = tile[ t ].idx[ tile[ t ].next++ ];
+        txn[ order_of[ idx ] ].state = 2;
+        fd_rdisp_complete_txn( disp, idx, 1 );
+        done++;
+        done0 += (ulong)!txn[ order_of[ idx ] ].block;
+        if( tile[ t ].next==tile[ t ].cnt ) tile[ t ].cnt = tile[ t ].next = 0UL;
+        if( !head && cnt0 && done0==cnt0 ) { FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) ); head = 1; }
+        continue;
+      }
+      ulong idx = fd_rdisp_get_next_ready( disp, tag( (ulong)head ) );
+      if( !idx ) continue;
+      tile[ t ].idx[ tile[ t ].cnt++ ] = idx;
+      if( fd_rng_uint_roll( rng, 4U ) ) {
+        fd_rdisp_chain_init( chain );
+        while( fd_rdisp_chain_add( disp, chain, idx ) && chain->ready_cnt && fd_rng_uint_roll( rng, 12U ) ) {
+          idx = chain->ready[ fd_rng_uint_roll( rng, chain->ready_cnt ) ];
+          fd_rdisp_chain_claim( disp, idx );
+          tile[ t ].idx[ tile[ t ].cnt++ ] = idx;
+        }
+      }
+      longest  = fd_ulong_max( longest, tile[ t ].cnt );
+      chained += tile[ t ].cnt-1UL;
+      /* All that is earlier and in conflict is done, or in this chain
+         and before it */
+      for( ulong i=0UL; i<tile[ t ].cnt; i++ ) {
+        ulong me = order_of[ tile[ t ].idx[ i ] ];
+        FD_TEST( !txn[ me ].state && txn[ me ].block==head );
+        txn[ me ].state = 1;
+        for( ulong o=0UL; o<me; o++ ) {
+          int conflict = !!( txn[ o ].w&( txn[ me ].w|txn[ me ].r ) ) || !!( txn[ o ].r&txn[ me ].w ) || txn[ me ].serializing || txn[ o ].serializing;
+          if( !conflict || txn[ o ].state==2 ) continue;
+          int before = 0;
+          for( ulong k=0UL; k<i; k++ ) before |= order_of[ tile[ t ].idx[ k ] ]==o;
+          FD_TEST( before );
+        }
+      }
+    }
+    FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 1UL ) ) );
+    fd_rdisp_verify( disp, verify_scratch );
+    FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
+    fd_rdisp_delete( fd_rdisp_leave( disp ) );
+  }
+  FD_LOG_NOTICE(( "chains: %lu transactions after the first one, the longest chain has %lu", chained, longest ));
+  FD_TEST( longest>=8UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1518,6 +1648,7 @@ main( int     argc,
   fd_rdisp_delete( fd_rdisp_leave( disp ) );
 
   random_test( rng, rand_iters );
+  test_chain( rng, 400UL );
 
   /* test fd_rdisp_score over every integer part a block can reach.
      Pseudo-transactions count toward a block's inserted_cnt, so integer

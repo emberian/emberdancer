@@ -9,6 +9,7 @@
 #include "../../flamenco/runtime/fd_runtime.h"
 #include "../../flamenco/runtime/fd_executor.h"
 #include "../../flamenco/runtime/fd_exec_conveyor.h"
+#include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../jit/fd_jit_tile.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
@@ -82,6 +83,10 @@ struct fd_execrp_tile {
   fd_txn_out_t txn_out;
 
   fd_runtime_t runtime[1];
+
+  fd_exec_fission_tile_t *        fission; /* NULL if there are no kept paths */
+  fd_exec_fission_chain_t const * fission_chain;
+  fd_exec_fission_txn_result_t chain_result[ FD_EXEC_FISSION_CHAIN_MAX ];
 
   struct {
     ulong sigverify_cnt;
@@ -186,6 +191,46 @@ metrics_write( fd_execrp_tile_t * ctx ) {
 }
 
 static void
+publish_task_done( fd_execrp_tile_t *  ctx,
+                   fd_stem_context_t * stem ) {
+  ulong sz = sizeof(fd_execrp_task_done_msg_t);
+  fd_stem_publish( stem, ctx->execrp_replay_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sz, 0UL, ctx->dispatch_time_comp, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->execrp_replay_out->chunk = fd_dcache_compact_next( ctx->execrp_replay_out->chunk, sz, ctx->execrp_replay_out->chunk0, ctx->execrp_replay_out->wmark );
+}
+
+/* Reports a transaction that was committed as part of a chain */
+static void
+publish_chained_msg( fd_execrp_tile_t *                   ctx,
+                     fd_stem_context_t *                  stem,
+                     fd_txn_p_t const *                   txn,
+                     ulong                                txn_idx,
+                     fd_exec_fission_txn_result_t const * r ) {
+  fd_execrp_task_done_msg_t * msg = fd_chunk_to_laddr( ctx->execrp_replay_out->mem, ctx->execrp_replay_out->chunk );
+  msg->bank_idx      = ctx->bank->idx;
+  msg->txn_exec[ 0 ] = (fd_execrp_txn_exec_done_msg_t){
+    .txn_idx                = txn_idx,
+    .is_committable         = 1,
+    .is_fees_only           = r->is_fees_only,
+    .is_noop                = r->is_noop,
+    .txn_err                = r->txn_err,
+    .tick_load_start        = r->tick_start,
+    .tick_check_start       = r->tick_start,
+    .tick_exec_start        = r->tick_start,
+    .tick_commit_start      = r->tick_end,
+    .tick_commit_end        = r->tick_end,
+    .compute_units_consumed = r->cost,
+    .transaction_fee        = r->execution_fee,
+    .priority_fee           = r->priority_fee,
+    .tips                   = r->tips,
+    .slot                   = ctx->slot,
+    .bank_seq               = ctx->bank->bank_seq,
+    .start_shred_idx        = txn->start_shred_idx,
+    .end_shred_idx          = txn->end_shred_idx,
+  };
+  publish_task_done( ctx, stem );
+}
+
+static void
 publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
                            fd_stem_context_t * stem,
                            long                now ) {
@@ -242,9 +287,69 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
     FD_LOG_WARNING(( "block marked dead (slot=%lu) because of invalid transaction (signature=%s) (txn_err=%d)", ctx->slot, signature_b58, ctx->txn_out.err.txn_err ));
   }
 
-  fd_stem_publish( stem, ctx->execrp_replay_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*msg), 0UL, ctx->dispatch_time_comp, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  publish_task_done( ctx, stem );
+}
 
-  ctx->execrp_replay_out->chunk = fd_dcache_compact_next( ctx->execrp_replay_out->chunk, sizeof(*msg), ctx->execrp_replay_out->chunk0, ctx->execrp_replay_out->wmark );
+/* Executes and commits ctx->txn_in, and tells replay. */
+static void
+execute_txn( fd_execrp_tile_t *  ctx,
+             fd_stem_context_t * stem,
+             ulong               txn_idx ) {
+  fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
+
+  ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->txn_out.err.txn_err ) ]++;
+  ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( ctx->txn_in.txn ) ) ]++;
+
+  if( FD_LIKELY( ctx->txn_out.err.is_committable ) ) {
+    fd_runtime_commit_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
+  } else {
+    fd_runtime_cancel_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
+  }
+
+  long const txn_end_ticks = fd_tickcount();
+
+  /* Notify replay. */
+  ctx->txn_idx = txn_idx;
+  ctx->slot    = ctx->bank->f.slot;
+  publish_txn_finalized_msg( ctx, stem, txn_end_ticks );
+
+  /* Update metrics */
+  ulong load_start_ticks_dt  = fd_ulong_if( ctx->txn_out.details.check_start_ticks==LONG_MAX  || ctx->txn_out.details.load_start_ticks==LONG_MAX,   0UL, (ulong)( ctx->txn_out.details.check_start_ticks  - ctx->txn_out.details.load_start_ticks ) );
+  ulong check_start_ticks_dt = fd_ulong_if( ctx->txn_out.details.exec_start_ticks==LONG_MAX   || ctx->txn_out.details.check_start_ticks==LONG_MAX,  0UL, (ulong)( ctx->txn_out.details.exec_start_ticks   - ctx->txn_out.details.check_start_ticks ) );
+  ulong exec_start_ticks_dt  = fd_ulong_if( ctx->txn_out.details.commit_start_ticks==LONG_MAX || ctx->txn_out.details.exec_start_ticks==LONG_MAX,   0UL, (ulong)( ctx->txn_out.details.commit_start_ticks - ctx->txn_out.details.exec_start_ticks ) );
+  ulong commit_ticks_dt      = fd_ulong_if( txn_end_ticks==LONG_MAX                           || ctx->txn_out.details.commit_start_ticks==LONG_MAX, 0UL, (ulong)( txn_end_ticks                           - ctx->txn_out.details.commit_start_ticks ) );
+
+  ctx->metrics.txn_load_cum_ticks   += load_start_ticks_dt;
+  ctx->metrics.txn_check_cum_ticks  += check_start_ticks_dt;
+  ctx->metrics.txn_exec_cum_ticks   += exec_start_ticks_dt;
+  ctx->metrics.txn_commit_cum_ticks += commit_ticks_dt;
+}
+
+/* Executes the chain in this tile's buffer: as far as it goes on kept
+   paths, and what is not for them one by one. */
+static void
+execute_chain( fd_execrp_tile_t *  ctx,
+               fd_stem_context_t * stem,
+               ulong               cnt ) {
+  fd_exec_fission_chain_t const * chain = ctx->fission_chain;
+  FD_CHECK_CRIT( ctx->fission && cnt && cnt<=FD_EXEC_FISSION_CHAIN_MAX && cnt==chain->cnt, "invalid chain" );
+  ctx->slot = ctx->bank->f.slot;
+  for( ulong i=0UL; i<cnt; ) {
+    long  start = fd_tickcount();
+    ulong next  = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, i, ctx->chain_result );
+    if( next>i ) ctx->metrics.txn_exec_cum_ticks += (ulong)( fd_tickcount()-start );
+    for( ; i<next; i++ ) {
+      ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->chain_result[ i ].txn_err ) ]++;
+      ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( &chain->txn[ i ] ) ) ]++;
+      publish_chained_msg( ctx, stem, &chain->txn[ i ], chain->txn_idx[ i ], &ctx->chain_result[ i ] );
+    }
+    if( FD_LIKELY( i==cnt ) ) break;
+    ctx->txn_in.txn           = (fd_txn_p_t *)&chain->txn[ i ];
+    ctx->txn_in.index_in_slot = chain->index_in_slot[ i ];
+    ctx->want_alts            = 0;
+    execute_txn( ctx, stem, chain->txn_idx[ i ] );
+    i++;
+  }
 }
 
 static inline void
@@ -252,7 +357,8 @@ after_credit( fd_execrp_tile_t *  ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  (void)opt_poll_in; (void)charge_busy;
+  (void)opt_poll_in;
+  if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
@@ -292,36 +398,17 @@ returnable_frag( fd_execrp_tile_t *  ctx,
           ctx->capture_ctx->current_txn_idx = msg->capture_txn_idx;
         }
 
-        fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
-
-        ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->txn_out.err.txn_err ) ]++;
-        ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( ctx->txn_in.txn ) ) ]++;
-
-        if( FD_LIKELY( ctx->txn_out.err.is_committable ) ) {
-          fd_runtime_commit_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
-        } else {
-          fd_runtime_cancel_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
-        }
-
-        long const txn_end_ticks = fd_tickcount();
-
-        /* Notify replay. */
-        ctx->txn_idx = msg->txn_idx;
         ctx->dispatch_time_comp = tspub;
-        ctx->slot = ctx->bank->f.slot;
-        publish_txn_finalized_msg( ctx, stem, txn_end_ticks );
-
-        /* Update metrics */
-        ulong load_start_ticks_dt  = fd_ulong_if( ctx->txn_out.details.check_start_ticks==LONG_MAX  || ctx->txn_out.details.load_start_ticks==LONG_MAX,   0UL, (ulong)( ctx->txn_out.details.check_start_ticks  - ctx->txn_out.details.load_start_ticks ) );
-        ulong check_start_ticks_dt = fd_ulong_if( ctx->txn_out.details.exec_start_ticks==LONG_MAX   || ctx->txn_out.details.check_start_ticks==LONG_MAX,  0UL, (ulong)( ctx->txn_out.details.exec_start_ticks   - ctx->txn_out.details.check_start_ticks ) );
-        ulong exec_start_ticks_dt  = fd_ulong_if( ctx->txn_out.details.commit_start_ticks==LONG_MAX || ctx->txn_out.details.exec_start_ticks==LONG_MAX,   0UL, (ulong)( ctx->txn_out.details.commit_start_ticks - ctx->txn_out.details.exec_start_ticks ) );
-        ulong commit_ticks_dt      = fd_ulong_if( txn_end_ticks==LONG_MAX                           || ctx->txn_out.details.commit_start_ticks==LONG_MAX, 0UL, (ulong)( txn_end_ticks                           - ctx->txn_out.details.commit_start_ticks ) );
-
-        ctx->metrics.txn_load_cum_ticks   += load_start_ticks_dt;
-        ctx->metrics.txn_check_cum_ticks  += check_start_ticks_dt;
-        ctx->metrics.txn_exec_cum_ticks   += exec_start_ticks_dt;
-        ctx->metrics.txn_commit_cum_ticks += commit_ticks_dt;
-
+        execute_txn( ctx, stem, msg->txn_idx );
+        break;
+      }
+      case FD_EXECRP_TT_TXN_CHAIN: {
+        fd_execrp_txn_chain_msg_t const * msg = fd_chunk_to_laddr_const( ctx->replay_in->mem, chunk );
+        ctx->bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
+        FD_TEST( ctx->bank );
+        memcpy( ctx->txn_in.fec_merkle_root, msg->fec_merkle_root, 32UL );
+        ctx->dispatch_time_comp = tspub;
+        execute_chain( ctx, stem, msg->cnt );
         break;
       }
       case FD_EXECRP_TT_TXN_SIGVERIFY: {
@@ -457,6 +544,15 @@ privileged_init( fd_topo_t const *      topo,
 
   fd_jit_attach( topo );
   fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );
+
+  ctx->fission = NULL;
+  void * code;
+  fd_exec_fission_shm_t * fission_shm = fd_fission_attach( topo, tile, &code );
+  if( FD_UNLIKELY( fission_shm ) ) {
+    ctx->fission = fd_exec_fission_tile_new( fission_shm, fd_pod_query_cstr( topo->props, "jit.lib", NULL ), tile->kind_id, fd_pod_query_int( topo->props, "fission_verify", 0 ) );
+    if( FD_UNLIKELY( !ctx->fission ) ) FD_LOG_ERR(( "[development.emberdancer.kept_paths] does not work with this library" ));
+    ctx->fission_chain = fd_exec_fission_shm_chain( fission_shm, tile->kind_id );
+  }
 }
 
 static void
@@ -680,7 +776,8 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
   return out_cnt;
 }
 
-#define STEM_BURST (1UL)
+/* A chain is answered with a message for each transaction */
+#define STEM_BURST FD_EXEC_FISSION_CHAIN_MAX
 
 /* replay_execrp credits are returned per frag, so housekeeping only
    needs to keep up with the execrp_replay out link. */

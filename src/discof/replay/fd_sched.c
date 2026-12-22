@@ -678,6 +678,13 @@ struct fd_sched {
   fd_lthash_value_t         lthash_delta[ FD_SCHED_LTHASH_OOB_BLOCK_MAX ]; /* Delta of the block holding out-of-band reservation i. */
   uint                      lthash_draining_cnt;
   fd_sched_txn_sigverify_t sigverify_inflight[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* indexed by exec tile */
+
+  /* A chain keeps its tile busy, and counts as one transaction in
+     flight, until its last one is done. */
+  ulong                     chain_left[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* transactions after the one that is done next */
+  fd_rdisp_chain_t          chain_scratch[ 1 ];
+  fd_sched_chain_class_fn_t chain_class;
+  void *                    chain_ctx;
   txn_bitset_t          exec_done_set[ txn_bitset_word_cnt ];      /* Indexed by txn_idx. */
   txn_bitset_t          sigverify_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
   txn_bitset_t          poh_mixin_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
@@ -2302,6 +2309,9 @@ fd_sched_new( void *     mem,
   sched->bypass_poh_verify      = 0;
   sched->bypass_alut_resolution = 0;
   sched->cert_dispatch          = 1;
+  sched->chain_class            = NULL;
+  sched->chain_ctx              = NULL;
+  memset( sched->chain_left, 0, sizeof(sched->chain_left) );
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
   sched->lthash_oob_reserved    = 0UL;
@@ -2785,6 +2795,45 @@ cert_dispatch( fd_sched_t *       sched,
   return 1;
 }
 
+/* Looks for transactions to go to the tile along with exec->txn_idx,
+   which was just taken from the dispatcher. */
+static void
+chain_build( fd_sched_t *          sched,
+             fd_sched_block_t *    block,
+             fd_sched_txn_exec_t * exec ) {
+  exec->chain_cnt   = 0UL;
+  exec->chain_class = 0UL;
+  sched->chain_left[ exec->exec_idx ] = 0UL;
+  if( FD_LIKELY( !sched->chain_class || block->lthash_inband || (sched->txn_info_pool[ exec->txn_idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED) ) ) return;
+  ulong class = sched->chain_class( sched->chain_ctx, sched->txn_pool+exec->txn_idx, block->slot );
+  if( FD_LIKELY( !class ) ) return;
+  exec->chain_class = class;
+
+  fd_rdisp_chain_t * scratch = sched->chain_scratch;
+  fd_rdisp_chain_init( scratch );
+  ulong last = exec->txn_idx;
+  ulong max = class==1UL ? FD_SCHED_CHAIN_MAX-1UL : FD_SCHED_CHAIN_TRIAL_MAX-1UL;
+  while( exec->chain_cnt<max && fd_rdisp_chain_add( sched->rdisp, scratch, last ) ) {
+    /* In block order, so that a chain ends as late as possible */
+    uint best = UINT_MAX;
+    for( uint i=0U; i<scratch->ready_cnt; ) {
+      uint idx = scratch->ready[ i ];
+      if( FD_UNLIKELY( (sched->txn_info_pool[ idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED) || sched->chain_class( sched->chain_ctx, sched->txn_pool+idx, block->slot )!=class ) ) {
+        scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ];
+        continue;
+      }
+      if( best==UINT_MAX || sched->txn_info_pool[ idx ].index_in_slot<sched->txn_info_pool[ best ].index_in_slot ) best = idx;
+      i++;
+    }
+    if( best==UINT_MAX ) break;
+    fd_rdisp_chain_claim( sched->rdisp, best );
+    exec->chain[ exec->chain_cnt++ ] = best;
+    last = best;
+  }
+
+  sched->chain_left[ exec->exec_idx ] = exec->chain_cnt;
+}
+
 /* If may_drain is set, allow one drain chunk once nothing else can be
    dispatched.  The re-entry the chunk earns passes 0, so a poll drains
    at most once. */
@@ -3046,6 +3095,12 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
     sched->txn_info_pool[ out->txn_exec->txn_idx ].tick_exec_disp = now;
     sched->txn_info_pool[ out->txn_exec->txn_idx ].exec_tile_idx  = exec_tile_idx0;
 
+    chain_build( sched, block, out->txn_exec );
+    for( ulong i=0UL; i<out->txn_exec->chain_cnt; i++ ) {
+      sched->txn_info_pool[ out->txn_exec->chain[ i ] ].tick_exec_disp = now;
+      sched->txn_info_pool[ out->txn_exec->chain[ i ] ].exec_tile_idx  = exec_tile_idx0;
+    }
+
     sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_clear_bit( exec_ready_bitset0, (int)exec_tile_idx0);
     sched->tile_to_bank_idx[ exec_tile_idx0 ] = bank_idx;
 
@@ -3306,9 +3361,12 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       sched->txn_info_pool[ txn_idx ].tick_exec_done = now;
 
       block->txn_exec_done_cnt++;
-      block->txn_exec_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx ) );
-      sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx );
+      if( FD_UNLIKELY( sched->chain_left[ exec_tile_idx ] ) ) sched->chain_left[ exec_tile_idx ]--;
+      else {
+        block->txn_exec_in_flight_cnt--;
+        sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx );
+      }
       sched->metrics->txn_exec_done_cnt++;
       txn_bitset_insert( sched->exec_done_set, txn_idx );
       sched->txn_info_pool[ txn_idx ].flags |= FD_SCHED_TXN_EXEC_DONE;
@@ -3791,6 +3849,15 @@ void
 fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolution ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->bypass_alut_resolution = !!bypass_alut_resolution;
+}
+
+void
+fd_sched_set_chain_class( fd_sched_t *              sched,
+                          fd_sched_chain_class_fn_t class,
+                          void *                    ctx ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->chain_class = class;
+  sched->chain_ctx   = ctx;
 }
 
 void

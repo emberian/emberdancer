@@ -18,6 +18,8 @@
 #define FD_EXECRP_TT_CERT_VERIFY   (6UL) /* Alpenglow footer cert verify. */
 #define FD_EXECRP_TT_REWARDS       (7UL) /* Alpenglow footer vote rewards, one slice of the signers. */
 
+#define FD_EXECRP_TT_TXN_CHAIN     (8UL) /* Transactions that wait for each other, in order.  They are in the tile's fd_exec_fission_chain_t.  Answered with a TXN_EXEC message for each. */
+
 /* Sent from the replay tile to the exec tiles.  These describe one of
    several types of tasks for an exec tile.  An idx to the bank in the
    bank pool must be sent over because the key of the bank will change
@@ -43,6 +45,13 @@ struct fd_execrp_txn_exec_msg {
   int        want_alts;
 };
 typedef struct fd_execrp_txn_exec_msg fd_execrp_txn_exec_msg_t;
+
+struct fd_execrp_txn_chain_msg {
+  ulong bank_idx;
+  ulong cnt;
+  uchar fec_merkle_root[ 32 ];
+};
+typedef struct fd_execrp_txn_chain_msg fd_execrp_txn_chain_msg_t;
 
 /* A sigverify task carries up to FD_EXECRP_SIGVERIFY_SIG_PARA
    consecutive transactions of one bank, whose signatures fill the
@@ -100,6 +109,7 @@ typedef struct fd_execrp_rewards_msg fd_execrp_rewards_msg_t;
 
 union fd_execrp_task_msg {
   fd_execrp_txn_exec_msg_t      txn_exec;
+  fd_execrp_txn_chain_msg_t     txn_chain;
   fd_execrp_txn_sigverify_msg_t txn_sigverify;
   fd_execrp_poh_hash_msg_t      poh_hash;
   fd_execrp_cert_verify_msg_t   cert_verify;

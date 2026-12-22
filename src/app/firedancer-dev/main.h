@@ -32,6 +32,8 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_progcache;
 extern fd_topo_obj_callbacks_t fd_obj_cb_jitcode;
 extern fd_topo_obj_callbacks_t fd_obj_cb_jitctl;
 extern fd_topo_obj_callbacks_t fd_obj_cb_pda_cache;
+extern fd_topo_obj_callbacks_t fd_obj_cb_fission;
+extern fd_topo_obj_callbacks_t fd_obj_cb_fissioncode;
 extern fd_topo_obj_callbacks_t fd_obj_cb_bpf_frames;
 extern fd_topo_obj_callbacks_t fd_obj_cb_rnonce_ss;
 extern fd_topo_obj_callbacks_t fd_obj_cb_footer_cache;
@@ -62,6 +64,8 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_jitcode,
   &fd_obj_cb_jitctl,
   &fd_obj_cb_pda_cache,
+  &fd_obj_cb_fission,
+  &fd_obj_cb_fissioncode,
   &fd_obj_cb_bpf_frames,
   &fd_obj_cb_rnonce_ss,
   &fd_obj_cb_footer_cache,

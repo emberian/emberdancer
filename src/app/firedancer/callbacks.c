@@ -6,6 +6,7 @@
 #include "../../flamenco/runtime/fd_txncache_shmem.h"
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/vm/fd_vm_jitcode.h"
+#include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
@@ -121,6 +122,49 @@ fd_topo_obj_callbacks_t fd_obj_cb_jitctl = {
   .footprint = jitctl_footprint,
   .align     = jitctl_align,
   .new       = jitctl_new,
+};
+
+static ulong
+fission_align( fd_topo_t const *     topo FD_FN_UNUSED,
+               fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_exec_fission_shm_align();
+}
+
+static ulong
+fission_footprint( fd_topo_t const *     topo,
+                   fd_topo_obj_t const * obj ) {
+  return fd_exec_fission_shm_footprint( VAL("tile_cnt") );
+}
+
+static void
+fission_new( fd_topo_t const *     topo,
+             fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_exec_fission_shm_new( fd_topo_obj_laddr( topo, obj->id ), VAL("tile_cnt") ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_fission = {
+  .name      = "fission",
+  .footprint = fission_footprint,
+  .align     = fission_align,
+  .new       = fission_new,
+};
+
+static ulong
+fissioncode_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                   fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return 4096UL;
+}
+
+static ulong
+fissioncode_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                       fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return FD_EXEC_FISSION_CODE_SZ;
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_fissioncode = {
+  .name      = "fissioncode",
+  .footprint = fissioncode_footprint,
+  .align     = fissioncode_align,
 };
 
 static ulong

@@ -463,8 +463,8 @@ static FD_TL fd_wave_dirty_tab_t * t_wave_dirty_tab = NULL;
  * Buffer Growth & Builtin Program Classification Helpers
  * ============================================================================ */
 
-static int
-wave_is_non_sbpf_program( fd_pubkey_t const * pk ) {
+int
+fd_exec_wave_is_non_sbpf_program( fd_pubkey_t const * pk ) {
   return fd_pubkey_eq( pk, &fd_solana_vote_program_id ) ||
          fd_pubkey_eq( pk, &fd_solana_system_program_id ) ||
          fd_pubkey_eq( pk, &fd_solana_compute_budget_program_id ) ||
@@ -877,7 +877,7 @@ wave_resolve_txn( void *               ctx,
     if( FD_UNLIKELY( pid >= m->acct_cnt ) ) continue;
     /* Deploys, upgrades and other loader management are barriers */
     if( FD_UNLIKELY( bpf_upg && fd_pubkey_eq( &m->keys[ pid ], &fd_solana_bpf_loader_upgradeable_program_id ) ) ) m->is_barrier = 1U;
-    if( !wave_is_non_sbpf_program( &m->keys[ pid ] ) ) m->is_sbpf_candidate = 1U;
+    if( !fd_exec_wave_is_non_sbpf_program( &m->keys[ pid ] ) ) m->is_sbpf_candidate = 1U;
   }
   for( ushort j = 0U; j < m->acct_cnt; j++ ) {
     m->is_writable[ j ] = (uchar)fd_runtime_account_is_writable_idx_flat( j, &m->keys[ j ], txn, bpf_upg );
@@ -925,7 +925,7 @@ wave_build_conflict_dag( fd_exec_wave_pool_t *    pool,
     sbpf_cnt++;
     for( ushort k = 0U; k < txn->instr_cnt; k++ ) {
       uchar pid = txn->instr[k].program_id;
-      if( pid < m->acct_cnt && !wave_is_non_sbpf_program( &m->keys[ pid ] ) ) wave_prewarm_note( pool, &m->keys[ pid ] );
+      if( pid < m->acct_cnt && !fd_exec_wave_is_non_sbpf_program( &m->keys[ pid ] ) ) wave_prewarm_note( pool, &m->keys[ pid ] );
     }
   }
   pool->prewarm_top_cnt = pool->prewarm_cnt;

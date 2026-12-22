@@ -42,6 +42,7 @@
 #include "../../flamenco/events/fd_event_runtime.h"
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/vm/fd_vm_jitcode.h"
+#include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 
@@ -233,6 +234,31 @@ setup_topo_jit_enabled( fd_config_t const * config ) {
   return 1;
 }
 
+/* Memory for the paths that execution tiles keep (fd_exec_fission.h).
+   Two workspaces of their own: these tiles map them a second time. */
+static void
+setup_topo_fission( fd_topo_t *         topo,
+                    fd_config_t const * config ) {
+  ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  if( FD_UNLIKELY( !fd_exec_fission_shm_footprint( execrp_cnt ) ) )
+    FD_LOG_ERR(( "[development.emberdancer.kept_paths] works with at most %lu execrp tiles", FD_EXEC_FISSION_TILE_MAX ));
+  fd_topob_wksp( topo, "fission"     );
+  fd_topob_wksp( topo, "fissioncode" );
+  fd_topo_obj_t * shm_obj  = fd_topob_obj( topo, "fission",     "fission"     );
+  fd_topo_obj_t * code_obj = fd_topob_obj( topo, "fissioncode", "fissioncode" );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_cnt, "obj.%lu.tile_cnt", shm_obj->id ) );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "fission",     shm_obj->id  ) );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "fissioncode", code_obj->id ) );
+  FD_TEST( fd_pod_insert_int  ( topo->props, "fission_verify", config->development.emberdancer.kept_paths_verify ) );
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t * tile   = &topo->tiles[ i ];
+    int              is_jit = !strcmp( tile->name, "jit" ) && !tile->kind_id;
+    int              is_exec = !strcmp( tile->name, "execrp" );
+    if( is_jit || is_exec || !strcmp( tile->name, "replay" ) ) fd_topob_tile_uses( topo, tile, shm_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    if( is_jit || is_exec ) fd_topob_tile_uses( topo, tile, code_obj, is_jit ? FD_SHMEM_JOIN_MODE_READ_WRITE : FD_SHMEM_JOIN_MODE_READ_ONLY );
+  }
+}
+
 /* Programs run natively only from the shared code region, whatever the
    sandbox setting: execution tiles have no way to compile. */
 void
@@ -255,6 +281,8 @@ setup_topo_jit( fd_topo_t *         topo,
   FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.lib",        config->development.emberdancer.trjitt_lib     ) );
   FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.store_path", config->development.emberdancer.jit_store_path ) );
   FD_TEST( fd_pod_insert_ulong( topo->props, "jit.store_sz",   config->development.emberdancer.jit_store_size_mib<<20 ) );
+
+  if( FD_UNLIKELY( config->development.emberdancer.kept_paths ) ) setup_topo_fission( topo, config );
 
   ulong progcache_obj_id = fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX );
   FD_TEST( progcache_obj_id!=ULONG_MAX );

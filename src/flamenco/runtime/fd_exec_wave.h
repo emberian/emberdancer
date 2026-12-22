@@ -145,6 +145,11 @@ typedef struct fd_exec_wave_pool fd_exec_wave_pool_t;
 
 FD_PROTOTYPES_BEGIN
 
+/* fd_exec_wave_is_non_sbpf_program returns 1 for builtins and
+   precompiles, which do not run in the VM. */
+FD_FN_PURE int
+fd_exec_wave_is_non_sbpf_program( fd_pubkey_t const * pk );
+
 /* Create a persistent multi-worker wave execution pool sharing the given
    accdb_shmem, pcache_mem, and bpf_frames_shmem.  main_runtime's
    status_cache, which may be NULL, applies to every block the pool

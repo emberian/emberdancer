@@ -64,6 +64,7 @@
 #include "../../../flamenco/genesis/fd_genesis_create.h"
 #include "../../../flamenco/runtime/fd_bank.h"
 #include "../../../flamenco/runtime/fd_exec_conveyor.h"
+#include "../../../flamenco/runtime/fd_exec_fission.h"
 #include "../../../flamenco/runtime/fd_runtime.h"
 #include "../../../flamenco/runtime/fd_runtime_stack_tmpl.h"
 #include "../../../flamenco/runtime/fd_system_ids.h"
@@ -834,7 +835,8 @@ config_build( char const * work_dir,
               char const * jit_lib,
               ulong        jit_cnt,
               int          token_fastpath,
-              char const * jit_store ) {
+              char const * jit_store,
+              int          paths ) {
   struct passwd const * pw = getpwuid( getuid() );
   char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
   static char toml[ 8192 ];
@@ -852,8 +854,8 @@ config_build( char const * work_dir,
     "[development]\n"
     "    [development.genesis]\n        max_file_size_mib = 1\n"
     "    [development.accdb]\n        partition_size_gib = 1\n"
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        jit_store_path = \"%s\"\n",
-    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store ) );
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n",
+    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
   fd_config_file_t dflt = fd_config_file_default();
   fd_config_load( 0, (char const *)dflt.data, dflt.data_sz, NULL, NULL, 0UL, toml, len, "test_replay_multitile", config, 1 );
   fd_action_backtest.topo( config );
@@ -1178,6 +1180,7 @@ main( int     argc,
   ulong        jit_cnt  = fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-tiles",      NULL, 1UL      );
   char const * jit_store = fd_env_strip_cmdline_cstr( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
   int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
+  int          paths    = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
   int          cached   = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
   int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
@@ -1211,7 +1214,7 @@ main( int     argc,
     FD_TEST( blocks[ i ].parent_slot==rows[ i ].parent_slot );
   }
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths );
   fd_topo_t * topo = &config->topo;
   identity_write();
   initialize_accdb_fd            ( config );
@@ -1396,6 +1399,7 @@ main( int     argc,
   /* Report */
 
   usleep( 50000 ); /* metrics are written out in housekeeping */
+  childs_check(); /* replay does not need the jit tiles to go on */
   double ns_per_tick = 1.0/fd_tempo_tick_per_ns( NULL );
 # define EXEC_MS( m ) ( (double)tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_##m##_OFF )*ns_per_tick/1e6 )
   FD_BASE58_ENCODE_32_BYTES( all.uc, all_b58 );
@@ -1447,6 +1451,14 @@ main( int     argc,
                     jit[ FD_METRICS_COUNTER_JIT_EVICTED_OFF ], jit[ FD_METRICS_GAUGE_JIT_CODE_USED_BYTES_OFF ]>>20 ));
     FD_TEST( compiled || loaded );
     native_check();
+  }
+
+  if( paths ) {
+    fd_exec_fission_shm_stats_t st[ 1 ];
+    fd_exec_fission_shm_stats( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "fission", ULONG_MAX ) ), st );
+    FD_LOG_NOTICE(( "kept paths: %lu chains, %lu transactions on paths, %lu executed in full in a chain, %lu left to the ordinary executor; %lu paths recorded in %.1f ms, %lu confirmed, %lu attempts given up, renewed %lu times",
+                    st->chains, st->held, st->full, st->left, st->recorded, (double)st->record_ns/1e6, st->published, st->given_up, st->renewed ));
+    FD_TEST( slot_cnt<120UL || st->held ); /* it takes some blocks until kinds are known and recorded */
   }
 
   if( threads ) { /* counted in the memory of the execution tiles */

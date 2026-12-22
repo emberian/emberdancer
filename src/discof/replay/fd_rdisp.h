@@ -583,6 +583,53 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
                        ulong        txn_idx,
                        int          reclaim );
 
+/* Chains.  A dispatched transaction and some that wait for it can go to
+   one exec tile together, which executes them in order without telling
+   the caller in between.  fd_rdisp_chain_* finds out which ones can:
+   those of the same block that wait for nothing but members of the
+   chain.
+
+   Usage: fd_rdisp_chain_init, then fd_rdisp_chain_add with the
+   dispatched transaction.  After that ready[0,ready_cnt) are the
+   transactions that could be next.  The caller may remove any it does
+   not want.  Every further member is claimed and then added.  Members
+   are completed like any transaction, in the chain's order. */
+
+#define FD_RDISP_CHAIN_READY_MAX (64UL)
+#define FD_RDISP_CHAIN_LG_SLOT   (10)
+
+struct fd_rdisp_chain {
+  uint ready[ FD_RDISP_CHAIN_READY_MAX ];
+  uint ready_cnt;
+  uint slot_cnt; /* used in slot */
+  struct { uint txn_idx; uint edge_cnt; } slot[ 1UL<<FD_RDISP_CHAIN_LG_SLOT ]; /* how many edges from members enter a transaction; empty if txn_idx is 0 */
+};
+typedef struct fd_rdisp_chain fd_rdisp_chain_t;
+
+static inline void
+fd_rdisp_chain_init( fd_rdisp_chain_t * chain ) {
+  memset( chain, 0, sizeof(fd_rdisp_chain_t) );
+}
+
+/* fd_rdisp_chain_add makes txn_idx, a transaction (not a
+   pseudo-transaction) of a STAGED block, the next member.  It is
+   DISPATCHED if it is the first one, and otherwise was in ready.
+   Returns 0 if there are too many successors to keep track of, in which
+   case the chain must end with this member. */
+int
+fd_rdisp_chain_add( fd_rdisp_t const * disp,
+                    fd_rdisp_chain_t * chain,
+                    ulong              txn_idx );
+
+/* fd_rdisp_chain_claim reserves a member after the first, before it was
+   added.  When its last predecessor completes it is DISPATCHED at once,
+   instead of READY: others do not get it.  Members become DISPATCHED in
+   the order in which they are completed or earlier. */
+void
+fd_rdisp_chain_claim( fd_rdisp_t * disp,
+                      ulong        txn_idx );
+
+
 /* fd_rdisp_pseudo_txn_to_addr stores to out the account address
    (pubkey) associated with a pseudo-transaction index txn_idx.  txn_idx
    must be in the PENDING, READY, or DISPATCHED state, which means

@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24472864UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24472872UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -566,6 +566,8 @@ fd_config_to_json( fd_config_t const * config,
       jw_path ( &w, "jit_store_path",     config->development.emberdancer.jit_store_path );
       jw_ulong( &w, "jit_store_size_mib", config->development.emberdancer.jit_store_size_mib );
       jw_bool ( &w, "token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath );
+      jw_bool ( &w, "kept_paths",         config->development.emberdancer.kept_paths );
+      jw_bool ( &w, "kept_paths_verify",  config->development.emberdancer.kept_paths_verify );
     jw_obj_close( &w );
     jw_obj_open( &w, "hugetlbfs" );
       jw_bool( &w, "min_size", config->development.hugetlbfs.min_size );
