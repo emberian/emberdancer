@@ -5378,6 +5378,10 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
    depths. */
 #define STEM_LAZY ((long)36865)
 
+/* The transactions that wait for one to complete are on the critical
+   path, so a result must not wait for a round of empty links. */
+#define STEM_POLL_READY
+
 #define STEM_CALLBACK_CONTEXT_TYPE  fd_replay_tile_t
 #define STEM_CALLBACK_CONTEXT_ALIGN alignof(fd_replay_tile_t)
 

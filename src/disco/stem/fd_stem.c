@@ -171,7 +171,16 @@
       AFTER_POLL_OVERRUN
    Is called when an overrun is detected while polling for new frags.
    This callback is not called when an overrun is detected in
-   during_frag. */
+   during_frag.
+
+   An iteration polls one in and by default takes them in turn, whether
+   they have a frag or not.  A frag then waits for up to one iteration
+   per in, callbacks included.  A tile with many ins that are mostly
+   empty, and an expensive before_credit or after_credit, can define
+   STEM_POLL_READY to have an iteration go past the ins that have
+   nothing.  Ins that do have frags are still taken in turn.  One whose
+   frag is returned is polled again after as many iterations as there
+   are ins, as without STEM_POLL_READY. */
 
 #include "../../util/log/fd_log.h"
 #include "../topo/fd_topo.h"
@@ -832,6 +841,7 @@ STEM_(run)( fd_topo_t *      topo,
 #undef STEM_CALLBACK_CONTEXT_ALIGN
 #undef STEM_LAZY
 #undef STEM_STICKY_POLL_MAX
+#undef STEM_POLL_READY
 #undef STEM_CALLBACK_SHOULD_SHUTDOWN
 #undef STEM_CALLBACK_DURING_HOUSEKEEPING
 #undef STEM_CALLBACK_METRICS_WRITE

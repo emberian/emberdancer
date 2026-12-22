@@ -69,6 +69,10 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
   /* in frag stream init */
 
   in_seq = 0UL; /* First in to poll */
+#ifdef STEM_POLL_READY
+  uint  returned_in  = 0U;  /* idx of the in that last had a frag returned */
+  ulong returned_rem = 0UL; /* polls until its next turn, plus one */
+#endif
 #ifdef STEM_STICKY_POLL_MAX
   fd_stem_tile_in_t * sticky_in  = NULL;
   ulong               sticky_rem = 0UL;
@@ -458,6 +462,19 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #endif
 
     fd_stem_tile_in_t * this_in;
+#ifdef STEM_POLL_READY
+    /* Go to the next in in the round robin that has something, if any.
+       An in whose frag was just returned has to wait for its turn. */
+    returned_rem = fd_ulong_sat_sub( returned_rem, 1UL );
+    for( ulong k=0UL; k<=in_cnt; k++ ) { /* once around if there is none, and past the returned one */
+      fd_stem_tile_in_t const * next_in = &in[ in_seq ];
+      int waits = returned_rem && next_in->idx==returned_in;
+      int found = fd_seq_diff( next_in->seq, FD_VOLATILE_CONST( next_in->mline->seq ) )<=0L;
+      if( ( found || k==in_cnt ) && !waits ) break;
+      in_seq++;
+      if( in_seq>=in_cnt ) in_seq = 0UL; /* cmov */
+    }
+#endif
 #ifdef STEM_STICKY_POLL_MAX
     int this_in_rr = 0;
     if( FD_LIKELY( sticky_rem ) ) {
@@ -658,6 +675,10 @@ STEM_(STEM_RUN1_NAME)( ulong                        in_cnt,
 #ifdef STEM_CALLBACK_RETURNABLE_FRAG
     int return_frag = STEM_CALLBACK_RETURNABLE_FRAG( ctx, (ulong)this_in->idx, seq_found, sig, chunk, sz, ctl, tsorig, tspub, &stem );
     if( FD_UNLIKELY( return_frag ) ) {
+#ifdef STEM_POLL_READY
+      returned_in  = this_in->idx;
+      returned_rem = in_cnt;
+#endif
 #if STEM_SLEEP_PARKS
       if( FD_UNLIKELY( return_frag==2 ) ) {
         sleep_blocked_in = this_in->idx;
