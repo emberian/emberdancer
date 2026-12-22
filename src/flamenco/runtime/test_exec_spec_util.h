@@ -46,6 +46,7 @@ typedef struct {
 /* Syscalls a test program can call, as dynamic symbol indices */
 #define MASM_SYM_SOL_MEMCPY          (1)
 #define MASM_SYM_SOL_INVOKE_SIGNED_C (2)
+#define MASM_SYM_SOL_GET_CLOCK       (3)
 
 FD_FN_UNUSED static uint
 masm_emit( mini_sbpf_asm_t * a, uchar op, uchar dst, uchar src, short off, uint imm ) {
@@ -94,12 +95,18 @@ masm_emit_sol_invoke_signed_c( mini_sbpf_asm_t * a ) {
   masm_emit_syscall( a, MASM_SYM_SOL_INVOKE_SIGNED_C );
 }
 
+/* sol_get_clock_sysvar( r1 dst ) */
+FD_FN_UNUSED static void
+masm_emit_sol_get_clock( mini_sbpf_asm_t * a ) {
+  masm_emit_syscall( a, MASM_SYM_SOL_GET_CLOCK );
+}
+
 FD_FN_UNUSED static uchar *
 build_test_sbpf_elf( mini_sbpf_asm_t const * a,
                      ulong *                 out_elf_sz ) {
   static char const shstrtab[] =
     "\0.text\0.rodata\0.dynamic\0.dynsym\0.dynstr\0.shstrtab\0.rel.dyn\0";
-  static char const dynstr[] = "\0sol_memcpy_\0sol_invoke_signed_c\0"; /* names at 1 and 13 */
+  static char const dynstr[] = "\0sol_memcpy_\0sol_invoke_signed_c\0sol_get_clock_sysvar\0"; /* names at 1, 13 and 33 */
   uint const sh_text     =  1U;
   uint const sh_rodata   =  7U;
   uint const sh_dynamic  = 15U;
@@ -120,7 +127,7 @@ build_test_sbpf_elf( mini_sbpf_asm_t const * a,
   ulong const dyn_cnt    = has_rel ? 8UL : 5UL;
   ulong const dyn_sz     = dyn_cnt * sizeof(fd_elf64_dyn);
   ulong const dynsym_off = fd_ulong_align_up( dyn_off + dyn_sz, 8UL );
-  ulong const dynsym_sz  = (has_rel ? 3UL : 1UL) * sizeof(fd_elf64_sym);
+  ulong const dynsym_sz  = (has_rel ? 4UL : 1UL) * sizeof(fd_elf64_sym);
   ulong const dynstr_off = dynsym_off + dynsym_sz;
   ulong const dynstr_sz  = has_rel ? sizeof(dynstr) : 1UL;
   ulong const reldyn_off = fd_ulong_align_up( dynstr_off + dynstr_sz, 8UL );
@@ -176,6 +183,7 @@ build_test_sbpf_elf( mini_sbpf_asm_t const * a,
     fd_elf64_sym * syms = (fd_elf64_sym *)(buf + dynsym_off);
     syms[ MASM_SYM_SOL_MEMCPY          ] = (fd_elf64_sym){ .st_name = 1U,  .st_info = 0x10U };
     syms[ MASM_SYM_SOL_INVOKE_SIGNED_C ] = (fd_elf64_sym){ .st_name = 13U, .st_info = 0x10U };
+    syms[ MASM_SYM_SOL_GET_CLOCK       ] = (fd_elf64_sym){ .st_name = 33U, .st_info = 0x10U };
     fd_elf64_rel * rels = (fd_elf64_rel *)(buf + reldyn_off);
     for( uint i = 0U; i < a->reloc_cnt; i++ ) {
       rels[ i ] = (fd_elf64_rel){

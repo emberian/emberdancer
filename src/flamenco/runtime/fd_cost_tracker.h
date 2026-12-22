@@ -177,6 +177,18 @@ fd_cost_tracker_add_costs( fd_cost_tracker_t *         cost_tracker,
                            ulong                       block_cost,
                            ulong                       allocated_sz );
 
+/* fd_cost_tracker_try_add_costs is the two in one step, for a set that is
+   committed while others use the cost tracker.  Adds nothing unless it
+   returns FD_COST_TRACKER_SUCCESS. */
+
+int
+fd_cost_tracker_try_add_costs( fd_cost_tracker_t *         cost_tracker,
+                               fd_pubkey_t const * const * accts,
+                               ulong const *               costs,
+                               ulong                       cnt,
+                               ulong                       block_cost,
+                               ulong                       allocated_sz );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_fd_cost_tracker_h */

@@ -1,8 +1,13 @@
 #ifndef HEADER_fd_src_flamenco_runtime_fd_exec_fission_h
 #define HEADER_fd_src_flamenco_runtime_fd_exec_fission_h
 
-/* fd_exec_fission executes a block in which most transactions wait for
-   each other, like thousands of swaps on one pool.
+/* fd_exec_fission executes transactions that wait for each other: a
+   whole block of them, like thousands of swaps on one pool, or a chain
+   among other transactions, like one market maker's quote updates in a
+   mainnet block.
+
+   Whole blocks
+   ------------
 
    Executed in order, such a block is one long chain on one core.  Very
    little of a transaction depends on what the one before it wrote,
@@ -35,13 +40,50 @@
    and the block then runs on the conflict DAG as if nothing had
    happened.  It declines a block that
 
-     - is not expected to gain from it (few conflicts, few transactions,
-       or too many that differ from all others),
+     - is not expected to gain from it (no chain through at least half of
+       it, few transactions, or too many that differ from all others),
      - has a transaction that manages a loader or could not be
        committed, or exceeds a cost limit,
      - changes a stake or vote account, or
      - uses a program not seen before.  That program is compiled in the
        background for later blocks.
+
+   Chains
+   ------
+
+   What a block's records are worth ends with the block.  A mainnet block
+   does not repeat itself enough for that, but blocks repeat each other.
+   So for the chains in it the library keeps paths: whatever may differ
+   from one transaction to the next is read when the path runs, account
+   data, addresses, instruction data and the clock alike.  A path that is
+   recorded once serves later blocks as well, for as long as the programs
+   it goes through stay what they are.
+
+   A chain is one node of the conflict DAG.  It runs on one worker when
+   all that it depends on has committed, on its own copy of the accounts,
+   and commits as a whole.  The rest of the block, votes and stake
+   included, runs on the DAG as ever.
+
+     - Only transactions of a kind that is on kept paths most of the time
+       go into chains.  An unknown kind that a block has enough of is
+       tried, one chain per block, less and less often if in vain.
+
+     - A transaction that no path holds for is executed by the runtime in
+       its place, and its path recorded on another thread.  The path is
+       used only after it has given what the runtime gave for that
+       transaction.  One in EMBERDANCER_FISSION_RECHECK (1024)
+       transactions on a path is executed by the runtime as well, all of
+       them with EMBERDANCER_VERIFY_FISSION=1.
+
+     - A chain ends before a transaction that names a stake or vote
+       account, a tip account or the instructions sysvar, or that uses a
+       nonce.  The DAG's workers execute it, and the chain goes on after
+       it.
+
+     - A path is good for accounts of the same owners and sizes, and the
+       same programs by content: after an upgrade nothing recorded before
+       fits.  Everything is recorded anew when the epoch, the features or
+       the rent change.
 
    Off by default (EMBERDANCER_POOL_FISSION=1).  The library is the one
    the JIT was loaded from, or EMBERDANCER_SIM_LIB if that is set. */
@@ -70,6 +112,13 @@ struct fd_exec_fission_stats {
   ulong confirmed;     /* transactions on a path that the runtime executed as well */
   ulong contradicted;  /* of which: with another outcome */
   ulong recorded;      /* paths recorded */
+
+  /* Chains (fd_exec_fission_plan_chains) */
+  ulong chains;        /* that ran as one node of the DAG */
+  ulong chain_held;    /* their transactions on a kept path */
+  ulong chain_full;    /* ... and those the runtime executed */
+  ulong paths;         /* kept paths in use */
+  ulong record_ns;     /* time the recorder has taken for the store in use */
 };
 typedef struct fd_exec_fission_stats fd_exec_fission_stats_t;
 
@@ -105,6 +154,43 @@ fd_exec_fission_try_execute_block( fd_exec_wave_pool_t *       pool,
                                    ulong                       level_cnt,
                                    fd_exec_wave_tx_summary_t * summaries,
                                    int *                       out_all_committable );
+
+/* fd_exec_fission_plan_chains looks for chains of transactions that are
+   likely to be on kept paths, and makes each one a node of the conflict
+   DAG.  On entry the DAG is as fd_exec_par_dag_view describes it,
+   node_of[ i ] is i and node_next[ i ] UINT_MAX.  For a chain, node_of of
+   every member is the first one, node_next leads from each member to the
+   next in block order, and in_degree of the first one counts the edges
+   that enter the chain (the others have 0).  Returns the number of
+   chains.  The arrays stay in use until fd_exec_fission_end_block. */
+
+ulong
+fd_exec_fission_plan_chains( fd_exec_wave_pool_t *       pool,
+                             fd_bank_t *                 bank,
+                             fd_txn_p_t const *          txns,
+                             ulong                       txn_cnt,
+                             fd_exec_wave_txn_t const *  txn_meta,
+                             uint const *                succ_head,
+                             uint const *                edge_next,
+                             uint const *                edge_to,
+                             uint *                      in_degree,
+                             uint *                      node_of,
+                             uint *                      node_next,
+                             fd_exec_wave_tx_summary_t * summaries );
+
+/* fd_exec_fission_run_chain executes and commits a chain from member
+   first on, on worker w, which must be the calling thread's.  Every
+   transaction it depends on has committed.  Returns the first member it
+   did not get to, UINT_MAX if there is none.  That one is for the
+   ordinary executor; the members after it can be handed in again. */
+
+uint
+fd_exec_fission_run_chain( fd_exec_wave_pool_t * pool,
+                           uint                  w,
+                           uint                  first );
+
+void
+fd_exec_fission_end_block( fd_exec_wave_pool_t * pool );
 
 FD_PROTOTYPES_END
 

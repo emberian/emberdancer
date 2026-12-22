@@ -26,6 +26,8 @@
 #include "../../ballet/sha512/fd_sha512.h"
 #include "../../ballet/txn/fd_compact_u16.h"
 #include "../../disco/fd_txn_p.h"
+#include "sysvar/fd_sysvar.h"
+#include "sysvar/fd_sysvar_clock.h"
 
 #include "test_exec_spec_util.h"
 
@@ -900,6 +902,106 @@ test_unrelated_txns_in_batches( diff_env_t * env ) {
   FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_parallel_merged_txns > 0UL );
 }
 
+/* Stamp( bin ) on [ slab, receipt ]: adds the clock's slot, asked for by
+   system call, to a line of the slab, and leaves it in the receipt. */
+static uchar *
+build_clock_contract( ulong * out_sz ) {
+  mini_sbpf_asm_t a;
+  memset( &a, 0, sizeof(a) );
+  uint const receipt_hdr = 8U + 88U + 4096U + 10240U + 8U;
+  uint const ix          = receipt_hdr + 88U + 16U + 10240U + 8U;
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 6, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 1, 10, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, (uint)-40 );
+  masm_emit_sol_get_clock( &a );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 2, 10, -40, 0 );                 /* r2 = slot */
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 3, 6, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 3, 0, 0, receipt_hdr + 88U );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 3, 2, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 3, 0, 0, ix + 8U - receipt_hdr - 88U );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 4, 3, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_LSH64_IMM, 4, 0, 0, 6U );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 4, 6, 0, 0 );                /* r4 + 96 = line */
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 5, 4, 96, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 5, 2, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 4, 5, 96, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  return build_test_sbpf_elf( &a, out_sz );
+}
+
+/* One pool executes blocks of banks that carry the same sequence number,
+   as happens after fd_banks_clear, with another clock each.  Whatever a
+   worker remembers of the sysvars must not outlast the block. */
+static void
+test_sysvars_do_not_outlast_the_block( diff_env_t * env ) {
+  fd_svm_mini_t * mini = env->mini;
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->root_slot = 700UL;
+  ulong              root_idx  = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
+  fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
+  fd_accdb_t *       accdb     = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &root_bank->f.features );
+
+  ulong   elf_sz;
+  uchar * elf = build_clock_contract( &elf_sz );
+  deploy_v3_prog( accdb, root_fk, root_bank, &env->slab_prog, elf, elf_sz, 1UL );
+  free( elf );
+  uchar zero[ 4096 ] = {0};
+  put_acct( accdb, root_fk, root_bank, &env->slab, &env->slab_prog, 500000000UL, 0, zero, sizeof(zero) );
+  uint const n  = 32U;
+  fd_hash_t  bh = root_bank->f.poh;
+  static fd_txn_p_t txns[ DIFF_MAX_TXS ];
+  for( uint i = 0U; i < n; i++ ) {
+    put_acct( accdb, root_fk, root_bank, &env->payers[ i ].pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
+    put_acct( accdb, root_fk, root_bank, &env->receipt[ i ], &env->slab_prog, 50000000UL, 0, zero, 16UL );
+    ulong       bin       = i;
+    uchar       aidx[ 2 ] = { 1U, 2U };
+    fd_pubkey_t keys[ 4 ] = { env->payers[ i ].pub, env->slab, env->receipt[ i ], env->slab_prog };
+    build_signed_legacy_txn( &txns[ i ], &env->payers[ i ], 1U, 4U, keys, &bh, 3U, 2U, aidx, (uchar const *)&bin, 8U, env->sha );
+  }
+
+  FD_TEST( fd_bpf_frames_shmem_new( env->bpf_shmem, 48UL, 6UL, 2UL ) );
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd,
+      mini->progcache->join->shmem, env->bpf_shmem,
+      mini->runtime->accdb, mini->runtime, 4U );
+  FD_TEST( pool );
+
+  ulong seq = 0UL;
+  for( ulong r = 0UL; r < 3UL; r++ ) {
+    ulong       idx  = fd_svm_mini_attach_child( mini, root_idx, 701UL );
+    fd_bank_t * bank = fd_svm_mini_bank( mini, idx );
+    if( !r ) seq = bank->bank_seq;
+    bank->bank_seq = seq;
+    ulong stamp = 5000UL + 1000UL*r;
+    fd_sol_sysvar_clock_t clock[ 1 ];
+    FD_TEST( fd_sysvar_clock_read( accdb, bank->accdb_fork_id, clock ) );
+    clock->slot = stamp;
+    fd_sysvar_account_update( bank, accdb, NULL, &fd_sysvar_clock_id, clock, sizeof(fd_sol_sysvar_clock_t) );
+
+    fd_exec_conveyor_stats_t  st;
+    fd_exec_wave_tx_summary_t sums[ DIFF_MAX_TXS ];
+    fd_exec_conveyor_reset_stats();
+    FD_TEST( fd_exec_wave_execute_block( pool, bank, txns, n, sums, NULL ) == 1 );
+    fd_exec_conveyor_get_stats( &st );
+    FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_batches > 0UL );
+    static diff_img_t img;
+    for( uint i = 0U; i < n; i++ ) {
+      FD_TEST( !sums[ i ].res );
+      diff_snap( accdb, bank, &env->receipt[ i ], &img );
+      ulong got = FD_LOAD( ulong, img.data );
+      if( FD_UNLIKELY( got != stamp ) ) FD_LOG_ERR(( "block %lu transaction %u saw the clock of slot %lu, not %lu", r, i, got, stamp ));
+      diff_snap( accdb, bank, &env->slab, &img );
+      FD_TEST( FD_LOAD( ulong, img.data + 64UL*i ) == stamp );
+    }
+    fd_svm_mini_cancel_fork( mini, idx );
+  }
+  fd_exec_wave_pool_destroy( pool );
+}
+
 static void
 test_random_blocks( diff_env_t * env,
                     ulong        seed_cnt ) {
@@ -981,6 +1083,8 @@ main( int     argc,
   test_syscall_read_is_tracked( env );
   FD_LOG_NOTICE(( "unrelated transactions inside conveyor batches" ));
   test_unrelated_txns_in_batches( env );
+  FD_LOG_NOTICE(( "another block, another clock" ));
+  test_sysvars_do_not_outlast_the_block( env );
   FD_LOG_NOTICE(( "random blocks" ));
   test_random_blocks( env, seed_cnt );
   free( env->bpf_shmem ); free( env->slab_elf ); free( env->pool_elf );

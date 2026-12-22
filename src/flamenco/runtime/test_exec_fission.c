@@ -5,6 +5,8 @@
 #include "../features/fd_features.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/lthash/fd_lthash.h"
+#include "sysvar/fd_sysvar.h"
+#include "sysvar/fd_sysvar_clock.h"
 #include "test_exec_spec_util.h"
 
 #include <sys/resource.h>
@@ -12,7 +14,10 @@
 /* Blocks of trades on one pool, with everything mixed in that must not
    take a recorded path, executed by the fission engine and compared with
    sequential execution: every result, the account hash, and every count
-   and sum in the bank.
+   and sum in the bank.  Then many blocks in a row, in which only two
+   makers' quotes are for the engine, among votes, transfers and
+   transactions that connect the two; the paths have to last from block to
+   block, and not to outlast the program they were recorded from.
 
    Needs a JIT library with the fission engine: EMBERDANCER_TRJITT_LIB,
    or EMBERDANCER_SIM_LIB.  Does nothing without one. */
@@ -305,6 +310,325 @@ test_block( fd_svm_mini_t * mini,
   free( frames );
 }
 
+/* ============================================================================
+ * Chains on kept paths, over many blocks
+ * ============================================================================ */
+
+#define RING_CNT    (64UL)
+#define BOOK_SZ     (32UL+32UL*RING_CNT)
+#define CHAIN_BLK   (192UL)
+#define CHAIN_SLOTS (18UL)
+#define CHAIN_ONE_OFF_CNT (4096UL)
+
+/* Quote( 0, price, size ), Take( 1, amount, limit ) and Move( 2, i, j ) on
+   [ book, own ].
+   The book is a ring of quotes: a cursor at 8, volume at 16, entries of
+   { price, size, slot of the clock, previous price } from 32 on.  A quote
+   overwrites the entry at the cursor and moves it on; a take pays the
+   last price and fails with ERR_SLIP above the limit.  Both count in the
+   trader's own account.  A move stores that count to the size of entry i
+   and then adds the size of entry j, which may be the same one, to what
+   the trader paid; it does not ask whether there are such entries.  bias is added to every price stored: another
+   bias is another program. */
+static uchar *
+build_book_elf( ulong * out_sz,
+                uint    bias ) {
+  static mini_sbpf_asm_t a;
+  memset( &a, 0, sizeof(a) );
+  uint const own_hdr = 8U+88U+(uint)BOOK_SZ+10240U+8U;
+  uint const ix      = own_hdr+88U+(uint)USER_SZ+10240U+8U;
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 6, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 6, 0, 0, 96U );
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 7, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 7, 0, 0, own_hdr+88U );
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 8, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 8, 0, 0, ix+8U );
+  masm_emit( &a, FD_SBPF_OP_MOV64_REG, 1, 10, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, (uint)-40 );
+  masm_emit_sol_get_clock( &a );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 2, 6, 8, 0 );                /* r2 = cursor */
+  for( uchar r=3; r<=4; r++ ) {                                 /* r3 = its entry, r4 = the one before */
+    masm_emit( &a, FD_SBPF_OP_MOV64_REG, r, 2, 0, 0 );
+    if( r==4 ) masm_emit( &a, FD_SBPF_OP_ADD64_IMM, r, 0, 0, (uint)RING_CNT-1U );
+    masm_emit( &a, FD_SBPF_OP_AND64_IMM, r, 0, 0, (uint)RING_CNT-1U );
+    masm_emit( &a, FD_SBPF_OP_LSH64_IMM, r, 0, 0, 5U );
+    masm_emit( &a, FD_SBPF_OP_ADD64_IMM, r, 0, 0, 32U );
+    masm_emit( &a, FD_SBPF_OP_ADD64_REG, r, 6, 0, 0 );
+  }
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 0, 8, 0, 0 );
+  uint take = masm_emit( &a, FD_SBPF_OP_JNE_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 8, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, bias );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 3, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 8, 16, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 3, 1, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 10, -40, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 3, 1, 16, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 4, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 3, 1, 24, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 2, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 6, 2, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 7, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 7, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  masm_patch_jmp( &a, take, (uint)a.insn_cnt );
+  uint take2 = masm_emit( &a, FD_SBPF_OP_JNE_IMM, 0, 0, 0, 2U );
+  for( uchar r=2; r<=3; r++ ) { /* r2 = entry i, r3 = entry j */
+    masm_emit( &a, FD_SBPF_OP_LDXDW, r, 8, (short)( 8*(r-1) ), 0 );
+    masm_emit( &a, FD_SBPF_OP_LSH64_IMM, r, 0, 0, 5U );
+    masm_emit( &a, FD_SBPF_OP_ADD64_REG, r, 6, 0, 0 );
+  }
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 5, 7, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 2, 5, 40, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 3, 40, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 0, 7, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 0, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 7, 0, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 5, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 7, 5, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  masm_patch_jmp( &a, take2, (uint)a.insn_cnt );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 1, 4, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 3, 8, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_MUL64_REG, 1, 3, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 5, 8, 16, 0 );
+  uint ok = masm_emit( &a, FD_SBPF_OP_JGE_REG, 5, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, ERR_SLIP );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  masm_patch_jmp( &a, ok, (uint)a.insn_cnt );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 0, 7, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 0, 1, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 7, 0, 8, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 0, 6, 16, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 0, 3, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW, 6, 0, 16, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  return build_test_sbpf_elf( &a, out_sz );
+}
+
+struct market {
+  fd_pubkey_t prog;
+  fd_pubkey_t vote;
+  fd_pubkey_t book [ 2 ];
+  test_kp_t   maker[ 2 ];
+  fd_pubkey_t maker_own[ 2 ];
+  test_kp_t   user [ CHAIN_ONE_OFF_CNT ];
+  fd_pubkey_t user_own[ CHAIN_ONE_OFF_CNT ];
+  ulong       user_cnt;  /* used so far */
+  ulong       serial;    /* no two transactions are equal */
+  fd_txn_p_t  txns[ CHAIN_BLK ];
+};
+typedef struct market market_t;
+
+/* A block of two makers' quotes, each a chain, among votes, transfers,
+   takes and transactions that take from both books at once.
+   both_pct is the share of the last. */
+static void
+market_block( market_t *        w,
+              fd_rng_t *        rng,
+              fd_hash_t const * bh,
+              ulong             both_pct,
+              fd_sha512_t *     sha ) {
+  for( ulong t=0UL; t<CHAIN_BLK; t++ ) {
+    ulong       roll = fd_rng_ulong_roll( rng, 100UL );
+    ulong       m    = fd_rng_ulong_roll( rng, 4UL )==0UL;
+    ulong       u    = w->user_cnt;
+    ulong       now  = ++w->serial;
+    uchar       limit[ 5 ]; limit[ 0 ] = 2U; { uint v = 30000U; memcpy( limit+1, &v, 4UL ); }
+    if( roll<both_pct ) { /* takes from one book, then the other */
+      w->user_cnt++;
+      ulong       arg[ 2 ][ 3 ] = { { 1UL, 1UL+now%7UL, ULONG_MAX>>1 }, { 1UL, 1UL+now%5UL, now%4UL ? ULONG_MAX>>1 : 1UL } };
+      fd_pubkey_t keys[ 6 ] = { w->user[ u ].pub, w->book[ m ], w->book[ !m ], w->user_own[ u ], w->prog, fd_solana_compute_budget_program_id };
+      test_ix_t   ix[ 3 ] = { { .prog_idx=5, .data=limit, .data_sz=5 },
+                              { .prog_idx=4, .acct_cnt=2, .acct_idxs={ 1, 3 }, .data=(uchar const *)arg[ 0 ], .data_sz=24 },
+                              { .prog_idx=4, .acct_cnt=2, .acct_idxs={ 2, 3 }, .data=(uchar const *)arg[ 1 ], .data_sz=24 } };
+      build_signed_legacy_txn_multi( &w->txns[ t ], &w->user[ u ], 2U, 6U, keys, bh, ix, 3U, sha );
+    } else if( roll<70UL ) { /* a quote, now and then one that names the other maker's account and so waits for both */
+      ulong       arg[ 4 ] = { 0UL, 100UL+now%50UL, now, now };
+      ushort      arg_sz   = 24;
+      if( roll>=50UL ) { /* or a move, some of them within one entry, some past the end of the book */
+        arg[ 0 ] = 2UL;
+        arg_sz   = 32;
+        arg[ 1 ] = fd_rng_ulong_roll( rng, 6UL );
+        arg[ 2 ] = fd_rng_ulong_roll( rng, 6UL );
+        if( !fd_rng_ulong_roll( rng, 24UL ) ) arg[ 1UL+( now&1UL ) ] = RING_CNT+fd_rng_ulong_roll( rng, 3UL );
+      }
+      ulong       own = roll==69UL ? !m : m;
+      fd_pubkey_t keys[ 5 ] = { w->maker[ m ].pub, w->book[ m ], w->maker_own[ own ], w->prog, fd_solana_compute_budget_program_id };
+      test_ix_t   ix[ 2 ] = { { .prog_idx=4, .data=limit, .data_sz=5 },
+                              { .prog_idx=3, .acct_cnt=2, .acct_idxs={ 1, 2 }, .data=(uchar const *)arg, .data_sz=arg_sz } };
+      build_signed_legacy_txn_multi( &w->txns[ t ], &w->maker[ m ], 2U, 5U, keys, bh, ix, 2U, sha );
+    } else if( roll<75UL ) { /* a take, half of them over the limit */
+      w->user_cnt++;
+      ulong       arg[ 3 ] = { 1UL, 1UL+now%9UL, now&1UL ? 1UL : ULONG_MAX>>1 };
+      fd_pubkey_t keys[ 5 ] = { w->user[ u ].pub, w->book[ m ], w->user_own[ u ], w->prog, fd_solana_compute_budget_program_id };
+      test_ix_t   ix[ 2 ] = { { .prog_idx=4, .data=limit, .data_sz=5 },
+                              { .prog_idx=3, .acct_cnt=2, .acct_idxs={ 1, 2 }, .data=(uchar const *)arg, .data_sz=24 } };
+      build_signed_legacy_txn_multi( &w->txns[ t ], &w->user[ u ], 2U, 5U, keys, bh, ix, 2U, sha );
+    } else if( roll<88UL ) { /* what the vote program makes of nonsense, on an account of its own */
+      w->user_cnt++;
+      fd_pubkey_t keys[ 3 ] = { w->user[ u ].pub, w->vote, fd_solana_vote_program_id };
+      uchar       aidx[ 1 ] = { 1U };
+      build_signed_legacy_txn( &w->txns[ t ], &w->user[ u ], 1U, 3U, keys, bh, 2U, 1U, aidx, (uchar const *)&now, 8U, sha );
+    } else { /* a transfer nobody else has to do with */
+      w->user_cnt++;
+      uchar       transfer[ 12 ]; { uint v = 2U; memcpy( transfer, &v, 4UL ); memcpy( transfer+4, &now, 8UL ); }
+      fd_pubkey_t keys[ 3 ] = { w->user[ u ].pub, w->user_own[ u ], fd_solana_system_program_id };
+      uchar       aidx[ 2 ] = { 0U, 1U };
+      build_signed_legacy_txn( &w->txns[ t ], &w->user[ u ], 1U, 3U, keys, bh, 2U, 2U, aidx, transfer, 12U, sha );
+    }
+    FD_TEST( w->user_cnt<CHAIN_ONE_OFF_CNT );
+  }
+}
+
+static void
+set_clock( fd_bank_t *  bank,
+           fd_accdb_t * accdb,
+           ulong        r ) {
+  fd_sol_sysvar_clock_t clock[ 1 ];
+  FD_TEST( fd_sysvar_clock_read( accdb, bank->accdb_fork_id, clock ) );
+  clock->slot           = bank->f.slot;
+  clock->unix_timestamp = 1000L+(long)r;
+  fd_sysvar_account_update( bank, accdb, NULL, &fd_sysvar_clock_id, clock, sizeof(fd_sol_sysvar_clock_t) );
+}
+
+static void
+test_chains( fd_svm_mini_t * mini,
+             fd_sha512_t *   sha,
+             ulong           seed,
+             ulong           both_pct,
+             uint            workers,
+             int             mode ) {
+  static market_t w[ 1 ];
+  memset( w, 0, offsetof( market_t, txns ) );
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 7UL ) );
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->slots_per_epoch    = 4096UL;
+  params->root_slot          = 1000UL+seed; /* all blocks are in one epoch */
+  params->mock_validator_cnt = 2UL; /* a block needs a leader to be finished */
+  ulong              parent = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        bank   = fd_svm_mini_bank( mini, parent );
+  fd_accdb_fork_id_t fk     = fd_svm_mini_fork_id( mini, parent );
+  fd_accdb_t *       accdb  = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &bank->f.features );
+  fd_hash_t bh = bank->f.poh;
+
+  ulong   elf_sz;
+  uchar * elf = build_book_elf( &elf_sz, 0U );
+  memset( w->prog.uc, 0x41, 32UL );
+  deploy_v3_prog( accdb, fk, bank, &w->prog, elf, elf_sz, 1UL );
+  free( elf );
+  uchar zero[ BOOK_SZ ] = {0};
+  memset( w->vote.uc, 0x42, 32UL );
+  put_acct( accdb, fk, bank, &w->vote, &fd_solana_vote_program_id, 50000000UL, 0, zero, 200UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    memset( w->book[ i ].uc, 0x43+(int)i, 32UL );
+    FD_STORE( ulong, zero+8, 60UL*i ); /* the second one is about to wrap around */
+    put_acct( accdb, fk, bank, &w->book[ i ], &w->prog, 50000000UL, 0, zero, BOOK_SZ );
+    FD_STORE( ulong, zero+8, 0UL );
+    make_kp( &w->maker[ i ], "maker", (uint)i, sha );
+    fd_sha256_hash( w->maker[ i ].pub.uc, 32UL, w->maker_own[ i ].uc );
+    put_acct( accdb, fk, bank, &w->maker[ i ].pub, &fd_solana_system_program_id, 5000000000UL, 0, NULL, 0UL );
+    put_acct( accdb, fk, bank, &w->maker_own[ i ], &w->prog, 5000000UL, 0, zero, USER_SZ );
+  }
+  for( ulong u=0UL; u<CHAIN_ONE_OFF_CNT; u++ ) {
+    /* any address does for a signer that is never verified here */
+    fd_sha256_hash( &(ulong[2]){ seed, u }, 16UL, w->user[ u ].priv );
+    fd_ed25519_public_from_private( w->user[ u ].pub.uc, w->user[ u ].priv, sha );
+    fd_sha256_hash( w->user[ u ].pub.uc, 32UL, w->user_own[ u ].uc );
+    put_acct( accdb, fk, bank, &w->user[ u ].pub, &fd_solana_system_program_id, 1000000000UL, 0, NULL, 0UL );
+    put_acct( accdb, fk, bank, &w->user_own[ u ], &w->prog, 5000000UL, 0, zero, USER_SZ );
+  }
+
+  void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+  FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames,
+      mini->runtime->accdb, mini->runtime, workers );
+  FD_TEST( pool );
+  fd_exec_fission_set_mode( mode );
+  fd_exec_fission_set_tuning( 0, 1 ); /* nothing is forced */
+
+  ulong const upgrade_at = 11UL;
+  ulong held = 0UL, full = 0UL, full_late = 0UL, held_after = 0UL, chains = 0UL, refused = 0UL;
+  for( ulong r=0UL; r<CHAIN_SLOTS; r++ ) {
+    ulong slot = params->root_slot+1UL+r;
+    if( r==upgrade_at ) {
+      /* The same address runs another program from here on */
+      ulong idx = fd_svm_mini_attach_child( mini, parent, slot-1UL+100UL );
+      bank = fd_svm_mini_bank( mini, idx );
+      elf  = build_book_elf( &elf_sz, 1000U );
+      deploy_v3_prog( accdb, fd_svm_mini_fork_id( mini, idx ), bank, &w->prog, elf, elf_sz, bank->f.slot );
+      free( elf );
+      fd_svm_mini_freeze( mini, idx );
+      fd_svm_mini_advance_root( mini, idx );
+      parent = idx;
+    }
+    if( r>=upgrade_at ) slot += 100UL;
+    market_block( w, rng, &bh, both_pct, sha );
+
+    outcome_t ref[ 1 ], got[ 1 ];
+    ulong     idx = fd_svm_mini_attach_child( mini, parent, slot );
+    bank = fd_svm_mini_bank( mini, idx );
+    set_clock( bank, accdb, r );
+    run_sequential_reference( mini->runtime, bank, w->txns, CHAIN_BLK, ref_sums );
+    read_outcome( ref, bank );
+    fd_svm_mini_cancel_fork( mini, idx );
+
+    fd_exec_fission_stats_t s0[ 1 ], s1[ 1 ];
+    fd_exec_fission_get_stats( s0 );
+    idx  = fd_svm_mini_attach_child( mini, parent, slot );
+    bank = fd_svm_mini_bank( mini, idx );
+    set_clock( bank, accdb, r );
+    fd_exec_wave_stats_t st[ 1 ];
+    if( FD_UNLIKELY( !fd_exec_wave_execute_block( pool, bank, w->txns, CHAIN_BLK, sums, st ) ) ) {
+      for( ulong t=0UL; t<CHAIN_BLK; t++ ) if( !sums[ t ].committable ) FD_LOG_WARNING(( "transaction %lu: res %d, sequentially %d (committable %d)", t, sums[ t ].res, ref_sums[ t ].res, ref_sums[ t ].committable ));
+      FD_LOG_ERR(( "seed %lu block %lu cannot be committed", seed, r ));
+    }
+    read_outcome( got, bank );
+    fd_exec_fission_get_stats( s1 );
+    FD_TEST( !st->used_block_engine ); /* the block as a whole is not for an engine */
+    for( ulong t=0UL; t<CHAIN_BLK; t++ ) {
+      fd_exec_wave_tx_summary_t const * a = &ref_sums[ t ];
+      fd_exec_wave_tx_summary_t const * b = &sums    [ t ];
+      if( FD_UNLIKELY( a->res!=b->res || a->exec_err!=b->exec_err || a->custom_err!=b->custom_err || a->cu_used!=b->cu_used || !a->committable || !b->committable ) ) {
+        FD_LOG_ERR(( "seed %lu block %lu transaction %lu: res %d exec_err %d custom %u cu %lu committable %d, sequentially %d %d %u %lu %d", seed, r, t,
+                     b->res, b->exec_err, b->custom_err, b->cu_used, b->committable, a->res, a->exec_err, a->custom_err, a->cu_used, a->committable ));
+      }
+    }
+    for( ulong i=0UL; i<9UL; i++ ) if( FD_UNLIKELY( ref->n[ i ]!=got->n[ i ] ) ) FD_LOG_ERR(( "seed %lu block %lu: bank count %lu is %lu, sequentially %lu", seed, r, i, got->n[ i ], ref->n[ i ] ));
+    FD_TEST( ref->block_cost==got->block_cost );
+    FD_TEST( !memcmp( &ref->lthash, &got->lthash, sizeof(fd_lthash_value_t) ) );
+    /* The library's engine lets a move past the end of the book pass, the
+       runtime does not: such a path is refused when it is recorded */
+    refused += s1->contradicted-s0->contradicted;
+
+    ulong h = s1->chain_held-s0->chain_held, f = s1->chain_full-s0->chain_full;
+    held += h; full += f; chains += s1->chains-s0->chains;
+    if( r==upgrade_at     ) FD_TEST( f ); /* what the old program did is of no use */
+    if( r> upgrade_at     ) held_after += h;
+    if( r>=upgrade_at-3UL && r<upgrade_at ) full_late += f;
+    fd_svm_mini_freeze( mini, idx );
+    fd_svm_mini_advance_root( mini, idx );
+    parent = idx;
+  }
+  FD_LOG_NOTICE(( "chains, seed %lu, %u workers, %lu%% on both books: %lu chains, %lu transactions on kept paths, %lu in full; %lu paths refused; %lu in full in the three blocks before the upgrade; %lu on paths after it",
+                  seed, workers, both_pct, chains, held, full, refused, full_late, held_after ));
+  FD_TEST( held>6UL*full );
+  FD_TEST( held_after );
+  FD_TEST( full_late*20UL<held ); /* paths outlast the blocks they were recorded in */
+  fd_exec_fission_set_mode( FD_EXEC_FISSION_OFF );
+  fd_exec_fission_set_tuning( 1, 1 );
+  fd_exec_wave_pool_destroy( pool );
+  free( frames );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -331,6 +655,12 @@ main( int     argc,
   fd_sha512_t _sha[ 1 ];
   fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
   ulong seed = 0UL;
+  for( ulong r=0UL; r<2UL; r++ ) for( uint workers=1U; workers<=4U; workers+=3U ) {
+    ulong chain_seed = 10UL*r+workers;
+    test_chains( mini, sha, chain_seed,     0UL, workers, FD_EXEC_FISSION_ON     );
+    test_chains( mini, sha, chain_seed+1UL, 5UL, workers, FD_EXEC_FISSION_ON     );
+    test_chains( mini, sha, chain_seed+2UL, 5UL, workers, FD_EXEC_FISSION_VERIFY );
+  }
   for( ulong r=0UL; r<3UL; r++ ) for( uint workers=1U; workers<=4U; workers+=3U ) {
     test_block( mini, sha, ++seed,  0UL, 0, 1, workers, FD_EXEC_FISSION_ON,     1 );
     test_block( mini, sha, ++seed, 10UL, 0, 1, workers, FD_EXEC_FISSION_ON,     1 );

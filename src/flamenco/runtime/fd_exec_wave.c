@@ -302,6 +302,10 @@ typedef struct fd_wave_sig_prefetch fd_wave_sig_prefetch_t;
 #define FD_WAVE_PREWARM_AHEAD_MAX (2U)
 #define FD_WAVE_PREWARM_BUDGET_MS (10.0)
 
+/* Times a node of several transactions is handed back to the fission
+   engine after a transaction it had to leave out */
+#define FD_WAVE_CHAIN_TRY_MAX (8U)
+
 /* Accounts per block looked at as possible CPI callees. */
 #define FD_WAVE_CPI_CAND_MAX      (4096UL)
 
@@ -379,6 +383,12 @@ struct fd_exec_wave_pool {
   fd_exec_wave_tx_summary_t * summaries;
   ulong *                     tx_ticks; /* load+exec+commit ticks of each CPU-executed txn */
   ulong *                     tx_start; /* scratch for the critical-path pass */
+
+  /* Several transactions may be one node of the DAG, a chain that the
+     fission engine runs as a whole: node_of is the first of them,
+     node_next the next one in block order or UINT_MAX. */
+  uint *                      node_of;
+  uint *                      node_next;
 
   /* GPU frontier scratch (one batch in flight at a time) */
   uint *                      gpu_batch_txs;
@@ -477,6 +487,8 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   free( pool->summaries );
   free( pool->tx_ticks );
   free( pool->tx_start );
+  free( pool->node_of );
+  free( pool->node_next );
   free( pool->gpu_batch_txs );
   free( pool->gpu_handled );
   free( pool->gpu_res );
@@ -490,6 +502,8 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   pool->summaries       = (fd_exec_wave_tx_summary_t *)calloc( cap, sizeof(fd_exec_wave_tx_summary_t) );
   pool->tx_ticks        = (ulong *)calloc( cap, sizeof(ulong) );
   pool->tx_start        = (ulong *)calloc( cap, sizeof(ulong) );
+  pool->node_of         = (uint *)calloc( cap, sizeof(uint) );
+  pool->node_next       = (uint *)calloc( cap, sizeof(uint) );
   pool->gpu_batch_txs   = (uint *)calloc( cap, sizeof(uint) );
   pool->gpu_handled     = (uchar *)calloc( cap, sizeof(uchar) );
   pool->gpu_res         = (int *)calloc( cap, sizeof(int) );
@@ -499,7 +513,7 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
 
   if( FD_UNLIKELY( !pool->txn_meta ||
                    !pool->ready_cpu.a || !pool->ready_gpu.a || !pool->summaries ||
-                   !pool->tx_ticks || !pool->tx_start ||
+                   !pool->tx_ticks || !pool->tx_start || !pool->node_of || !pool->node_next ||
                    !pool->gpu_batch_txs || !pool->gpu_handled || !pool->gpu_res ||
                    !pool->gpu_exec_err || !pool->gpu_custom_err || !pool->gpu_cu_used ) ) {
     pool->txn_cap = 0UL;
@@ -993,36 +1007,51 @@ wave_wake_locked( fd_exec_wave_pool_t * pool,
   for( uint k = 0U; k < n; k++ ) pthread_cond_signal( &pool->ready_cv );
 }
 
-/* Marks tx complete and releases its successors.  If out_chain is
-   non-NULL the lowest-index successor a CPU worker may run is handed
-   back in it instead of being queued: it shares an account with tx, so
-   the caller's core already holds that state.  Returns the number of
-   transactions queued. */
+/* Tells the successors of tx, which is of node, that it is complete.
+   See wave_complete_locked. */
 static uint
-wave_complete_locked( fd_exec_wave_pool_t * pool,
-                      uint                  tx,
-                      uint *                out_chain ) {
+wave_release_successors_locked( fd_exec_wave_pool_t * pool,
+                                uint                  tx,
+                                uint                  node,
+                                uint *                chain ) {
   uint queued = 0U;
-  uint chain  = UINT_MAX;
-  pool->completed_txns++;
   for( uint e = pool->succ_head[ tx ]; e != UINT_MAX; e = pool->edge_next[ e ] ) {
-    uint succ = pool->edge_to[ e ];
+    uint succ = pool->node_of[ pool->edge_to[ e ] ];
+    if( FD_UNLIKELY( succ == node ) ) continue;
     FD_TEST( pool->in_degree[ succ ] > 0U );
     if( --pool->in_degree[ succ ] ) {
       if( (pool->pf_mode & 2U) && pool->in_degree[ succ ] == 1U && pool->pf_cnt < FD_WAVE_PF_MAX ) pool->pf_txn[ pool->pf_cnt++ ] = succ;
       continue;
     }
-    if( out_chain ) {
+    if( chain ) {
       fd_exec_wave_txn_t const * m = &pool->txn_meta[ succ ];
       if( !wave_gpu_candidate( pool, m ) ) {
-        if( chain == UINT_MAX ) { chain = succ; continue; }
-        if( succ < chain )      { uint t = chain; chain = succ; succ = t; }
+        if( *chain == UINT_MAX ) { *chain = succ; continue; }
+        if( succ < *chain )      { uint t = *chain; *chain = succ; succ = t; }
       }
     }
     wave_ready_push_locked( pool, succ );
     queued++;
   }
-  if( out_chain ) *out_chain = chain;
+  return queued;
+}
+
+/* Marks the node tx is of complete and releases its successors.  If
+   out_chain is non-NULL the lowest-index successor a CPU worker may run
+   is handed back in it instead of being queued: it shares an account with
+   tx, so the caller's core already holds that state.  Returns the number
+   of nodes queued. */
+static uint
+wave_complete_locked( fd_exec_wave_pool_t * pool,
+                      uint                  tx,
+                      uint *                out_chain ) {
+  uint queued = 0U;
+  uint node   = pool->node_of[ tx ];
+  if( out_chain ) *out_chain = UINT_MAX;
+  for( uint t = node; t != UINT_MAX; t = pool->node_next[ t ] ) {
+    pool->completed_txns++;
+    queued += wave_release_successors_locked( pool, t, node, out_chain );
+  }
   return queued;
 }
 
@@ -1184,7 +1213,26 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
     pthread_mutex_unlock( &pool->sched_lock );
 
     /* Run tx, then keep chaining into its released successors. */
+    uint chain_tries = 0U;
     for(;;) {
+      /* A node of several transactions goes to the fission engine.  What
+         it does not get to runs here, one after the other. */
+      if( FD_UNLIKELY( pool->node_next[ tx ] != UINT_MAX && chain_tries < FD_WAVE_CHAIN_TRY_MAX ) ) {
+        chain_tries++;
+        long tc = fd_tickcount();
+        tk->idle  += idle;
+        tk->sched += (tc - t_sched) - idle;
+        idle       = 0L;
+        uint  rest = fd_exec_fission_run_chain( pool, w->worker_id, tx );
+        ulong cnt  = 0UL;
+        t_sched    = fd_tickcount();
+        tk->exec  += t_sched - tc;
+        for( uint t = tx; t != rest; t = pool->node_next[ t ] ) cnt++;
+        for( uint t = tx; t != rest; t = pool->node_next[ t ] ) pool->tx_ticks[ t ] = (ulong)(t_sched - tc) / cnt;
+        if( FD_LIKELY( rest == UINT_MAX ) ) goto node_done;
+        tx = rest;
+      }
+
       long t0 = fd_tickcount();
       tk->idle  += idle;
       tk->sched += (t0 - t_sched) - idle;
@@ -1277,11 +1325,18 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
       t_sched = fd_tickcount();
       tk->commit += t_sched - t1;
       pool->tx_ticks[ tx ] = (ulong)(t_sched - t0);
+      if( FD_UNLIKELY( pool->node_next[ tx ] != UINT_MAX ) ) {
+        tx = pool->node_next[ tx ];
+        continue;
+      }
 
+    node_done:
       pthread_mutex_lock( &pool->sched_lock );
-      pool->cpu_txns_done++;
-      uint chain  = UINT_MAX;
-      uint queued = wave_complete_locked( pool, tx, &chain );
+      uint  chain       = UINT_MAX;
+      ulong completed   = pool->completed_txns;
+      uint  queued      = wave_complete_locked( pool, tx, &chain );
+      pool->cpu_txns_done += pool->completed_txns - completed;
+      chain_tries       = 0U;
       if( pool->completed_txns >= pool->cur_txn_cnt ) pthread_cond_broadcast( &pool->ready_cv );
       else                                            wave_wake_locked( pool, queued );
       if( chain == UINT_MAX ) {
@@ -2079,6 +2134,8 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
   free( pool->ready_gpu.a );
   free( pool->summaries );
   free( pool->tx_ticks );
+  free( pool->node_of );
+  free( pool->node_next );
   free( pool->tx_start );
   free( pool->gpu_batch_txs );
   free( pool->gpu_handled );
@@ -2297,14 +2354,23 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
 
   if( !used_engine ) {
     for( uint i = 0U; i < (uint)txn_cnt; i++ ) {
-      pool->tx_ticks[ i ] = 0UL;
-      if( pool->in_degree[ i ] == 0U ) wave_ready_push_locked( pool, i );
+      pool->tx_ticks[ i ]  = 0UL;
+      pool->node_of[ i ]   = i;
+      pool->node_next[ i ] = UINT_MAX;
+    }
+    if( FD_LIKELY( !pool->census && !pool->cur_gpu_on ) ) {
+      fd_exec_fission_plan_chains( pool, bank, txn_ptrs, txn_cnt, pool->txn_meta, pool->succ_head, pool->edge_next, pool->edge_to,
+                                   pool->in_degree, pool->node_of, pool->node_next, pool->summaries );
+    }
+    for( uint i = 0U; i < (uint)txn_cnt; i++ ) {
+      if( pool->in_degree[ i ] == 0U && pool->node_of[ i ] == i ) wave_ready_push_locked( pool, i );
     }
     if( FD_UNLIKELY( pool->census ) ) fd_exec_census_begin_block( pool->census, txn_cnt );
     /* A pure dependency chain has nothing to share: run it on the caller
        and leave the other workers asleep. */
     wave_run_phase( pool, FD_WAVE_PHASE_DAG_EXEC, max_width > 1UL || pool->prewarm_cnt > 1UL );
     fd_exec_credit_block_end( pool->credit, pool->main_runtime );
+    fd_exec_fission_end_block( pool );
   }
 
   long   tsc_dt     = fd_tickcount() - tsc0;
@@ -2545,6 +2611,11 @@ fd_exec_wave_pool_join_spec( fd_exec_wave_pool_t * pool ) {
   wave_phase_close( pool );
   pool->spec_fn  = NULL;
   pool->spec_arg = NULL;
+}
+
+void
+fd_exec_wave_pool_background_thread( fd_exec_wave_pool_t * pool ) {
+  wave_set_background_affinity( pool );
 }
 
 void *

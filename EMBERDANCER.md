@@ -25,7 +25,7 @@ machine load they were taken under; the machine was never quiet.
 | Hot-account conveyor | `src/flamenco/runtime/fd_exec_conveyor.{h,c}` | Takes a block dominated by one writable account: speculative execution against a snapshot, 64-byte-line read/write tracking for slab accounts, direct SPL Token and Token-2022 instructions |
 | Opt-vault | `src/flamenco/runtime/fd_exec_opt_vault.{h,c}` | Takes a block whose transactions share zero-net vaults or fee collectors and executes them optimistically, re-executing serially when a vault does not return to its start state |
 | Credits | `src/flamenco/runtime/fd_exec_credit.{h,c}`, `src/flamenco/vm/fd_vm_taint.{h,c}` | Lets the block executor run transactions side by side that pay into the same token account; see below |
-| Fission | `src/flamenco/runtime/fd_exec_fission.{h,c}` | Takes a block that is mostly one long chain, like thousands of swaps on one pool, and runs in order only what depends on the order; see below |
+| Fission | `src/flamenco/runtime/fd_exec_fission.{h,c}` | Takes a block that is mostly one long chain, like thousands of swaps on one pool, or the hot chains in a mainnet block, and runs in order only what depends on the order; see below |
 | GPU co-processor | `src/ballet/gpu/`, `src/flamenco/runtime/fd_exec_gpu.{h,c}`, `src/flamenco/vm/fd_vm_gpu.{h,c}` | Vulkan compute: batch Ed25519, LtHash, Reed-Solomon, and an sBPF interpreter shader |
 | ZK sidecar hooks | `src/flamenco/runtime/fd_zk_sidecar.{h,c}`, `contrib/zk-sidecar/` | Records per-slot account pre/post states for an external prover |
 
@@ -110,10 +110,93 @@ tests and `EMBERDANCER_VERIFY_FISSION=1`, which has the runtime execute
 every transaction as well and stops at a difference.
 
 It declines blocks with loader management, blocks that change a stake or
-vote account, and blocks it would not speed up. A path takes about a
-millisecond to record and is good for one pool, so a block of many
-unrelated pools is left to the DAG. Mainnet blocks as they are today are
-all declined: in 200 captured slots not one is expected to gain.
+vote account, blocks without a chain through at least half of them, and
+blocks it would not speed up. A path takes about a millisecond to record
+and is good for one pool and one block. Mainnet blocks are not like that:
+all 200 captured ones are declined.
+
+#### Chains in mainnet blocks
+
+What repeats on mainnet is not within a block but from block to block. A
+single market maker sends some 190 quote updates per slot, each waiting
+for the one before, and that is half of the critical path. In 200 slots
+these 27,000 transactions take 11 ways through the program.
+
+So for a chain like that the engine **keeps** paths. Whatever can differ
+between two transactions is read when a path runs: account data and
+balances, addresses, instruction data, the clock. A path recorded in one
+block holds in any later one, and is compiled once. The maker writes
+its quotes into a ring buffer, each to the next slot, so a path can also
+reach an account at a place it computes. It then has guards that keep the
+bytes inside the account and apart from everything else it touches.
+
+A chain is one node of the conflict DAG: it waits for what its
+transactions depend on, runs on one worker on its own copy of the
+accounts, and commits as a whole. Votes, stake, transfers and everything
+else run on the other workers as before, and none of them can rule a
+chain out. A transaction that conflicts with a chain in two places
+splits it.
+
+- Only kinds of transactions that are nearly always on kept paths go into
+  chains. An unknown kind is tried one chain per block, and ever more
+  rarely if that leads nowhere.
+- Recording takes 2 to 5 ms and happens on a thread of its own. The path
+  is used only once it has reproduced what the runtime did with the same
+  transaction, byte for byte. One in 1,024 transactions on a path is
+  executed by the runtime as well, and a path that differs is dropped.
+- Paths name the programs they go through by content. After an upgrade
+  none of the old ones fits. They are all recorded anew when the epoch,
+  the feature set or the rent change.
+
+Over the 200 slots about 24,000 transactions, 18%, run on 80 to 120 kept
+paths. A path takes 4 us (1.6 with everything in the cache) where the
+runtime takes some 150. With checks, copying of accounts, commits and the
+few transactions that no path holds for it is 17 to 21 us per
+transaction. 174 of the blocks have chains, 376 in all. They take 10,500
+of the 34,000 levels out of the blocks' DAGs: the median goes from 190
+to 111.
+
+Milliseconds for slots 33 to 200, median and range, on 16 virtual cores
+of an EPYC Genoa server with a load of 3 to 5 from other work, workers
+pinned, programs compiled in an earlier run. Every run reproduced all 200
+signed bank hashes:
+
+| Workers | Runs each | Off | On | | p50 per slot |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2 | 8,632 (8,621 - 8,643) | 6,618 (6,605 - 6,631) | 1.30x | 49.6 -> 36.1 |
+| 4 | 4 | 6,168 (5,994 - 6,345) | 3,972 (3,952 - 4,183) | 1.55x | 35.8 -> 21.1 |
+| 8 | 6 | 6,616 (6,321 - 6,869) | **3,887** (3,795 - 3,976) | **1.70x** | 41.7 -> 20.0 |
+
+- With 8 workers the execute stage alone goes from 5,635 to 2,890 ms and
+  the longest chain of transactions from 5,368 to 2,506.
+- The first 32 slots take the same time with and without: 828 and 812 ms
+  with 8 workers. The paths are being recorded then.
+- p99 per slot hardly moves (71 and 63 ms): the slowest blocks are slow
+  for other reasons.
+- User instructions of the whole process do not change measurably (339
+  and 340 billion with 8 workers). Most of them are spent on other things,
+  like loading compiled code and verifying signatures and certificates.
+- Without the engine 8 workers are no faster than 4. The chain wanders
+  from core to core, and half a megabyte of the maker's accounts with it.
+
+Now and then a run takes twice the usual time in the VM from the first
+block to the last, with or without the engine: 4 of 22 short runs without
+it did. Native code runs as often as in the others, at half the speed.
+The reason is not known. No such run is among those in the table.
+
+What it does not do:
+
+- **Nearly all of the gain is one program.** Without it the engine would
+  find little: a router's transactions almost never take the same way
+  twice (0.1% for the largest), and all other programs together could
+  shorten the critical path by 3%.
+- Transactions that derive an address from something that varies are not
+  recorded, which leaves out swaps on PumpSwap, Pump.fun and Meteora in
+  chains. Neither are those that create, resize or close an account.
+- If the maker's program changes how it works, the first blocks after
+  that are as slow as without the engine.
+- One chain runs at a time. Another that is ready meanwhile is executed
+  like any other transactions.
 
 ### Credits
 
@@ -362,6 +445,7 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_OOB_LTHASH` | 1 | Telescoped LtHash; 0 keeps in-band hashing (single worker only) |
 | `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines. The second also turns credits on |
 | `EMBERDANCER_POOL_FISSION`, `EMBERDANCER_VERIFY_FISSION` | 0, 0 | Offer blocks to the fission engine; the second also has the runtime execute every transaction and stops at a difference |
+| `EMBERDANCER_FISSION_CHAIN_MIN`, `EMBERDANCER_FISSION_RECHECK` | 8, 1024 | The shortest chain that is made a node of its own (0: none); one in how many transactions on a kept path the runtime executes as well |
 | `EMBERDANCER_SIM_LIB` | unset | Library with the fission engine, if it is not in the JIT library |
 | `EMBERDANCER_FISSION_SYNC`, `EMBERDANCER_FISSION_FORCE`, `EMBERDANCER_FISSION_MEMBERS`, `EMBERDANCER_FISSION_REPORT` | 0, 0, 8, 0 | For tests and benchmarks: wait for programs to be compiled instead of declining the block; take blocks without an expected gain; how many transactions a recorded path has to be good for; a line of stage times per block |
 | `EMBERDANCER_VERIFY_CREDIT`, `EMBERDANCER_VERIFY_PDA_CACHE`, `EMBERDANCER_VERIFY_TOKEN_FASTPATH` | 0 | Check every credit, remembered address or direct token instruction against a full execution; a difference is fatal |

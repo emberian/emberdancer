@@ -125,10 +125,32 @@ What happens to the other blocks:
 | lattice | declined after 5 ms (forced: 251 ms instead of 361) | declined at once |
 | wide | declined at once | declined at once |
 | wide-wsol | declined after 17 ms of 734 | declined after 5 ms |
+| venues | declined at once: its longest chain is 42% of the block | the same |
 
 A path is recorded per pool, so 256 unrelated pools need some 900
 recordings. Taking those blocks anyway makes them 1.5 times slower on one
 worker and more than twice as slow on eight.
+
+What is left to the DAG may still have chains on
+[kept paths](../EMBERDANCER.md#chains-in-mainnet-blocks). In these blocks
+it does not: a path has to outlast its block to be worth anything, and
+these are single blocks. Swaps on PumpSwap, Raydium and Meteora also
+derive addresses, which kept paths cannot do. So one chain of each kind is
+tried and given up after four transactions, 2 to 4 ms on one worker, and
+execution takes what it takes without the engine (six workers, best of
+two or three, shared server):
+
+| Block | Off | On |
+|---|---:|---:|
+| serial (whole-block engine) | 367 ms | **43 ms** |
+| lattice | 104 ms | 98 ms |
+| wide | 142 ms | 136 ms |
+| wide-wsol | 192 ms | 193 ms |
+| venues | 714 ms | 925 ms, 940 ms (off: 714 to 926) |
+
+Trying every chain of an unknown kind at once, as the first version did,
+made the wide block 22 times slower (3.1 s): 256 chains stood in line for
+one engine that could record none of them.
 
 ### Wrapped SOL pools: width 8 to 256
 
@@ -347,6 +369,26 @@ replaces the one stored in the account.
   the runtime confirmed 18,639, and the runtime executed the rest. 15
   blocks were declined for loader management and the like, 15 for changes
   to stake or vote accounts.
+- **Chains on mainnet**: 200 of 200 signed bank hashes at default
+  settings, with 1, 4 and 8 workers, with native code and with the
+  interpreter. With `EMBERDANCER_VERIFY_FISSION=1` the runtime executed
+  all 25,883 transactions on kept paths as well, without a difference in
+  result, compute units, fee or any byte of any account. The same holds
+  for the five blocks of the gauntlet.
+- `test_exec_fission` also runs 12 series of 18 blocks in which two makers
+  write quotes into ring buffers among votes, transfers and transactions
+  that use both books. Some move entries, within one or past the end of
+  the book. After ten blocks the makers' program is upgraded. Every block is
+  compared with sequential execution. Paths recorded in the first blocks
+  serve the later ones, and none of them the new program. 33 runs of
+  the test, eight at a time on 16 CPUs, passed.
+- Libraries with one thing broken each make this test or the library's
+  own fail: windows allowed to overlap, to leave the account or to move
+  apart, the clock taken as constant, a seventh of the guards dropped,
+  compute units not corrected, programs not compared.
+- `test_exec_conveyor` executes blocks of banks with one sequence number
+  and different clocks on one pool. Without the reset of the workers'
+  sysvars the second block sees the clock of the first.
 - `test_exec_fission`: 30 blocks of 768 trades on two pools. In most, a
   tenth to a third of them are something else: a payer that runs dry, a wrong,
   foreign or aliased account, a shared account that grows, too low a

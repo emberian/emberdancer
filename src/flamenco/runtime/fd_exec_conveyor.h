@@ -350,6 +350,12 @@ fd_exec_wave_pool_wake_spec( fd_exec_wave_pool_t * pool,
 void
 fd_exec_wave_pool_join_spec( fd_exec_wave_pool_t * pool );
 
+/* fd_exec_wave_pool_background_thread moves the calling thread, which an
+   engine created next to the pool, off the workers' CPUs: a new thread
+   starts on those of the thread that created it. */
+void
+fd_exec_wave_pool_background_thread( fd_exec_wave_pool_t * pool );
+
 /* Opaque per-pool scratch for the speculative block engines
    (FD_EXEC_WAVE_EXT_*).  dtor( ptr ) runs at pool destruction. */
 #define FD_EXEC_WAVE_EXT_CONVEYOR  (0U)
