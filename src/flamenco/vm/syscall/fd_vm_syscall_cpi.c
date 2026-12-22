@@ -264,6 +264,23 @@ fd_vm_syscall_cpi_check_instruction( ulong           acct_cnt,
   return FD_VM_SUCCESS;
 }
 
+/* fd_vm_cpi_remap_moved_accounts updates the caller's regions of
+   accounts whose data moved during the CPI (see fd_accdb_acc_own). */
+static void
+fd_vm_cpi_remap_moved_accounts( fd_vm_t * vm ) {
+  for( uint i=0U; i<vm->input_mem_regions_cnt; i++ ) {
+    fd_vm_input_region_t * region = &vm->input_mem_regions[ i ];
+    if( region->acc_region_meta_idx==ULONG_MAX ) continue;
+    fd_acc_t const * acc = vm->acc_region_metas[ region->acc_region_meta_idx ].acc;
+    if( FD_LIKELY( acc->_lazy!=FD_ACCDB_LAZY_OWN || region->haddr==(ulong)acc->data ) ) continue;
+    region->haddr = (ulong)acc->data;
+    if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = i;
+    vm->region_changed_cnt++;
+  }
+  vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;
+  vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
+}
+
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1341-L1382 */
 static inline int
 fd_vm_cpi_update_caller_account_region( fd_vm_t *                              vm,

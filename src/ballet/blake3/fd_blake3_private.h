@@ -80,6 +80,25 @@ fd_blake3_fini_xof_compress( fd_blake3_t * sha,
                              uchar *       root_msg,
                              uchar *       root_cv_pre );
 
+/* fd_blake3_batch_hash does op_cnt<=FD_BLAKE3_PARA_MAX independent
+   operations: chunks of the input (flags 0, counter is the index of the
+   chunk) or pairs of chaining values (FD_BLAKE3_FLAG_PARENT, sz 64,
+   counter 0). */
+
+void
+fd_blake3_batch_hash( fd_blake3_op_t const * ops,
+                      ulong                  op_cnt );
+
+/* fd_blake3_xof_2048 extends the root block to 2048 bytes. */
+
+void
+fd_blake3_xof_2048( uchar const * root_msg,    /* align==64 len==64 */
+                    uchar const * root_cv_pre, /* align==32 len==32 */
+                    ulong         ctr0,
+                    uint          last_block_sz,
+                    uint          last_block_flags,
+                    uchar *       hash );      /* align==64 len==2048 */
+
 void
 fd_blake3_ref_compress1( uchar * restrict       out, /* align==1 len==32 */
                          uchar const * restrict msg, /* align==1 len==64 */

@@ -102,6 +102,11 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
 #define RESIDENT_MAX    (8UL)
 #define RESIDENT_SZ_MIN (4096UL)
 
+/* Accounts below LAZY_SZ_MIN are copied by acquire_a, others by
+   fd_accdb_acc_own.  Where the copy is cheap, a VM should not have to
+   change the mapping of the account for it. */
+#define LAZY_SZ_MIN (1024UL)
+
 struct resident {
   uint  acc;          /* version committed, UINT_MAX if the entry is empty */
   uint  cidx;         /* line it was bound to */
@@ -2782,7 +2787,9 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     fd_racesan_hook( "accdb_acquire:pre_out" );
     fd_memcpy( out->pubkey, pubkeys[ i ], 32UL );
     out->commit    = 0;
+    out->same      = 0;
     out->pd_write  = 0;
+    out->_lazy     = FD_ACCDB_LAZY_NONE;
     out->_writable = writable[ i ];
     out->_acc      = acc[ i ];
     out->_cidx     = FD_ACCDB_ACC_CIDX_INVAL;
@@ -2844,7 +2851,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     FD_TEST( out->data_len<=(10UL<<20) );
 
     /* Data: readers use the line, writers a copy in their staging line,
-       which may have it already */
+       which may have it already, or is filled on the first write */
     if( FD_LIKELY( !writable[ i ] ) ) {
       out->data = (uchar *)( l+1UL );
     } else {
@@ -2852,6 +2859,10 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
       out->data = (uchar *)( line_at( accdb, staging[ i ] )+1UL );
       if( FD_UNLIKELY( r && r->cidx==c && r->line_seq==FD_VOLATILE_CONST( l->seq ) && r->data_len==out->data_len ) ) {
         accdb->metrics->bytes_resident += out->data_len;
+      } else if( reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA && out->data_len>=LAZY_SZ_MIN ) {
+        out->_own  = out->data;
+        out->_lazy = FD_ACCDB_LAZY_UNOWN;
+        out->data  = out->prior_data;
       } else {
         fd_memcpy( out->data, l+1UL, out->data_len );
         accdb->metrics->bytes_copied += out->data_len;
@@ -2954,6 +2965,18 @@ commit_disk( fd_accdb_t *                  accdb,
   return off;
 }
 
+FD_TL ulong fd_accdb_own_cnt = 0UL;
+
+void
+fd_accdb_acc_own_private( fd_acc_t * acc ) {
+  /* All of it, even if data_len was reduced since: a VM may still have
+     the longer slice mapped */
+  fd_memcpy( acc->_own, acc->data, acc->prior_data_len );
+  acc->data  = acc->_own;
+  acc->_lazy = FD_ACCDB_LAZY_OWN;
+  fd_accdb_own_cnt++;
+}
+
 /* release_inner commits or discards one group of acquired accounts. */
 
 static void
@@ -2972,12 +2995,26 @@ release_inner( fd_accdb_t * accdb,
     /* Discard: free the staging line */
     if( FD_LIKELY( !a->_writable ) ) continue;
     uint s = a->_staging;
-    if( FD_LIKELY( !a->commit ) ) { line_free( accdb, s ); continue; }
+    if( FD_UNLIKELY( a->_lazy==FD_ACCDB_LAZY_OWN ) ) accdb->metrics->bytes_copied += a->prior_data_len;
+    if( FD_LIKELY( !a->commit ) ) {
+      if( FD_UNLIKELY( a->same && a->_lazy!=FD_ACCDB_LAZY_UNOWN && a->_cidx!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
+        resident_free( accdb, s, a->_cidx, a->_acc, a->data_len );
+      } else {
+        line_free( accdb, s );
+      }
+      continue;
+    }
 
     /* A zero-lamport account is stored without data */
     if( FD_UNLIKELY( !a->lamports ) ) a->data_len = 0UL;
 
-    ulong c  = fd_accdb_cache_class( a->data_len );
+    /* The data to commit: in the staging line, or, if only other fields
+       changed, still in the line we hold.  The largest class takes over
+       the staging line, so it has to be there. */
+    ulong c = fd_accdb_cache_class( a->data_len );
+    if( FD_UNLIKELY( c==FD_ACCDB_CACHE_CLASS_CNT-1UL ) ) fd_accdb_acc_own( a );
+    int           unown = a->_lazy==FD_ACCDB_LAZY_UNOWN;
+    uchar const * src   = (uchar const *)( line_at( accdb, unown ? a->_cidx : s )+1UL );
     uint  es = FD_ACCDB_SIZE_PACK( (uint)a->data_len, a->executable )
              | FD_ACCDB_SIZE_CACHE_VALID_BIT
              | ( a->pd_write ? FD_ACCDB_SIZE_PD_WRITE_BIT : 0U );
@@ -3003,13 +3040,18 @@ release_inner( fd_accdb_t * accdb,
         D = og;
         line_seq_open( L );
         fd_memcpy( L->owner, a->owner, 32UL );
-        fd_memcpy( L+1UL, line_at( accdb, s )+1UL, a->data_len );
+        if( FD_LIKELY( !unown ) ) {
+          fd_memcpy( L+1UL, src, a->data_len );
+          accdb->metrics->bytes_copied += a->data_len;
+        }
         line_seq_close( L );
-        resident_free( accdb, s, og, a->_acc, a->data_len );
+        if( FD_LIKELY( !unown ) ) resident_free( accdb, s, og, a->_acc, a->data_len );
+        else                      line_free( accdb, s );
       } else {
         D = commit_dst( accdb, c, s );
         if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
           /* No line: commit to disk, then unbind (og is now an orphan) */
+          fd_accdb_acc_own( a );
           ulong off = commit_disk( accdb, a, m->key.generation, line_at( accdb, s ) );
           line_free( accdb, s );
           FD_COMPILER_MFENCE();  /* the record before its offset */
@@ -3020,12 +3062,13 @@ release_inner( fd_accdb_t * accdb,
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
         fd_memcpy( Ld->owner, a->owner, 32UL );
-        if( D!=s ) fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len );
+        if( D!=s ) fd_memcpy( Ld+1UL, src, a->data_len );
         Ld->acc_idx = a->_acc;
         line_seq_close( Ld );
-        if( D!=s ) resident_free( accdb, s, D, a->_acc, a->data_len );
+        if(      D!=s && !unown ) resident_free( accdb, s, D, a->_acc, a->data_len );
+        else if( D!=s           ) line_free( accdb, s );
+        accdb->metrics->bytes_copied += a->data_len;
       }
-      accdb->metrics->bytes_copied += a->data_len;
 
       /* Point the word at D, then mark it dirty */
       FD_COMPILER_MFENCE();  /* D's bytes before the word: readers that see it read them */
@@ -3043,13 +3086,14 @@ release_inner( fd_accdb_t * accdb,
     ulong                   off = FD_ACCDB_OFF_DIRTY( D );
     fd_accdb_cache_line_t * Ld  = NULL;
     if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
+      fd_accdb_acc_own( a );
       off = commit_disk( accdb, a, a->_generation, line_at( accdb, s ) );
       line_free( accdb, s );
       es &= ~FD_ACCDB_SIZE_CACHE_VALID_BIT;
     } else {
       Ld = line_at( accdb, D );
       fd_memcpy( Ld->owner, a->owner, 32UL );
-      if( D!=s ) fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len );
+      if( D!=s ) fd_memcpy( Ld+1UL, src, a->data_len );
       accdb->metrics->bytes_copied += a->data_len;
     }
 
@@ -3065,7 +3109,8 @@ release_inner( fd_accdb_t * accdb,
     if( FD_LIKELY( Ld ) ) {
       Ld->acc_idx = acc_idx;
       line_seq_close( Ld );
-      if( D!=s ) resident_free( accdb, s, D, acc_idx, a->data_len );
+      if(      D!=s && !unown ) resident_free( accdb, s, D, acc_idx, a->data_len );
+      else if( D!=s           ) line_free( accdb, s );
       line_publish( Ld );
     }
 
@@ -3135,6 +3180,21 @@ fd_accdb_release_ab( fd_accdb_t * accdb,
   release_inner( accdb, accs_cnt, accs );
   if( FD_LIKELY( execs_cnt ) ) release_inner( accdb, execs_cnt, execs );
   release_end( accdb );
+}
+
+int
+fd_accdb_prior_version( fd_accdb_t *     accdb,
+                        fd_acc_t const * acc,
+                        uint *           line,
+                        ulong *          line_seq ) {
+  if( FD_UNLIKELY( !acc->prior_data || acc->_cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) return 0;
+  fd_accdb_cache_line_t const * l = line_at( accdb, acc->_cidx );
+  if( FD_UNLIKELY( acc->prior_data!=(uchar const *)( l+1UL ) ) ) return 0; /* a copy of the caller's */
+  ulong seq = FD_VOLATILE_CONST( l->seq );
+  if( FD_UNLIKELY( seq&1UL ) ) return 0;
+  *line     = acc->_cidx;
+  *line_seq = seq + ( FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt )<<44 );
+  return 1;
 }
 
 fd_acc_t

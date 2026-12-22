@@ -34,6 +34,7 @@ struct fd_accdb_entry {
   uchar * prior_data;
 
   int     commit;
+  int     same;       /* only if commit is 0: data and data_len are what was acquired */
   int     pd_write;
 
   int     _writable;
@@ -49,11 +50,42 @@ struct fd_accdb_entry {
   uint    _acc;
   uint    _cidx;
   uint    _staging;
+
+  /* FD_ACCDB_LAZY_*, and where the copy goes that fd_accdb_acc_own
+     makes */
+  int     _lazy;
+  uchar * _own;
 };
 
 typedef struct fd_accdb_entry fd_acc_t;
 
+#define FD_ACCDB_LAZY_NONE  (0) /* data has been the caller's own from the start */
+#define FD_ACCDB_LAZY_UNOWN (1) /* data==prior_data, not to be written */
+#define FD_ACCDB_LAZY_OWN   (2) /* copied since */
+
+/* fd_accdb_own_cnt counts the copies fd_accdb_acc_own made on this
+   thread.  Whoever keeps pointers to account data across a call can
+   tell from it whether any moved. */
+
+extern FD_TL ulong fd_accdb_own_cnt;
+
 FD_PROTOTYPES_BEGIN
+
+void
+fd_accdb_acc_own_private( fd_acc_t * acc );
+
+/* fd_accdb_acc_own makes the data of a writable account the caller's to
+   write.  fd_accdb_acquire_a hands out larger accounts without copying
+   them: data then points to the version in the cache, which others may
+   be reading, and most accounts that are locked for writing are never
+   written.  To be called before each write of or past data, by whoever
+   writes.  Changes acc->data if it copies.  Pointers into the old data
+   stay readable until release, and do not see what is written. */
+
+static inline void
+fd_accdb_acc_own( fd_acc_t * acc ) {
+  if( FD_UNLIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) fd_accdb_acc_own_private( acc );
+}
 
 FD_FN_CONST ulong
 fd_accdb_align( void );
@@ -373,7 +405,9 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
 
 /* fd_accdb_acquire_a and fd_accdb_acquire_b together must not acquire
    more accounts of the largest cache class than
-   fd_accdb_largest_class_acct_max. */
+   fd_accdb_largest_class_acct_max.  Unlike with fd_accdb_acquire, the
+   data of an account acquired for writing may only be written after
+   fd_accdb_acc_own.  Its other fields can be changed right away. */
 
 void
 fd_accdb_acquire_a( fd_accdb_t *          accdb,
@@ -391,9 +425,26 @@ fd_accdb_acquire_b( fd_accdb_t *          accdb,
                     uchar const * const * pubkeys,
                     fd_acc_t *            out_accs );
 
+/* fd_accdb_prior_version names the prior_owner and prior_data of an
+   acquired account that exists: the cache line they are in and the
+   line's seq, with the number of resets of the database in the high
+   bits.  A line's bytes only change after its seq has, and seq only
+   goes back in a reset, so whoever finds the same two values for the
+   account later finds the same bytes.  accdb is any join of the
+   database.  Returns 0 if acc did not come from a line. */
+
+int
+fd_accdb_prior_version( fd_accdb_t *     accdb,
+                        fd_acc_t const * acc,
+                        uint *           line,
+                        ulong *          line_seq );
+
 /* fd_accdb_release releases previously acquired accounts back to the
    cache, and if any of the released writable accounts have their commit
-   bit set, the cache will write the changes back to the database.  The
+   bit set, the cache will write the changes back to the database.  An
+   account that is not committed but still has the data it was acquired
+   with should have its same bit set: this join may then acquire it for
+   writing again without a copy.  The
    caller must guarantee that the accs being released were previously
    acquired and not yet released, and that the pubkeys in the accs
    match the pubkeys of the acquired accounts.  Release the complete set

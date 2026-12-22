@@ -342,6 +342,109 @@ test_cow_region0_and_syscall_account_growth( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_cow_region0_and_syscall_account_growth" ));
 }
 
+/* 2b. Accounts whose data moves at the first store (fd_accdb_acc_own).
+   Loads before and after a store in one basic block, a store by a
+   syscall that then goes on to use another account, and a store to an
+   account that is marked as touched already, all with interpreted and
+   with native code.  The bytes the account had are never written. */
+static void
+test_data_moves_at_first_store( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+# define CNT (4UL)
+# define LEN (64UL)
+  static uchar shared[ CNT ][ LEN ] __attribute__((aligned(16)));
+  static uchar own   [ CNT ][ LEN ] __attribute__((aligned(16)));
+
+  uint const memcpy_hash = 0x717cc4a3U; /* sol_memcpy_ */
+  /* r6..r9 are accounts 0..3.  Each check adds what it loads to r0,
+     times a power of 2 so that no two errors cancel. */
+# define LOAD( acct, off, shl )                                    \
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     1UL, (acct), (off), 0U   ), \
+    fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 1UL,  0UL, 0, (shl)      ), \
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL,  1UL, 0, 0U         )
+  ulong prog[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  ),
+    fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 7UL, 6UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, (uint)LEN       ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 8UL, 6UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 8UL, 0UL, 0, (uint)( 2UL*LEN ) ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 9UL, 6UL, 0, 0U  ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 9UL, 0UL, 0, (uint)( 3UL*LEN ) ),
+    /* Account 0: load, store, load in one block */
+    LOAD( 6UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL, 0UL, 0, 100U ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     6UL, 2UL, 0, 0U   ),
+    LOAD( 6UL, 0, 4U ),
+    LOAD( 6UL, 8, 8U ),
+    /* Account 1: loaded, written by a syscall that reads account 2 */
+    LOAD( 7UL, 0, 12U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1UL, 7UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 2UL, 8UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL, 0, 8U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 5UL, 0UL, 0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,    10UL, 5UL, -8, 0U ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, memcpy_hash ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 10UL, -8, 0U ),
+    LOAD( 7UL, 0, 16U ),
+    LOAD( 7UL, 8, 20U ),
+    LOAD( 8UL, 0, 24U ),
+    /* Account 3: touched before, for its balance */
+    LOAD( 9UL, 0, 28U ),
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2UL, 0UL, 0, 7U ),
+    fd_vm_instr( FD_SBPF_OP_STXDW,     9UL, 2UL, 8, 0U ),
+    LOAD( 9UL, 0, 32U ),
+    LOAD( 9UL, 8, 36U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ),
+  };
+# undef LOAD
+  ulong const expect = 1UL + (100UL<<4) + (2UL<<8) + (3UL<<12) + (5UL<<16) + (4UL<<20) + (5UL<<24) + (7UL<<28) + (7UL<<32) + (7UL<<36);
+
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x2002UL, 0x2UL, 20UL );
+  for( ulong round = 0UL; round < 4UL; round++ ) {
+    fd_acc_t                acc    [ CNT ];
+    uchar                   touched[ CNT ] = { 0U, 0U, 0U, 1U };
+    fd_vm_acc_region_meta_t metas  [ CNT ];
+    fd_vm_input_region_t    regions[ CNT ];
+    fd_memset( acc,   0, sizeof(acc)   );
+    fd_memset( metas, 0, sizeof(metas) );
+    fd_memset( own,   0xEE, sizeof(own) );
+    fd_memset( shared, 0, sizeof(shared) );
+    for( ulong a=0UL; a<CNT; a++ ) {
+      ulong v[ 2 ] = { 2UL*a+1UL, 2UL*a+2UL }; /* 1 2, 3 4, 5 6, 7 8 */
+      memcpy( shared[ a ], v, 16UL );
+      acc[ a ].data     = acc[ a ].prior_data     = shared[ a ];
+      acc[ a ].data_len = acc[ a ].prior_data_len = LEN;
+      acc[ a ]._own     = own[ a ];
+      acc[ a ]._lazy    = FD_ACCDB_LAZY_UNOWN;
+      metas  [ a ].acc     = &acc[ a ];
+      metas  [ a ].touched = &touched[ a ];
+      regions[ a ] = (fd_vm_input_region_t){ .vaddr_offset = a*LEN, .haddr = (ulong)shared[ a ], .region_sz = (uint)LEN, .address_space_reserved = LEN, .is_writable = 1U, .acc_region_meta_idx = a };
+    }
+    static uchar was[ CNT ][ LEN ];
+    memcpy( was, shared, sizeof(shared) );
+
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 10000UL,
+                         (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, regions, (uint)CNT, metas, 0, 0, regs ) );
+    FD_TEST( ( round ? fd_vm_exec_cached( vm, &rec ) : fd_vm_exec_notrace( vm ) )==FD_VM_SUCCESS );
+    if( FD_UNLIKELY( vm->reg[ 0 ]!=expect ) ) FD_LOG_ERR(( "round %lu: got %lx, expected %lx", round, vm->reg[ 0 ], expect ));
+    FD_TEST( !memcmp( was, shared, sizeof(shared) ) );
+    FD_TEST( touched[ 0 ] && touched[ 1 ] && !touched[ 2 ] );
+    FD_TEST( acc[ 0 ].data==own[ 0 ] && acc[ 1 ].data==own[ 1 ] && acc[ 2 ].data==shared[ 2 ] && acc[ 3 ].data==own[ 3 ] );
+    FD_TEST( FD_LOAD( ulong, own[ 0 ] )==100UL && FD_LOAD( ulong, own[ 0 ]+8UL )==2UL );
+    if( round==1UL ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+  FD_LOG_NOTICE(( "PASS: test_data_moves_at_first_store" ));
+# undef CNT
+# undef LEN
+}
+
 /* 3. Memory syscalls: native code, which answers most of them from its
       region table, against the interpreter, which always runs the
       syscall.  The program is one call, its operands are the initial
@@ -860,6 +963,7 @@ main( int     argc,
     }
   }
   test_cow_region0_and_syscall_account_growth( instr_ctx );
+  test_data_moves_at_first_store( instr_ctx );
   test_memory_syscalls( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );

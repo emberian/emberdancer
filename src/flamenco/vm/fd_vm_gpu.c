@@ -1886,6 +1886,9 @@ flush_dirty_input_to_vm( fd_vm_t *                vm,
     uint const cur_sz  = gseg->cur_region_sz;
     uint const abase   = gseg->arena_byte_off;
     int        any_wr  = 0;
+    if( vm->acc_region_metas && hreg->acc_region_meta_idx != ULONG_MAX && vm->acc_region_metas[ hreg->acc_region_meta_idx ].acc ) {
+      fd_vm_input_region_own( hreg, vm->acc_region_metas[ hreg->acc_region_meta_idx ].acc );
+    }
 
     if( cur_sz > hreg->region_sz ) {
       hreg->region_sz = cur_sz;
@@ -2665,7 +2668,8 @@ wave_fiber_detach_accounts( fd_runtime_t * rt, fd_bank_t * bank, fd_txn_out_t * 
     uchar * dcopy = fiber_arena_alloc( f, cap ? cap : 16UL );
     if( a->data && a->data_len > 0UL ) memcpy( dcopy, a->data, a->data_len );
     if( cap > a->data_len ) memset( dcopy + a->data_len, 0, cap - a->data_len );
-    saved_acc[i].data = dcopy;
+    saved_acc[i].data  = dcopy;
+    saved_acc[i]._lazy = FD_ACCDB_LAZY_NONE; /* dcopy is ours to write */
 
     if( a->prior_data ) {
       uchar * pcopy = fiber_arena_alloc( f, a->prior_data_len ? a->prior_data_len : 16UL );

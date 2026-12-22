@@ -407,6 +407,127 @@ test_block_signatures( fd_svm_mini_t * mini,
   FD_LOG_NOTICE(( "%lu blocks with one bad signature rejected, up to %lu signatures", rejected, sig_cnt ));
 }
 
+/* Accounts of up to 300 KB, written in block after block: their hashes
+   are taken from trees that the pool keeps.  Between blocks their data
+   changes while their balance does not.  Before every other block the
+   pool runs one that is dropped, so that the trees have seen states
+   which never came to be.  The account hash has to be that of
+   sequential execution, which hashes each account in full. */
+
+#define LARGE_ACCT_CNT (6UL)
+#define LARGE_SLOT_CNT (5UL)
+#define LARGE_TXN_CNT  (40UL)
+
+/* Changes a byte of each account but nothing else of it */
+static void
+large_change_data( fd_accdb_t *        accdb,
+                   fd_bank_t *         bank,
+                   fd_pubkey_t const * big,
+                   ulong               salt ) {
+  static uchar data[ 300000UL ];
+  for( ulong a=0UL; a<LARGE_ACCT_CNT; a++ ) {
+    fd_acc_t ro       = fd_accdb_read_one( accdb, bank->accdb_fork_id, big[ a ].uc );
+    ulong    lamports = ro.lamports;
+    ulong    sz       = ro.data_len;
+    memcpy( data, ro.data, sz );
+    fd_accdb_unread_one( accdb, &ro );
+    data[ ( salt*7919UL+sz-1UL )%sz ]++;
+    put_acct( accdb, bank->accdb_fork_id, bank, &big[ a ], &fd_solana_system_program_id, lamports, 0, data, sz );
+  }
+}
+
+static void
+test_large_accounts( fd_svm_mini_t * mini,
+                     fd_sha512_t *   sha,
+                     uint            worker_cnt ) {
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->root_slot       = 400UL;
+  params->slots_per_epoch = 4096UL; /* one epoch, so that every block has a leader */
+  ulong              root_idx  = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
+  fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
+  fd_accdb_t *       accdb     = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &root_bank->f.features );
+  root_bank->f.features.enable_tx_v1                         = 0UL;
+  root_bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+  fd_hash_t bh = root_bank->f.poh;
+
+  static ulong const szs[ LARGE_ACCT_CNT ] = { 200UL, 16383UL, 16384UL, 20000UL, 70001UL, 300000UL };
+  static uchar data[ 300000UL ];
+  fd_pubkey_t  big[ LARGE_ACCT_CNT ];
+  for( ulong i=0UL; i<sizeof(data); i++ ) data[ i ] = (uchar)( i*7UL+(i>>9) );
+  for( ulong a=0UL; a<LARGE_ACCT_CNT; a++ ) {
+    ulong seed[ 2 ] = { 0xB16UL, a };
+    fd_sha256_hash( seed, sizeof(seed), big[ a ].uc );
+    put_acct( accdb, root_fk, root_bank, &big[ a ], &fd_solana_system_program_id, 10000000000UL, 0, data, szs[ a ] );
+  }
+
+  /* Block 2*s is the one of slot s, block 2*s+1 is dropped */
+  ulong const  n    = 2UL*LARGE_SLOT_CNT*LARGE_TXN_CNT;
+  fd_txn_p_t * txns = aligned_alloc( alignof(fd_txn_p_t), n*sizeof(fd_txn_p_t) );
+  FD_TEST( txns );
+  for( ulong t=0UL; t<n; t++ ) {
+    test_kp_t   payer;
+    fd_pubkey_t keys[ WIDE_ACCT_CNT ];
+    make_kp( &payer, "large-payer", (uint)t, sha );
+    put_acct( accdb, root_fk, root_bank, &payer.pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
+    keys[ 0 ] = payer.pub;
+    for( ulong a=1UL; a<WIDE_ACCT_CNT-1UL; a++ ) {
+      ulong seed[ 3 ] = { 0xF1UL, t, a };
+      fd_sha256_hash( seed, sizeof(seed), keys[ a ].uc );
+    }
+    /* Two of the accounts are left out of every block, not always the same */
+    ulong pick = t%LARGE_TXN_CNT%( LARGE_ACCT_CNT-2UL );
+    keys[ 1 ] = big[ ( pick+t/LARGE_TXN_CNT )%LARGE_ACCT_CNT ];
+    keys[ WIDE_ACCT_CNT-1UL ] = fd_solana_system_program_id;
+    build_wide_txn( &txns[ t ], &payer, keys, &bh, 1000UL+t, sha );
+  }
+
+  void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+  FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames,
+      accdb, mini->runtime, worker_cnt );
+  FD_TEST( pool );
+
+  static fd_exec_wave_tx_summary_t ref_sums[ LARGE_TXN_CNT ], sums[ LARGE_TXN_CNT ];
+  fd_exec_wave_stats_t st[1];
+  ulong tip = root_idx;
+  for( ulong s=0UL; s<LARGE_SLOT_CNT; s++ ) {
+    fd_txn_p_t const * blk = txns+2UL*s*LARGE_TXN_CNT;
+    ulong              slot = 401UL+s;
+
+    ulong       idx  = fd_svm_mini_attach_child( mini, tip, slot );
+    fd_bank_t * bank = fd_svm_mini_bank( mini, idx );
+    large_change_data( accdb, bank, big, s );
+    run_sequential_reference( mini->runtime, bank, blk, LARGE_TXN_CNT, ref_sums );
+    fd_lthash_value_t ref = bank->f.lthash;
+    fd_svm_mini_cancel_fork( mini, idx );
+
+    if( s&1UL ) {
+      idx  = fd_svm_mini_attach_child( mini, tip, slot );
+      bank = fd_svm_mini_bank( mini, idx );
+      large_change_data( accdb, bank, big, 100UL+s );
+      FD_TEST( fd_exec_wave_execute_block( pool, bank, blk+LARGE_TXN_CNT, LARGE_TXN_CNT, sums, st )==1 );
+      fd_svm_mini_cancel_fork( mini, idx );
+    }
+
+    idx  = fd_svm_mini_attach_child( mini, tip, slot );
+    bank = fd_svm_mini_bank( mini, idx );
+    large_change_data( accdb, bank, big, s );
+    FD_TEST( fd_exec_wave_execute_block( pool, bank, blk, LARGE_TXN_CNT, sums, st )==1 );
+    for( ulong t=0UL; t<LARGE_TXN_CNT; t++ ) FD_TEST( !ref_sums[ t ].res && !sums[ t ].res );
+    if( FD_UNLIKELY( memcmp( &ref, &bank->f.lthash, sizeof(fd_lthash_value_t) ) ) ) FD_LOG_ERR(( "slot %lu: account hash differs from sequential execution", slot ));
+    fd_svm_mini_freeze( mini, idx );
+    tip = idx;
+  }
+
+  fd_exec_wave_pool_destroy( pool );
+  free( frames ); free( txns );
+  FD_LOG_NOTICE(( "large accounts hashed as in sequential execution (%u workers)", worker_cnt ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -427,6 +548,8 @@ main( int     argc,
   fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
   test_wide_block( mini, sha );
   test_block_signatures( mini, sha );
+  test_large_accounts( mini, sha, 1U );
+  test_large_accounts( mini, sha, 4U );
   FD_LOG_NOTICE(( "copies of processed transactions" ));
   for( ulong r=0UL; r<8UL; r++ ) {
     test_duplicates( mini, sha, 200UL+10UL*r, 0 );

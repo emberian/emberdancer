@@ -2010,8 +2010,7 @@ trjitt_make_ext_region( fd_vm_t const *              v,
     flags |= TRJITT_EXT_REGION_GROWABLE;
   }
   if( flags && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-    uchar const * t = v->acc_region_metas[ r->acc_region_meta_idx ].touched;
-    if( t && !*t ) {
+    if( fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
       flags = TRJITT_EXT_REGION_COW;
       (*inout_cow_cnt)++;
     }
@@ -2374,6 +2373,7 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
   long const resize_before = (v->instr_ctx && v->instr_ctx->txn_out)
                                ? v->instr_ctx->txn_out->details.accounts_resize_delta
                                : 0L;
+  ulong const own_before = fd_accdb_own_cnt;
 
   int err = s->func( v, c->regs[1], c->regs[2], c->regs[3], c->regs[4], c->regs[5] );
 
@@ -2416,7 +2416,8 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
   long const resize_after = (v->instr_ctx && v->instr_ctx->txn_out)
                               ? v->instr_ctx->txn_out->details.accounts_resize_delta
                               : 0L;
-  if( FD_UNLIKELY( resize_after != resize_before ) ) {
+  if( FD_UNLIKELY( resize_after != resize_before || fd_accdb_own_cnt != own_before ) ) {
+    /* An account grew, or its data moved to where it can be written */
     trjitt_refresh_all_regions( inv );
     return 0;
   }
@@ -2427,8 +2428,7 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
     if( cur < v->input_mem_regions_cnt && (inv->regions[ cur ].flags & TRJITT_EXT_REGION_COW) ) {
       fd_vm_input_region_t const * r = &v->input_mem_regions[ cur ];
       if( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-        uchar const * t = v->acc_region_metas[ r->acc_region_meta_idx ].touched;
-        if( t && *t ) {
+        if( !fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
           trjitt_refresh_one_region( inv, cur );
           if( cur == 0U && !inv->region0_in_ext ) return 0;
         }

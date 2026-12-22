@@ -297,7 +297,7 @@ fd_blake3_prepare_fast( fd_blake3_pos_t * restrict s,
   return op;
 }
 
-static void
+void
 fd_blake3_batch_hash( fd_blake3_op_t const * ops,
                       ulong                  op_cnt ) {
   uchar const * batch_data   [ FD_BLAKE3_PARA_MAX ] __attribute__((aligned(64)));
@@ -329,6 +329,20 @@ fd_blake3_batch_hash( fd_blake3_op_t const * ops,
 #else
   #error "FIXME missing para support"
 #endif
+}
+
+#else
+
+void
+fd_blake3_batch_hash( fd_blake3_op_t const * ops,
+                      ulong                  op_cnt ) {
+  for( ulong j=0UL; j<op_cnt; j++ ) {
+#if FD_HAS_SSE
+    fd_blake3_sse_compress1( ops[ j ].out, ops[ j ].msg, ops[ j ].sz, ops[ j ].counter, ops[ j ].flags, NULL, NULL );
+#else
+    fd_blake3_ref_compress1( ops[ j ].out, ops[ j ].msg, ops[ j ].sz, ops[ j ].counter, ops[ j ].flags, NULL, NULL );
+#endif
+  }
 }
 
 #endif
@@ -721,6 +735,34 @@ fd_blake3_fini_xof_compress( fd_blake3_t * sha,
   }
 }
 
+void
+fd_blake3_xof_2048( uchar const * root_msg,
+                    uchar const * root_cv_pre,
+                    ulong         ctr0,
+                    uint          last_block_sz,
+                    uint          last_block_flags,
+                    uchar *       hash ) {
+  for( ulong i=0UL; i<32UL; i+=FD_BLAKE3_PARA_MAX ) {
+#if FD_HAS_AVX512
+    fd_blake3_avx512_xof16( root_msg, root_cv_pre, ctr0+i, last_block_sz, last_block_flags, hash + i*64UL );
+#elif FD_HAS_AVX
+    ulong  batch_data [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_data [ j ] = (ulong)root_msg;
+    uint   batch_sz   [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_sz   [ j ] = last_block_sz;
+    ulong  batch_ctr  [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_ctr  [ j ] = ctr0+i+j;
+    uint   batch_flags[ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_flags[ j ] = last_block_flags;
+    void * batch_hash [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_hash [ j ] = hash + (i+j)*64;
+    void const * batch_cv[ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_cv[ j ] = root_cv_pre;
+    fd_blake3_avx_compress8( 8UL, batch_data, batch_sz, batch_ctr, batch_flags, batch_hash, NULL, 64U, batch_cv );
+#elif FD_HAS_SVE2
+    fd_blake3_sve2_xof4( root_msg, root_cv_pre, ctr0+i, last_block_sz, last_block_flags, hash + i*64UL );
+#elif FD_HAS_SSE
+    fd_blake3_sse_compress1( hash+i*64, root_msg, last_block_sz, ctr0+i, last_block_flags, NULL, root_cv_pre );
+#else
+    fd_blake3_ref_compress1( hash+i*64, root_msg, last_block_sz, ctr0+i, last_block_flags, NULL, root_cv_pre );
+#endif
+  }
+}
+
 static void
 fd_blake3_fini_xof_expand( fd_blake3_t * sha,
                            uchar *       root_msg,
@@ -749,26 +791,7 @@ fd_blake3_fini_xof_expand( fd_blake3_t * sha,
   FD_BLAKE3_TRACE(( "fd_blake3_fini_2048: sz=%lu ctr0=%lu flags=%x",
                     sha->pos.input_sz, ctr0, last_block_flags ));
 
-  /* Expand LtHash */
-  for( ulong i=0UL; i<32UL; i+=FD_BLAKE3_PARA_MAX ) {
-#if FD_HAS_AVX512
-    fd_blake3_avx512_xof16( root_msg, root_cv_pre, ctr0+i, last_block_sz, last_block_flags, (uchar *)hash + i*64UL );
-#elif FD_HAS_AVX
-    ulong  batch_data [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_data [ j ] = (ulong)root_msg;
-    uint   batch_sz   [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_sz   [ j ] = last_block_sz;
-    ulong  batch_ctr  [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_ctr  [ j ] = ctr0+i+j;
-    uint   batch_flags[ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_flags[ j ] = last_block_flags;
-    void * batch_hash [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_hash [ j ] = (uchar *)hash + (i+j)*64;
-    void * batch_cv   [ 8 ] __attribute__((aligned(32))); for( ulong j=0; j<8; j++ ) batch_cv   [ j ] = root_cv_pre;
-    fd_blake3_avx_compress8( 8UL, batch_data, batch_sz, batch_ctr, batch_flags, batch_hash, NULL, 64U, batch_cv );
-#elif FD_HAS_SVE2
-    fd_blake3_sve2_xof4( root_msg, root_cv_pre, ctr0+i, last_block_sz, last_block_flags, (uchar *)hash + i*64UL );
-#elif FD_HAS_SSE
-    fd_blake3_sse_compress1( (uchar *)hash+i*64, root_msg, last_block_sz, ctr0+i, last_block_flags, NULL, root_cv_pre );
-#else
-    fd_blake3_ref_compress1( (uchar *)hash+i*64, root_msg, last_block_sz, ctr0+i, last_block_flags, NULL, root_cv_pre );
-#endif
-  }
+  fd_blake3_xof_2048( root_msg, root_cv_pre, ctr0, last_block_sz, last_block_flags, hash );
 }
 
 void *

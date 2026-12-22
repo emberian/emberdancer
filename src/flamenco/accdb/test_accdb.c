@@ -3680,6 +3680,112 @@ test_resident_staging_random( void ) {
 # undef N
 }
 
+/* Random use of fd_accdb_acquire_a, on two joins and against a model:
+   accounts are left alone, read only, written, written with what they
+   held, grown and shrunk, given another balance or owner only, and then
+   committed or not.  No version but the committed one may ever show a
+   write, so the parent fork's are checked too. */
+
+static void
+test_lazy_acquire( void ) {
+# define N (12UL)
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, 1024UL, 64UL, 65536UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 9U, 0UL ) );
+  static ulong const szs[] = { 1UL, 165UL, 1023UL, 1024UL, 4096UL, 8193UL, 32769UL, 131073UL, 300000UL, 1100000UL };
+  struct { ulong sz; uchar tag; ulong lamports; uchar owner; } now[ N ] = {0}, old[ N ] = {0}, up[ N ] = {0};
+  uchar keys[ N ][ 32 ];
+  for( ulong i=0UL; i<N; i++ ) memset( keys[ i ], 0x20+(int)i, 32UL );
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  fd_accdb_fork_id_t f      = fd_accdb_attach_child( j[ 0 ], parent );
+  ulong forks = 0UL, unowned = 0UL, meta_only = 0UL, kept = 0UL;
+  for( ulong r=0UL; r<12000UL; r++ ) {
+    if( FD_UNLIKELY( !fd_rng_ulong_roll( rng, 250UL ) && forks<40UL ) ) {
+      parent = f; memcpy( old, now, sizeof(now) );
+      f = fd_accdb_attach_child( j[ 0 ], f ); forks++;
+    }
+    fd_accdb_t *  accdb = j[ !fd_rng_uint_roll( rng, 6U ) ];
+    uchar const * pks[ 3 ]; int wr[ 3 ]; ulong idx[ 3 ]; fd_acc_t acc[ 3 ], none[ 1 ];
+    ulong cnt = 1UL+fd_rng_ulong_roll( rng, 3UL );
+    ulong hot = fd_rng_ulong_roll( rng, 2UL ) ? 0UL : fd_rng_ulong_roll( rng, N );
+    int   big = 0; /* one of the largest class at a time */
+    for( ulong i=0UL; i<cnt; i++ ) {
+      idx[ i ] = ( hot+i*3UL )%N; pks[ i ] = keys[ idx[ i ] ]; wr[ i ] = !!fd_rng_uint_roll( rng, 5U );
+      if( now[ idx[ i ] ].sz>1048576UL ) { if( big ) { cnt = i; break; } big = 1; }
+    }
+    fd_accdb_acquire_a( accdb, f, cnt, pks, wr, acc );
+    fd_accdb_acquire_b( accdb, parent, cnt, 0UL, NULL, none );
+    memcpy( up, now, sizeof(now) );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      ulong n = idx[ i ];
+      FD_TEST( acc[ i ].lamports==now[ n ].lamports && acc[ i ].data_len==( now[ n ].lamports ? now[ n ].sz : 0UL ) );
+      FD_TEST( acc[ i ].owner[ 0 ]==( now[ n ].lamports ? now[ n ].owner : 0 ) );
+      for( ulong k=0UL; k<acc[ i ].data_len; k++ ) FD_TEST( acc[ i ].data[ k ]==(uchar)( now[ n ].tag+k*31UL ) );
+      if( !wr[ i ] ) continue;
+
+      uint  what = fd_rng_uint_roll( rng, 8U );
+      ulong len  = acc[ i ].data_len;
+      if( what<=1U ) {                       /* not written */
+        unowned += acc[ i ]._lazy==FD_ACCDB_LAZY_UNOWN;
+        acc[ i ].same = (int)what;
+        continue;
+      }
+      if( what==2U && len ) {                /* written with what it held */
+        fd_accdb_acc_own( &acc[ i ] );
+        for( ulong k=0UL; k<len; k++ ) acc[ i ].data[ k ] = (uchar)( now[ n ].tag+k*31UL );
+        acc[ i ].same = 1;
+        kept++;
+        continue;
+      }
+      int commit = !!fd_rng_uint_roll( rng, 5U );
+      up[ n ].lamports = acc[ i ].lamports = 1UL+(ulong)fd_rng_uint_roll( rng, 1000U );
+      up[ n ].owner    = acc[ i ].owner[ 0 ] = fd_rng_uchar( rng );
+      if( what==3U && len ) {                /* only the other fields, or cut short */
+        if( fd_rng_uint_roll( rng, 2U ) ) up[ n ].sz = acc[ i ].data_len = 1UL+fd_rng_ulong_roll( rng, len );
+        meta_only += acc[ i ]._lazy==FD_ACCDB_LAZY_UNOWN;
+      } else if( what==4U && len ) {         /* cut short, then grown over what was cut */
+        ulong cut = 1UL+fd_rng_ulong_roll( rng, len );
+        acc[ i ].data_len = cut;
+        fd_accdb_acc_own( &acc[ i ] );
+        for( ulong k=0UL; k<len; k++ ) FD_TEST( acc[ i ].data[ k ]==(uchar)( now[ n ].tag+k*31UL ) );
+        for( ulong k=cut; k<len+100UL; k++ ) acc[ i ].data[ k ] = (uchar)( now[ n ].tag+k*31UL );
+        up[ n ].sz = acc[ i ].data_len = len+100UL;
+      } else {
+        ulong nsz = fd_rng_uint_roll( rng, 3U ) && len ? len : szs[ fd_rng_ulong_roll( rng, sizeof(szs)/sizeof(szs[0])-(ulong)big ) ];
+        up[ n ].tag = fd_rng_uchar( rng );
+        fd_accdb_acc_own( &acc[ i ] );
+        for( ulong k=0UL; k<nsz; k++ ) acc[ i ].data[ k ] = (uchar)( up[ n ].tag+k*31UL );
+        up[ n ].sz = acc[ i ].data_len = nsz;
+        big |= nsz>1048576UL;
+      }
+      if( !fd_rng_uint_roll( rng, 40U ) ) up[ n ].lamports = acc[ i ].lamports = 0UL;
+      acc[ i ].commit = commit;
+      if( commit ) now[ n ] = up[ n ];
+    }
+    fd_accdb_release_ab( accdb, cnt, acc, 0UL, none );
+
+    if( !( r&15UL ) ) {
+      ulong n = fd_rng_ulong_roll( rng, N );
+      fd_acc_t ro = fd_accdb_read_one( j[ 1 ], parent, keys[ n ] );
+      FD_TEST( ro.lamports==old[ n ].lamports );
+      if( ro.lamports ) {
+        FD_TEST( ro.data_len==old[ n ].sz && ro.owner[ 0 ]==old[ n ].owner );
+        for( ulong k=0UL; k<ro.data_len; k++ ) FD_TEST( ro.data[ k ]==(uchar)( old[ n ].tag+k*31UL ) );
+      }
+      fd_accdb_unread_one( j[ 1 ], &ro );
+    }
+    if( !( r&63UL ) ) drain_background( j[ 0 ] );
+  }
+  FD_TEST( unowned && meta_only && kept );
+  FD_LOG_NOTICE(( "%lu accounts never copied, %lu committed without a copy, %lu written back as they were", unowned, meta_only, kept ));
+  fd_rng_delete( fd_rng_leave( rng ) );
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+# undef N
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3830,6 +3936,8 @@ main( int     argc,
   test_resident_staging();
   FD_LOG_NOTICE(( "test_resident_staging_random ..." ));
   test_resident_staging_random();
+  FD_LOG_NOTICE(( "test_lazy_acquire ..." ));
+  test_lazy_acquire();
   FD_LOG_NOTICE(( "test_free_lists_evict ..." ));
   test_free_lists_evict();
   FD_LOG_NOTICE(( "test_preevict_handoff ..." ));

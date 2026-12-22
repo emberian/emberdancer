@@ -1130,9 +1130,11 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
 }
 
 /* fd_runtime_lthash_account updates the running lthash of the bank
-   given an account that might have been updated. */
+   given an account that might have been updated.  Returns 1 if the
+   account has to be committed, 0 if it is what it was when it was
+   acquired. */
 
-static void
+static int
 fd_runtime_lthash_account( fd_runtime_t *      runtime,
                            fd_bank_t *         bank,
                            fd_pubkey_t const * pubkey,
@@ -1149,6 +1151,16 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
     fd_zk_sidecar_record_pre( bank, pubkey->uc, acc->prior_owner, prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
   }
 
+  /* A write that changed nothing leaves both the lthash and the
+     database as they are.  Agave stores such an account again, which
+     cannot be told from not storing it, except that a programdata
+     account written this slot has to stay marked as such. */
+  if( FD_UNLIKELY( !fd_runtime_account_changed( acc ) ) ) {
+    runtime->metrics.lthash_unchanged_cnt++;
+    if( FD_LIKELY( acc->lamports ) ) fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
+    return acc->pd_write;
+  }
+
   /* Outside INBAND mode the account is not hashed here.  The in-band
      path captures an account iff prior_lamports or lamports is
      non-zero, and so does this. */
@@ -1160,18 +1172,7 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
       }
       fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
     }
-    return;
-  }
-
-  if( FD_UNLIKELY( acc->prior_data &&
-                   acc->lamports==acc->prior_lamports &&
-                   acc->data_len==acc->prior_data_len &&
-                   (!!acc->executable)==(!!acc->prior_executable) &&
-                   !memcmp( acc->owner, acc->prior_owner, sizeof(acc->owner) ) &&
-                   !memcmp( acc->data,  acc->prior_data,  acc->data_len ) ) ) {
-    runtime->metrics.lthash_unchanged_cnt++;
-    if( FD_LIKELY( acc->lamports ) ) fd_hashes_capture_account( pubkey->uc, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
-    return;
+    return 1;
   }
 
   if( FD_LIKELY( acc->prior_lamports || acc->lamports ) ) {
@@ -1180,6 +1181,7 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
                                        acc->owner,       acc->lamports,  acc->executable,       acc->data,       acc->data_len,
                            bank, capture_ctx );
   }
+  return 1;
 }
 
 ulong
@@ -1232,7 +1234,6 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
       if( FD_UNLIKELY( !txn_out->accounts.account_acquired[ i ] ) ) continue;
 
       fd_acc_t * account = txn_out->accounts.account[ i ];
-      account->commit = 1;
 
       if( FD_UNLIKELY( txn_out->accounts.stake_update[ i ] ) ) {
         fd_stake_history_t stake_history[1];
@@ -1246,7 +1247,7 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
         fd_vote_stakes_update_state( vote_stakes, bank->vote_stakes_fork_id, pubkey, is_valid );
       }
 
-      fd_runtime_lthash_account( runtime, bank, pubkey, account, runtime->log.capture_ctx );
+      account->commit = fd_runtime_lthash_account( runtime, bank, pubkey, account, runtime->log.capture_ctx );
     }
 
     /* Atomically add all accumulated tips to the bank once after
@@ -1298,6 +1299,7 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
        nonce account may be the fee payer (case 2). */
     if( FD_UNLIKELY( txn_out->accounts.nonce_idx_in_txn!=ULONG_MAX ) ) {
       fd_acc_t * nonce_account = txn_out->accounts.account[ txn_out->accounts.nonce_idx_in_txn ];
+      fd_accdb_acc_own( nonce_account );
       fd_memcpy( nonce_account->data, txn_out->accounts.nonce_rollback_data, txn_out->accounts.nonce_rollback_data_len );
       nonce_account->data_len = txn_out->accounts.nonce_rollback_data_len;
       fd_memcpy( nonce_account->owner, nonce_account->prior_owner, 32UL );
@@ -1307,8 +1309,7 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
         nonce_account->lamports = nonce_account->prior_lamports;
       }
       nonce_account->executable = nonce_account->prior_executable;
-      nonce_account->commit = 1;
-      fd_runtime_lthash_account( runtime, bank, &txn_out->accounts.keys[ txn_out->accounts.nonce_idx_in_txn ], nonce_account, runtime->log.capture_ctx );
+      nonce_account->commit = fd_runtime_lthash_account( runtime, bank, &txn_out->accounts.keys[ txn_out->accounts.nonce_idx_in_txn ], nonce_account, runtime->log.capture_ctx );
     }
 
     /* Now, we must only save the fee payer if the nonce account was not
@@ -1319,14 +1320,13 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
     if( FD_LIKELY( txn_out->accounts.nonce_idx_in_txn!=FD_FEE_PAYER_TXN_IDX &&
                    ( txn_out->accounts.account_acquired[ FD_FEE_PAYER_TXN_IDX ] || txn_out->accounts.is_bundle ) ) ) {
       fd_acc_t * fee_payer_account = txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
-      fd_memcpy( fee_payer_account->data, fee_payer_account->prior_data, fee_payer_account->prior_data_len );
+      if( FD_LIKELY( fee_payer_account->data!=fee_payer_account->prior_data ) ) fd_memcpy( fee_payer_account->data, fee_payer_account->prior_data, fee_payer_account->prior_data_len );
       fee_payer_account->data_len = fee_payer_account->prior_data_len;
       fd_memcpy( fee_payer_account->owner, fee_payer_account->prior_owner, 32UL );
       fee_payer_account->lamports = txn_out->accounts.fee_payer_rollback_lamports;
       fee_payer_account->executable = fee_payer_account->prior_executable;
 
-      fee_payer_account->commit = 1;
-      fd_runtime_lthash_account( runtime, bank, &txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ], fee_payer_account, runtime->log.capture_ctx );
+      fee_payer_account->commit = fd_runtime_lthash_account( runtime, bank, &txn_out->accounts.keys[ FD_FEE_PAYER_TXN_IDX ], fee_payer_account, runtime->log.capture_ctx );
     }
   }
 
@@ -2107,6 +2107,7 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
                                     ulong               txn_cnt ) {
 
 # define FD_BUNDLE_ACCT_MAX (FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS)
+# define FD_BUNDLE_MAP_CNT  (2048UL)
 
   runtime->accounts.account_cnt    = 0UL;
   runtime->accounts.executable_cnt = 0UL;
@@ -2116,6 +2117,13 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
   uchar const * acquire_pubkeys[ FD_BUNDLE_ACCT_MAX ];
   int           acquire_writable[ FD_BUNDLE_ACCT_MAX ];
   ulong         acquire_cnt = 0UL;
+
+  /* Which acquired account each transaction account is, and an open
+     addressed table of the acquired keys (index+1, 0 if empty) */
+  ushort acquire_idx[ FD_PACK_MAX_TXN_PER_BUNDLE ][ MAX_TX_ACCOUNT_LOCKS ];
+  ushort acquire_map[ FD_BUNDLE_MAP_CNT ] = {0};
+  FD_STATIC_ASSERT( FD_BUNDLE_MAP_CNT>FD_BUNDLE_ACCT_MAX && FD_BUNDLE_ACCT_MAX<USHORT_MAX, bundle_map );
+  FD_TEST( txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE );
 
   /* Drop any bundles that contain too many large accounts. These would
      exceed the loaded accounts data size, so they are fine to drop.
@@ -2160,9 +2168,14 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
     for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
       fd_pubkey_t const * key = &txn_out->accounts.keys[ j ];
       int writable = fd_runtime_account_is_writable_idx_flat( j, key, TXN( txn_in->txn ), bpf_upgradeable );
-      int dup = 0;
-      for( ulong k=0UL; k<acquire_cnt; k++ ) if( FD_UNLIKELY( !memcmp( acquire_pubkeys[ k ], key->uc, 32UL ) ) ) { acquire_writable[ k ] |= writable; dup = 1; break; }
-      if( FD_UNLIKELY( dup ) ) continue;
+      ulong slot = fd_ulong_hash( FD_LOAD( ulong, key->uc ) ) & ( FD_BUNDLE_MAP_CNT-1UL );
+      while( acquire_map[ slot ] && memcmp( acquire_pubkeys[ acquire_map[ slot ]-1UL ], key->uc, 32UL ) ) slot = ( slot+1UL ) & ( FD_BUNDLE_MAP_CNT-1UL );
+      if( acquire_map[ slot ] ) {
+        ulong k = acquire_map[ slot ]-1UL;
+        acquire_writable[ k ] |= writable;
+        acquire_idx[ i ][ j ]  = (ushort)k;
+        continue;
+      }
 
       /* Check that this transaction doesn't exceed the capacity of the
          largest cache class. */
@@ -2177,7 +2190,9 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       acquire_pubkeys [ acquire_cnt ] = key->uc;
       /* Acquire writable if any bundle member can write this account. */
       acquire_writable[ acquire_cnt ] = writable;
+      acquire_idx[ i ][ j ] = (ushort)acquire_cnt;
       acquire_cnt++;
+      acquire_map[ slot ] = (ushort)acquire_cnt;
     }
   }
 
@@ -2189,16 +2204,11 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_out_t * txn_out = &txn_outs[ i ];
     for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
-      txn_out->accounts.account[ j ] = NULL;
-      for( ulong k=0UL; k<runtime->accounts.account_cnt; k++ ) {
-        fd_acc_t * acc = &runtime->accounts.account[ k ];
-        if( FD_LIKELY( !fd_pubkey_eq( fd_type_pun_const( &acc->pubkey ), &txn_out->accounts.keys[ j ] ) ) ) continue;
-        txn_out->accounts.account[ j ]           = acc;
-        txn_out->accounts.starting_lamports[ j ] = acc->prior_lamports;
-        txn_out->accounts.starting_data_len[ j ] = acc->prior_data_len;
-        memcpy( &txn_out->accounts.starting_owner[ j ], acc->prior_owner, sizeof(fd_pubkey_t) );
-        break;
-      }
+      fd_acc_t * acc = &runtime->accounts.account[ acquire_idx[ i ][ j ] ];
+      txn_out->accounts.account[ j ]           = acc;
+      txn_out->accounts.starting_lamports[ j ] = acc->prior_lamports;
+      txn_out->accounts.starting_data_len[ j ] = acc->prior_data_len;
+      memcpy( &txn_out->accounts.starting_owner[ j ], acc->prior_owner, sizeof(fd_pubkey_t) );
     }
   }
 
@@ -2265,6 +2275,7 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
   return FD_RUNTIME_EXECUTE_SUCCESS;
 
 # undef FD_BUNDLE_ACCT_MAX
+# undef FD_BUNDLE_MAP_CNT
 }
 
 int

@@ -1146,8 +1146,7 @@ memfd_make_ext_region( fd_vm_t const *              v,
     flags |= MEMFD_TRJITT_EXT_GROWABLE;
   }
   if( flags && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-    uchar const * t = v->acc_region_metas[ r->acc_region_meta_idx ].touched;
-    if( t && !*t ) {
+    if( fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
       flags = MEMFD_TRJITT_EXT_COW;
       (*inout_cow_cnt)++;
     }

@@ -70,9 +70,11 @@ machine load they were taken under; the machine was never quiet.
    processed before are rejected. Two copies in one block have the same
    fee payer, so the DAG already orders them.
 5. Folds the LtHash. Each worker records the pre-state of every account
-   the first time it commits a write to it; after the last transaction
+   the first time it commits a change to it; after the last transaction
    the first pre-state and the final post-state of each account are
-   hashed once, in parallel.
+   hashed once, in parallel, small accounts 16 at a time. For accounts
+   of 16 KiB and more the pool keeps the BLAKE3 tree from block to block
+   (`fd_lthash_tree`), so only the KiB that changed are hashed.
 6. Finishes the block (`fd_exec_wave_finalize_block`). The workers verify
    the footer's certificates and apply its vote rewards in slices while
    the caller updates the sysvars; fees and the bank hash come last. The
@@ -81,7 +83,8 @@ machine load they were taken under; the machine was never quiet.
 
 Before step 4 the block is offered to three engines, each of which takes
 it whole or not at all: fission, if the block is mostly one long chain,
-then opt-vault and the conveyor, if one account dominates it.
+then opt-vault and the conveyor, if one account dominates it. With one
+worker the last two are not asked.
 
 ### Fission
 

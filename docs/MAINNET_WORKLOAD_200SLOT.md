@@ -376,6 +376,8 @@ That is the case the fission engine is made for.
   differ) are no faster on this machine: 9 us warm and 12 us when
   something else used the cache, 18 us streaming. Only knowing which part
   changed would help. Not done.
+- **Most accounts locked for writing are never written.** See the next
+  section for what is copied, compared and hashed because of locks.
 - Compiled program code is about half of the execution samples. No other
   single host function reaches 3%.
 
@@ -421,6 +423,53 @@ hashes equal to the signed footers in every run:
 
 The execution tiles verified in sets of eight before, so nothing changes
 for them.
+
+## What write locks make the host copy and hash
+
+What became of the accounts of at least one byte that transactions
+acquired for writing, counted when they were released:
+
+| Size | Changed | MB | Not changed | MB | Changed, but the transaction failed | MB |
+|---|---:|---:|---:|---:|---:|---:|
+| up to 256 B | 184,744 | 29 | 465,162 | 73 | 24,981 | 3 |
+| to 1 KiB | 16,294 | 8 | 60,991 | 36 | 7,033 | 4 |
+| to 4 KiB | 150,842 | 498 | 85,153 | 161 | 6,000 | 11 |
+| to 16 KiB | 10,052 | 76 | 99,890 | 836 | 2,845 | 24 |
+| to 64 KiB | 848 | 23 | 669 | 16 | 370 | 12 |
+| to 256 KiB | 588 | 60 | 26,867 | 4,804 | 131 | 10 |
+| to 1 MiB | 26,905 | 13,329 | 207 | 132 | 429 | 321 |
+| larger | 1,142 | 1,757 | 204 | 283 | 61 | 93 |
+
+The 13.3 GB are the maker's ring, which does change every time. The 4.8 GB
+are its first account: each update stores to it what it already holds.
+
+- An account that a transaction leaves as it was is not committed or
+  hashed, whether or not it was written.
+- Accounts of 1 KiB and more are copied when they are first written, not
+  when they are acquired (`fd_accdb_acc_own`).
+- Of the 1.3 GB in accounts that a slot leaves changed, 1.2 GB are in
+  some 1,000 accounts above 256 KiB, and 92 MB of those are in a KiB that
+  changed. The block executor keeps their hash trees and hashes only
+  that. It hashes accounts that fit one BLAKE3 chunk 16 at a time.
+
+Before and after, the same 200 slots, the medians of six and five runs
+with one worker, and of three with eight. The stages are summed over the
+workers:
+
+| | 1 worker, before | after | 8 workers, before | after |
+|---|---:|---:|---:|---:|
+| Account hash, ms | 1,056 | 353 | 615 | 137 |
+| Loading accounts, ms | 904 | 713 | 1,838 | 1,483 |
+| Commit, ms | 689 | 719 | 1,508 | 1,649 |
+| Execution phase, wall ms | 8,276 | 8,233 | 6,483 | 6,174 |
+| All, wall ms | 11,903 | 10,944 | 8,012 | 7,235 |
+
+The gain is the hash. What loading saves with one worker mostly comes
+back in execution, where the accounts that are written get their copy,
+and commits now read an account that may not have changed to the end.
+In the validator's tiles, which hash each account twice a block and are
+held up by the longest chain, the time of the 200 slots is the same as
+before.
 
 ## Checks
 

@@ -328,6 +328,24 @@ fd_vm_get_input_mem_region_idx( fd_vm_t const * vm, ulong offset ) {
   return base;
 }
 
+/* fd_vm_input_region_own makes the data of acc, which region maps,
+   writable (see fd_accdb_acc_own) and maps it anew if it moved. */
+static inline void
+fd_vm_input_region_own( fd_vm_input_region_t * region,
+                        fd_acc_t *             acc ) {
+  if( FD_LIKELY( acc->_lazy!=FD_ACCDB_LAZY_UNOWN ) ) return;
+  fd_accdb_acc_own_private( acc );
+  region->haddr = (ulong)acc->data;
+}
+
+/* fd_vm_acc_store_traps returns 1 if the first store to the account has
+   to go through fd_vm_find_input_mem_region: to mark the account as
+   touched, or to make its data writable. */
+static inline int
+fd_vm_acc_store_traps( fd_vm_acc_region_meta_t const * meta ) {
+  return meta->touched && ( !*meta->touched || ( meta->acc && meta->acc->_lazy==FD_ACCDB_LAZY_UNOWN ) );
+}
+
 /* If the region is an account, handle the resizing logic. This logic
    corresponds to
    solana_transaction_context::TransactionContext::access_violation_handler
@@ -386,9 +404,11 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
       vm->instr_ctx->txn_out->details.accounts_resize_delta = fd_long_sat_add(
         vm->instr_ctx->txn_out->details.accounts_resize_delta, growth );
 
-      ulong memset_sz = fd_ulong_sat_sub( new_region_sz, vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len );
-      fd_memset( vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data+vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len, 0, memset_sz );
-      vm->acc_region_metas[ region->acc_region_meta_idx ].acc->data_len = new_region_sz;
+      fd_acc_t * acc = vm->acc_region_metas[ region->acc_region_meta_idx ].acc;
+      fd_vm_input_region_own( region, acc );
+      ulong memset_sz = fd_ulong_sat_sub( new_region_sz, acc->data_len );
+      fd_memset( acc->data+acc->data_len, 0, memset_sz );
+      acc->data_len = new_region_sz;
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L741-L744 */
       *vm->acc_region_metas[ region->acc_region_meta_idx ].touched = 1;
       region->region_sz = (uint)new_region_sz;
@@ -423,8 +443,9 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
   if( write ) {
     if( FD_UNLIKELY( !region->is_writable ) ) return sentinel;
     if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) {
-      uchar * touched = vm->acc_region_metas[ region->acc_region_meta_idx ].touched;
-      if( FD_LIKELY( touched ) ) *touched = 1;
+      fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ region->acc_region_meta_idx ];
+      if( FD_LIKELY( meta->touched ) ) *meta->touched = 1;
+      if( FD_LIKELY( meta->acc     ) ) fd_vm_input_region_own( region, meta->acc );
     }
   }
 
@@ -439,8 +460,7 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
     vm->region_ld_sz[FD_VM_INPUT_REGION] = region->region_sz;
     int fast_st = region->is_writable &&
       ( write || vm->acc_region_metas==NULL || region->acc_region_meta_idx==ULONG_MAX ||
-        !vm->acc_region_metas[ region->acc_region_meta_idx ].touched ||
-        *vm->acc_region_metas[ region->acc_region_meta_idx ].touched );
+        !fd_vm_acc_store_traps( &vm->acc_region_metas[ region->acc_region_meta_idx ] ) );
     vm->region_st_sz[FD_VM_INPUT_REGION] = fast_st ? region->region_sz : 0U;
   }
 

@@ -1478,6 +1478,10 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
       txn_out->accounts.starting_data_len[ txn_idx ] = acquire_base[ i ].prior_data_len;
       memcpy( &txn_out->accounts.starting_owner[ txn_idx ], acquire_base[ i ].owner, sizeof(fd_pubkey_t) );
     }
+    /* Access trackers tell accounts by the address of their data */
+    if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook ) ) {
+      for( ulong i=0UL; i<acquire_cnt; i++ ) fd_accdb_acc_own( &acquire_base[ i ] );
+    }
     runtime->accounts.account_cnt += acquire_cnt;
   }
 

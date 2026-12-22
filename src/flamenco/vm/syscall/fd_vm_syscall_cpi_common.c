@@ -713,6 +713,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   /* errors are propagated in the function itself. */
   if( FD_UNLIKELY( err ) ) return err;
 
+  ulong const own_cnt = fd_accdb_own_cnt;
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1020-L1040 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {
     fd_vm_cpi_translated_account_t * translated_account = &translated_accounts[i];
@@ -748,6 +750,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
 
   /* Errors are propagated in fd_execute_instr. */
   if( FD_UNLIKELY( err_exec ) ) return err_exec;
+
+  if( FD_UNLIKELY( fd_accdb_own_cnt!=own_cnt ) ) fd_vm_cpi_remap_moved_accounts( vm );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1051-L1067 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {

@@ -1710,6 +1710,72 @@ test_shared_account_first_write( fd_svm_mini_t * mini ) {
   for( ulong i=0UL; i<8UL; i++ ) FD_TEST( d[i] == 0xDD );
 }
 
+/* The callee's first write moves the account's data (see
+   fd_accdb_acc_own).  The caller has the account mapped, and has used
+   the mapping: after the CPI its loads see what the callee wrote, its
+   stores go to the same place, and the data the account had before is
+   as it was.  A callee that writes nothing moves nothing. */
+static void
+test_callee_first_write_moves_data( fd_svm_mini_t * mini ) {
+  static uchar own[ 65536 ] __attribute__((aligned(16)));
+  for( int abi=0; abi<2; abi++ ) {
+    for( int writes=0; writes<2; writes++ ) {
+      cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+      cfg->accts[0].dlen      = 64UL;
+      cfg->accts[0].data_fill = 0x5AU;
+      if( writes ) cfg->text_sz = build_write_data_text( cfg->text_buf, 0UL, 0xAB, 8UL );
+
+      env_build( mini, cfg );
+      fd_vm_t * vm = mini->vm;
+      ulong instr_va, infos_va, n_infos;
+      if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+      else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+
+      fd_acc_t * acc    = g_acct_entries[0];
+      uchar *    before = acc->data;
+      acc->prior_data     = before;
+      acc->prior_data_len = acc->data_len;
+      acc->_own           = own;
+      acc->_lazy          = FD_ACCDB_LAZY_UNOWN;
+      memset( own, 0xEE, sizeof(own) );
+
+      vm->acc_region_metas[1].region_idx = 0U;
+      input_regs[0] = (fd_vm_input_region_t){
+        .vaddr_offset = 0UL,  .haddr = (ulong)input_buf, .region_sz = 88U,
+        .address_space_reserved = 88UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX,
+      };
+      input_regs[1] = (fd_vm_input_region_t){
+        .vaddr_offset = 88UL, .haddr = (ulong)before,    .region_sz = 64U,
+        .address_space_reserved = 64UL+MAX_PERMITTED_DATA_INCREASE, .is_writable = 1U, .acc_region_meta_idx = 1UL,
+      };
+      vm->input_mem_regions_cnt = 2U;
+      vm->input_cur_idx         = 0U;
+      vm->input_prev_idx        = 0U;
+      vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U; /* what env_build had mapped */
+      vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
+
+      ulong const va = FD_VM_MEM_MAP_INPUT_REGION_START+88UL;
+      FD_TEST( fd_vm_mem_haddr( vm, va, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL )==(ulong)before );
+
+      cpi_syscall_fn_t fn = (abi==0) ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
+      FD_TEST( fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL )==FD_VM_SUCCESS );
+
+      uchar const * now = writes ? own : before;
+      FD_TEST( acc->data==now );
+      FD_TEST( fd_vm_mem_haddr( vm, va, 8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL )==(ulong)now );
+      if( writes ) {
+        FD_TEST( vm->region_changed_cnt );
+        FD_TEST( own[ 0 ]==0xAB && own[ 7 ]==0xAB && own[ 8 ]==0x5A && own[ 63 ]==0x5A );
+      }
+      /* Now the caller writes */
+      FD_TEST( fd_vm_mem_haddr( vm, va+16UL, 8UL, vm->region_haddr, vm->region_st_sz, 1, 0UL )==(ulong)( own+16UL ) );
+      FD_TEST( fd_vm_mem_haddr( vm, va,      8UL, vm->region_haddr, vm->region_ld_sz, 0, 0UL )==(ulong)own );
+      FD_TEST( acc->data==own );
+      for( ulong i=0UL; i<64UL; i++ ) FD_TEST( before[ i ]==0x5A );
+    }
+  }
+}
+
 /* -------------------------------------------------------------------------- *
  * ===== Readonly account mutations (errors) =====                            *
  * -------------------------------------------------------------------------- */
@@ -2499,6 +2565,7 @@ main( int argc, char ** argv ) {
   test_shrink_to_zero                     ( mini );
   test_shrink_below_orig_data_len         ( mini );
   test_shared_account_first_write         ( mini );
+  test_callee_first_write_moves_data      ( mini );
 
   /* ===== Readonly account mutations ===== */
   test_callee_readonly_with_caller_changed_dlen ( mini );

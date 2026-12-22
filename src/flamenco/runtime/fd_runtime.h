@@ -467,6 +467,26 @@ ulong
 fd_runtime_add_txn_totals( fd_bank_t *                     bank,
                            fd_runtime_txn_totals_t const * totals );
 
+/* fd_runtime_account_changed returns 1 if acc, acquired for writing, is
+   not what it was when it was acquired: another balance, or, if it is
+   not empty of lamports before and after, other data, owner or
+   executable flag.  Remembers in acc->same that nothing changed, as the
+   comparison reads all of the data then, so nothing may be written to
+   acc afterwards. */
+
+static inline int
+fd_runtime_account_changed( fd_acc_t * acc ) {
+  if( FD_UNLIKELY( acc->same ) ) return 0;
+  ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
+  if( FD_LIKELY( acc->lamports!=prior_lamports ) ) return 1;
+  if( FD_UNLIKELY( !acc->lamports ) ) return 0;
+  acc->same = acc->data_len==acc->prior_data_len &&
+              (!!acc->executable)==(!!acc->prior_executable) &&
+              !memcmp( acc->owner, acc->prior_owner, 32UL ) &&
+              ( acc->data==acc->prior_data || !memcmp( acc->data, acc->prior_data, acc->data_len ) );
+  return !acc->same;
+}
+
 /* fd_runtime_commit_txn commits the results of a transaction execution
    as represented by the fd_txn_out_t to the bank and the accounts
    database. */
