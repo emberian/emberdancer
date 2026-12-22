@@ -83,7 +83,9 @@ Mean per transaction, in µs, upstream → emberdancer (warm, no kept paths):
 
 ### When Kept Paths Engage
 
-They engaged in all 15 runs with 8 tiles, all 5 with 4 and all 5 with 1: 21,100 to 25,100 transactions ran on paths each time. Nearly all of the gain is one market maker's transactions, and it takes 0.6 to 1.3 s of replay until its program is loaded and can be recorded.
+They engaged in all 15 runs with 8 tiles, all 5 with 4 and all 5 with 1: 21,100 to 25,100 transactions ran on paths each time. Nearly all of the gain is one market maker's transactions. It hardly trades in the first 47 of these slots, which is why the gain starts about a second in.
+
+These runs, and the replay tables above, are from before version 1 transactions, tips and derived addresses could go on paths, and before chains took transactions without a path. With that, in runs taken in turn with the build in the table, 8 tiles took `2.56 s` `[2.53 – 2.69]` against `2.77 s` `[2.69 – 2.96]` (4 each, on a day when the server was slower and rarely quiet). There were no quiet runs with 1 or 4 tiles.
 
 Before the fix, 5 of 15 runs with 8 tiles and 2 of 5 with 4 got next to no gain. The dispatcher tries a new kind of transaction once per block and backs off when nothing comes of it, and it also counted tries that nobody could have answered yet: the program was still loading, or the recorder was busy. At 70 blocks per second one slow load used them all up. Now only a real answer counts. With the recorder held up for 600 ms on purpose, the old code missed in 5 of 5 runs and the new one engaged in 4 of 4.
 
@@ -175,8 +177,8 @@ Firedancer's `execrp` sandbox forbids `open`, `mmap`, `mprotect`, threads, and `
                                                         └── shared TrjittPathStore ────┘
 ```
 - **Concolic Byte-Provenance Recording (Zero Hardcoded Program IDs)**: A background recorder traces where every output byte comes from (account offsets, balances, pubkeys, instruction bytes, clock sysvars), emits branch guards, and synthesizes **computed window expressions** so rotating ring-buffer writes (`dammHkt7jm`) reuse a single compiled path across thousands of slots (`~80–120` paths cover `~24,000` mainnet txns).
-- **DAG Chain Contraction in `replay`**: Linear single-predecessor dependency chains (`≤ 128` txns) dispatch to one `execrp` tile as a single atomic unit, holding hot accounts in staging across all hops (eliminating `K - 1` `516 KiB` account copies and IPC round-trips) and falling back seamlessly to the full VM on any guard miss.
-- **Safety Gates**: Every newly recorded path must match a full runtime execution byte-for-byte before activation, `1 / 1,024` live path runs are shadow-checked continuously, program upgrades invalidate paths by content hash, and `kept_paths_verify = true` checked **`41,946 / 41,946` mainnet path executions with `0` byte or CU differences**.
+- **DAG Chain Contraction in `replay`**: Dependent transactions (`≤ 128`) go to one `execrp` tile in one message. Those on kept paths run on one copy of the accounts and commit once. A transaction without a path comes along if it waits only for the member before it, and is executed and committed by the runtime on the same tile.
+- **Safety Gates**: Every newly recorded path must match a full runtime execution byte-for-byte before activation, `1 / 1,024` live path runs are shadow-checked continuously, program upgrades invalidate paths by content hash, and `kept_paths_verify = true` checked **`138,404` mainnet path executions, at 1, 4 and 8 tiles, with `0` byte, CU, fee or tip differences**.
 
 ### 3. Shared Seqlock PDA Workspace, Priced C Token-2022 & Ready-Link IPC
 - **Cross-Tile `pda_cache` (`fd_wksp`)**: A `32,768`-entry lock-free seqlock table mapped across all `execrp` processes cuts cross-tile PDA cache misses in half (`96k → 48k`), paired with 2-bump SHA-NI candidate hashing.

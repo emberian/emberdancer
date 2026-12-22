@@ -199,9 +199,10 @@ What it does not do:
   find little: a router's transactions almost never take the same way
   twice (0.1% for the largest), and all other programs together could
   shorten the critical path by 3%.
-- Transactions that derive an address from something that varies are not
-  recorded, which leaves out swaps on PumpSwap, Pump.fun and Meteora in
-  chains. Neither are those that create, resize or close an account.
+- A path that derives an address holds only for the seeds it was recorded
+  with. So swaps on PumpSwap, Pump.fun and Meteora are on paths when the
+  same wallet comes back to the same pool. Transactions that create,
+  resize or close an account are not recorded.
 - If the maker's program changes how it works, the first blocks after
   that are as slow as without the engine.
 - One chain runs at a time. Another that is ready meanwhile is executed
@@ -401,8 +402,11 @@ copy of the accounts and commits once.
                             +---- paths and their code, in memory -----+
                                   that these tiles share
 
-- **Recording and executing are apart.** The first `jit` tile records
-  paths and writes their code, and never runs it. Execution tiles run it,
+- **Recording and executing are apart.** The last `jit` tile records
+  paths and writes their code, and never runs it. It compiles programs
+  only when there is nothing to record. For recording, a program is
+  decoded and not compiled: that takes 0.2 to 20 ms, and the program that
+  most chains wait for comes first. Execution tiles run it,
   and have the same system call policy as without. A new path is used
   only after an execution tile has tried it on the transaction it was
   recorded from and got what the runtime did.
@@ -411,8 +415,30 @@ copy of the accounts and commits once.
   itself.
 - **Which kinds go into chains** is learned as blocks go by. A kind that a
   block has eight of is tried once per block for as long as more of them
-  find paths. It takes some 50 slots after a start until most of the
-  market maker's transactions run on paths.
+  find paths. What waits for one member of a chain waits for all of it,
+  so a chain that is only being tried ends as soon as the runtime had to
+  execute something.
+- **What is recorded has to pay.** On a path a transaction still takes 10
+  to 20 us, for the checks around it. If the runtime needs less than 30,
+  no path is recorded. A kind gets four paths, and one more for every
+  four transactions that ran on them: many kinds never come back on the
+  same one. When there is no room for more, everything is discarded and
+  recorded anew, but at most once in 4,096 slots.
+- **All versions, tips included.** The runtime takes the fee and works out
+  the limits before it tries a path. So transactions that differ only in
+  what they pay share paths, version 1 has them too, and what a tip
+  account gains is counted as the runtime does. Transactions with a nonce
+  do not run on paths.
+- **Programs are known by where their bytes are**
+  (`fd_accdb_acc_version`). A tile used to compare the image of each
+  program, up to 10 MiB, once per block. That was up to half of the time
+  chains took. With `kept_paths_verify` they are still compared.
+- **Chains without paths.** A transaction that waits for the member before
+  it, and for nothing outside the chain, joins the chain even if it is
+  for the runtime. It could not start earlier elsewhere, and here it
+  starts without a round trip to replay. Whatever else that member
+  releases goes to other tiles. This needs `kept_paths` too: the chain
+  travels in the same memory.
 - **What no path holds for** is executed by the runtime on the same tile,
   in its place.
 
@@ -448,9 +474,29 @@ transactions in turns. The tables of kinds have sets of four places: the
 200 slots have 4,600 kinds, which took the single places of a table of
 4,096 from each other 3,600 times.
 
-Loading a program usually takes under 120 ms, but now and then 300 to 600. That is the
-kernel, which moves memory around to find a huge page for the compiler's
-heap. It only delays the start of recording.
+Loading a program took up to 120 ms at that time, now and then 300 to
+600. Since programs are only decoded it is 20 at most. That gained less
+than expected, because **the start was not waiting for the recorder**:
+the market maker is hardly there in the first 47 of these 200 slots. It
+sends a few hundred transactions in slots 16 to 22 and 30 to 37, and some
+150 per slot from slot 48 on. Paths kept across restarts could gain
+little more here: of 27,769 transactions about 330 were executed in full
+in chains, nearly all while their path was being recorded.
+
+**Arbitrage that fails** is 52,000 of the 137,000 transactions, and 43,500
+of those are version 1. Most of them are cheap: 27 us on average for
+version 1 without a nonce or tip. If each of the failed version 1
+transactions that comes back with the same accounts were on a path, that
+would save 2% of the tiles' time, and 7% if the accounts did not matter.
+Recording all of them made replay slower, which is where the rules above
+come from.
+
+Since then: version 1, tips and derived addresses on paths, chains with
+transactions that have none, and programs known by their version (library
+`trjitt` `9806da8`). 8 tiles, runs taken in turn with the build from
+before, 4 accepted of each: 2.56 s (2.53 to 2.69) against 2.77 (2.69 to
+2.96), p50 per slot 10.5 against 11.8 ms. With 1 and 4 tiles there was no
+quiet run to compare.
 
 The market maker's transactions took 18 ms of tile time per slot and now
 take 4 (slots 70 to 120). They no longer set the pace, so
@@ -458,7 +504,7 @@ take 4 (slots 70 to 120). They no longer set the pace, so
 that still commit on their own spend 0.2 ms per slot on it.
 
 With `kept_paths_verify` the runtime executes every transaction on a path
-as well: 41,946 in two runs with four and eight tiles, without a
+as well: 138,404 in five runs with one, four and eight tiles, without a
 difference. All runs, also with one tile, reproduced the 200 signed bank
 hashes, and the test with a copied transaction rejects it with chains
 too.
