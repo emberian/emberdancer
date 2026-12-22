@@ -875,6 +875,13 @@ fd_executor_setup_txn_alut_account_keys( fd_runtime_t *      runtime,
                                          fd_txn_in_t const * txn_in,
                                          fd_txn_out_t *      txn_out ) {
   if( FD_LIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V0 ) ) {
+    if( txn_in->resolved_alt ) {
+      ulong adtl_cnt = TXN( txn_in->txn )->addr_table_adtl_cnt;
+      memcpy( &txn_out->accounts.keys[ txn_out->accounts.cnt ], txn_in->resolved_alt, adtl_cnt*sizeof(fd_pubkey_t) );
+      txn_out->accounts.cnt += (uchar)adtl_cnt;
+      return FD_RUNTIME_EXECUTE_SUCCESS;
+    }
+
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/address_lookup_table.rs#L45-L49 */
     fd_slot_hashes_t slot_hashes_view[1];
     if( FD_UNLIKELY( !fd_sysvar_cache_slot_hashes_view( runtime->sysvar_cache, slot_hashes_view ) ) ) {

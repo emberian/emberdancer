@@ -290,12 +290,19 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
        create_memory_region_of_account reduce to the update below. */
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1366-L1371 */
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/serialization.rs#L23-L54 */
+    uint  old_sz       = region->region_sz;
+    uchar old_writable = (uchar)region->is_writable;
     region->region_sz = (uint)fd_borrowed_account_get_data_len( borrowed_account );
 
     int err;
     int is_writable = fd_borrowed_account_can_data_be_changed( borrowed_account, &err );
 
     region->is_writable = (uchar)is_writable && ( err == FD_EXECUTOR_INSTR_SUCCESS );
+
+    if( FD_UNLIKELY( region->region_sz!=old_sz || (uchar)region->is_writable!=old_writable ) ) {
+      if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = (uint)( region-vm->input_mem_regions );
+      vm->region_changed_cnt++;
+    }
 
     /* CPI can change cached input bounds and write permissions. */
     vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;

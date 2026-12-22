@@ -689,7 +689,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
                "wave_stage slot %lu workers %u engine %d load_ms %.3f exec_ms %.3f commit_ms %.3f "
                "sched_ms %.3f idle_ms %.3f vm_setup_ms %.3f vm_commit_ms %.3f cpi_setup_ms %.3f cpi_commit_ms %.3f cpu_ms %.3f "
                "pc_pull_ms %.3f pc_load_ms %.3f pc_miss %lu pc_evict %lu crit_ms %.3f serial_ms %.3f "
-               "prewarm_ms %.3f prewarm_cnt %lu pc_spill %lu pc_class_full %lu engine_probe_ms %.3f\n",
+               "prewarm_cum_ms %.3f prewarm_cnt %lu pc_spill %lu pc_class_full %lu engine_probe_ms %.3f load_acct_ms %.3f\n",
                runner->bank->f.slot, wstats.workers, wstats.used_block_engine,
                wstats.load_cum_ms, wstats.exec_cum_ms, wstats.commit_cum_ms,
                wstats.sched_cum_ms, wstats.idle_cum_ms, wstats.vm_setup_cum_ms,
@@ -698,9 +698,9 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
                wstats.progcache_pull_cum_ms, wstats.progcache_load_cum_ms,
                wstats.progcache_miss_cnt, wstats.progcache_evict_cnt,
                wstats.crit_path_ms, wstats.serial_ms,
-               wstats.prewarm_ms, wstats.prewarm_cnt,
+               wstats.prewarm_cum_ms, wstats.prewarm_cnt,
                wstats.progcache_spill_cnt, wstats.progcache_class_full_cnt,
-               wstats.engine_probe_ms );
+               wstats.engine_probe_ms, wstats.load_acct_cum_ms );
 
       /* Shared-vault engine and PDA memo cache counters, cumulative
          since process start */

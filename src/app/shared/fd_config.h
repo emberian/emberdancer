@@ -366,10 +366,13 @@ struct fd_config {
     } accdb;
 
     struct {
-      char trjitt_lib[ PATH_MAX ];
-      char vm_mode[ 16 ];
-      uint jit_workers;
-      int  token_cpi_fastpath;
+      char  trjitt_lib[ PATH_MAX ];
+      char  vm_mode[ 16 ];
+      ulong jit_tile_count;
+      ulong jit_code_size_mib;
+      char  jit_store_path[ PATH_MAX ];
+      ulong jit_store_size_mib;
+      int   token_cpi_fastpath;
     } emberdancer;
 
     struct {

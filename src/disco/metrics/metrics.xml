@@ -2289,4 +2289,19 @@ deliberate exception with lint-allow="<rule id>")
 <tile name="solcap" telemetry="false">
 </tile>
 
+<tile name="jit" telemetry="false">
+    <counter name="QuickCompiled" summary="Programs compiled to native code with the quick compiler, by all jit tiles" />
+    <counter name="FullCompiled" summary="Programs compiled to native code with the optimizing compiler, by all jit tiles" />
+    <counter name="Rejected" summary="Programs the native code compiler does not support, by all jit tiles" />
+    <counter name="Shared" summary="Compile requests answered with code another program cache record already had" />
+    <counter name="StoreLoaded" summary="Compile requests answered with code from the on-disk store" />
+    <counter name="RequestSuperseded" summary="Compile requests whose program cache record was reused before the answer" />
+    <counter name="RequestDropped" summary="Compile requests execution tiles dropped because the queue was full" />
+    <counter name="Evicted" summary="Programs evicted from the native code region" />
+    <gauge name="ProgramUsed" summary="Programs in the native code region" />
+    <gauge name="ProgramCapacity" summary="Programs the native code region has directory entries for" />
+    <gauge name="CodeUsedBytes" summary="Bytes of the native code region in use" />
+    <gauge name="CodeCapacityBytes" summary="Bytes of the native code region available for machine code" />
+</tile>
+
 </metrics>

@@ -1,0 +1,78 @@
+# logfile_fd: It can be disabled by configuration, but typically tiles
+#             will open a log file on boot and write all messages there.
+#
+# store_fd: The on-disk store of compiled code, or -1 if it is disabled.
+uint logfile_fd, uint store_fd
+
+# logging: all log messages are written to a file and/or pipe
+#
+# 'WARNING' and above are written to the STDERR pipe, while all messages
+# are always written to the log file.
+#
+# arg 0 is the file descriptor to write to.  The boot process ensures
+# that descriptor 2 is always STDERR.
+write: (or (eq (arg 0) 2)
+           (eq (arg 0) logfile_fd))
+
+# logging: 'WARNING' and above fsync the logfile to disk immediately
+#
+# arg 0 is the file descriptor to fsync.
+fsync: (eq (arg 0) logfile_fd)
+
+# code store: read code compiled by an earlier run
+pread64: (eq (arg 0) store_fd)
+
+# code store: append newly compiled code
+pwrite64: (eq (arg 0) store_fd)
+
+# compiler: heap memory
+#
+# The compiler library manages its own heap.  arg 2 is the protection:
+# never writable and executable at once.
+mmap: (or (eq (arg 2) "PROT_READ|PROT_WRITE")
+          (eq (arg 2) PROT_NONE))
+
+# compiler: heap memory
+munmap
+
+# compiler: heap memory
+mremap
+
+# compiler: heap memory
+brk
+
+# compiler: heap memory
+madvise
+
+# compiler: heap memory, and the library's own copy of its output
+#
+# The library makes every program it compiles executable in place.  This
+# tile copies the bytes from there and never runs them, but the library
+# has no way to skip the step.
+mprotect: (or (eq (arg 2) "PROT_READ|PROT_WRITE")
+              (eq (arg 2) "PROT_READ|PROT_EXEC")
+              (eq (arg 2) PROT_NONE))
+
+# idle: sleep when there is nothing to compile
+clock_nanosleep: (eq (arg 0) CLOCK_REALTIME)
+
+# compiler: the library's runtime wakes helper threads that do not exist
+#           in this process
+#
+# power saving: In the efficient scheduler mode, an idle tile parks on
+#               its sleep word with futex_wait until a producer has work
+#               for it or its next deadline passes.
+#
+# arg 1 is the futex op.  The wait is always FUTEX_WAIT_BITSET so the
+# timeout is an absolute deadline.  arg 2 is the expected value of the
+# word, always 0 (parked).
+futex: (or (eq (arg 1) FUTEX_WAKE_PRIVATE)
+           (and (eq (arg 1) FUTEX_WAIT_BITSET)
+                (eq (arg 2) 0)))
+
+# power saving: resume an interrupted sleep
+#
+# A signal delivered to a parked tile interrupts its futex_wait, and the
+# kernel resumes the wait with the remaining timeout via restart_syscall
+# when the tile next runs.
+restart_syscall

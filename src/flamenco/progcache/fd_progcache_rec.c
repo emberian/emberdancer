@@ -32,6 +32,7 @@ rec_init_inflight( fd_progcache_join_t * join,
   rec->rodata_off    = 0U;
   rec->sbpf_version  = 0;
   rec->exists        = 1;
+  __atomic_store_n( &rec->native, 0U, __ATOMIC_RELAXED );
   rec->size_class    = c & 0x7UL; /* c<FD_PROGCACHE_CACHE_CLASS_CNT, checked by callers */
 
   /* Attach value storage: the record's own arena slot */

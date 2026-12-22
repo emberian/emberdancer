@@ -2295,6 +2295,27 @@
 
 </div>
 
+## Jit Tile
+
+<div class="metrics">
+
+| Metric | Type | Description |
+|--------|------|-------------|
+| <span class="metrics-name">jit_&#8203;quick_&#8203;compiled</span> | counter | Programs compiled to native code with the quick compiler, by all jit tiles |
+| <span class="metrics-name">jit_&#8203;full_&#8203;compiled</span> | counter | Programs compiled to native code with the optimizing compiler, by all jit tiles |
+| <span class="metrics-name">jit_&#8203;rejected</span> | counter | Programs the native code compiler does not support, by all jit tiles |
+| <span class="metrics-name">jit_&#8203;shared</span> | counter | Compile requests answered with code another program cache record already had |
+| <span class="metrics-name">jit_&#8203;store_&#8203;loaded</span> | counter | Compile requests answered with code from the on-disk store |
+| <span class="metrics-name">jit_&#8203;request_&#8203;superseded</span> | counter | Compile requests whose program cache record was reused before the answer |
+| <span class="metrics-name">jit_&#8203;request_&#8203;dropped</span> | counter | Compile requests execution tiles dropped because the queue was full |
+| <span class="metrics-name">jit_&#8203;evicted</span> | counter | Programs evicted from the native code region |
+| <span class="metrics-name">jit_&#8203;program_&#8203;used</span> | gauge | Programs in the native code region |
+| <span class="metrics-name">jit_&#8203;program_&#8203;capacity</span> | gauge | Programs the native code region has directory entries for |
+| <span class="metrics-name">jit_&#8203;code_&#8203;used_&#8203;bytes</span> | gauge | Bytes of the native code region in use |
+| <span class="metrics-name">jit_&#8203;code_&#8203;capacity_&#8203;bytes</span> | gauge | Bytes of the native code region available for machine code |
+
+</div>
+
 ## Backt Tile
 
 <div class="metrics">

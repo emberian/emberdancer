@@ -695,7 +695,13 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
   fd_accdb_t *     accdb     = runtime->accdb;
   fd_progcache_t * progcache = runtime->progcache;
 
-  fd_acc_t prog = fd_accdb_read_one( accdb, bank->accdb_fork_id, program_id->uc );
+  /* Runs next to transactions of this bank that may write the accounts
+     read here, so it reads the parent's version.  That is the version
+     that is executable in this slot: one deployed in it is not. */
+  fd_accdb_fork_id_t fork_id = bank->parent_accdb_fork_id;
+  if( FD_UNLIKELY( fork_id.val==USHORT_MAX ) ) return;
+
+  fd_acc_t prog = fd_accdb_read_one( accdb, fork_id, program_id->uc );
   int upgradeable = prog.lamports && !memcmp( prog.owner, &fd_solana_bpf_loader_upgradeable_program_id, sizeof(fd_pubkey_t) );
   int plain       = prog.lamports && ( !memcmp( prog.owner, &fd_solana_bpf_loader_program_id,            sizeof(fd_pubkey_t) ) ||
                                        !memcmp( prog.owner, &fd_solana_bpf_loader_deprecated_program_id, sizeof(fd_pubkey_t) ) );
@@ -726,7 +732,7 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
   /* Same gates as fd_bpf_loader_program_execute: a closed programdata
      account or one deployed in this slot is not executable, so there is
      nothing to load. */
-  fd_acc_t       programdata = fd_accdb_read_one( accdb, bank->accdb_fork_id, programdata_key.uc );
+  fd_acc_t       programdata = fd_accdb_read_one( accdb, fork_id, programdata_key.uc );
   fd_bpf_state_t pd_state[1];
   if( programdata.lamports &&
       programdata.data_len>=PROGRAMDATA_METADATA_SIZE &&

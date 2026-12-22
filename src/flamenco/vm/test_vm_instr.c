@@ -4,6 +4,7 @@
 #include "fd_vm.h"
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
+#include "fd_vm_trjitt.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include <ctype.h>
 #include <errno.h>
@@ -575,6 +576,7 @@ int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  FD_TEST( !fd_vm_trjitt_init_from_env() );
 
   (void)fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, NULL );
   (void)fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 0    );

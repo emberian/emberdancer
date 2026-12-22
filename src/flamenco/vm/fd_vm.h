@@ -150,6 +150,13 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   ulong heap_clean;  /* Initialized part of the heap  in bytes, in [0,heap_max] */
   ulong stack_clean; /* Initialized part of the stack in bytes, in [0,FD_VM_STACK_MAX] */
 
+  /* Input regions whose size or write permission a CPI changed since
+     region_changed_cnt was last cleared.  region_changed_cnt may exceed
+     FD_VM_REGION_CHANGED_MAX, in which case the list is incomplete. */
+# define FD_VM_REGION_CHANGED_MAX (8U)
+  uint region_changed_cnt;
+  uint region_changed[ FD_VM_REGION_CHANGED_MAX ];
+
   /* VM memory */
 
   /* The vm classifies the 64-bit vm address space into 6 regions:
@@ -257,7 +264,7 @@ FD_PROTOTYPES_BEGIN
    integer power of 2.  FOOTPRINT is a multiple of align.
    These are provided to facilitate compile time declarations. */
 #define FD_VM_ALIGN     FD_VM_HOST_REGION_ALIGN
-#define FD_VM_FOOTPRINT (527856UL)
+#define FD_VM_FOOTPRINT (527888UL)
 
 /* fd_vm_{align,footprint} give the needed alignment and footprint
    of a memory region suitable to hold an fd_vm_t.

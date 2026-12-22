@@ -41,6 +41,7 @@
 #include "../../flamenco/capture/fd_solcap_writer.h"
 #include "../../flamenco/events/fd_event_runtime.h"
 #include "../../flamenco/progcache/fd_progcache.h"
+#include "../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 
@@ -204,6 +205,54 @@ setup_topo_progcache( fd_topo_t *  topo,
 
   FD_TEST( fd_pod_insertf_ulong( topo->props, txn_max, "obj.%lu.txn_max", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, progcache_sz, "obj.%lu.progcache_sz", obj->id ) );
+}
+
+int
+setup_topo_jit_enabled( fd_config_t const * config ) {
+  char const * mode = config->development.emberdancer.vm_mode;
+  if( !mode[ 0 ] || !strcmp( mode, "interp" ) ) return 0;
+  if( FD_UNLIKELY( strcmp( mode, "tiered" ) && strcmp( mode, "quick" ) && strcmp( mode, "full" ) ) )
+    FD_LOG_ERR(( "[development.emberdancer.vm_mode] must be \"interp\", \"tiered\", \"quick\" or \"full\", not \"%s\"", mode ));
+  if( FD_UNLIKELY( !config->development.emberdancer.trjitt_lib[ 0 ] ) )
+    FD_LOG_ERR(( "[development.emberdancer.vm_mode] \"%s\" needs [development.emberdancer.trjitt_lib]", mode ));
+  if( FD_UNLIKELY( !config->development.emberdancer.jit_tile_count || !config->development.emberdancer.jit_code_size_mib ) )
+    FD_LOG_ERR(( "[development.emberdancer] jit_tile_count and jit_code_size_mib must be at least 1" ));
+  return 1;
+}
+
+/* Programs run natively only from the shared code region, whatever the
+   sandbox setting: execution tiles have no way to compile. */
+void
+setup_topo_jit( fd_topo_t *         topo,
+                fd_config_t const * config ) {
+  char const * mode = config->development.emberdancer.vm_mode;
+  uint policy = !strcmp( mode, "quick" ) ? FD_VM_JITCODE_POLICY_QUICK :
+                !strcmp( mode, "full"  ) ? FD_VM_JITCODE_POLICY_FULL  : FD_VM_JITCODE_POLICY_TIERED;
+
+  /* jitcode gets a workspace of its own because execution tiles map all
+     of it executable. */
+  fd_topob_wksp( topo, "jitcode" );
+  fd_topob_wksp( topo, "jitctl"  );
+  fd_topo_obj_t * code_obj = fd_topob_obj( topo, "jitcode", "jitcode" );
+  fd_topo_obj_t * ctl_obj  = fd_topob_obj( topo, "jitctl",  "jitctl"  );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, config->development.emberdancer.jit_code_size_mib<<20, "obj.%lu.code_sz", code_obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, (ulong)policy, "obj.%lu.policy", code_obj->id ) );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "jitcode", code_obj->id ) );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "jitctl",  ctl_obj->id  ) );
+  FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.lib",        config->development.emberdancer.trjitt_lib     ) );
+  FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.store_path", config->development.emberdancer.jit_store_path ) );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "jit.store_sz",   config->development.emberdancer.jit_store_size_mib<<20 ) );
+
+  ulong progcache_obj_id = fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX );
+  FD_TEST( progcache_obj_id!=ULONG_MAX );
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t * tile = &topo->tiles[ i ];
+    int is_jit = !strcmp( tile->name, "jit" );
+    if( !is_jit && strcmp( tile->name, "execrp" ) && strcmp( tile->name, "execle" ) ) continue;
+    fd_topob_tile_uses( topo, tile, code_obj, is_jit ? FD_SHMEM_JOIN_MODE_READ_WRITE : FD_SHMEM_JOIN_MODE_READ_ONLY );
+    fd_topob_tile_uses( topo, tile, ctl_obj,  FD_SHMEM_JOIN_MODE_READ_WRITE );
+    if( is_jit ) fd_topob_tile_uses( topo, tile, &topo->objs[ progcache_obj_id ], FD_SHMEM_JOIN_MODE_READ_WRITE );
+  }
 }
 
 fd_topo_obj_t *
@@ -742,6 +791,12 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile( topo, "solcap", "solcap", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
   }
 
+  int jit_enabled = setup_topo_jit_enabled( config );
+  if( FD_UNLIKELY( jit_enabled ) ) {
+    fd_topob_wksp( topo, "jit" );
+    for( ulong i=0UL; i<config->development.emberdancer.jit_tile_count; i++ ) fd_topob_tile( topo, "jit", "jit", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
+  }
+
   fd_topo_tile_t * admin_tile = fd_topob_tile( topo, "admin", "admin", "metric_in", tile_to_cpu[ topo->tile_cnt ], 0, 0, 0 );
 
   /* Each net tile has one net_shred link per shred tile. the
@@ -1151,6 +1206,9 @@ fd_topo_initialize( config_t * config ) {
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], progcache_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
 
   fd_topob_wksp( topo, "bpf_frames" );
+  if( FD_UNLIKELY( jit_enabled ) ) setup_topo_jit( topo, config );
+  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath ) );
+
   fd_topo_obj_t * bpf_frames_obj = setup_topo_bpf_frames( topo, "bpf_frames", config->firedancer.runtime.bpf_shared_frames, config->firedancer.runtime.bpf_local_frames, execrp_tile_cnt+execle_tile_cnt );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i   ) ], bpf_frames_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], bpf_frames_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
@@ -1503,35 +1561,6 @@ fd_topo_initialize( config_t * config ) {
     topo->user_config_json_len     = fd_config_user_toml_to_json( config, topo->user_config_json, sizeof(topo->user_config_json) );
   }
 
-  {
-    char const * ed_lib  = config->development.emberdancer.trjitt_lib;
-    char const * ed_mode = config->development.emberdancer.vm_mode;
-    uint         ed_wkrs = config->development.emberdancer.jit_workers;
-    int          ed_fast = config->development.emberdancer.token_cpi_fastpath;
-
-    if( !ed_lib[0] ) {
-      char const * env_lib = getenv( "EMBERDANCER_TRJITT_LIB" );
-      if( !env_lib || !*env_lib ) env_lib = getenv( "TRJITT_LIB" );
-      if( env_lib && *env_lib ) {
-        ed_lib = env_lib;
-        char const * env_mode = getenv( "EMBERDANCER_VM_MODE" );
-        if( !env_mode || !*env_mode ) env_mode = getenv( "TRJITT_OPT_PRESET" );
-        if( env_mode && *env_mode ) ed_mode = env_mode;
-        else if( !strcmp( ed_mode, "interp" ) ) ed_mode = "tiered";
-      }
-    }
-    if( config->development.sandbox && ed_wkrs > 0U ) {
-      FD_LOG_WARNING(( "[development.emberdancer.jit_workers]=%u clamped to 0 under [development.sandbox]=true (unshare(CLONE_NEWUSER) requires single-threaded privileged_init)", ed_wkrs ));
-      ed_wkrs = 0U;
-    }
-    if( ed_lib[0] ) {
-      FD_TEST( fd_pod_insert_cstr( topo->props, "emberdancer.trjitt_lib", ed_lib ) );
-    }
-    FD_TEST( fd_pod_insert_cstr( topo->props, "emberdancer.vm_mode",            ed_mode[0] ? ed_mode : "interp" ) );
-    FD_TEST( fd_pod_insert_uint( topo->props, "emberdancer.jit_workers",        ed_wkrs ) );
-    FD_TEST( fd_pod_insert_int ( topo->props, "emberdancer.token_cpi_fastpath", ed_fast ) );
-  }
-
   FOR(net_tile_cnt) fd_topos_net_tile_finish( topo, i );
   fd_topob_finish( topo, CALLBACKS );
   config->topo = *topo;
@@ -1864,6 +1893,10 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     } else {
       fd_memset( &tile->replay.bundle, '\0', sizeof(tile->replay.bundle) );
     }
+
+  } else if( FD_UNLIKELY( !strcmp( tile->name, "jit" ) ) ) {
+
+    /* configured through the topology's properties: see setup_topo_jit */
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "execrp" ) ) ) {
 

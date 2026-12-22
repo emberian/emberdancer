@@ -6,6 +6,8 @@
 #include "test_vm_util.h"
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_runtime.h"
+#include "../progcache/fd_progcache_user.h"
+#include "../../ballet/murmur3/fd_murmur3.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 
@@ -23,6 +25,16 @@
 
    What it establishes:
 
+     - The way the validator runs native code works: a jit tile and an
+       execution tile, each in its own process under its own real policy
+       and with RLIMIT_NOFILE=0, share code through fd_vm_jitcode.h.
+       Every result matches the interpreter's, every program ends up
+       native, neither tile makes a system call its policy forbids, and
+       the execution tile's mapping of the code is not writable.
+
+     The rest is about private use of the library in one process, which
+     tiles do not do:
+
      - The jail kills what it should (one child per forbidden
        operation, each of which must die by SIGSYS).  Without this the
        positive results below would say nothing.
@@ -32,7 +44,7 @@
        policy so is leaving its background compiler running: the first
        program without native code queues a compile, and waking the
        compiler thread is a futex call the policy does not allow.  This
-       is why a tile must call fd_vm_trjitt_init_pre_sandbox and then
+       is why a tile must call fd_vm_trjitt_init and then
        fd_vm_trjitt_seal_for_sandbox before it installs its filter.
        (Whether an unsealed compile also trips the deny-list jail
        depends on how the JIT library obtains executable memory, so
@@ -67,12 +79,14 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/futex.h>
 
 #include "../../discof/execrp/generated/fd_execrp_tile_seccomp.h"
+#include "../../discof/jit/generated/fd_jit_tile_seccomp.h"
 
 /* ============================================================================
  * Programs
@@ -433,7 +447,7 @@ test_unprepared_is_fatal( char const *         lib_path,
   FD_TEST( child >= 0 );
   if( !child ) {
     if( install_jail() ) _exit( 90 );
-    (void)fd_vm_trjitt_init_pre_sandbox( lib_path, "tiered", 1U );
+    (void)fd_vm_trjitt_init( lib_path, "tiered", 1U );
     _exit( 0 );
   }
   int status = reap( child, 30 );
@@ -448,7 +462,7 @@ test_unprepared_is_fatal( char const *         lib_path,
   child = fork();
   FD_TEST( child >= 0 );
   if( !child ) {
-    if( fd_vm_trjitt_init_pre_sandbox( lib_path, "tiered", 1U ) ) _exit( 80 );
+    if( fd_vm_trjitt_init( lib_path, "tiered", 1U ) ) _exit( 80 );
     if( !warm_native( ref_warm ) ) _exit( 81 );
     if( install_jail() ) _exit( 90 );
     run_result_t r;
@@ -483,7 +497,7 @@ test_prepared_in_jail( char const *         lib_path,
   FD_TEST( child >= 0 );
   if( !child ) {
     close( pfd[ 0 ] );
-    if( fd_vm_trjitt_init_pre_sandbox( lib_path, "tiered", 1U ) ) _exit( 40 );
+    if( fd_vm_trjitt_init( lib_path, "tiered", 1U ) ) _exit( 40 );
     if( !warm_native( ref_warm ) ) _exit( 41 );
 
     fd_vm_memfd_cfg_t cfg = { .lib_path = lib_path, .default_preset = FD_VM_MEMFD_PRESET_QUICK,
@@ -611,7 +625,7 @@ test_under_tile_policy( char const *         lib_path,
     close( pfd[ 0 ] );
     fd_vm_memfd_client_t * client = NULL;
     if( lib_path ) {
-      if( fd_vm_trjitt_init_pre_sandbox( lib_path, "tiered", 1U ) ) _exit( 40 );
+      if( fd_vm_trjitt_init( lib_path, "tiered", 1U ) ) _exit( 40 );
       if( !warm_native( ref_warm ) ) _exit( 41 );
       if( with_memfd ) {
         fd_vm_memfd_cfg_t cfg = { .lib_path = lib_path, .default_preset = FD_VM_MEMFD_PRESET_QUICK,
@@ -620,7 +634,7 @@ test_under_tile_policy( char const *         lib_path,
       }
       if( seal ) fd_vm_trjitt_seal_for_sandbox( 10000UL );
     } else {
-      if( fd_vm_trjitt_init_pre_sandbox( NULL, "interp", 0U ) ) _exit( 40 );
+      if( fd_vm_trjitt_init( NULL, "interp", 0U ) ) _exit( 40 );
     }
     fd_vm_trjitt_stats_t st0, st1;
     fd_vm_trjitt_get_stats( &st0 );
@@ -681,6 +695,273 @@ test_under_tile_policy( char const *         lib_path,
   }
 }
 
+/* ============================================================================
+ * Shared code region: a jit tile and an execution tile, both sandboxed
+ * ============================================================================ */
+
+#define SHARED_PROG_CNT (64UL)
+#define SHARED_ROUNDS   (400UL)
+#define SHARED_VAL_SZ   (16384UL)
+#define SHARED_CODE_SZ  (64UL<<20)
+
+typedef struct {
+  ulong text_cnt;
+  ulong entry_pc;
+  ulong version;
+  run_result_t ref; /* interpreter's result */
+} shared_prog_t;
+
+typedef struct {
+  ulong total_calls;
+  ulong native_calls;
+  ulong native_late;   /* in the second half of the rounds */
+  ulong total_late;
+  ulong mismatches;
+  int   jit_ready;
+  int   done;
+} shared_report_t;
+
+static struct {
+  fd_vm_jitcode_t *     code_rw;
+  fd_vm_jitcode_t *     code_rx;
+  fd_vm_jitcode_ctl_t * ctl;
+  uchar *               data;     /* program images, addressed like a program cache arena */
+  fd_progcache_join_t   pc[1];
+  shared_prog_t         prog[ SHARED_PROG_CNT ];
+  shared_report_t *     rep;
+} g_sh;
+
+/* Program i: calls a local function (directly, or through a register),
+   writes the stack in both frames, loops, and copies its result out with
+   sol_memcpy_.  Alternates between sBPF v0 and v3, whose text lives at
+   different addresses. */
+static void
+shared_build( ulong i ) {
+  shared_prog_t *      p    = &g_sh.prog[ i ];
+  fd_progcache_rec_t * rec  = &g_sh.pc->rec.ele[ i ];
+  uchar *              val  = g_sh.data + (i+1UL)*SHARED_VAL_SZ;
+  int const            v3   = (int)( i&1UL );
+  int const            reg  = (int)( (i>>1)&1UL ); /* call through a register */
+  ulong const          cd   = fd_ulong_align_up( fd_sbpf_calldests_footprint( 64UL ), 64UL );
+  ulong const          toff = 8UL; /* text does not start the read-only image */
+  ulong *              t    = (ulong *)( val + cd + toff );
+  ulong                n    = 0UL;
+  ulong const          fn   = 14UL;
+  ulong const          text_va = FD_VM_MEM_MAP_PROGRAM_REGION_START + ( v3 ? 0UL : toff );
+
+  memset( val, 0, SHARED_VAL_SZ );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_REG, 6, 1, 0, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_LDXDW,     1, 6, 0, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_STXDW,    10, 1, -8, 0 );
+  if( reg ) {
+    ulong va = text_va + 8UL*fn;
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_IMM, 7, 0, 0, (int)( va>>32 ) );
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_LSH64_IMM, 7, 0, 0, 32 );
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_OR64_IMM,  7, 0, 0, (int)(uint)va );
+    t[ n++ ] = v3 ? enc_sbpf( FD_SBPF_OP_CALL_REG, 7, 0, 0, 0 ) : enc_sbpf( FD_SBPF_OP_CALL_REG, 0, 0, 0, 7 );
+  } else {
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_IMM, 7, 0, 0, 0 );
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_IMM, 7, 0, 0, 0 );
+    t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_IMM, 7, 0, 0, 0 );
+    t[ n   ] = enc_sbpf( FD_SBPF_OP_CALL_IMM,  0, 1, 0, v3 ? (int)( (long)fn-(long)n-1L ) : (int)fd_pchash( (uint)fn ) );
+    n++;
+  }
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_LDXDW,     2, 10, -8, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_ADD64_REG, 0,  2,  0, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_STXDW,     6,  0,  8, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_ADD64_IMM, 0,  0,  0, (int)i );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_STXDW,     6,  0, 16, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_EXIT,      0,  0,  0, 0 );
+  while( n<fn ) t[ n++ ] = enc_sbpf( FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  FD_TEST( n==fn );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, (int)( 3UL+i ) );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_STXDW,    10, 0, -16, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_JEQ_IMM,   1, 0, 4, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_MUL64_IMM, 0, 0, 0, 31 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_ADD64_REG, 0, 1, 0, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_ADD64_IMM, 1, 0, 0, -1 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_JA,        0, 0, -5, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_LDXDW,     3, 10, -16, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_ADD64_REG, 0, 3, 0, 0 );
+  t[ n++ ] = enc_sbpf( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+  FD_TEST( n<=64UL );
+
+  memset( rec, 0, sizeof(fd_progcache_rec_t) );
+  rec->data_gaddr    = (i+1UL)*SHARED_VAL_SZ;
+  rec->rodata_off    = (uint)cd;
+  rec->rodata_sz     = (uint)( toff+8UL*n );
+  rec->text_off      = (uint)toff;
+  rec->text_cnt      = (uint)n;
+  rec->text_sz       = (uint)( 8UL*n );
+  rec->sbpf_version  = v3 ? 3 : 0;
+  rec->exists        = 1;
+  rec->calldests_off = UINT_MAX;
+  if( !v3 ) {
+    fd_sbpf_calldests_t * dests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( val, n ) );
+    fd_sbpf_calldests_insert( dests, fn );
+    rec->calldests_off = 0U;
+  }
+  atomic_store_explicit( &rec->lock.value, (ushort)1, memory_order_relaxed ); /* held by the executor throughout */
+  p->text_cnt = n;
+  p->version  = v3 ? 3UL : 0UL;
+}
+
+static int
+shared_run( ulong          i,
+            ulong          arg,
+            int            native,
+            run_result_t * out ) {
+  run_env_t *                e   = g_env;
+  fd_progcache_rec_t const * rec = &g_sh.pc->rec.ele[ i ];
+  uchar const *              ro  = g_sh.data + rec->data_gaddr + rec->rodata_off;
+  memset( e->input, 0, sizeof(e->input) );
+  memcpy( e->input, &arg, 8UL );
+  e->region[ 0 ] = (fd_vm_input_region_t){
+    .haddr = (ulong)e->input, .region_sz = sizeof(e->input), .address_space_reserved = sizeof(e->input),
+    .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX
+  };
+  ulong regs[ FD_VM_REG_CNT ] = {0};
+  regs[ 1 ]  = FD_VM_MEM_MAP_INPUT_REGION_START;
+  regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START + 0x1000UL;
+  fd_sbpf_calldests_t const * dests = rec->calldests_off==UINT_MAX ? NULL : fd_sbpf_calldests_join( (void *)( g_sh.data+rec->data_gaddr ) );
+  if( !fd_vm_init( e->vm, e->ctx, FD_VM_HEAP_DEFAULT, 200000UL, ro, rec->rodata_sz, (ulong const *)( ro+rec->text_off ),
+                   rec->text_cnt, rec->text_off, rec->text_sz, rec->entry_pc, dests, rec->sbpf_version, NULL, e->sha,
+                   e->region, 1U, NULL, 0, 0, regs ) ) return 0;
+  vm_collect( native ? fd_vm_trjitt_exec_progcache( e->vm, rec ) : fd_vm_exec_notrace_interp( e->vm ), out );
+  return 1;
+}
+
+/* No new descriptor can be opened, as in the execution tile */
+static void
+no_files( void ) {
+  struct rlimit rl = { 0UL, 0UL };
+  if( setrlimit( RLIMIT_NOFILE, &rl ) ) _exit( 91 );
+}
+
+/* What the jit tile does: start the compiler, go on in a forked child
+   without its thread and descriptors, drop into the tile's policy, and
+   serve requests until killed. */
+static void
+shared_jit_tile( char const * lib_path ) {
+  if( setenv( "TRJITT_THREADS", "1", 1 ) || setenv( "UV_USE_IO_URING", "0", 1 ) ) _exit( 60 );
+  fd_vm_jitcode_compiler_t compiler[1];
+  if( !fd_vm_trjitt_compiler( compiler, lib_path ) || !fd_vm_trjitt_compiler_warm( compiler ) ) _exit( 61 );
+  pid_t child = fork();
+  if( child<0 ) _exit( 62 );
+  if( child ) { int st; (void)waitpid( child, &st, 0 ); _exit( WIFSIGNALED( st ) ? 128+WTERMSIG( st ) : WEXITSTATUS( st ) ); }
+  if( prctl( PR_SET_PDEATHSIG, SIGKILL ) ) _exit( 63 );
+  for( int fd=3; fd<1024; fd++ ) (void)close( fd );
+  no_files();
+  struct sock_filter f[ 128 ];
+  FD_TEST( sock_filter_policy_fd_jit_tile_instr_cnt<=128U );
+  populate_sock_filter_policy_fd_jit_tile( 128UL, f, UINT_MAX, UINT_MAX );
+  fd_vm_jitcode_svc_t svc[1];
+  if( !fd_vm_jitcode_svc_init( svc, g_sh.code_rw, g_sh.ctl, g_sh.pc, compiler, NULL ) ) _exit( 64 );
+  if( install_filter( f, sock_filter_policy_fd_jit_tile_instr_cnt ) ) _exit( 65 );
+  __atomic_store_n( &g_sh.rep->jit_ready, 1, __ATOMIC_RELEASE );
+  for(;;) {
+    if( fd_vm_jitcode_svc_poll( svc ) ) continue;
+    struct timespec ts = { .tv_nsec = 50000L };
+    clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
+  }
+}
+
+/* What the execution tile does: attach, sandbox, execute.  Never loads
+   the library. */
+static void
+shared_exec_tile( int report_fd ) {
+  if( fd_vm_trjitt_attach( g_sh.code_rx, g_sh.ctl ) ) _exit( 70 );
+  no_files();
+  if( install_tile_policy( report_fd ) ) _exit( 90 );
+  shared_report_t * rep = g_sh.rep;
+  /* A validator's jit tile is up long before the first block executes */
+  while( !__atomic_load_n( &rep->jit_ready, __ATOMIC_ACQUIRE ) ) {
+    struct timespec ts = { .tv_nsec = 1000000L };
+    clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
+  }
+  for( ulong r=0UL; r<SHARED_ROUNDS; r++ ) {
+    for( ulong i=0UL; i<SHARED_PROG_CNT; i++ ) {
+      fd_vm_trjitt_stats_t st0, st1;
+      run_result_t         res;
+      fd_vm_trjitt_get_stats( &st0 );
+      if( !shared_run( i, 20UL+i, 1, &res ) || !result_eq( &res, &g_sh.prog[ i ].ref ) ) rep->mismatches++;
+      fd_vm_trjitt_get_stats( &st1 );
+      ulong native = st1.native_calls-st0.native_calls;
+      rep->total_calls++;
+      rep->native_calls += native;
+      if( r>=SHARED_ROUNDS/2UL ) { rep->total_late++; rep->native_late += native; }
+    }
+    struct timespec ts = { .tv_nsec = 1000000L };
+    clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
+  }
+  __atomic_store_n( &rep->done, 1, __ATOMIC_RELEASE );
+  for(;;) { struct timespec ts = { .tv_sec = 1 }; clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL ); }
+}
+
+static void
+test_shared_code_between_tiles( char const * lib_path ) {
+  ulong code_footprint = fd_vm_jitcode_footprint( SHARED_CODE_SZ );
+  int mfd = memfd_create( "jitcode", MFD_CLOEXEC );
+  FD_TEST( mfd>=0 && !ftruncate( mfd, (long)code_footprint ) );
+  g_sh.code_rw = mmap( NULL, code_footprint, PROT_READ|PROT_WRITE, MAP_SHARED, mfd, 0L );
+  g_sh.code_rx = mmap( NULL, code_footprint, PROT_READ|PROT_EXEC,  MAP_SHARED, mfd, 0L );
+  FD_TEST( g_sh.code_rw!=MAP_FAILED && g_sh.code_rx!=MAP_FAILED && !close( mfd ) );
+# define SHARED_ANON( sz ) (__extension__({ void * _m = mmap( NULL, (sz), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0L ); FD_TEST( _m!=MAP_FAILED ); _m; }))
+  g_sh.ctl          = SHARED_ANON( fd_vm_jitcode_ctl_footprint() );
+  g_sh.data         = SHARED_ANON( (SHARED_PROG_CNT+1UL)*SHARED_VAL_SZ );
+  g_sh.pc->rec.ele  = SHARED_ANON( SHARED_PROG_CNT*sizeof(fd_progcache_rec_t) );
+  g_sh.rep          = SHARED_ANON( sizeof(shared_report_t) );
+  g_sh.pc->rec.max  = SHARED_PROG_CNT;
+  g_sh.pc->data_base = g_sh.data;
+  FD_TEST( fd_vm_jitcode_new( g_sh.code_rw, SHARED_CODE_SZ, FD_VM_JITCODE_POLICY_TIERED ) && fd_vm_jitcode_ctl_new( g_sh.ctl ) );
+
+  static fd_progcache_t progcache[1];
+  progcache->join[0]     = g_sh.pc[0];
+  g_env->rt->progcache   = progcache;
+
+  for( ulong i=0UL; i<SHARED_PROG_CNT; i++ ) {
+    shared_build( i );
+    FD_TEST( shared_run( i, 20UL+i, 0, &g_sh.prog[ i ].ref ) );
+    if( FD_UNLIKELY( g_sh.prog[ i ].ref.err!=FD_VM_SUCCESS ) ) FD_LOG_ERR(( "program %lu fails on the interpreter (%d)", i, g_sh.prog[ i ].ref.err ));
+  }
+
+  /* The executors' mapping cannot be written */
+  pid_t child = fork(); FD_TEST( child>=0 );
+  if( !child ) { signal( SIGSEGV, SIG_DFL ); FD_VOLATILE( g_sh.code_rx->reuse_seq ) = 1UL; _exit( 0 ); }
+  int status = reap( child, 20 );
+  FD_TEST( WIFSIGNALED( status ) && WTERMSIG( status )==SIGSEGV );
+
+  pid_t jit = fork(); FD_TEST( jit>=0 );
+  if( !jit ) { shared_jit_tile( lib_path ); _exit( 1 ); }
+  pid_t exec = fork(); FD_TEST( exec>=0 );
+  if( !exec ) { shared_exec_tile( 2 ); _exit( 1 ); }
+
+  int jit_gone = 0, exec_gone = 0;
+  for( ulong t=0UL; t<4500UL && !__atomic_load_n( &g_sh.rep->done, __ATOMIC_ACQUIRE ); t++ ) {
+    if( waitpid( jit,  &status, WNOHANG )==jit  ) { jit_gone  = 1; break; }
+    if( waitpid( exec, &status, WNOHANG )==exec ) { exec_gone = 1; break; }
+    struct timespec ts = { .tv_nsec = 10000000L };
+    nanosleep( &ts, NULL );
+  }
+  if( FD_UNLIKELY( jit_gone  ) ) FD_LOG_ERR(( "the jit tile died (wait status 0x%x; exit code 159 is SIGSYS)", (uint)status ));
+  if( FD_UNLIKELY( exec_gone ) ) FD_LOG_ERR(( "the execution tile died (wait status 0x%x%s)", (uint)status, WIFSIGNALED( status ) && WTERMSIG( status )==SIGSYS ? ", SIGSYS" : "" ));
+  FD_TEST( g_sh.rep->done );
+  FD_TEST( waitpid( jit, &status, WNOHANG )==0 && waitpid( exec, &status, WNOHANG )==0 );
+  kill( exec, SIGKILL ); (void)waitpid( exec, NULL, 0 );
+  kill( jit,  SIGKILL ); (void)waitpid( jit,  NULL, 0 );
+
+  shared_report_t const *       rep = g_sh.rep;
+  fd_vm_jitcode_stats_t const * st  = &g_sh.code_rw->stats;
+  FD_LOG_NOTICE(( "shared code between two sandboxed tiles: %lu of %lu calls native (%.1f%%), second half %.1f%%; "
+                  "%lu quick and %lu full compiles for %lu programs; no forbidden system call",
+                  rep->native_calls, rep->total_calls, 100.0*(double)rep->native_calls/(double)rep->total_calls,
+                  100.0*(double)rep->native_late/(double)rep->total_late, st->quick_compiles, st->full_compiles, SHARED_PROG_CNT ));
+  FD_TEST( !rep->mismatches );
+  FD_TEST( 100UL*rep->native_calls>95UL*rep->total_calls );
+  FD_TEST( rep->native_late==rep->total_late );
+  FD_TEST( st->quick_compiles==SHARED_PROG_CNT && st->full_compiles==SHARED_PROG_CNT && !st->rejects );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -717,6 +998,7 @@ main( int     argc,
   if( !lib_path ) {
     FD_LOG_NOTICE(( "SKIP native parts: pass --jit-lib /path/to/libleansvm_jit.so to run them" ));
   } else {
+    test_shared_code_between_tiles( lib_path );
     test_unprepared_is_fatal( lib_path, &ref_warm, &ref_cold );
     test_prepared_in_jail   ( lib_path, &ref_warm, &ref_cold, &ref_memfd );
     test_under_tile_policy  ( lib_path, &ref_warm, &ref_cold, &ref_memfd, 1, 0 );

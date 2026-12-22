@@ -1,0 +1,968 @@
+#define _GNU_SOURCE
+#include "fd_vm_jitcode.h"
+#include "../progcache/fd_progcache_clock.h"
+#include "fd_vm_private.h"
+#include "syscall/fd_vm_syscall.h"
+#include "../../ballet/murmur3/fd_murmur3.h"
+#include "../../ballet/sbpf/fd_sbpf_instr.h"
+#include "../../ballet/sha256/fd_sha256.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if FD_HAS_X86
+#include <cpuid.h>
+#endif
+
+#define FD_VM_JITCODE_MAGIC     (0xf17eda2ce7717c0dUL)
+#define FD_VM_JITCODE_CTL_MAGIC (0xf17eda2ce7717c71UL)
+
+#define IDX_MASK ((1U<<FD_VM_JITCODE_IDX_BITS)-1U)
+
+FD_STATIC_ASSERT( FD_VM_JITCODE_ENTRY_MAX==(1UL<<FD_VM_JITCODE_IDX_BITS), native_word );
+FD_STATIC_ASSERT( offsetof(fd_vm_jitcode_entry_t, key)<=64UL,             one_line     );
+
+/* A Quick program is promoted after this many native calls or compute
+   units, whichever comes first. */
+#define PROMOTE_CALLS (64U)
+#define PROMOTE_CU    (2000000UL)
+
+static inline uint
+native_ready( ulong idx,
+              uint  gen ) {
+  return FD_VM_JITCODE_NATIVE_READY | (gen<<FD_VM_JITCODE_IDX_BITS) | (uint)idx;
+}
+
+/* Regions ************************************************************/
+
+FD_FN_CONST ulong fd_vm_jitcode_align( void ) { return FD_VM_JITCODE_PAGE_SZ; }
+
+static inline ulong
+bitmap_sz( ulong page_cnt ) {
+  return fd_ulong_align_up( ( page_cnt+63UL )/64UL*8UL, FD_VM_JITCODE_PAGE_SZ );
+}
+
+FD_FN_CONST ulong
+fd_vm_jitcode_footprint( ulong code_sz ) {
+  ulong page_cnt = code_sz/FD_VM_JITCODE_PAGE_SZ;
+  if( FD_UNLIKELY( !page_cnt ) ) return 0UL;
+  return fd_ulong_align_up( sizeof(fd_vm_jitcode_t), FD_VM_JITCODE_PAGE_SZ ) + bitmap_sz( page_cnt ) + page_cnt*FD_VM_JITCODE_PAGE_SZ;
+}
+
+void *
+fd_vm_jitcode_new( void * mem,
+                   ulong  code_sz,
+                   uint   policy ) {
+  ulong footprint = fd_vm_jitcode_footprint( code_sz );
+  if( FD_UNLIKELY( !mem || !footprint || !fd_ulong_is_aligned( (ulong)mem, fd_vm_jitcode_align() ) ) ) {
+    FD_LOG_WARNING(( "invalid jitcode region" ));
+    return NULL;
+  }
+  if( FD_UNLIKELY( policy>FD_VM_JITCODE_POLICY_FULL ) ) {
+    FD_LOG_WARNING(( "invalid jitcode policy %u", policy ));
+    return NULL;
+  }
+  fd_vm_jitcode_t * code = mem;
+  memset( code, 0, sizeof(fd_vm_jitcode_t) );
+  code->policy     = policy;
+  code->region_sz  = footprint;
+  code->page_cnt   = code_sz/FD_VM_JITCODE_PAGE_SZ;
+  code->bitmap_off = fd_ulong_align_up( sizeof(fd_vm_jitcode_t), FD_VM_JITCODE_PAGE_SZ );
+  code->page_off   = code->bitmap_off + bitmap_sz( code->page_cnt );
+  memset( (uchar *)mem+code->bitmap_off, 0, bitmap_sz( code->page_cnt ) );
+  fd_rwlock_new( &code->lock );
+  __atomic_store_n( &code->magic, FD_VM_JITCODE_MAGIC, __ATOMIC_RELEASE );
+  return mem;
+}
+
+FD_FN_CONST ulong fd_vm_jitcode_ctl_align    ( void ) { return alignof(fd_vm_jitcode_ctl_t); }
+FD_FN_CONST ulong fd_vm_jitcode_ctl_footprint( void ) { return sizeof (fd_vm_jitcode_ctl_t); }
+
+void *
+fd_vm_jitcode_ctl_new( void * mem ) {
+  if( FD_UNLIKELY( !mem || !fd_ulong_is_aligned( (ulong)mem, fd_vm_jitcode_ctl_align() ) ) ) {
+    FD_LOG_WARNING(( "invalid jitcode ctl region" ));
+    return NULL;
+  }
+  fd_vm_jitcode_ctl_t * ctl = mem;
+  memset( ctl, 0, sizeof(fd_vm_jitcode_ctl_t) );
+  for( ulong r=0UL; r<2UL; r++ ) {
+    for( ulong i=0UL; i<FD_VM_JITCODE_RING_DEPTH; i++ ) ctl->ring[ r ].req[ i ].seq = i;
+  }
+  __atomic_store_n( &ctl->magic, FD_VM_JITCODE_CTL_MAGIC, __ATOMIC_RELEASE );
+  return mem;
+}
+
+/* Request ring *******************************************************/
+
+/* Each slot's seq says whose turn it is: equal to a position, a producer
+   may fill the slot for that position; one more, a consumer may take it. */
+
+static int
+ring_push( fd_vm_jitcode_ring_t * ring,
+           uint                   rec_idx,
+           uint                   native,
+           uint                   syscall_set ) {
+  ulong pos = __atomic_load_n( &ring->head, __ATOMIC_RELAXED );
+  for(;;) {
+    fd_vm_jitcode_req_t * r = &ring->req[ pos % FD_VM_JITCODE_RING_DEPTH ];
+    long d = (long)( __atomic_load_n( &r->seq, __ATOMIC_ACQUIRE ) - pos );
+    if( FD_UNLIKELY( d<0L ) ) return 0; /* full */
+    if( d>0L ) { pos = __atomic_load_n( &ring->head, __ATOMIC_RELAXED ); continue; }
+    if( __atomic_compare_exchange_n( &ring->head, &pos, pos+1UL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) {
+      r->rec_idx     = rec_idx;
+      r->native      = native;
+      r->syscall_set = syscall_set;
+      __atomic_store_n( &r->seq, pos+1UL, __ATOMIC_RELEASE );
+      return 1;
+    }
+  }
+}
+
+static int
+ring_pop( fd_vm_jitcode_ring_t * ring,
+          fd_vm_jitcode_req_t *  out ) {
+  ulong pos = __atomic_load_n( &ring->tail, __ATOMIC_RELAXED );
+  for(;;) {
+    fd_vm_jitcode_req_t * r = &ring->req[ pos % FD_VM_JITCODE_RING_DEPTH ];
+    long d = (long)( __atomic_load_n( &r->seq, __ATOMIC_ACQUIRE ) - ( pos+1UL ) );
+    if( d<0L ) return 0; /* empty */
+    if( d>0L ) { pos = __atomic_load_n( &ring->tail, __ATOMIC_RELAXED ); continue; }
+    if( __atomic_compare_exchange_n( &ring->tail, &pos, pos+1UL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) {
+      *out = *r;
+      __atomic_store_n( &r->seq, pos+FD_VM_JITCODE_RING_DEPTH, __ATOMIC_RELEASE );
+      return 1;
+    }
+  }
+}
+
+/* Executor side ******************************************************/
+
+fd_vm_jitcode_exec_t *
+fd_vm_jitcode_exec_join( fd_vm_jitcode_exec_t *  exec,
+                         fd_vm_jitcode_t const * code,
+                         fd_vm_jitcode_ctl_t *   ctl ) {
+  if( FD_UNLIKELY( !code || !ctl || __atomic_load_n( &code->magic, __ATOMIC_ACQUIRE )!=FD_VM_JITCODE_MAGIC
+                                 || __atomic_load_n( &ctl->magic,  __ATOMIC_ACQUIRE )!=FD_VM_JITCODE_CTL_MAGIC ) ) {
+    FD_LOG_WARNING(( "jitcode regions are not initialized" ));
+    return NULL;
+  }
+  uint slot = __atomic_load_n( &ctl->reader_cnt, __ATOMIC_RELAXED );
+  do {
+    if( FD_UNLIKELY( slot>=FD_VM_JITCODE_READER_MAX ) ) {
+      FD_LOG_WARNING(( "all %lu jitcode reader slots are taken", FD_VM_JITCODE_READER_MAX ));
+      return NULL;
+    }
+  } while( !__atomic_compare_exchange_n( &ctl->reader_cnt, &slot, slot+1U, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED ) );
+  *exec = (fd_vm_jitcode_exec_t){
+    .code       = code,
+    .ctl        = ctl,
+    .seq        = &ctl->reader[ slot ].seq,
+    .depth      = 0UL,
+    .reuse_seen = __atomic_load_n( &code->reuse_seq, __ATOMIC_ACQUIRE )
+  };
+  return exec;
+}
+
+static void
+request_first( fd_vm_jitcode_exec_t * exec,
+               fd_progcache_rec_t *   rec,
+               ulong                  rec_idx,
+               uint                   syscall_set,
+               uint                   seen ) {
+  fd_vm_jitcode_ctl_t * ctl = exec->ctl;
+  uint id      = __atomic_add_fetch( &ctl->req_id, 1U, __ATOMIC_RELAXED );
+  uint pending = FD_VM_JITCODE_NATIVE_PENDING | ( id & ~FD_VM_JITCODE_NATIVE_TAG );
+  if( !__atomic_compare_exchange_n( &rec->native, &seen, pending, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) return;
+  if( FD_UNLIKELY( !ring_push( &ctl->ring[ 0 ], (uint)rec_idx, pending, syscall_set ) ) ) {
+    /* Queue full: a later call asks again */
+    __atomic_compare_exchange_n( &rec->native, &pending, 0U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+    __atomic_fetch_add( &ctl->drop_cnt, 1UL, __ATOMIC_RELAXED );
+  }
+}
+
+void const *
+fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
+                      fd_progcache_rec_t *   rec,
+                      ulong                  rec_idx,
+                      uint                   syscall_set,
+                      ulong *                out_idx ) {
+  uint native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
+  uint tag    = native & FD_VM_JITCODE_NATIVE_TAG;
+  if( FD_UNLIKELY( tag!=FD_VM_JITCODE_NATIVE_READY ) ) {
+    if( !tag ) request_first( exec, rec, rec_idx, syscall_set, native );
+    return NULL;
+  }
+
+  ulong idx = native & IDX_MASK;
+  uint  gen = ( native & ~FD_VM_JITCODE_NATIVE_TAG ) >> FD_VM_JITCODE_IDX_BITS;
+  fd_vm_jitcode_entry_t const * e = &exec->code->entry[ idx ];
+  if( FD_UNLIKELY( __atomic_load_n( &e->gen, __ATOMIC_ACQUIRE )!=gen ) ) {
+    /* evicted since: ask again */
+    request_first( exec, rec, rec_idx, syscall_set, native );
+    return NULL;
+  }
+  ulong code_off = __atomic_load_n( &e->code_off, __ATOMIC_ACQUIRE );
+  /* The generation matched after the bracket was entered, so the entry
+     and its code stay put until the bracket is left.  The identity check
+     costs nothing on a line already in cache and catches a record whose
+     features changed under it. */
+  if( FD_UNLIKELY( !code_off                               ||
+                   e->syscall_set  != syscall_set          ||
+                   e->text_cnt     != rec->text_cnt        ||
+                   e->entry_pc     != rec->entry_pc        ||
+                   e->sbpf_version != (uint)rec->sbpf_version ) ) return NULL;
+
+  /* Code was written through another mapping by another core.  Caches are
+     coherent, but instructions this core fetched ahead from memory that
+     held older code are not covered, so the architecture asks for a
+     serializing instruction before running code in reused memory. */
+  ulong reuse_seq = __atomic_load_n( &exec->code->reuse_seq, __ATOMIC_ACQUIRE );
+  if( FD_UNLIKELY( reuse_seq!=exec->reuse_seen ) ) {
+#   if FD_HAS_X86
+    uint a, b, c, d;
+    __cpuid( 0U, a, b, c, d );
+    (void)a; (void)b; (void)c; (void)d;
+#   endif
+    exec->reuse_seen = reuse_seq;
+  }
+
+  *out_idx = idx;
+  return (uchar const *)exec->code + code_off;
+}
+
+void
+fd_vm_jitcode_ran( fd_vm_jitcode_exec_t *     exec,
+                   fd_progcache_rec_t const * rec,
+                   ulong                      rec_idx,
+                   uint                       syscall_set,
+                   ulong                      idx,
+                   ulong                      cu ) {
+  fd_vm_jitcode_heat_t * h = &exec->ctl->heat[ idx ];
+  if( FD_UNLIKELY( !__atomic_load_n( &h->ref, __ATOMIC_RELAXED ) ) ) __atomic_store_n( &h->ref, 1U, __ATOMIC_RELAXED );
+  if( FD_LIKELY( __atomic_load_n( &h->promo, __ATOMIC_RELAXED ) ||
+                 exec->code->policy!=FD_VM_JITCODE_POLICY_TIERED ||
+                 __atomic_load_n( &exec->code->entry[ idx ].tier, __ATOMIC_RELAXED )==FD_VM_JITCODE_TIER_FULL ) ) return;
+
+  uint  calls = __atomic_add_fetch( &h->calls, 1U, __ATOMIC_RELAXED );
+  ulong tot   = __atomic_add_fetch( &h->cu,    cu, __ATOMIC_RELAXED );
+  if( calls<PROMOTE_CALLS && tot<PROMOTE_CU ) return;
+  if( __atomic_exchange_n( &h->promo, 1U, __ATOMIC_ACQ_REL ) ) return;
+  uint native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
+  if( FD_UNLIKELY( !ring_push( &exec->ctl->ring[ 1 ], (uint)rec_idx, native, syscall_set ) ) ) {
+    __atomic_store_n( &h->promo, 0U, __ATOMIC_RELEASE );
+    __atomic_fetch_add( &exec->ctl->drop_cnt, 1UL, __ATOMIC_RELAXED );
+  }
+}
+
+/* Compiler side: code pages ******************************************/
+
+static inline ulong *
+page_bitmap( fd_vm_jitcode_t * code ) {
+  return (ulong *)( (uchar *)code+code->bitmap_off );
+}
+
+static void
+pages_mark( fd_vm_jitcode_t * code,
+            ulong             page0,
+            ulong             cnt,
+            int               used ) {
+  ulong * bm = page_bitmap( code );
+  for( ulong p=page0; p<page0+cnt; p++ ) {
+    ulong bit = 1UL<<( p&63UL );
+    if( used ) { FD_TEST( !( bm[ p>>6 ] & bit ) ); bm[ p>>6 ] |=  bit; }
+    else       { FD_TEST(    bm[ p>>6 ] & bit   ); bm[ p>>6 ] &= ~bit; }
+  }
+  if( used ) code->page_used += cnt; else code->page_used -= cnt;
+}
+
+/* First fit for cnt pages in [lo,hi), or ULONG_MAX */
+static ulong
+pages_find( fd_vm_jitcode_t * code,
+            ulong             cnt,
+            ulong             lo,
+            ulong             hi ) {
+  ulong const * bm  = page_bitmap( code );
+  ulong         run = 0UL;
+  for( ulong p=lo; p<hi; p++ ) {
+    if( !( p&63UL ) && bm[ p>>6 ]==ULONG_MAX ) { run = 0UL; p += 63UL; continue; }
+    if( bm[ p>>6 ] & ( 1UL<<( p&63UL ) ) ) { run = 0UL; continue; }
+    if( ++run==cnt ) return p+1UL-cnt;
+  }
+  return ULONG_MAX;
+}
+
+static ulong
+pages_alloc( fd_vm_jitcode_t * code,
+             ulong             cnt ) {
+  if( FD_UNLIKELY( cnt>code->page_cnt-code->page_used ) ) return ULONG_MAX;
+  ulong p = pages_find( code, cnt, code->page_hint, code->page_cnt );
+  if( p==ULONG_MAX ) p = pages_find( code, cnt, 0UL, code->page_cnt );
+  if( p==ULONG_MAX ) return ULONG_MAX;
+  pages_mark( code, p, cnt, 1 );
+  code->page_hint = p+cnt;
+  return p;
+}
+
+/* Waits until no executor can still be running code that was made
+   unreachable before the call.  A slot joined later cannot have seen
+   it either, so the count read here covers everyone. */
+static void
+quiesce( fd_vm_jitcode_ctl_t const * ctl ) {
+  FD_HW_MFENCE();
+  uint cnt = __atomic_load_n( &ctl->reader_cnt, __ATOMIC_SEQ_CST );
+  for( uint i=0U; i<cnt; i++ ) {
+    ulong seq = __atomic_load_n( &ctl->reader[ i ].seq, __ATOMIC_SEQ_CST );
+    if( !( seq&1UL ) ) continue;
+    while( __atomic_load_n( &ctl->reader[ i ].seq, __ATOMIC_ACQUIRE )==seq ) FD_SPIN_PAUSE();
+  }
+}
+
+/* Makes the next cold entry unreachable.  The caller quiesces before it
+   frees the entry's pages.  Returns the entry, or NULL if none is live. */
+static fd_vm_jitcode_entry_t *
+evict_one( fd_vm_jitcode_t *     code,
+           fd_vm_jitcode_ctl_t * ctl ) {
+  for( ulong step=0UL; step<2UL*FD_VM_JITCODE_ENTRY_MAX; step++ ) {
+    ulong idx = code->clock_hand++ % FD_VM_JITCODE_ENTRY_MAX;
+    fd_vm_jitcode_entry_t * e = &code->entry[ idx ];
+    if( !e->live ) continue;
+    if( __atomic_exchange_n( &ctl->heat[ idx ].ref, 0U, __ATOMIC_RELAXED ) ) continue;
+    __atomic_store_n( &e->gen, e->gen+1U, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &e->code_off, 0UL, __ATOMIC_SEQ_CST );
+    e->live = 0U;
+    code->stats.evictions++;
+    code->stats.entry_cnt--;
+    code->stats.code_bytes -= e->code_sz;
+    return e;
+  }
+  return NULL;
+}
+
+/* Allocates pages, evicting cold programs until they fit.  Returns
+   ULONG_MAX only if they do not fit an empty region. */
+static ulong
+pages_alloc_evict( fd_vm_jitcode_t *     code,
+                   fd_vm_jitcode_ctl_t * ctl,
+                   ulong                 cnt ) {
+  for(;;) {
+    ulong p = pages_alloc( code, cnt );
+    if( FD_LIKELY( p!=ULONG_MAX ) ) return p;
+    /* One wait covers a batch that frees enough in total */
+    fd_vm_jitcode_entry_t * batch[ 64 ];
+    ulong                   batch_cnt = 0UL;
+    ulong                   freed     = 0UL;
+    while( batch_cnt<64UL && freed<cnt ) {
+      fd_vm_jitcode_entry_t * e = evict_one( code, ctl );
+      if( !e ) break;
+      freed += e->page_cnt;
+      batch[ batch_cnt++ ] = e;
+    }
+    if( FD_UNLIKELY( !batch_cnt ) ) return ULONG_MAX;
+    quiesce( ctl );
+    for( ulong i=0UL; i<batch_cnt; i++ ) pages_mark( code, batch[ i ]->page0, batch[ i ]->page_cnt, 0 );
+  }
+}
+
+/* Copies machine code into fresh pages.  Returns its offset, or 0. */
+static ulong
+code_place( fd_vm_jitcode_t *     code,
+            fd_vm_jitcode_ctl_t * ctl,
+            uchar const *         src,
+            ulong                 sz,
+            ulong *               out_page0,
+            ulong *               out_page_cnt ) {
+  ulong cnt = fd_ulong_align_up( sz, FD_VM_JITCODE_PAGE_SZ )/FD_VM_JITCODE_PAGE_SZ;
+  ulong p   = pages_alloc_evict( code, ctl, cnt );
+  if( FD_UNLIKELY( p==ULONG_MAX ) ) return 0UL;
+  ulong off = code->page_off + p*FD_VM_JITCODE_PAGE_SZ;
+  memcpy( (uchar *)code+off, src, sz );
+  memset( (uchar *)code+off+sz, 0xCC, cnt*FD_VM_JITCODE_PAGE_SZ-sz ); /* int3 */
+  if( p<code->page_high ) __atomic_store_n( &code->reuse_seq, code->reuse_seq+1UL, __ATOMIC_RELEASE );
+  code->page_high = fd_ulong_max( code->page_high, p+cnt );
+  *out_page0    = p;
+  *out_page_cnt = cnt;
+  return off;
+}
+
+/* Compiler side: requests ********************************************/
+
+fd_vm_jitcode_svc_t *
+fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
+                        fd_vm_jitcode_t *                code,
+                        fd_vm_jitcode_ctl_t *            ctl,
+                        fd_progcache_join_t const *      progcache,
+                        fd_vm_jitcode_compiler_t const * compiler,
+                        fd_vm_jitcode_store_t *          store ) {
+  if( FD_UNLIKELY( !code || !ctl || code->magic!=FD_VM_JITCODE_MAGIC || ctl->magic!=FD_VM_JITCODE_CTL_MAGIC ) ) {
+    FD_LOG_WARNING(( "jitcode regions are not initialized" ));
+    return NULL;
+  }
+  code->frame_base = compiler->frame_base;
+  __atomic_store_n( &code->frame_sz, compiler->frame_sz, __ATOMIC_RELEASE );
+  *svc = (fd_vm_jitcode_svc_t){ .code=code, .ctl=ctl, .progcache=progcache, .compiler=compiler, .store=store };
+  return svc;
+}
+
+void
+fd_vm_jitcode_svc_fini( fd_vm_jitcode_svc_t * svc ) {
+  free( svc->buf );
+  free( svc->code_buf );
+  memset( svc, 0, sizeof(fd_vm_jitcode_svc_t) );
+}
+
+static uchar *
+buf_reserve( uchar ** buf,
+             ulong *  buf_sz,
+             ulong    sz ) {
+  if( FD_UNLIKELY( sz>*buf_sz ) ) {
+    ulong nsz = fd_ulong_max( sz, 2UL*( *buf_sz ) );
+    free( *buf );
+    *buf    = malloc( nsz );
+    *buf_sz = *buf ? nsz : 0UL;
+  }
+  return *buf;
+}
+
+/* The offset indirect calls are relative to, as fd_vm_init derives it */
+static inline uint
+rec_text_off( fd_progcache_rec_t const * rec ) {
+  return FD_VM_SBPF_ENABLE_LOWER_RODATA_VADDR( (ulong)rec->sbpf_version ) ? 0U : rec->text_off;
+}
+
+/* Copies the program of req's record if the record still holds the
+   request's native word.  Returns 0 if it does not. */
+static int
+snapshot( fd_vm_jitcode_svc_t *       svc,
+          fd_vm_jitcode_req_t const * req,
+          fd_vm_jitcode_prog_t *      prog ) {
+  fd_progcache_join_t const * pc = svc->progcache;
+  if( FD_UNLIKELY( (ulong)req->rec_idx>=pc->rec.max ) ) return 0;
+  fd_progcache_rec_t * rec = pc->rec.ele + req->rec_idx;
+
+  /* A free record stays write-locked, so never wait for the lock: if a
+     writer has it, the program this request is about is gone. */
+  while( !fd_rwlock_tryread( &rec->lock ) ) {
+    if( atomic_load_explicit( &rec->lock.value, memory_order_relaxed )==FD_RWLOCK_WRITE_LOCK ) return 0;
+    FD_SPIN_PAUSE();
+  }
+  /* No one can recycle the record from here until the unlock. */
+  int ok = 0;
+  if( FD_LIKELY( __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE )==req->native &&
+                 !fd_prog_state_is_loading( rec ) && rec->data_gaddr && rec->text_cnt ) ) {
+    fd_sbpf_calldests_t const * calldests = rec->sbpf_version<3 ? fd_progcache_rec_calldests( rec, pc->data_base ) : NULL;
+    ulong text_sz   = 8UL*(ulong)rec->text_cnt;
+    ulong pairs_max = rec->sbpf_version<3 ? 1UL + ( calldests ? fd_sbpf_calldests_cnt( calldests ) : 0UL ) : 0UL;
+    uchar * buf = buf_reserve( &svc->buf, &svc->buf_sz, text_sz+8UL*pairs_max );
+    if( FD_LIKELY( buf ) ) {
+      memcpy( buf, fd_progcache_rec_rodata( rec, pc->data_base )+rec->text_off, text_sz );
+      uint * pairs = (uint *)( buf+text_sz );
+      ulong  cnt   = 0UL;
+      if( pairs_max ) {
+        pairs[ 0 ] = FD_SBPF_ENTRYPOINT_HASH;
+        pairs[ 1 ] = rec->entry_pc;
+        cnt = 1UL;
+        if( calldests ) {
+          for( ulong pc_=fd_sbpf_calldests_const_iter_init( calldests ); !fd_sbpf_calldests_const_iter_done( pc_ );
+                     pc_=fd_sbpf_calldests_const_iter_next( calldests, pc_ ) ) {
+            if( FD_UNLIKELY( pc_>=(ulong)rec->text_cnt || cnt>=pairs_max ) ) break;
+            pairs[ 2UL*cnt     ] = fd_pchash( (uint)pc_ );
+            pairs[ 2UL*cnt+1UL ] = (uint)pc_;
+            cnt++;
+          }
+        }
+      }
+      *prog = (fd_vm_jitcode_prog_t){
+        .text           = buf,
+        .text_sz        = text_sz,
+        .text_off       = rec_text_off( rec ),
+        .entry_pc       = rec->entry_pc,
+        .sbpf_version   = rec->sbpf_version,
+        .syscall_set    = req->syscall_set,
+        .func_pairs     = cnt ? pairs : NULL,
+        .func_pairs_cnt = cnt
+      };
+      ok = 1;
+    }
+  }
+  fd_rwlock_unread( &rec->lock );
+  return ok;
+}
+
+/* The key covers every input of the compiler, so equal keys mean
+   interchangeable code. */
+static void
+prog_key( fd_vm_jitcode_prog_t const * prog,
+          uchar                        key[ static 32 ] ) {
+  ulong meta[ 6 ] = { prog->text_sz, prog->text_off, prog->entry_pc, prog->sbpf_version, prog->syscall_set, prog->func_pairs_cnt };
+  fd_sha256_t _sha[1];
+  fd_sha256_t * sha = fd_sha256_init( fd_sha256_join( fd_sha256_new( _sha ) ) );
+  fd_sha256_append( sha, meta, sizeof(meta) );
+  fd_sha256_append( sha, prog->text, prog->text_sz );
+  if( prog->func_pairs_cnt ) fd_sha256_append( sha, prog->func_pairs, 8UL*prog->func_pairs_cnt );
+  fd_sha256_fini( sha, key );
+}
+
+static void
+answer( fd_vm_jitcode_svc_t *       svc,
+        fd_vm_jitcode_req_t const * req,
+        uint                        native ) {
+  uint expected = req->native;
+  if( FD_UNLIKELY( !__atomic_compare_exchange_n( &svc->progcache->rec.ele[ req->rec_idx ].native, &expected, native, 0,
+                                                 __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) ) {
+    __atomic_fetch_add( &svc->code->stats.stale_requests, 1UL, __ATOMIC_RELAXED );
+  }
+}
+
+/* Live entry for key, or NULL.  Caller holds the lock. */
+static fd_vm_jitcode_entry_t *
+dir_query( fd_vm_jitcode_t * code,
+           uchar const       key[ static 32 ] ) {
+  ulong k0 = FD_LOAD( ulong, key );
+  for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) {
+    fd_vm_jitcode_entry_t * e = &code->entry[ i ];
+    if( FD_UNLIKELY( FD_LOAD( ulong, e->key )==k0 && e->live && !memcmp( e->key, key, 32UL ) ) ) return e;
+  }
+  return NULL;
+}
+
+/* Publishes code for a new program.  Returns its directory entry, or
+   NULL if it is larger than the whole region.  Caller holds the lock. */
+static fd_vm_jitcode_entry_t *
+dir_insert( fd_vm_jitcode_t *            code,
+            fd_vm_jitcode_ctl_t *        ctl,
+            fd_vm_jitcode_prog_t const * prog,
+            uchar const                  key[ static 32 ],
+            uint                         tier,
+            uchar const *                src,
+            ulong                        sz ) {
+  ulong page0, page_cnt;
+  ulong off = code_place( code, ctl, src, sz, &page0, &page_cnt );
+  if( FD_UNLIKELY( !off ) ) return NULL;
+
+  fd_vm_jitcode_entry_t * e = NULL;
+  for(;;) {
+    for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) {
+      if( !code->entry[ i ].live && code->entry[ i ].gen<FD_VM_JITCODE_GEN_MAX ) { e = &code->entry[ i ]; break; }
+    }
+    if( FD_LIKELY( e ) ) break;
+    fd_vm_jitcode_entry_t * victim = evict_one( code, ctl );
+    if( FD_UNLIKELY( !victim ) ) { /* every generation of every entry is used up */
+      pages_mark( code, page0, page_cnt, 0 );
+      return NULL;
+    }
+    quiesce( ctl );
+    pages_mark( code, victim->page0, victim->page_cnt, 0 );
+  }
+
+  ulong idx = (ulong)( e-code->entry );
+  memset( &ctl->heat[ idx ], 0, sizeof(fd_vm_jitcode_heat_t) );
+  ctl->heat[ idx ].ref = 1U;
+  memcpy( e->key, key, 32UL );
+  e->text_cnt     = (uint)( prog->text_sz/8UL );
+  e->text_off     = (uint)prog->text_off;
+  e->entry_pc     = (uint)prog->entry_pc;
+  e->sbpf_version = (uint)prog->sbpf_version;
+  e->syscall_set  = prog->syscall_set;
+  e->code_sz      = sz;
+  e->page0        = page0;
+  e->page_cnt     = page_cnt;
+  e->tier         = tier;
+  e->live         = 1U;
+  __atomic_store_n( &e->code_off, off, __ATOMIC_RELEASE );
+  code->stats.entry_cnt++;
+  code->stats.code_bytes += sz;
+  return e;
+}
+
+static int
+store_get( fd_vm_jitcode_svc_t * svc,
+           uchar const           key[ static 32 ],
+           uint                  tier,
+           uchar const **        code,
+           ulong *               code_sz );
+
+static void
+store_put( fd_vm_jitcode_store_t * store,
+           uchar const             key[ static 32 ],
+           uint                    tier,
+           uchar const *           code,
+           ulong                   code_sz );
+
+/* Machine code for prog from the store or the compiler.  *out_handle is
+   non-NULL if it must be freed. */
+static int
+obtain( fd_vm_jitcode_svc_t *        svc,
+        fd_vm_jitcode_prog_t const * prog,
+        uchar const                  key[ static 32 ],
+        uint                         tier,
+        uchar const **               out_code,
+        ulong *                      out_sz,
+        void **                      out_handle ) {
+  *out_handle = NULL;
+  if( store_get( svc, key, tier, out_code, out_sz ) ) {
+    __atomic_fetch_add( &svc->code->stats.store_hits, 1UL, __ATOMIC_RELAXED );
+    return 1;
+  }
+  void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
+  if( FD_UNLIKELY( !h ) ) return 0;
+  __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );
+  if( svc->store ) store_put( svc->store, key, tier, *out_code, *out_sz );
+  *out_handle = h;
+  return 1;
+}
+
+/* Answers req with an entry that already exists.  Releases the lock. */
+static void
+answer_shared( fd_vm_jitcode_svc_t *         svc,
+               fd_vm_jitcode_req_t const *   req,
+               fd_vm_jitcode_entry_t const * e ) {
+  ulong idx    = (ulong)( e-svc->code->entry );
+  uint  native = native_ready( idx, e->gen );
+  svc->code->stats.shared_hits++;
+  svc->ctl->heat[ idx ].ref = 1U;
+  fd_rwlock_unwrite( &svc->code->lock );
+  answer( svc, req, native );
+}
+
+static void
+serve_first( fd_vm_jitcode_svc_t *       svc,
+             fd_vm_jitcode_req_t const * req ) {
+  fd_vm_jitcode_t *    code = svc->code;
+  fd_vm_jitcode_prog_t prog[1];
+  if( FD_UNLIKELY( !snapshot( svc, req, prog ) ) ) {
+    answer( svc, req, 0U ); /* if the word is still there, let a later call ask again */
+    return;
+  }
+  uchar key[ 32 ];
+  prog_key( prog, key );
+
+  fd_rwlock_write( &code->lock );
+  fd_vm_jitcode_entry_t * e = dir_query( code, key );
+  if( e ) {
+    answer_shared( svc, req, e );
+    return;
+  }
+  fd_rwlock_unwrite( &code->lock );
+
+  uchar const * src;
+  ulong         sz;
+  void *        handle = NULL;
+  uint          tier   = code->policy==FD_VM_JITCODE_POLICY_FULL ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+  int           ok;
+  if( code->policy==FD_VM_JITCODE_POLICY_TIERED && store_get( svc, key, FD_VM_JITCODE_TIER_FULL, &src, &sz ) ) {
+    /* Full code from an earlier run beats compiling Quick now */
+    __atomic_fetch_add( &code->stats.store_hits, 1UL, __ATOMIC_RELAXED );
+    tier = FD_VM_JITCODE_TIER_FULL;
+    ok   = 1;
+  } else {
+    ok = obtain( svc, prog, key, tier, &src, &sz, &handle );
+  }
+  if( FD_UNLIKELY( !ok ) ) {
+    __atomic_fetch_add( &code->stats.rejects, 1UL, __ATOMIC_RELAXED );
+    answer( svc, req, FD_VM_JITCODE_NATIVE_REJECTED );
+    return;
+  }
+
+  fd_rwlock_write( &code->lock );
+  e = dir_query( code, key ); /* another compiler may have been faster */
+  if( FD_UNLIKELY( e ) ) {
+    answer_shared( svc, req, e );
+    if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
+    return;
+  }
+  e = dir_insert( code, svc->ctl, prog, key, tier, src, sz );
+  uint native = e ? native_ready( (ulong)( e-code->entry ), e->gen ) : FD_VM_JITCODE_NATIVE_REJECTED;
+  fd_rwlock_unwrite( &code->lock );
+  if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
+  answer( svc, req, native );
+}
+
+static void
+serve_promotion( fd_vm_jitcode_svc_t *       svc,
+                 fd_vm_jitcode_req_t const * req ) {
+  fd_vm_jitcode_t *    code = svc->code;
+  fd_vm_jitcode_prog_t prog[1];
+  if( FD_UNLIKELY( ( req->native & FD_VM_JITCODE_NATIVE_TAG )!=FD_VM_JITCODE_NATIVE_READY ) ) return;
+  ulong idx = req->native & IDX_MASK;
+  uint  gen = ( req->native & ~FD_VM_JITCODE_NATIVE_TAG ) >> FD_VM_JITCODE_IDX_BITS;
+  fd_vm_jitcode_entry_t * e = &code->entry[ idx ];
+  if( FD_UNLIKELY( !snapshot( svc, req, prog ) ) ) {
+    /* The record went away.  Another record of the program may ask. */
+    __atomic_fetch_add( &code->stats.stale_requests, 1UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &svc->ctl->heat[ idx ].promo, 0U, __ATOMIC_RELEASE );
+    return;
+  }
+  uchar key[ 32 ];
+  prog_key( prog, key );
+
+  uchar const * src;
+  ulong         sz;
+  void *        handle;
+  if( FD_UNLIKELY( !obtain( svc, prog, key, FD_VM_JITCODE_TIER_FULL, &src, &sz, &handle ) ) ) return; /* stays Quick; promo stays set */
+
+  fd_rwlock_write( &code->lock );
+  if( FD_LIKELY( e->live && e->gen==gen && e->tier==FD_VM_JITCODE_TIER_QUICK && !memcmp( e->key, key, 32UL ) ) ) {
+    /* Placing the code may evict, and must not evict e */
+    svc->ctl->heat[ idx ].ref = 1U;
+    ulong page0, page_cnt;
+    ulong off = code_place( code, svc->ctl, src, sz, &page0, &page_cnt );
+    if( FD_LIKELY( off ) ) {
+      if( FD_LIKELY( e->live && e->gen==gen ) ) {
+        ulong old_page0 = e->page0, old_cnt = e->page_cnt;
+        code->stats.code_bytes += sz-e->code_sz;
+        e->page0    = page0;
+        e->page_cnt = page_cnt;
+        e->code_sz  = sz;
+        __atomic_store_n( &e->tier,     FD_VM_JITCODE_TIER_FULL, __ATOMIC_RELAXED );
+        __atomic_store_n( &e->code_off, off,                     __ATOMIC_SEQ_CST );
+        quiesce( svc->ctl );
+        pages_mark( code, old_page0, old_cnt, 0 );
+      } else {
+        pages_mark( code, page0, page_cnt, 0 ); /* evicted to make room for itself */
+      }
+    }
+  }
+  fd_rwlock_unwrite( &code->lock );
+  if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
+}
+
+int
+fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
+  fd_vm_jitcode_req_t req[1];
+  /* A steady stream of new programs must not keep hot ones on Quick code */
+  if( FD_UNLIKELY( ++svc->poll_cnt%8UL==0UL ) && ring_pop( &svc->ctl->ring[ 1 ], req ) ) { serve_promotion( svc, req ); return 1; }
+  if( ring_pop( &svc->ctl->ring[ 0 ], req ) ) { serve_first    ( svc, req ); return 1; }
+  if( ring_pop( &svc->ctl->ring[ 1 ], req ) ) { serve_promotion( svc, req ); return 1; }
+  return 0;
+}
+
+/* On-disk store ******************************************************/
+
+#define STORE_MAGIC     (0x3130454443544a46UL) /* "FJTCDE01" */
+#define STORE_REC_MAGIC (0x31304345524a4645UL)
+
+struct store_hdr {
+  ulong magic;
+  uchar compiler_id[ 32 ];
+  uchar pad[ 24 ];
+};
+
+struct store_rec {
+  ulong magic;
+  uint  tier;
+  uint  code_sz;
+  uchar key [ 32 ];
+  uchar hash[ 32 ]; /* SHA-256 of the 48 bytes above, then the code */
+};
+
+FD_STATIC_ASSERT( sizeof(struct store_hdr)==64UL, layout );
+FD_STATIC_ASSERT( sizeof(struct store_rec)==80UL, layout );
+
+struct store_idx {
+  uchar key[ 32 ];
+  uint  tier;
+  uint  code_sz;
+  ulong off; /* of the store_rec */
+};
+
+struct fd_vm_jitcode_store {
+  int                fd;
+  ulong              sz;
+  ulong              max_sz;
+  struct store_idx * idx;
+  ulong              idx_cnt;
+  ulong              idx_max;
+};
+
+static int
+pread_all( int    fd,
+           void * buf,
+           ulong  sz,
+           ulong  off ) {
+  while( sz ) {
+    long n = pread( fd, buf, sz, (long)off );
+    if( n<=0L ) { if( n<0L && errno==EINTR ) continue; return 0; }
+    buf = (uchar *)buf+n; off += (ulong)n; sz -= (ulong)n;
+  }
+  return 1;
+}
+
+static int
+pwrite_all( int          fd,
+            void const * buf,
+            ulong        sz,
+            ulong        off ) {
+  while( sz ) {
+    long n = pwrite( fd, buf, sz, (long)off );
+    if( n<=0L ) { if( n<0L && errno==EINTR ) continue; return 0; }
+    buf = (uchar const *)buf+n; off += (ulong)n; sz -= (ulong)n;
+  }
+  return 1;
+}
+
+static void
+store_rec_hash( struct store_rec const * rec,
+                uchar const *            code,
+                uchar                    hash[ static 32 ] ) {
+  fd_sha256_t _sha[1];
+  fd_sha256_t * sha = fd_sha256_init( fd_sha256_join( fd_sha256_new( _sha ) ) );
+  fd_sha256_append( sha, rec, offsetof(struct store_rec, hash) );
+  fd_sha256_append( sha, code, rec->code_sz );
+  fd_sha256_fini( sha, hash );
+}
+
+static int
+store_idx_add( fd_vm_jitcode_store_t *  store,
+               struct store_rec const * rec,
+               ulong                    off ) {
+  if( FD_UNLIKELY( store->idx_cnt==store->idx_max ) ) {
+    ulong              nmax = store->idx_max ? 2UL*store->idx_max : 1024UL;
+    struct store_idx * nidx = realloc( store->idx, nmax*sizeof(struct store_idx) );
+    if( FD_UNLIKELY( !nidx ) ) return 0;
+    store->idx     = nidx;
+    store->idx_max = nmax;
+  }
+  struct store_idx * i = &store->idx[ store->idx_cnt++ ];
+  memcpy( i->key, rec->key, 32UL );
+  i->tier    = rec->tier;
+  i->code_sz = rec->code_sz;
+  i->off     = off;
+  return 1;
+}
+
+static struct store_idx const *
+store_query( fd_vm_jitcode_store_t const * store,
+             uchar const                   key[ static 32 ],
+             uint                          tier ) {
+  for( ulong i=0UL; i<store->idx_cnt; i++ ) {
+    if( FD_UNLIKELY( store->idx[ i ].tier==tier && !memcmp( store->idx[ i ].key, key, 32UL ) ) ) return &store->idx[ i ];
+  }
+  return NULL;
+}
+
+fd_vm_jitcode_store_t *
+fd_vm_jitcode_store_open( char const * path,
+                          uchar const  compiler_id[ static 32 ],
+                          ulong        max_sz ) {
+  int fd = open( path, O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600 );
+  if( FD_UNLIKELY( fd<0 ) ) {
+    FD_LOG_WARNING(( "open(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+    return NULL;
+  }
+  struct stat st;
+  if( FD_UNLIKELY( fstat( fd, &st ) ) ) {
+    FD_LOG_WARNING(( "fstat(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+    close( fd );
+    return NULL;
+  }
+  if( FD_UNLIKELY( !S_ISREG( st.st_mode ) || ( st.st_uid!=geteuid() && st.st_uid ) || ( st.st_mode & ( S_IWGRP|S_IWOTH ) ) ) ) {
+    FD_LOG_WARNING(( "%s holds native code but is not a regular file only its owner can write; ignoring it", path ));
+    close( fd );
+    return NULL;
+  }
+
+  fd_vm_jitcode_store_t * store = calloc( 1UL, sizeof(fd_vm_jitcode_store_t) );
+  if( FD_UNLIKELY( !store ) ) { close( fd ); return NULL; }
+  store->fd     = fd;
+  store->max_sz = max_sz;
+
+  ulong            file_sz = (ulong)st.st_size;
+  struct store_hdr hdr[1];
+  int valid = file_sz>=sizeof(struct store_hdr) && pread_all( fd, hdr, sizeof(struct store_hdr), 0UL ) &&
+              hdr->magic==STORE_MAGIC && !memcmp( hdr->compiler_id, compiler_id, 32UL );
+  if( !valid ) {
+    memset( hdr, 0, sizeof(struct store_hdr) );
+    hdr->magic = STORE_MAGIC;
+    memcpy( hdr->compiler_id, compiler_id, 32UL );
+    if( FD_UNLIKELY( ftruncate( fd, 0L ) || !pwrite_all( fd, hdr, sizeof(struct store_hdr), 0UL ) ) ) {
+      FD_LOG_WARNING(( "initializing %s failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+      fd_vm_jitcode_store_close( store );
+      return NULL;
+    }
+    file_sz = sizeof(struct store_hdr);
+  }
+
+  /* Index the records.  Code is hashed when it is used, not here. */
+  ulong off = sizeof(struct store_hdr);
+  while( file_sz-off>=sizeof(struct store_rec) ) {
+    struct store_rec rec[1];
+    if( FD_UNLIKELY( !pread_all( fd, rec, sizeof(struct store_rec), off ) || rec->magic!=STORE_REC_MAGIC || !rec->code_sz ||
+                     (ulong)rec->code_sz>file_sz-off-sizeof(struct store_rec) ) ) break;
+    if( FD_UNLIKELY( !store_idx_add( store, rec, off ) ) ) break;
+    off += sizeof(struct store_rec)+(ulong)rec->code_sz;
+  }
+  if( FD_UNLIKELY( off!=file_sz ) ) {
+    FD_LOG_WARNING(( "%s: dropping %lu damaged bytes at offset %lu", path, file_sz-off, off ));
+    if( FD_UNLIKELY( ftruncate( fd, (long)off ) ) ) {
+      FD_LOG_WARNING(( "ftruncate(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+      fd_vm_jitcode_store_close( store );
+      return NULL;
+    }
+  }
+  store->sz = off;
+  return store;
+}
+
+int   fd_vm_jitcode_store_fd ( fd_vm_jitcode_store_t const * store ) { return store->fd;      }
+ulong fd_vm_jitcode_store_cnt( fd_vm_jitcode_store_t const * store ) { return store->idx_cnt; }
+
+void
+fd_vm_jitcode_store_close( fd_vm_jitcode_store_t * store ) {
+  if( FD_UNLIKELY( close( store->fd ) ) ) FD_LOG_WARNING(( "close failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  free( store->idx );
+  free( store );
+}
+
+static int
+store_get( fd_vm_jitcode_svc_t * svc,
+           uchar const           key[ static 32 ],
+           uint                  tier,
+           uchar const **        code,
+           ulong *               code_sz ) {
+  fd_vm_jitcode_store_t * store = svc->store;
+  if( !store ) return 0;
+  struct store_idx const * i = store_query( store, key, tier );
+  if( !i ) return 0;
+  ulong   tot = sizeof(struct store_rec)+(ulong)i->code_sz;
+  uchar * buf = buf_reserve( &svc->code_buf, &svc->code_buf_sz, tot );
+  if( FD_UNLIKELY( !buf || !pread_all( store->fd, buf, tot, i->off ) ) ) return 0;
+  struct store_rec const * rec = (struct store_rec const *)buf;
+  uchar hash[ 32 ];
+  if( FD_UNLIKELY( rec->magic!=STORE_REC_MAGIC || rec->tier!=tier || rec->code_sz!=i->code_sz || memcmp( rec->key, key, 32UL ) ) ) return 0;
+  store_rec_hash( rec, buf+sizeof(struct store_rec), hash );
+  if( FD_UNLIKELY( memcmp( hash, rec->hash, 32UL ) ) ) {
+    FD_LOG_WARNING(( "native code at offset %lu of the store is damaged; compiling instead", i->off ));
+    return 0;
+  }
+  *code    = buf+sizeof(struct store_rec);
+  *code_sz = i->code_sz;
+  return 1;
+}
+
+static void
+store_put( fd_vm_jitcode_store_t * store,
+           uchar const             key[ static 32 ],
+           uint                    tier,
+           uchar const *           code,
+           ulong                   code_sz ) {
+  if( FD_UNLIKELY( code_sz>UINT_MAX || store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) return;
+  if( FD_UNLIKELY( store_query( store, key, tier ) ) ) return;
+  struct store_rec rec[1];
+  memset( rec, 0, sizeof(struct store_rec) );
+  rec->magic   = STORE_REC_MAGIC;
+  rec->tier    = tier;
+  rec->code_sz = (uint)code_sz;
+  memcpy( rec->key, key, 32UL );
+  store_rec_hash( rec, code, rec->hash );
+  /* Code first: a crash in between leaves no valid record header */
+  if( FD_UNLIKELY( !pwrite_all( store->fd, code, code_sz, store->sz+sizeof(struct store_rec) ) ||
+                   !pwrite_all( store->fd, rec, sizeof(struct store_rec), store->sz ) ) ) {
+    FD_LOG_WARNING(( "writing native code to the store failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    store->max_sz = 0UL; /* stop */
+    return;
+  }
+  if( FD_LIKELY( store_idx_add( store, rec, store->sz ) ) ) store->sz += sizeof(struct store_rec)+code_sz;
+}

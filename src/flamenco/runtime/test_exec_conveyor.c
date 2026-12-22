@@ -545,7 +545,7 @@ test_end_to_end_runtime( fd_svm_mini_t * mini ) {
      Test C: Negative Spoofed-SPL-Token SHA-256 Guard Rejection + P1.1 Config Smoke
      ------------------------------------------------------------------------ */
   {
-    FD_TEST( fd_vm_trjitt_init_pre_sandbox( NULL, "interp", 0U ) == 0 );
+    FD_TEST( fd_vm_trjitt_init( NULL, "interp", 0U ) == 0 );
     fd_exec_conveyor_set_token_fastpath( 1 );
     FD_TEST( fd_exec_conveyor_get_token_fastpath() == 1 );
     fd_exec_conveyor_set_strict_vm_cpi( 1 );

@@ -41,6 +41,17 @@ setup_topo_progcache( fd_topo_t *  topo,
                       ulong        txn_max,
                       ulong        wksp_size );
 
+/* Native code (see discof/jit).  setup_topo_jit_enabled validates the
+   configuration and returns whether it is on.  If so, the caller adds
+   the jit tiles and then calls setup_topo_jit once all execution tiles
+   and the program cache exist. */
+int
+setup_topo_jit_enabled( fd_config_t const * config );
+
+void
+setup_topo_jit( fd_topo_t *         topo,
+                fd_config_t const * config );
+
 fd_topo_obj_t *
 setup_topo_bpf_frames( fd_topo_t *  topo,
                        char const * wksp_name,

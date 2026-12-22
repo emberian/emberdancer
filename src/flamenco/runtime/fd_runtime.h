@@ -219,6 +219,13 @@ struct fd_txn_in {
   /* 0-indexed position of this txn within its block. */
   ulong index_in_slot;
 
+  /* If not NULL, the addresses the transaction's lookup tables resolve
+     to, addr_table_adtl_cnt of them, writable ones first: exactly what
+     fd_runtime_load_txn_address_lookup_tables yields for the parent
+     fork, slot and slot hashes of the bank the transaction executes in.
+     For schedulers that had to resolve them already. */
+  fd_pubkey_t const * resolved_alt;
+
   struct {
     int            is_bundle;
     fd_txn_out_t * prev_txn_outs[ FD_PACK_MAX_TXN_PER_BUNDLE ];

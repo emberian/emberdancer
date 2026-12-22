@@ -75,6 +75,7 @@ static struct { char const * name; uint flags; } const TILE_CLASS[] = {
   { "admin",  FLOATING                     },
   { "failov", FLOATING                     },
   { "snapsv", FLOATING|PIN_EFF             },
+  { "jit",    FLOATING                     },
   { "snapmk", FLOATING                     },
   { "snapzp", FLOATING                     },
   { "snaprd", FLOATING                     },

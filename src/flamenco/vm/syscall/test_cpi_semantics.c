@@ -2,6 +2,7 @@
 
 #include "fd_vm_syscall.h"
 #include "../test_vm_util.h"
+#include "../fd_vm_trjitt.h"
 #include "../../runtime/fd_system_ids.h"
 #include "../../runtime/fd_pubkey_utils.h"
 #include "../../runtime/fd_borrowed_account.h"
@@ -2431,6 +2432,7 @@ main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
+  FD_TEST( !fd_vm_trjitt_init_from_env() );
 
   test_escalation_writable                    ( mini );
   test_signer_demotion                        ( mini );

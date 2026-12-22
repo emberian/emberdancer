@@ -84,6 +84,10 @@ fd_topo_run_tile( fd_topo_t *          topo,
   if( FD_UNLIKELY( tile_run->privileged_init ) )
     tile_run->privileged_init( topo, tile );
 
+  /* A tile may continue in a child process from here (see the jit tile) */
+  pid = fd_sandbox_getpid();
+  tid = fd_sandbox_gettid();
+
   ulong allow_fds_offset = 0UL;
   int allow_fds[ FD_SANDBOX_ALLOWED_FD_CNT_MAX ];
   for( ulong i=0UL; i<FD_SANDBOX_ALLOWED_FD_CNT_MAX; i++ ) allow_fds[ i ] = -1;

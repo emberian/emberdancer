@@ -2477,11 +2477,41 @@ telemetry = true
         # hugepages are in use by another process.
         min_size = true
 
-    # Pre-sandbox Emberdancer native sBPF JIT & verified CPI configuration
-    # propagated across fork+execve into execrp / execle tiles before
-    # fd_sandbox_enter clears filesystem access and installs seccomp.
+    # Native execution of sBPF programs.
     [development.emberdancer]
+        # Path of the JIT compiler library.  Loaded by the jit tiles
+        # only.
         trjitt_lib = ""
+
+        # "interp" runs every program on the interpreter.
+        #
+        # The other modes add jit tiles, which compile programs to
+        # native code and share it with all execution tiles.  Programs
+        # that are not compiled yet are interpreted.  "quick" uses the
+        # fast compiler, "full" the optimizing one, and "tiered" the
+        # fast one first and then the optimizing one for programs that
+        # are used a lot.
         vm_mode = "interp"
-        jit_workers = 0
+
+        # Number of jit tiles.  One keeps up with a running validator;
+        # more shorten the time after a start until most programs run
+        # natively.
+        jit_tile_count = 1
+
+        # Memory for native code.  The least recently used programs are
+        # evicted when it is full.  500 programs, about what mainnet
+        # uses within a few minutes, take up to 900 MiB.
+        jit_code_size_mib = 1024
+
+        # File that keeps compiled programs across restarts, so that a
+        # restarted validator does not compile them again.  Each jit
+        # tile appends its index to the name.  Empty disables it.  The
+        # contents are executed: the file must not be writable by other
+        # users.
+        jit_store_path = ""
+        jit_store_size_mib = 4096
+
+        # Run plain SPL Token transfers directly instead of in the VM.
+        # Applies only to the known program binary, in cases whose
+        # compute unit cost is a constant, and has the same effects.
         token_cpi_fastpath = false

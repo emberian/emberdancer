@@ -302,7 +302,10 @@ fd_config_extract_pod( uchar *       pod,
 
   CFG_POP      ( cstr,   development.emberdancer.trjitt_lib               );
   CFG_POP      ( cstr,   development.emberdancer.vm_mode                  );
-  CFG_POP      ( uint,   development.emberdancer.jit_workers              );
+  CFG_POP      ( ulong,  development.emberdancer.jit_tile_count           );
+  CFG_POP      ( ulong,  development.emberdancer.jit_code_size_mib        );
+  CFG_POP      ( cstr,   development.emberdancer.jit_store_path           );
+  CFG_POP      ( ulong,  development.emberdancer.jit_store_size_mib       );
   CFG_POP      ( bool,   development.emberdancer.token_cpi_fastpath       );
 
   CFG_POP      ( bool,   development.hugetlbfs.min_size                   );

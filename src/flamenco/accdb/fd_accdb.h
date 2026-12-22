@@ -583,6 +583,18 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
                           ulong *             out_lamports,
                           uint *              out_data_len );
 
+/* fd_accdb_prefetch hints that cnt accounts are about to be acquired at
+   fork_id: it brings their index entries and the first bytes of those
+   that are in the cache closer to this core.  It takes no reference,
+   reads nothing from disk, and may run while other joins write the same
+   accounts on the same fork. */
+
+void
+fd_accdb_prefetch( fd_accdb_t *        accdb,
+                   fd_accdb_fork_id_t  fork_id,
+                   ulong               cnt,
+                   fd_pubkey_t const * pubkeys );
+
 /* fd_accdb_reset clears in-memory index state and re-establishes pool
    joins.  Generation and request/completion counters are preserved.
    The on-disk file is not truncated.

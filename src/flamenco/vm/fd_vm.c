@@ -622,6 +622,7 @@ fd_vm_init(
   /* In SBPF V3, bytecode starts at vaddr 0x100000000 exactly, so
      text_off from the POV of the VM is 0.
      https://github.com/anza-xyz/sbpf/blob/v0.27.0/src/interpreter.rs#L573 */
+  vm->region_changed_cnt                     = 0U;
   vm->text_off                               = FD_VM_SBPF_ENABLE_LOWER_RODATA_VADDR( sbpf_version ) ? 0UL : text_off;
   vm->text_sz                                = text_sz;
   vm->entry_pc                               = entry_pc;
@@ -702,6 +703,14 @@ fd_vm_mem_haddr_slow( fd_vm_t *     vm,
     if( FD_LIKELY( need<=cap ) ) {
       if( region==FD_VM_STACK_REGION ) fd_vm_stack_grow( vm, need );
       else                             fd_vm_heap_grow ( vm, need );
+      /* Native code publishes less of its zeroed stack and heap for
+         stores than for loads, to learn how far stores reach.  Extend
+         the store side to cover this one.  (write does not tell: some
+         callers translate a store address with write==0.) */
+      if( vm_region_sz==vm->region_st_sz && FD_UNLIKELY( vm->region_st_sz[ region ]<need ) ) {
+        ulong clean = fd_ulong_if( region==FD_VM_STACK_REGION, vm->stack_clean, vm->heap_clean );
+        vm->region_st_sz[ region ] = (uint)fd_ulong_min( fd_ulong_align_up( need, FD_VM_GROW_MIN ), clean );
+      }
       region_sz = (ulong)vm_region_sz[ region ]; /* republished by grow */
       sz_max    = region_sz - fd_ulong_min( offset, region_sz );
     }

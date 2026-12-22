@@ -1,6 +1,7 @@
 #include "fd_vm.h"
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
+#include "fd_vm_trjitt.h"
 #include "test_vm_util.h"
 #include "../log_collector/fd_log_collector.h"
 #include "../runtime/fd_bank.h"
@@ -1126,6 +1127,7 @@ int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  FD_TEST( !fd_vm_trjitt_init_from_env() );
 
   char const * name     = fd_env_strip_cmdline_cstr ( &argc, &argv, "--wksp",      NULL, NULL            );
   char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",   NULL, "gigantic"      );

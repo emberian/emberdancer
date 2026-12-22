@@ -2,8 +2,26 @@
 #define HEADER_fd_src_flamenco_vm_fd_vm_trjitt_h
 
 #include "fd_vm.h"
+#include "fd_vm_jitcode.h"
 
-/* Execution modes selectable via EMBERDANCER_VM_MODE (or TRJITT_OPT_PRESET):
+/* fd_vm_trjitt runs sBPF programs as native code produced by an
+   external JIT library.  There are two ways to use it:
+
+     Shared   A compiler tile loads the library and publishes code in a
+              shared region (fd_vm_jitcode.h).  Execution tiles call
+              fd_vm_trjitt_attach before they enter their sandbox.  They
+              never load the library and never compile.
+
+     Private  The library is loaded into the executing process
+              (fd_vm_trjitt_init) and compiles there, on background
+              threads or in place.  For tests and benchmarks: none of it
+              is possible inside a tile's sandbox.
+
+   Until one of the two is called everything runs on the interpreter.
+   Nothing happens at process start, whatever the environment holds.
+
+   Private modes, by name (EMBERDANCER_VM_MODE or TRJITT_OPT_PRESET for
+   fd_vm_trjitt_init_from_env):
    - "tiered"  : Zero-stall 3-tier execution (default when EMBERDANCER_TRJITT_LIB
                  or TRJITT_LIB is configured). Cold calls enqueue a non-blocking
                  background compile job and execute immediately on Firedancer's
@@ -44,6 +62,8 @@ struct fd_vm_trjitt_stats {
   ulong max_exec_stall_ns;
   ulong scratch_clean_ticks; /* fd_tickcount ticks spent re-zeroing the per-depth scratch stack and heap */
   ulong digest_ticks;        /* fd_tickcount ticks spent hashing program code for the JIT cache key      */
+  ulong scratch_bytes;       /* scratch bytes the re-zeroing looked at */
+  ulong store_extends;       /* native stores past the part of the stack or heap open to them */
 };
 typedef struct fd_vm_trjitt_stats fd_vm_trjitt_stats_t;
 
@@ -59,26 +79,50 @@ fd_vm_exec_notrace_interp( fd_vm_t * vm );
 int
 fd_vm_trjitt_exec_notrace( fd_vm_t * vm );
 
-/* Fast O(1) progcache-keyed execution entrypoint used by bpf_execute.
-   Avoids bytecode hashing by keying on (prog_pubkey, deploy_slot, feature_slot,
-   text_sz, text_off, entry_pc, sbpf_version, syscall_set). */
+/* Execute vm, whose program is the one in rec.  Used by bpf_execute. */
 int
 fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
                              struct fd_progcache_rec const * rec );
 
-/* Pre-sandbox initialization hook for normal Firedancer tile launches
-   (execrp / execle privileged_init, before fd_sandbox_enter clears filesystem
-   access, unshares user namespaces, and installs seccomp filters).
-   Pre-loads libleansvm_jit.so via dlopen, configures execution mode and
-   optional background worker count (pass workers=0 when unshare(CLONE_NEWUSER)
-   requires a single-threaded tile process), and pre-allocates the calling
-   tile thread's LA48 stack/heap scratch frames across all SIMD-0268 CPI depths.
-   Returns 0 if native backend is ready (or mode is "interp"), -1 on load failure
-   (falling back cleanly to C interpreter). */
+/* fd_vm_trjitt_attach makes this process run programs from the given
+   shared code region.  code is mapped read-execute, ctl read-write.
+   Allocates the calling thread's buffers and reader slot, so a
+   single-threaded tile makes no system call afterwards.  Returns 0, or
+   -1 if the regions are unusable, in which case the process stays on
+   the interpreter. */
 int
-fd_vm_trjitt_init_pre_sandbox( char const * lib_path,
-                               char const * mode_str,
-                               uint         workers );
+fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
+                     fd_vm_jitcode_ctl_t *   ctl );
+
+/* fd_vm_trjitt_compiler loads the library at lib_path and describes it
+   as a compiler for fd_vm_jitcode_svc_init.  out->id covers the library
+   file and the CPU's features.  Returns NULL on failure (logged). */
+fd_vm_jitcode_compiler_t *
+fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
+                       char const *               lib_path );
+
+/* fd_vm_trjitt_compiler_warm compiles a trivial program at both tiers,
+   which starts the library's runtime, and runs a few to find out
+   compiler->frame_{base,sz} and whether the library handles accounts
+   that grow.  Returns 1 on success, 0 if the compiler does not work or
+   is too old to be used. */
+int
+fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler );
+
+/* fd_vm_trjitt_init loads the library at lib_path (NULL: linked into
+   the process) for private use in the given mode, with workers
+   background compile threads in "tiered" mode.  Returns 0 on success or
+   if the mode is "interp", -1 if the library cannot be used, in which
+   case the process stays on the interpreter. */
+int
+fd_vm_trjitt_init( char const * lib_path,
+                   char const * mode_str,
+                   uint         workers );
+
+/* fd_vm_trjitt_init_from_env calls fd_vm_trjitt_init with the library
+   named by EMBERDANCER_TRJITT_LIB (or TRJITT_LIB), if there is one. */
+int
+fd_vm_trjitt_init_from_env( void );
 
 /* Ends compilation for the life of the process: waits up to
    drain_timeout_ms for queued background compiles, stops and joins the
@@ -91,7 +135,7 @@ fd_vm_trjitt_init_pre_sandbox( char const * lib_path,
 void
 fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms );
 
-/* Query current mode (initializes dlopen / worker pool on first call). */
+/* Query current mode. */
 int
 fd_vm_trjitt_mode( void );
 

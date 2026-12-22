@@ -13,10 +13,9 @@
         Loader management transactions, unresolved lookups and duplicate
         keys become serial barriers.
      3. Program-cache prewarm: the block's top-level programs that were
-        not seen in recent blocks are pulled into the program cache on all
-        workers at once, so a cold program is loaded and verified in
-        parallel with the others instead of inside the first transaction
-        that happens to invoke it.
+        not seen in recent blocks are loaded next to execution by all
+        workers but the first, a bounded number ahead of runnable
+        transactions and the rest only by otherwise idle workers.
      4. Dataflow execution of the DAG: a transaction becomes runnable when
         every transaction it conflicts with has committed.  Workers execute
         and commit without holding a shared lock; the scheduler lock covers
@@ -24,7 +23,11 @@
         the GPU as a batch (fd_vm_gpu_exec_wave).
      5. Telescoped out-of-band LtHash: an account written k times in a
         block is hashed twice (first pre-state, final post-state) instead
-        of 2k times, in one parallel fold after the last transaction. */
+        of 2k times, in one parallel fold after the last transaction.
+
+   It is a replay harness, not a validator component: it runs without
+   the status cache, so it does not reject duplicate transactions, and
+   pool creation refuses a runtime that has one. */
 
 #include "fd_runtime.h"
 #include "fd_bank.h"
@@ -74,7 +77,7 @@ struct fd_exec_wave_stats {
   double engine_probe_ms;    /* time both engines took to decline the block (0 if one took it) */
   double sigverify_ms;
   double dag_ms;
-  double prewarm_ms;         /* parallel program-cache prewarm before execution */
+  double prewarm_cum_ms;     /* worker time loading programs ahead of use, next to execution */
   ulong  prewarm_cnt;        /* programs it pulled (not seen in recent blocks)  */
   double exec_wall_ms;
   double vm_cpu_cum_ms;
@@ -87,6 +90,7 @@ struct fd_exec_wave_stats {
      exec_cum_ms.  load/exec/commit/sched/idle are zero for a block
      taken by a block engine. */
   double load_cum_ms;        /* account load + pre-execution checks        */
+  double load_acct_cum_ms;   /* of which: resolving and acquiring accounts */
   double exec_cum_ms;        /* fd_execute_txn, VM included                */
   double commit_cum_ms;      /* pre-state capture + fd_runtime_commit_txn  */
   double sched_cum_ms;       /* scheduler lock held or contended           */

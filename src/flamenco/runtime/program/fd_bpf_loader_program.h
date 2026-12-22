@@ -521,14 +521,13 @@ int
 fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * instr_ctx );
 
 /* fd_bpf_loader_program_prewarm loads program_id into the program cache
-   of bank's fork if it is a deployed BPF program that is visible in
-   bank's slot, exactly as the first instruction to invoke it would, and
-   does nothing otherwise.  It reads the program (and programdata)
-   account through runtime->accdb at bank's fork, so call it before the
-   block's transactions run and with no accdb acquire open on runtime.
-   Safe to call concurrently from threads with their own runtime: the
-   cache admits one loader per program revision and lets different
-   programs load in parallel. */
+   for bank if it is an executable BPF program that is not cached yet,
+   and does nothing otherwise.  It reads the program (and programdata)
+   account through runtime->accdb at the fork of bank's parent, so it may
+   run next to transactions of bank that write those accounts.  Call it
+   with no accdb acquire open on runtime.  Threads with their own runtime
+   may call it concurrently: the cache admits one loader per program
+   revision and makes everyone else who needs it wait for that one. */
 
 void
 fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,

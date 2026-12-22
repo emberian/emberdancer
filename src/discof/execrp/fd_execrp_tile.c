@@ -9,7 +9,7 @@
 #include "../../flamenco/runtime/fd_runtime.h"
 #include "../../flamenco/runtime/fd_executor.h"
 #include "../../flamenco/runtime/fd_exec_conveyor.h"
-#include "../../flamenco/vm/fd_vm_trjitt.h"
+#include "../jit/fd_jit_tile.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
@@ -448,16 +448,8 @@ privileged_init( fd_topo_t const *      topo,
   fd_execrp_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_execrp_tile_t), sizeof(fd_execrp_tile_t) );
   FD_TEST( fd_rng_secure( &ctx->ed25519_cache_seed, sizeof(ulong) ) );
 
-  char const * ed_lib  = fd_pod_query_cstr( topo->props, "emberdancer.trjitt_lib", NULL );
-  char const * ed_mode = fd_pod_query_cstr( topo->props, "emberdancer.vm_mode", "interp" );
-  uint         ed_wkrs = fd_pod_query_uint( topo->props, "emberdancer.jit_workers", 0U );
-  int          ed_fast = fd_pod_query_int ( topo->props, "emberdancer.token_cpi_fastpath", 0 );
-  if( FD_UNLIKELY( (ed_lib && ed_lib[0]) || (ed_mode && strcmp( ed_mode, "interp" )!=0) ) ) {
-    (void)fd_vm_trjitt_init_pre_sandbox( ed_lib, ed_mode, ed_wkrs );
-  }
-  if( FD_UNLIKELY( ed_fast ) ) {
-    fd_exec_conveyor_set_token_fastpath( 1 );
-  }
+  fd_jit_attach( topo );
+  fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );
 }
 
 static void
@@ -497,6 +489,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( footer_cache_obj_id==ULONG_MAX || ctx->footer_cache );
 
   ctx->txn_in.bundle.is_bundle = 0;
+  ctx->txn_in.resolved_alt     = NULL;
   ctx->tile_idx = tile->kind_id;
 
   ulong banks_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "banks" );

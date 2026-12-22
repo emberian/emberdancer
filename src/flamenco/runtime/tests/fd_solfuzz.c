@@ -5,9 +5,13 @@
 #include "../fd_bank.h"
 #include "../fd_runtime_stack_tmpl.h"
 #include "../fd_runtime.h"
+#include "../fd_exec_conveyor.h"
 #include "../fd_exec_wave.h"
+#include "../../vm/fd_vm_trjitt.h"
+#include "fd_jit_harness.h"
 #include "../../progcache/fd_progcache_admin.h"
 #include <errno.h>
+#include <stdio.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include "../../../util/shmem/fd_shmem_private.h"
@@ -74,6 +78,30 @@ void
 fd_wksp_demand_paged_delete( fd_wksp_t * wksp ) {
   fd_shmem_leave_anonymous( wksp, NULL );
   FD_TEST( fd_wksp_delete( fd_wksp_leave( wksp ) ) );
+}
+
+/* Sets up native code as the environment asks: in "tiered" mode through
+   the shared code region the validator's tiles use, compiled by
+   background threads of this process, otherwise privately. */
+static fd_jit_harness_t *
+jit_setup( fd_progcache_join_t const * progcache ) {
+  char const * lib  = getenv( "EMBERDANCER_TRJITT_LIB" );
+  if( !lib || !*lib ) lib = getenv( "TRJITT_LIB" );
+  if( !lib || !*lib ) return NULL;
+  char const * mode = getenv( "EMBERDANCER_VM_MODE" );
+  if( mode && *mode && strcmp( mode, "tiered" ) ) {
+    fd_vm_trjitt_init_from_env();
+    return NULL;
+  }
+  char const * threads = getenv( "EMBERDANCER_JIT_WORKERS" );
+  char const * pol     = getenv( "EMBERDANCER_JIT_POLICY" );
+  uint policy = ( pol && !strcmp( pol, "quick" ) ) ? FD_VM_JITCODE_POLICY_QUICK :
+                ( pol && !strcmp( pol, "full"  ) ) ? FD_VM_JITCODE_POLICY_FULL  : FD_VM_JITCODE_POLICY_TIERED;
+  fd_jit_harness_t * h = fd_jit_harness_new( lib, progcache, policy, 2UL<<30,
+                                             (threads && *threads) ? fd_cstr_to_uint( threads ) : 3U,
+                                             getenv( "EMBERDANCER_JIT_CPUS" ), getenv( "EMBERDANCER_JIT_STORE" ) );
+  if( FD_UNLIKELY( !h ) ) FD_LOG_ERR(( "setting up native code from %s failed", lib ));
+  return h;
 }
 
 fd_solfuzz_runner_t *
@@ -205,6 +233,7 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
   runner->enable_vm_tracing = options->enable_vm_tracing;
   FD_TEST( runner->progcache->join->shmem );
 
+  runner->jit = jit_setup( runner->progcache->join );
   if( wave_enabled ) {
     runner->wave_pool = fd_exec_wave_pool_create(
         shmem, accdb_fd, pcache_mem, bpf_frames_shmem, accdb, runner->runtime, 0U );
@@ -240,6 +269,27 @@ fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
   if( runner->wave_pool ) {
     fd_exec_wave_pool_destroy( runner->wave_pool );
     runner->wave_pool = NULL;
+  }
+  if( getenv( "EMBERDANCER_VM_REPORT" ) ) {
+    fd_exec_conveyor_stats_t cs[1];
+    fd_exec_conveyor_get_stats( cs );
+    fprintf( stderr, "token transfers run directly %lu (Token-2022 %lu), checked against the VM %lu, left to the VM %lu\n",
+             cs->token_fastpath_spl_hits, cs->token_fastpath_t22_hits, cs->token_fastpath_verified, cs->token_fastpath_fallbacks );
+  }
+  if( runner->jit ) {
+    if( getenv( "EMBERDANCER_VM_REPORT" ) ) {
+      fd_vm_trjitt_stats_t    vs[1];
+      fd_vm_jitcode_stats_t   js[1];
+      fd_vm_trjitt_get_stats( vs );
+      *js = fd_jit_harness_code( runner->jit )->stats;
+      fprintf( stderr,
+               "native calls %lu interp_tier0 %lu scratch_clean_ticks %lu scratch_bytes %lu store_extends %lu compiles (quick %lu full %lu reject %lu) "
+               "shared %lu store %lu stale %lu evictions %lu programs %lu bytes %lu\n",
+               vs->native_calls, vs->tier0_interp_calls, vs->scratch_clean_ticks, vs->scratch_bytes, vs->store_extends, js->quick_compiles, js->full_compiles,
+               js->rejects, js->shared_hits, js->store_hits, js->stale_requests, js->evictions, js->entry_cnt, js->code_bytes );
+    }
+    fd_jit_harness_delete( runner->jit );
+    runner->jit = NULL;
   }
 
   /* accdb cleanup is handled by the memfd close */

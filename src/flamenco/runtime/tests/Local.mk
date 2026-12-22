@@ -3,6 +3,8 @@ $(call add-hdrs,fd_solfuzz.h)
 $(call add-objs,fd_solfuzz,fd_flamenco_test)
 $(call add-objs,fd_solfuzz_exec,fd_flamenco_test)
 $(call add-objs,fd_sol_compat,fd_flamenco_test)
+$(call add-hdrs,fd_jit_harness.h)
+$(call add-objs,fd_jit_harness,fd_flamenco_test)
 
 $(call add-hdrs,fd_dump_pb.h)
 $(call add-objs,fd_dump_pb,fd_flamenco)

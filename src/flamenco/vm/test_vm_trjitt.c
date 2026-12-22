@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "fd_vm.h"
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
@@ -13,6 +14,16 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* CPU time of the calling thread: unlike wall time, it does not grow
+   when a busy machine takes the CPU away. */
+static long
+thread_cpu_ns( void ) {
+  struct timespec ts;
+  FD_TEST( !clock_gettime( CLOCK_THREAD_CPUTIME_ID, &ts ) );
+  return ts.tv_sec*1000000000L + ts.tv_nsec;
+}
 
 static void
 make_rec( fd_progcache_rec_t * rec,
@@ -116,6 +127,107 @@ test_scratch_stack_and_256k_heap_isolation( fd_exec_instr_ctx_t * instr_ctx ) {
   }
 
   FD_LOG_NOTICE(( "PASS: test_scratch_stack_and_256k_heap_isolation" ));
+}
+
+/* 1b. What a program leaves on its stack and heap is gone for the next
+       one, however it got there.  A program that calls itself depth
+       times, writes a word at the bottom and top of every frame, and at
+       the deepest point writes one place in the stack and one in the
+       heap, each either itself or through sol_memset_, is followed by
+       one that reads every byte.  With EMBERDANCER_JIT_SCRATCH_CHECK
+       the backend also checks its own bounds after every run. */
+static ulong
+test_leftovers( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  uint const memset_hash = 0x3770fb22U;
+  /* r1 = depth; r6 = stack vaddr, r7 = heap vaddr, r8 = use the syscall */
+  ulong dirty[] = {
+    /*  0 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 0x5aU ),
+    /*  1 */ fd_vm_instr( FD_SBPF_OP_STXDW,    10, 2, -8, 0U ),
+    /*  2 */ fd_vm_instr( FD_SBPF_OP_STXDW,    10, 2, -4096, 0U ),
+    /*  3 */ fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   1, 0, 3, 0U ),
+    /*  4 */ fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1, 0, 0, (uint)-1 ),
+    /*  5 */ fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0, 1, 0, fd_pchash( 0U ) ),
+    /*  6 */ fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0U ),
+    /*  7 */ fd_vm_instr( FD_SBPF_OP_JNE_IMM,   8, 0, 4, 0U ),
+    /*  8 */ fd_vm_instr( FD_SBPF_OP_STXDW,     6, 2, 0, 0U ),
+    /*  9 */ fd_vm_instr( FD_SBPF_OP_STXDW,     7, 2, 0, 0U ),
+    /* 10 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U ),
+    /* 11 */ fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0U ),
+    /* 12 */ fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1, 6, 0, 0U ),
+    /* 13 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 0x5aU ),
+    /* 14 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 8U ),
+    /* 15 */ fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0, 0, 0, memset_hash ),
+    /* 16 */ fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1, 7, 0, 0U ),
+    /* 17 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 0x5aU ),
+    /* 18 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 8U ),
+    /* 19 */ fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0, 0, 0, memset_hash ),
+    /* 20 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U ),
+    /* 21 */ fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0U ),
+  };
+  /* r0 = OR of all of [r1,r1+r3) and [r2,r2+r3) */
+  ulong reader[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0, 0,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     4, 1,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0, 4,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     4, 2,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0, 4,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1, 0,  0, 8U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 2, 0,  0, 8U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 3, 0,  0, (uint)-8 ),
+    fd_vm_instr( FD_SBPF_OP_JNE_IMM,   3, 0, -8, 0U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0U ),
+  };
+  ulong const dirty_cnt = sizeof(dirty)/8UL, reader_cnt = sizeof(reader)/8UL;
+  static uchar dests_mem[ 1024 ] __attribute__((aligned(64)));
+  FD_TEST( fd_sbpf_calldests_footprint( dirty_cnt )<=sizeof(dests_mem) );
+  fd_sbpf_calldests_t * dests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( dests_mem, dirty_cnt ) );
+  fd_sbpf_calldests_insert( dests, 0UL );
+
+  fd_progcache_rec_t rec_d, rec_r;
+  make_rec( &rec_d, 0x1101UL, 0x1UL, 10UL );
+  make_rec( &rec_r, 0x1102UL, 0x1UL, 10UL );
+
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 7U, 0UL ) );
+  static ulong const edge[] = { 0UL, 8UL, 32752UL, 32760UL, 32764UL, 32768UL, 65528UL, 65536UL, 131064UL, 131072UL, 262128UL, 262136UL };
+  ulong runs = 0UL;
+  for( ulong i=0UL; i<1200UL; i++ ) {
+    ulong depth = i<63UL ? i : fd_rng_ulong_roll( rng, fd_rng_uint_roll( rng, 2U ) ? 6UL : 63UL );
+    ulong soff  = fd_rng_uint_roll( rng, 2U ) ? edge[ fd_rng_uint_roll( rng, 12U ) ] : fd_rng_ulong_roll( rng, FD_VM_STACK_MAX-7UL );
+    ulong hoff  = fd_rng_uint_roll( rng, 2U ) ? edge[ fd_rng_uint_roll( rng, 12U ) ] : fd_rng_ulong_roll( rng, FD_VM_HEAP_MAX -7UL );
+    int   err[ 2 ]; ulong cu[ 2 ];
+    for( ulong native=0UL; native<2UL; native++ ) {
+      ulong regs[ FD_VM_REG_CNT ] = {0};
+      regs[ 1 ]  = depth;
+      regs[ 6 ]  = FD_VM_MEM_MAP_STACK_REGION_START+soff;
+      regs[ 7 ]  = FD_VM_MEM_MAP_HEAP_REGION_START +hoff;
+      regs[ 8 ]  = i&1UL;
+      regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_MAX, 10000UL, (uchar const *)dirty, sizeof(dirty), dirty, dirty_cnt, 0UL, sizeof(dirty),
+                           0UL, dests, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+      err[ native ] = native ? fd_vm_exec_cached( vm, &rec_d ) : fd_vm_exec_notrace_interp( vm );
+      cu [ native ] = vm->cu;
+    }
+    if( FD_UNLIKELY( err[ 0 ]!=FD_VM_SUCCESS || err[ 1 ]!=err[ 0 ] || cu[ 1 ]!=cu[ 0 ] ) )
+      FD_LOG_ERR(( "depth %lu stack %lu heap %lu syscall %lu: interpreter err %d cu %lu, backend err %d cu %lu", depth, soff, hoff, i&1UL, err[ 0 ], cu[ 0 ], err[ 1 ], cu[ 1 ] ));
+
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    regs[ 1 ]  = FD_VM_MEM_MAP_STACK_REGION_START;
+    regs[ 2 ]  = FD_VM_MEM_MAP_HEAP_REGION_START;
+    regs[ 3 ]  = FD_VM_STACK_MAX;
+    regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_MAX, 1000000UL, (uchar const *)reader, sizeof(reader), reader, reader_cnt, 0UL, sizeof(reader),
+                         0UL, NULL, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec_r )==FD_VM_SUCCESS );
+    if( FD_UNLIKELY( vm->reg[ 0 ] ) ) FD_LOG_ERR(( "depth %lu stack %lu heap %lu syscall %lu left 0x%lx behind", depth, soff, hoff, i&1UL, vm->reg[ 0 ] ));
+    runs += 2UL;
+    if( !( i%200UL ) ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+  FD_LOG_NOTICE(( "PASS: test_leftovers" ));
+  return runs;
 }
 
 /* 2. COW Region 0 + Account Resize via sol_memset_ followed by direct native store
@@ -300,6 +412,7 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
   large_prog[1023] = fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U );
 
   long max_call_ns     = 0L;
+  long max_call_cpu_ns = 0L;
   long sum_call_ns     = 0L;
   long samples[ 2048 ];
   for( uint i = 0U; i < 2048U; i++ ) {
@@ -314,9 +427,11 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
                          (uchar const *)large_prog, 1024UL * sizeof(ulong),
                          large_prog, 1024UL, 0UL, 1024UL * sizeof(ulong),
                          0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
+    long c0 = thread_cpu_ns();
     long t0 = fd_log_wallclock();
     int err = fd_vm_exec_cached( vm, &cold_rec );
     long dt = fd_log_wallclock() - t0;
+    max_call_cpu_ns = fd_long_max( max_call_cpu_ns, thread_cpu_ns() - c0 );
     FD_TEST( err == FD_VM_SUCCESS );
     ulong expected_r0 = (ulong)(i + 1U) + 1021UL + (ulong)((i & 7U) + 1U);
     FD_TEST( vm->reg[0] == expected_r0 );
@@ -339,17 +454,20 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
 
   fd_vm_trjitt_stats_t st_end;
   fd_vm_trjitt_get_stats( &st_end );
-  FD_LOG_NOTICE(( "PASS: cold_burst_2048x8KiB mode=%d workers=%u sum=%.3f ms p50=%.3f ms p99=%.3f ms max_single=%.3f ms max_enqueue_stall=%.3f ms drops=%lu",
+  FD_LOG_NOTICE(( "PASS: cold_burst_2048x8KiB mode=%d workers=%u sum=%.3f ms p50=%.3f ms p99=%.3f ms max_single=%.3f ms max_single_cpu=%.3f ms max_enqueue_stall=%.3f ms drops=%lu",
                   st_end.mode, st_end.bg_workers,
                   (double)sum_call_ns / 1e6,
                   (double)samples[ 1024 ] / 1e6,
                   (double)samples[ 2027 ] / 1e6,
                   (double)max_call_ns / 1e6,
+                  (double)max_call_cpu_ns / 1e6,
                   (double)st_end.max_exec_stall_ns / 1e6,
                   st_end.queue_drops ));
   if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED ) {
-    /* Verify zero synchronous compile stall (< 2 ms worst-case even under heavy contention) */
-    FD_TEST( max_call_ns < 2000000L );
+    /* No call compiles (CPU time), and calls do not wait for a compile
+       (wall time, where single calls can lose the CPU for longer) */
+    FD_TEST( max_call_cpu_ns < 2000000L );
+    FD_TEST( samples[ 1024 ] < 2000000L );
   }
 }
 
@@ -481,6 +599,8 @@ int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  FD_TEST( !setenv( "EMBERDANCER_JIT_SCRATCH_CHECK", "1", 1 ) );
+  FD_TEST( !fd_vm_trjitt_init_from_env() );
 
   fd_exec_instr_ctx_t * instr_ctx = calloc( 1UL, sizeof(fd_exec_instr_ctx_t) );
   fd_runtime_t *        runtime   = calloc( 1UL, sizeof(fd_runtime_t) );
@@ -491,6 +611,19 @@ main( int     argc,
   test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
 
   test_scratch_stack_and_256k_heap_isolation( instr_ctx );
+  {
+    fd_vm_trjitt_stats_t st0, st1;
+    fd_vm_trjitt_get_stats( &st0 );
+    ulong runs = test_leftovers( instr_ctx );
+    fd_vm_trjitt_get_stats( &st1 );
+    if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP ) {
+      ulong native = st1.native_calls-st0.native_calls;
+      FD_LOG_NOTICE(( "%lu of %lu runs native, %lu bytes looked at per run, %lu stores extended the open part",
+                      native, runs, ( st1.scratch_bytes-st0.scratch_bytes )/fd_ulong_max( native, 1UL ), st1.store_extends-st0.store_extends ));
+      FD_TEST( native>runs/2UL && st1.store_extends>st0.store_extends );
+      FD_TEST( ( st1.scratch_bytes-st0.scratch_bytes )/native<FD_VM_STACK_MAX ); /* the bound is in effect */
+    }
+  }
   test_cow_region0_and_syscall_account_growth( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );

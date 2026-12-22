@@ -5,6 +5,7 @@
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/runtime/fd_txncache_shmem.h"
 #include "../../flamenco/progcache/fd_progcache.h"
+#include "../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
 #include "../../disco/shred/fd_rnonce_ss.h"
@@ -69,6 +70,56 @@ fd_topo_obj_callbacks_t fd_obj_cb_progcache = {
   .footprint = progcache_footprint,
   .align     = progcache_align,
   .new       = progcache_new,
+};
+
+static ulong
+jitcode_align( fd_topo_t const *     topo FD_FN_UNUSED,
+               fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_vm_jitcode_align();
+}
+
+static ulong
+jitcode_footprint( fd_topo_t const *     topo,
+                   fd_topo_obj_t const * obj ) {
+  return fd_vm_jitcode_footprint( VAL("code_sz") );
+}
+
+static void
+jitcode_new( fd_topo_t const *     topo,
+             fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_vm_jitcode_new( fd_topo_obj_laddr( topo, obj->id ), VAL("code_sz"), (uint)VAL("policy") ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_jitcode = {
+  .name      = "jitcode",
+  .footprint = jitcode_footprint,
+  .align     = jitcode_align,
+  .new       = jitcode_new,
+};
+
+static ulong
+jitctl_align( fd_topo_t const *     topo FD_FN_UNUSED,
+              fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_vm_jitcode_ctl_align();
+}
+
+static ulong
+jitctl_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                  fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_vm_jitcode_ctl_footprint();
+}
+
+static void
+jitctl_new( fd_topo_t const *     topo,
+            fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_vm_jitcode_ctl_new( fd_topo_obj_laddr( topo, obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_jitctl = {
+  .name      = "jitctl",
+  .footprint = jitctl_footprint,
+  .align     = jitctl_align,
+  .new       = jitctl_new,
 };
 
 static ulong

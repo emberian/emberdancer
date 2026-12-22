@@ -1,8 +1,9 @@
 #define _GNU_SOURCE
 #include "fd_vm_trjitt.h"
+#include "fd_vm_jitcode.h"
 #include "fd_vm_private.h"
 #include "syscall/fd_vm_syscall.h"
-#include "../progcache/fd_progcache_rec.h"
+#include "../progcache/fd_progcache_user.h"
 #include "../runtime/tests/fd_dump_pb.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
@@ -26,6 +27,9 @@
 
 #if defined(__x86_64__) && (defined(__AVX2__) || defined(__AVX512F__))
 #include <immintrin.h>
+#endif
+#if defined(__x86_64__)
+#include <cpuid.h>
 #endif
 
 /* ============================================================================
@@ -145,6 +149,7 @@ typedef int64_t     (*fn_trjitt_exec_t)( TrjittHostProgram const * prog, TrjittN
 typedef trjitt_fn_t (*fn_trjitt_fn_ptr_t)( TrjittHostProgram const * prog );
 typedef void        (*fn_trjitt_free_t)( TrjittHostProgram * prog );
 typedef uint64_t (*fn_trjitt_code_len_t)( TrjittHostProgram const * prog );
+typedef uint8_t const * (*fn_trjitt_code_ptr_t)( TrjittHostProgram const * prog );
 typedef int32_t  (*fn_trjitt_active_preset_t)( TrjittHostProgram const * prog );
 typedef int      (*fn_trjitt_enable_inline_mem_t)( TrjittNativeCtx * ctx );
 typedef void     (*fn_lean_init_thread_t)( void );
@@ -181,8 +186,19 @@ struct fd_vm_trjitt_scratch {
   ulong   stack_cap;
   uchar * heap;
   ulong   heap_cap;
+  uchar * jstack;    /* native stack the program runs on, FD_TRJITT_JSTACK_SZ bytes */
 };
 typedef struct fd_vm_trjitt_scratch fd_vm_trjitt_scratch_t;
+
+/* Native code runs on a stack of its own, so that what it leaves there
+   tells how deep the program's calls went.  The top WINDOW bytes, more
+   than FD_VM_MAX_CALL_DEPTH frames take, are zero before every run. */
+#define FD_TRJITT_JSTACK_SZ     (65536UL)
+#define FD_TRJITT_JSTACK_WINDOW (8192UL)
+
+/* Stack and heap bytes open to stores when a program starts, and the
+   step in which a store further out extends them. */
+#define FD_TRJITT_STORE_STEP    (32768UL)
 
 #define FD_TRJITT_DIGEST_MEMO_SETS (512U)
 #define FD_TRJITT_DIGEST_MEMO_MASK (FD_TRJITT_DIGEST_MEMO_SETS - 1U)
@@ -222,6 +238,8 @@ struct fd_vm_trjitt_tls {
   ulong                       depth;         /* current nested trjitt CPI scratch depth */
   ulong                       frames_cap;    /* allocated pointer slots */
   fd_vm_trjitt_scratch_t **   frames;        /* independent per-depth frames */
+  fd_vm_jitcode_exec_t        jitcode[1];    /* reader slot in the shared code region, if attached */
+  int                         jitcode_state; /* 0: not joined yet, 1: joined, -1: no slot left   */
   struct fd_vm_trjitt_tls *   rcu_next;      /* append-only global intrusive list for RCU */
   struct fd_vm_trjitt_tls *   free_next;     /* recycled TLS pool link on thread exit */
 
@@ -234,6 +252,8 @@ struct fd_vm_trjitt_tls {
   ulong                       stat_native_calls;
   ulong                       stat_scratch_clean_ticks; /* re-zeroing scratch stack/heap after native calls */
   ulong                       stat_digest_ticks;        /* SHA-256 of program code on a digest-memo miss    */
+  ulong                       stat_scratch_bytes;       /* scratch bytes looked at by the re-zeroing        */
+  ulong                       stat_store_extends;       /* times a store went past the open part            */
   uchar                       memo_hand[ FD_TRJITT_DIGEST_MEMO_SETS ];
   fd_vm_trjitt_digest_memo_t  digest_memo[ FD_TRJITT_DIGEST_MEMO_SETS ][ FD_TRJITT_DIGEST_MEMO_WAYS ];
 };
@@ -435,10 +455,17 @@ struct fd_vm_trjitt_global {
   int                           shutting_down;
   int                           sealed;        /* set by fd_vm_trjitt_seal_for_sandbox: no further compilation */
   int                           exec_cpu;
-  uint                          max_call_depth;
+  int                           scratch_check; /* EMBERDANCER_JIT_SCRATCH_CHECK: verify that the re-zeroing missed nothing */
+  uint                          frame_base;    /* fd_vm_jitcode_t::frame_{base,sz} of the library in this process */
+  uint                          frame_sz;
   ulong                         max_cpi_depth;
   ulong                         tier2_cu_threshold;
   ulong                         tier2_calls_threshold;
+
+  /* Shared code region (fd_vm_jitcode.h).  When attached, programs with
+     a program cache record run from it and nothing below is used. */
+  fd_vm_jitcode_t const *       shared_code;
+  fd_vm_jitcode_ctl_t *         shared_ctl;
 
   void *                        dl_handle;
   fn_trjitt_ctx_size_t          fn_ctx_size;
@@ -447,6 +474,7 @@ struct fd_vm_trjitt_global {
   fn_trjitt_fn_ptr_t            fn_fn_ptr;
   fn_trjitt_free_t              fn_free;
   fn_trjitt_code_len_t          fn_code_len;
+  fn_trjitt_code_ptr_t          fn_code_ptr;
   fn_trjitt_active_preset_t     fn_active_preset;
   fn_trjitt_enable_inline_mem_t fn_enable_inline_mem;
   fn_lean_init_thread_t         fn_lean_init_thread;
@@ -486,6 +514,8 @@ struct fd_vm_trjitt_global {
   ulong                         stat_native_calls;
   ulong                         stat_scratch_clean_ticks; /* always 0: kept per thread, summed by TRJITT_STAT_SUM */
   ulong                         stat_digest_ticks;        /* likewise */
+  ulong                         stat_scratch_bytes;       /* likewise */
+  ulong                         stat_store_extends;       /* likewise */
   ulong                         stat_quick_compiles;
   ulong                         stat_full_compiles;
   ulong                         stat_other_compiles;
@@ -610,6 +640,7 @@ trjitt_tls_destructor( void * ptr ) {
     if( !keep_warm || d >= 2UL ) {
       trjitt_munmap_la48( sc->stack, sc->stack_cap );
       trjitt_munmap_la48( sc->heap,  sc->heap_cap  );
+      trjitt_munmap_la48( sc->jstack, FD_TRJITT_JSTACK_SZ );
       free( sc );
       tls->frames[ d ] = NULL;
     } else {
@@ -705,6 +736,11 @@ trjitt_acquire_scratch( fd_vm_trjitt_tls_t * tls,
     sc = (fd_vm_trjitt_scratch_t *)calloc( 1UL, sizeof(fd_vm_trjitt_scratch_t) );
     if( FD_UNLIKELY( !sc ) ) return NULL;
     tls->frames[ depth ] = sc;
+  }
+
+  if( FD_UNLIKELY( !sc->jstack ) ) {
+    sc->jstack = trjitt_mmap_zero_la48( FD_TRJITT_JSTACK_SZ );
+    if( FD_UNLIKELY( !sc->jstack ) ) return NULL;
   }
 
   if( FD_UNLIKELY( sc->stack_cap < min_stack ) ) {
@@ -1189,7 +1225,6 @@ trjitt_parse_mode_str( char const * s,
 
 static void
 trjitt_init_once( void ) {
-  memset( &g_trjitt, 0, sizeof(g_trjitt) );
   pthread_mutex_init( &g_trjitt.evict_lock, NULL );
   pthread_mutex_init( &g_trjitt.retire_lock, NULL );
   pthread_mutex_init( &g_trjitt.tls_pool_lock, NULL );
@@ -1209,40 +1244,30 @@ trjitt_init_once( void ) {
   g_trjitt.exec_cpu = sched_getcpu();
 #endif
 
-  g_trjitt.max_call_depth        = (uint)trjitt_env_ulong( "EMBERDANCER_MAX_CALL_DEPTH", FD_VM_MAX_CALL_DEPTH, 1UL, 1024UL );
+  g_trjitt.scratch_check         = (int)trjitt_env_ulong( "EMBERDANCER_JIT_SCRATCH_CHECK", 0UL, 0UL, 1UL );
   g_trjitt.max_cpi_depth         = trjitt_env_ulong( "EMBERDANCER_MAX_CPI_DEPTH",  64UL, 9UL, 1024UL );
   g_trjitt.tier2_cu_threshold    = trjitt_env_ulong( "EMBERDANCER_TIER2_CU",       2000000UL, 1UL, ULONG_MAX );
   g_trjitt.tier2_calls_threshold = trjitt_env_ulong( "EMBERDANCER_TIER2_CALLS",    64UL, 1UL, ULONG_MAX );
+}
 
-  char const * lib_path = getenv( "EMBERDANCER_TRJITT_LIB" );
-  if( !lib_path || !*lib_path ) lib_path = getenv( "TRJITT_LIB" );
-
-  char const * mode_env = getenv( "EMBERDANCER_VM_MODE" );
-  if( !mode_env || !*mode_env ) mode_env = getenv( "TRJITT_OPT_PRESET" );
-
-  int desired_mode = trjitt_parse_mode_str( mode_env, FD_VM_TRJITT_MODE_TIERED );
-  if( desired_mode == FD_VM_TRJITT_MODE_INTERP ) {
-    g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-    return;
-  }
+/* Loads the JIT library (or finds it linked into the process) and
+   resolves its interface.  Returns 0 on failure (logged). */
+static int
+trjitt_load_lib( char const * lib_path ) {
+  if( g_trjitt.lib_loaded ) return 1;
 
   void * handle = NULL;
   if( lib_path && *lib_path ) {
     handle = dlopen( lib_path, RTLD_NOW | RTLD_LOCAL );
-    if( !handle ) {
-      FD_LOG_WARNING(( "fd_vm_trjitt: dlopen('%s') failed (%s); falling back to C interpreter",
-                       lib_path, dlerror() ));
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-      return;
+    if( FD_UNLIKELY( !handle ) ) {
+      FD_LOG_WARNING(( "fd_vm_trjitt: dlopen('%s') failed (%s)", lib_path, dlerror() ));
+      return 0;
     }
+  } else if( dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) != NULL ) {
+    handle = RTLD_DEFAULT;
   } else {
-    /* Check if libleansvm_jit was linked directly into the process */
-    if( dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) != NULL ) {
-      handle = RTLD_DEFAULT;
-    } else {
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-      return;
-    }
+    FD_LOG_WARNING(( "fd_vm_trjitt: no JIT library given" ));
+    return 0;
   }
 
   int syms_ok =
@@ -1251,6 +1276,7 @@ trjitt_init_once( void ) {
     trjitt_load_sym( &g_trjitt.fn_exec,              sizeof(g_trjitt.fn_exec),              handle, "trjitt_host_exec"                    ) &&
     trjitt_load_sym( &g_trjitt.fn_free,              sizeof(g_trjitt.fn_free),              handle, "trjitt_host_free"                    ) &&
     trjitt_load_sym( &g_trjitt.fn_code_len,          sizeof(g_trjitt.fn_code_len),          handle, "trjitt_host_code_len"                ) &&
+    trjitt_load_sym( &g_trjitt.fn_code_ptr,          sizeof(g_trjitt.fn_code_ptr),          handle, "trjitt_host_code_ptr"                ) &&
     trjitt_load_sym( &g_trjitt.fn_active_preset,     sizeof(g_trjitt.fn_active_preset),     handle, "trjitt_host_active_preset"           ) &&
     trjitt_load_sym( &g_trjitt.fn_enable_inline_mem, sizeof(g_trjitt.fn_enable_inline_mem), handle, "trjitt_host_enable_inline_mem"       );
 
@@ -1260,53 +1286,54 @@ trjitt_init_once( void ) {
   (void)trjitt_load_sym( &g_trjitt.fn_lean_abi_ver,     sizeof(g_trjitt.fn_lean_abi_ver),     handle, "lean_svm_jit_abi_version" );
 
   if( FD_UNLIKELY( !syms_ok || g_trjitt.fn_ctx_size() != sizeof(TrjittNativeCtx) ) ) {
-    FD_LOG_WARNING(( "fd_vm_trjitt: ABI mismatch or missing symbol in '%s'; falling back to C interpreter",
-                     lib_path ? lib_path : "RTLD_DEFAULT" ));
-    if( handle && handle != RTLD_DEFAULT ) dlclose( handle );
-    g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-    return;
+    FD_LOG_WARNING(( "fd_vm_trjitt: ABI mismatch or missing symbol in '%s'", lib_path ? lib_path : "RTLD_DEFAULT" ));
+    if( handle != RTLD_DEFAULT ) dlclose( handle );
+    return 0;
   }
 
   g_trjitt.dl_handle  = handle;
   g_trjitt.lib_loaded = 1;
-  g_trjitt.mode       = desired_mode;
+  return 1;
+}
 
-  if( desired_mode == FD_VM_TRJITT_MODE_TIERED ) {
+static void
+trjitt_start_workers( uint workers ) {
+  if( g_trjitt.num_workers || !workers ) return;
+  if( !g_trjitt.q_buf ) {
     uint q_cap = (uint)trjitt_env_ulong( "EMBERDANCER_JIT_QUEUE_CAP", 2048UL, 16UL, 65536UL );
     g_trjitt.q_buf = (fd_vm_trjitt_job_t *)calloc( (size_t)q_cap, sizeof(fd_vm_trjitt_job_t) );
-    if( FD_UNLIKELY( !g_trjitt.q_buf ) ) {
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-      return;
-    }
+    if( FD_UNLIKELY( !g_trjitt.q_buf ) ) return;
     g_trjitt.q_cap = q_cap;
-
-    /* Default 3 concurrent driver threads (Worker 0 dedicated Quick fast-lane +
-       Workers 1..2 Quick + Full promotion), configurable via EMBERDANCER_JIT_WORKERS. */
-    uint n_workers = (uint)trjitt_env_ulong( "EMBERDANCER_JIT_WORKERS", 3UL, 1UL, (ulong)FD_TRJITT_MAX_WORKERS );
-    uint spawned   = 0U;
-    for( uint w = 0U; w < n_workers; w++ ) {
-      if( pthread_create( &g_trjitt.workers[ spawned ], NULL, trjitt_bg_worker_main,
-                          (void *)(uintptr_t)spawned ) == 0 ) {
-        spawned++;
-      }
-    }
-    g_trjitt.num_workers = spawned;
-    if( FD_UNLIKELY( spawned == 0U ) ) {
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
+  }
+  uint n_w     = workers > FD_TRJITT_MAX_WORKERS ? FD_TRJITT_MAX_WORKERS : workers;
+  uint spawned = 0U;
+  for( uint w = 0U; w < n_w; w++ ) {
+    if( pthread_create( &g_trjitt.workers[ spawned ], NULL, trjitt_bg_worker_main,
+                        (void *)(uintptr_t)spawned ) == 0 ) {
+      spawned++;
     }
   }
+  g_trjitt.num_workers = spawned;
 }
 
+/* Until one of the explicit initializers ran, the mode is INTERP and
+   nothing has been loaded or started. */
 static inline int
-trjitt_ensure_init( void ) {
-  pthread_once( &g_trjitt_once, trjitt_init_once );
-  return g_trjitt.mode;
+trjitt_mode( void ) {
+  return __atomic_load_n( &g_trjitt.mode, __ATOMIC_ACQUIRE );
 }
 
-__attribute__((constructor))
+/* Allocates the calling thread's state and its stack and heap buffers
+   for every CPI depth, so that running native code later needs no
+   system call. */
 static void
-trjitt_boot_ctor( void ) {
-  (void)trjitt_ensure_init();
+trjitt_prealloc_thread( void ) {
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  if( FD_UNLIKELY( !tls ) ) return;
+  ulong depths = fd_ulong_min( 10UL, g_trjitt.max_cpi_depth );
+  for( ulong d = 0UL; d < depths; d++ ) {
+    (void)trjitt_acquire_scratch( tls, d, FD_VM_STACK_MAX, FD_VM_HEAP_MAX );
+  }
 }
 
 __attribute__((destructor))
@@ -1803,20 +1830,101 @@ trjitt_synthetic_key( fd_vm_t const * v,
 
 #define FD_TRJITT_INLINE_REGIONS_MAX (1024U)
 
+/* Region table entries ahead of the input regions: stack and heap */
+#define FD_TRJITT_REGION_LEAD (2U)
+
 struct fd_vm_trjitt_inv {
   TrjittNativeCtx   ctx; /* MUST stay at offset 0! */
+  void *            host_sp; /* stack of the caller of native code, for its callbacks */
   fd_vm_t *         vm;
   ulong             syscall_cu_spent;
   uint              cow_cnt;
   uint              region0_in_ext;
   uint              la48_ok;
-  uint              regions_cap;
-  TrjittExtRegion * regions;
-  TrjittExtRegion   inline_regions[ FD_TRJITT_INLINE_REGIONS_MAX ];
+  uint              bounded;  /* stores to stack and heap are tracked: see trjitt_exec_native_prog */
+  TrjittExtRegion * regions;  /* regions[i] describes input region i; FD_TRJITT_REGION_LEAD entries precede it */
+  TrjittExtRegion   inline_regions[ FD_TRJITT_REGION_LEAD + FD_TRJITT_INLINE_REGIONS_MAX ];
 };
 typedef struct fd_vm_trjitt_inv fd_vm_trjitt_inv_t;
 
 FD_STATIC_ASSERT( offsetof(fd_vm_trjitt_inv_t, ctx)==0UL, inv_ctx_at_offset_0 );
+
+#if defined(__x86_64__)
+#define FD_TRJITT_HOST_SP_OFF (0x118)
+FD_STATIC_ASSERT( offsetof(fd_vm_trjitt_inv_t, host_sp)==FD_TRJITT_HOST_SP_OFF, inv_host_sp );
+
+/* trjitt_call_on_stack( fn, ctx, top ) calls fn( ctx ) with the stack
+   pointer at top (16-byte aligned), leaving its own in ctx's host_sp.
+   trjitt_callback_on_host_stack is what native code calls back into: it
+   goes to trjitt_syscall_callback on the stack host_sp points to, so
+   that nothing but native code ever writes the native stack. */
+void
+trjitt_call_on_stack( trjitt_fn_t       fn,
+                      TrjittNativeCtx * ctx,
+                      void *            top );
+
+int64_t
+trjitt_callback_on_host_stack( TrjittNativeCtx * ctx );
+
+__asm__(
+  ".text\n"
+  ".p2align 4\n"
+  ".local trjitt_call_on_stack\n"
+  ".type trjitt_call_on_stack,@function\n"
+  "trjitt_call_on_stack:\n"
+  ".cfi_startproc\n"
+  "  push %rbp\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  .cfi_offset %rbp,-16\n"
+  "  mov  %rsp, %rbp\n"
+  "  .cfi_def_cfa_register %rbp\n"
+  "  mov  %rsp, " FD_EXPAND_THEN_STRINGIFY( FD_TRJITT_HOST_SP_OFF ) "(%rsi)\n"
+  "  mov  %rdx, %rsp\n"
+  "  mov  %rdi, %rax\n"
+  "  mov  %rsi, %rdi\n"
+  "  call *%rax\n"
+  "  mov  %rbp, %rsp\n"
+  "  pop  %rbp\n"
+  "  .cfi_def_cfa %rsp,8\n"
+  "  ret\n"
+  ".cfi_endproc\n"
+  ".size trjitt_call_on_stack,.-trjitt_call_on_stack\n"
+  ".p2align 4\n"
+  ".local trjitt_callback_on_host_stack\n"
+  ".type trjitt_callback_on_host_stack,@function\n"
+  "trjitt_callback_on_host_stack:\n"
+  ".cfi_startproc\n"
+  "  push %rbp\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  .cfi_offset %rbp,-16\n"
+  "  mov  %rsp, %rbp\n"
+  "  .cfi_def_cfa_register %rbp\n"
+  "  mov  " FD_EXPAND_THEN_STRINGIFY( FD_TRJITT_HOST_SP_OFF ) "(%rdi), %rsp\n"
+  "  call trjitt_syscall_callback\n"
+  "  mov  %rbp, %rsp\n"
+  "  pop  %rbp\n"
+  "  .cfi_def_cfa %rsp,8\n"
+  "  ret\n"
+  ".cfi_endproc\n"
+  ".size trjitt_callback_on_host_stack,.-trjitt_callback_on_host_stack\n"
+);
+#endif
+
+/* Bytes native code wrote below the top of jstack.  Zeroes them again.
+   ULONG_MAX if they may reach past the window. */
+static ulong
+trjitt_jstack_used( uchar * jstack ) {
+  uchar * lo  = jstack + FD_TRJITT_JSTACK_SZ - FD_TRJITT_JSTACK_WINDOW;
+  uchar * top = jstack + FD_TRJITT_JSTACK_SZ;
+  ulong const * p = (ulong const *)lo;
+  while( p < (ulong const *)top && !( p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7] ) ) p += 8;
+  if( p == (ulong const *)top ) return 0UL;
+  ulong line = (ulong)( top - (uchar const *)p );
+  while( !*p ) p++;
+  ulong used = (ulong)( top - (uchar const *)p );
+  memset( top - line, 0, line );
+  return line == FD_TRJITT_JSTACK_WINDOW ? ULONG_MAX : used;
+}
 
 static inline int
 trjitt_ptr_below_la48( void const * ptr,
@@ -1865,43 +1973,47 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   inv->cow_cnt        = 0U;
   inv->region0_in_ext = 0U;
 
-  if( FD_UNLIKELY( n == 0U ) ) {
-    c->input_ptr         = NULL;
-    c->input_wptr        = NULL;
-    c->input_len         = 0UL;
-    c->input_wlen        = 0UL;
-    c->ext_regions_ptr   = NULL;
-    c->ext_regions_count = 0UL;
-    return;
-  }
-
   for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
         v, &v->input_mem_regions[ j ], j, &inv->cow_cnt, &inv->la48_ok );
   }
 
-  TrjittExtRegion const * r0 = &inv->regions[ 0 ];
+  c->input_ptr  = NULL;
+  c->input_wptr = NULL;
+  c->input_len  = 0UL;
+  c->input_wlen = 0UL;
+
   /* Put region 0 in the fast flat [roTbl, wrTbl] slot 4 whenever it starts at
      0x400000000 and does not require COW or GROWABLE fault interception.
      If region 0 itself is COW or GROWABLE (e.g. unit test fixtures), include
      region 0 inside ext_regions_ptr so translateStore intercepts COW/growth! */
-  if( FD_LIKELY( r0->vm_addr == FD_VM_MEM_MAP_INPUT_REGION_START &&
-                 !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) ) ) {
-    c->input_ptr         = r0->host_ptr;
-    c->input_wptr        = r0->host_ptr;
-    c->input_len         = r0->len;
-    c->input_wlen        = (r0->flags & TRJITT_EXT_REGION_WRITABLE) ? r0->len : 0UL;
-    c->ext_regions_ptr   = (n > 1U) ? (inv->regions + 1) : NULL;
-    c->ext_regions_count = (uint64_t)(n - 1U);
-    inv->region0_in_ext  = 0U;
+  if( FD_LIKELY( n ) ) {
+    TrjittExtRegion const * r0 = &inv->regions[ 0 ];
+    if( FD_LIKELY( r0->vm_addr == FD_VM_MEM_MAP_INPUT_REGION_START &&
+                   !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) ) ) {
+      c->input_ptr  = r0->host_ptr;
+      c->input_wptr = r0->host_ptr;
+      c->input_len  = r0->len;
+      c->input_wlen = (r0->flags & TRJITT_EXT_REGION_WRITABLE) ? r0->len : 0UL;
+    } else {
+      inv->region0_in_ext = 1U;
+    }
+  }
+
+  if( FD_LIKELY( inv->bounded ) ) {
+    /* The whole stack and heap, marked for a callback on the first store
+       that the open part ({stack,heap}_wlen) does not cover.  The table
+       is sorted by address, so they come before the input regions;
+       region 0 may be listed too, as the flat slots are tried first. */
+    TrjittExtRegion * lead = inv->regions - FD_TRJITT_REGION_LEAD;
+    lead[ 0 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_STACK_REGION_START, .len = c->stack_len, .host_ptr = c->stack_ptr, .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
+    lead[ 1 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_HEAP_REGION_START,  .len = c->heap_len,  .host_ptr = c->heap_ptr,  .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
+    c->ext_regions_ptr   = lead;
+    c->ext_regions_count = (uint64_t)n + FD_TRJITT_REGION_LEAD;
   } else {
-    c->input_ptr         = NULL;
-    c->input_wptr        = NULL;
-    c->input_len         = 0UL;
-    c->input_wlen        = 0UL;
-    c->ext_regions_ptr   = inv->regions;
-    c->ext_regions_count = (uint64_t)n;
-    inv->region0_in_ext  = 1U;
+    uint skip = !inv->region0_in_ext;
+    c->ext_regions_ptr   = (n > skip) ? (inv->regions + skip) : NULL;
+    c->ext_regions_count = (n > skip) ? (uint64_t)(n - skip)  : 0UL;
   }
 }
 
@@ -1971,10 +2083,29 @@ trjitt_non_overlapping( ulong a,
   return (a > b) ? ((a - b) >= sz) : ((b - a) >= sz);
 }
 
-static int64_t
+static __attribute__((used)) int64_t
 trjitt_syscall_callback( TrjittNativeCtx * c ) {
   fd_vm_trjitt_inv_t * inv = (fd_vm_trjitt_inv_t *)c;
   fd_vm_t *            v   = inv->vm;
+
+  /* 0. A store past the open part of the stack or heap */
+  if( FD_UNLIKELY( c->fault_kind == TRJITT_FAULT_STORE_AV && inv->bounded && (c->fault_vaddr >> 33) == 1UL ) ) {
+    int   heap = (c->fault_vaddr >> 32) == FD_VM_HEAP_REGION;
+    ulong cap  = heap ? c->heap_len : c->stack_len;
+    ulong end  = (ulong)(uint)c->fault_vaddr + (ulong)c->fault_len;
+    if( FD_LIKELY( end <= cap ) ) {
+      uint64_t * open = heap ? &c->heap_wlen : &c->stack_wlen;
+      *open = fd_ulong_min( cap, fd_ulong_max( fd_ulong_align_up( end, FD_TRJITT_STORE_STEP ), 2UL * *open ) );
+      trjitt_get_tls()->stat_store_extends++;
+      c->fault_vaddr = 0UL;
+      c->fault_len   = 0U;
+      c->fault_kind  = 0U;
+      c->exit_code   = 0U;
+      return 0;
+    }
+    c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+    return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+  }
 
   /* 1. Handle COW / direct-mapping account growth traps in O(1) */
   if( FD_UNLIKELY( c->fault_kind == TRJITT_FAULT_STORE_AV ||
@@ -2163,8 +2294,19 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
   /* 4. Zero-allocation region refresh skip:
         Only CPIs, or a non-CPI syscall that actually resized an account or
         could have touched a pending COW input account, can alter region metadata. */
-  if( FD_UNLIKELY( is_cpi ) ) {
-    trjitt_refresh_all_regions( inv );
+  if( is_cpi ) {
+    /* A CPI changes only regions of accounts it was given, and reports
+       which.  An account it wrote for the first time in the transaction
+       may still be marked copy-on-write here: harmless, the next store
+       to it takes the callback once. */
+    uint const changed = v->region_changed_cnt;
+    v->region_changed_cnt = 0U;
+    if( FD_LIKELY( !changed ) ) {
+      trjitt_mark_regions_unchanged( c );
+      return 0;
+    }
+    if( FD_UNLIKELY( changed > FD_VM_REGION_CHANGED_MAX ) ) trjitt_refresh_all_regions( inv );
+    else for( uint k = 0U; k < changed; k++ ) trjitt_refresh_one_region( inv, v->region_changed[ k ] );
     return 0;
   }
 
@@ -2197,6 +2339,9 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
 
 /* ============================================================================
  * Native Program Execution Against Per-Depth Pre-Zeroed Scratch Buffers
+ *
+ * Runs either prog, a handle of the library loaded into this process, or
+ * direct_fn, an entry point in the shared code region (prog NULL).
  * ============================================================================ */
 
 /* Guard for synthetic unit-test fixtures (e.g. test_vm_instr load.instr) that
@@ -2228,6 +2373,7 @@ trjitt_can_run_native( fd_vm_t const * v ) {
 static int
 trjitt_exec_native_prog( fd_vm_t *                 v,
                          TrjittHostProgram const * prog,
+                         trjitt_fn_t               direct_fn,
                          fd_vm_trjitt_tls_t *      tls ) {
   ulong const entry_cu = v->cu;
   ulong const stack_sz = FD_VM_STACK_MAX;
@@ -2264,28 +2410,60 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     fd_vm_heap_grow ( v, heap_sz  );
   }
 
+  /* Everything the program dirties has to be zero again before the next
+     one runs.  Looking at all of the stack and heap for that costs more
+     than most programs do, so the dirty part is bounded instead:
+
+       - The stack and heap are open to stores only up to a limit that
+         starts at FD_TRJITT_STORE_STEP.  A store past it extends it,
+         through a callback if native code made it, through
+         fd_vm_mem_haddr_slow if a syscall did.
+
+       - The one kind of store native code does not check against the
+         limit is to the current function's own stack frame, at a fixed
+         offset from r10.  How many frames there were shows in what the
+         calls left on the native stack.
+
+     Not for bytecode that moves r10 itself (sBPF v1 and v2), where a
+     frame is not at a fixed place, or if the layout of native call
+     frames is not known. */
+#if defined(__x86_64__)
+  uint const frame_sz   = prog ? g_trjitt.frame_sz   : __atomic_load_n( &g_trjitt.shared_code->frame_sz, __ATOMIC_ACQUIRE );
+  uint const frame_base = prog ? g_trjitt.frame_base : g_trjitt.shared_code->frame_base;
+  int  const bounded    = sc && frame_sz && !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( v->sbpf_version );
+#else
+  int  const bounded    = 0;
+#endif
+  ulong const stack_open = bounded ? FD_TRJITT_STORE_STEP                           : stack_sz;
+  ulong const heap_open  = bounded ? fd_ulong_min( FD_TRJITT_STORE_STEP, heap_sz ) : heap_sz;
+  if( FD_LIKELY( bounded ) ) {
+    v->region_st_sz[ FD_VM_STACK_REGION ] = (uint)stack_open;
+    v->region_st_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_open;
+  }
+
   fd_vm_trjitt_inv_t inv;
   inv.vm               = v;
+  inv.bounded          = (uint)bounded;
   inv.syscall_cu_spent = 0UL;
   inv.cow_cnt          = 0U;
   inv.region0_in_ext   = 0U;
   inv.la48_ok          = 1U;
 
   uint const n_reg = v->input_mem_regions_cnt;
+  TrjittExtRegion * region_mem = inv.inline_regions;
   if( FD_UNLIKELY( n_reg > FD_TRJITT_INLINE_REGIONS_MAX ) ) {
-    inv.regions = (TrjittExtRegion *)malloc( (size_t)n_reg * sizeof(TrjittExtRegion) );
-    if( FD_UNLIKELY( !inv.regions ) ) {
+    region_mem = (TrjittExtRegion *)malloc( ((size_t)n_reg + FD_TRJITT_REGION_LEAD) * sizeof(TrjittExtRegion) );
+    if( FD_UNLIKELY( !region_mem ) ) {
       if( sc ) {
         v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
         v->region_haddr[ FD_VM_HEAP_REGION  ] = saved_heap_haddr;
+        v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U; v->region_st_sz[ FD_VM_STACK_REGION ] = 0U; v->stack_clean = 0UL;
+        v->region_ld_sz[ FD_VM_HEAP_REGION  ] = 0U; v->region_st_sz[ FD_VM_HEAP_REGION  ] = 0U; v->heap_clean  = 0UL;
       }
       return fd_vm_exec_notrace_interp( v );
     }
-    inv.regions_cap = n_reg;
-  } else {
-    inv.regions     = inv.inline_regions;
-    inv.regions_cap = FD_TRJITT_INLINE_REGIONS_MAX;
   }
+  inv.regions = region_mem + FD_TRJITT_REGION_LEAD;
 
   memcpy( inv.ctx.regs, v->reg, FD_VM_REG_CNT * sizeof(uint64_t) );
   inv.ctx.cu                 = (int64_t)v->cu;
@@ -2302,9 +2480,9 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.user_data          = NULL; /* Reserved for trjitt_host_enable_inline_mem! */
   inv.ctx.halt_pc            = 0UL;
   inv.ctx.stack_wptr         = stack_ptr;
-  inv.ctx.stack_wlen         = stack_sz;
+  inv.ctx.stack_wlen         = stack_open;
   inv.ctx.heap_wptr          = heap_ptr;
-  inv.ctx.heap_wlen          = heap_sz;
+  inv.ctx.heap_wlen          = heap_open;
   inv.ctx.fault_vaddr        = 0UL;
   inv.ctx.fault_len          = 0U;
   inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
@@ -2313,7 +2491,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 
   /* Direct unchecked native entry dispatch when all buffers lie inside LA48 (< 2^47),
      bypassing trjitt_host_exec's duplicate O(N) ext_regions validation scan! */
-  trjitt_fn_t direct_fn = g_trjitt.fn_fn_ptr ? g_trjitt.fn_fn_ptr( prog ) : NULL;
+  if( !direct_fn && g_trjitt.fn_fn_ptr ) direct_fn = g_trjitt.fn_fn_ptr( prog );
   if( direct_fn != NULL ) {
     if( FD_UNLIKELY( !inv.la48_ok ||
                      !trjitt_ptr_below_la48( &inv.ctx, sizeof(inv.ctx) ) ||
@@ -2328,7 +2506,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   }
 
   /* Activate 5.31 ns inline assembly memory leaf whenever context has flat regions */
-  if( inv.ctx.ext_regions_count == 0UL &&
+  if( inv.ctx.ext_regions_count == 0UL && prog &&
       !v->dump_syscall_to_pb &&
       (v->syscall_set & FD_SBPF_SYSCALL_BASE) ) {
     (void)g_trjitt.fn_enable_inline_mem( &inv.ctx );
@@ -2342,27 +2520,47 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 
   int64_t rc;
   if( FD_LIKELY( direct_fn != NULL ) ) {
+#if defined(__x86_64__)
+    if( FD_LIKELY( bounded ) ) {
+      inv.ctx.syscall_trampoline = trjitt_callback_on_host_stack;
+      trjitt_call_on_stack( direct_fn, &inv.ctx, sc->jstack + FD_TRJITT_JSTACK_SZ );
+    } else
+#endif
     direct_fn( &inv.ctx );
     rc = (int64_t)inv.ctx.exit_code;
-  } else {
+  } else if( prog ) {
     rc = g_trjitt.fn_exec( prog, &inv.ctx );
+  } else {
+    rc = -1L;
   }
 
   if( FD_LIKELY( tls != NULL ) ) {
     tls->depth--;
   }
 
-  if( FD_UNLIKELY( inv.regions != inv.inline_regions ) ) {
-    free( inv.regions );
-  }
+  if( FD_UNLIKELY( region_mem != inv.inline_regions ) ) free( region_mem );
 
-  /* Restore all-zero invariant on per-depth scratch buffers using AVX-512/AVX2
-     dirty-cacheline skip-zeroing, and restore vm->region_haddr pointers. */
   if( FD_LIKELY( sc != NULL ) ) {
-    long clean_t0 = fd_tickcount();
-    trjitt_clean_zero_aligned( sc->stack, stack_sz );
-    trjitt_clean_zero_aligned( sc->heap,  heap_sz  );
-    if( FD_LIKELY( tls ) ) tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
+    long  clean_t0    = fd_tickcount();
+    ulong stack_dirty = stack_sz;
+    ulong heap_dirty  = heap_sz;
+#if defined(__x86_64__)
+    if( FD_LIKELY( bounded && direct_fn ) ) {
+      ulong used   = trjitt_jstack_used( sc->jstack );
+      ulong frames = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
+      stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
+      stack_dirty = fd_ulong_min( stack_dirty, stack_sz );
+      heap_dirty  = fd_ulong_max( inv.ctx.heap_wlen, v->region_st_sz[ FD_VM_HEAP_REGION ] );
+      if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+        for( ulong i = stack_dirty; i < stack_sz; i++ ) if( FD_UNLIKELY( sc->stack[ i ] ) ) FD_LOG_CRIT(( "stack byte %lu dirty, bound %lu (%lu frames)", i, stack_dirty, frames ));
+        for( ulong i = heap_dirty;  i < heap_sz;  i++ ) if( FD_UNLIKELY( sc->heap [ i ] ) ) FD_LOG_CRIT(( "heap byte %lu dirty, bound %lu", i, heap_dirty ));
+      }
+    }
+#endif
+    trjitt_clean_zero_aligned( sc->stack, stack_dirty );
+    trjitt_clean_zero_aligned( sc->heap,  heap_dirty  );
+    tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
+    tls->stat_scratch_bytes       += stack_dirty + heap_dirty;
     v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
     v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U;
     v->region_st_sz[ FD_VM_STACK_REGION ] = 0U;
@@ -2460,7 +2658,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
                        fd_pubkey_t const *             prog_key,
                        ulong                           deploy_slot,
                        ulong                           feature_slot ) {
-  int const mode = trjitt_ensure_init();
+  int const mode = trjitt_mode();
   if( mode == FD_VM_TRJITT_MODE_INTERP ) {
     return fd_vm_exec_notrace_interp( v );
   }
@@ -2478,7 +2676,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
      returns, so a retired mapping cannot be freed under a running call. */
   trjitt_rcu_read_enter( tls );
 
-  uint const max_call_depth = g_trjitt.max_call_depth;
+  uint const max_call_depth = (uint)FD_VM_MAX_CALL_DEPTH;
   ulong                  e_gen = 0UL;
   fd_vm_trjitt_entry_t * e     = trjitt_table_find_or_insert(
       prog_key, rec, tls, deploy_slot, feature_slot, v, max_call_depth, &e_gen );
@@ -2504,7 +2702,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
       return fd_vm_exec_notrace_interp( v );
     }
     if( FD_LIKELY( prog != NULL ) ) {
-      int err = trjitt_exec_native_prog( v, prog, tls );
+      int err = trjitt_exec_native_prog( v, prog, NULL, tls );
 
       /* Once promoted to Tier-2 FULL_READY, keep the entry cache line 100%
          MESI-Shared across all worker cores with zero atomic RMW writes! */
@@ -2610,7 +2808,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
     }
   }
 
-  int err = trjitt_exec_native_prog( v, prog, tls );
+  int err = trjitt_exec_native_prog( v, prog, NULL, tls );
   ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
   __atomic_fetch_add( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
   __atomic_fetch_add( &e->call_cnt, 1UL,     __ATOMIC_RELAXED );
@@ -2622,16 +2820,62 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
  * Public Entrypoints
  * ============================================================================ */
 
+/* Gives the thread a reader slot in the shared code region.  Returns 0
+   if there is none. */
+static int
+trjitt_join_shared( fd_vm_trjitt_tls_t * tls ) {
+  if( FD_UNLIKELY( !tls->jitcode_state ) ) {
+    tls->jitcode_state = fd_vm_jitcode_exec_join( tls->jitcode, g_trjitt.shared_code, g_trjitt.shared_ctl ) ? 1 : -1;
+  }
+  return tls->jitcode_state > 0;
+}
+
+/* Runs a program from the shared code region, or interprets it if it
+   has no native code there yet. */
+static int
+trjitt_exec_shared( fd_vm_t *                  v,
+                    fd_progcache_rec_t const * rec ) {
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  TRJITT_COUNT( tls, stat_total_calls );
+
+  /* A spilled program's record is not part of the record array: its slot
+     is refilled on every use, so it is not worth compiling. */
+  fd_progcache_join_t const * pc      = v->instr_ctx->runtime->progcache->join;
+  ulong                       rec_idx = (ulong)( rec - pc->rec.ele );
+  if( FD_UNLIKELY( !tls || !trjitt_join_shared( tls ) || rec_idx >= pc->rec.max || !trjitt_can_run_native( v ) ) ) {
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
+    return fd_vm_exec_notrace_interp( v );
+  }
+
+  fd_vm_jitcode_exec_t * jc = tls->jitcode;
+  ulong                  idx;
+  fd_vm_jitcode_enter( jc );
+  void const * entry = fd_vm_jitcode_lookup( jc, pc->rec.ele + rec_idx, rec_idx, v->syscall_set, &idx );
+  if( FD_UNLIKELY( !entry ) ) {
+    fd_vm_jitcode_leave( jc );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
+    return fd_vm_exec_notrace_interp( v );
+  }
+  trjitt_fn_t fn;
+  memcpy( &fn, &entry, sizeof(fn) );
+  ulong const cu0 = v->cu;
+  int err = trjitt_exec_native_prog( v, NULL, fn, tls );
+  fd_vm_jitcode_ran( jc, rec, rec_idx, v->syscall_set, idx, cu0 - fd_ulong_min( cu0, v->cu ) );
+  fd_vm_jitcode_leave( jc );
+  return err;
+}
+
 int
 fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
                              struct fd_progcache_rec const * rec ) {
   if( FD_UNLIKELY( !rec ) ) return fd_vm_trjitt_exec_notrace( vm );
+  if( FD_LIKELY( g_trjitt.shared_code ) ) return trjitt_exec_shared( vm, rec );
   return trjitt_dispatch_keyed( vm, rec, &rec->pair.prog, rec->deploy_slot, rec->feature_slot );
 }
 
 int
 fd_vm_trjitt_exec_notrace( fd_vm_t * vm ) {
-  if( trjitt_ensure_init() == FD_VM_TRJITT_MODE_INTERP ) {
+  if( trjitt_mode() == FD_VM_TRJITT_MODE_INTERP ) {
     return fd_vm_exec_notrace_interp( vm );
   }
   fd_pubkey_t syn_key;
@@ -2640,114 +2884,342 @@ fd_vm_trjitt_exec_notrace( fd_vm_t * vm ) {
 }
 
 int
-fd_vm_trjitt_init_pre_sandbox( char const * lib_path,
-                               char const * mode_str,
-                               uint         workers ) {
-  (void)trjitt_ensure_init();
+fd_vm_trjitt_init_from_env( void ) {
+  char const * lib_path = getenv( "EMBERDANCER_TRJITT_LIB" );
+  if( !lib_path || !*lib_path ) lib_path = getenv( "TRJITT_LIB" );
+  char const * mode_env = getenv( "EMBERDANCER_VM_MODE" );
+  if( !mode_env || !*mode_env ) mode_env = getenv( "TRJITT_OPT_PRESET" );
+  if( !lib_path || !*lib_path ) return 0;
+  return fd_vm_trjitt_init( lib_path, mode_env,
+                            (uint)trjitt_env_ulong( "EMBERDANCER_JIT_WORKERS", 3UL, 1UL, (ulong)FD_TRJITT_MAX_WORKERS ) );
+}
 
-  int desired_mode = trjitt_parse_mode_str(
-      mode_str,
-      (lib_path && *lib_path) ? FD_VM_TRJITT_MODE_TIERED : FD_VM_TRJITT_MODE_INTERP );
+int
+fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
+                     fd_vm_jitcode_ctl_t *   ctl ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+  g_trjitt.shared_code = code;
+  g_trjitt.shared_ctl  = ctl;
+  trjitt_prealloc_thread();
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  if( FD_UNLIKELY( !tls || !trjitt_join_shared( tls ) ) ) {
+    g_trjitt.shared_code = NULL;
+    g_trjitt.shared_ctl  = NULL;
+    return -1;
+  }
+  __atomic_store_n( &g_trjitt.mode, FD_VM_TRJITT_MODE_TIERED, __ATOMIC_RELEASE );
+  return 0;
+}
 
-  pthread_mutex_lock( &g_trjitt.sync_compile_lock );
+/* Compiler for the shared code region ********************************/
 
-  if( desired_mode == FD_VM_TRJITT_MODE_INTERP ) {
-    g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-    pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
+static void *
+trjitt_compiler_compile( void *                       ctx,
+                         fd_vm_jitcode_prog_t const * prog,
+                         uint                         tier,
+                         uchar const **               code,
+                         ulong *                      code_sz ) {
+  (void)ctx;
+  uint keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
+  uint key_cnt = 0U;
+  for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
+    fd_vm_syscall_t const * s = fd_vm_syscall_tbl + k;
+    if( s->gate & prog->syscall_set ) keys[ key_cnt++ ] = s->key;
+  }
+  TrjittHostConfig cfg = {
+    .text_vaddr       = FD_VM_MEM_MAP_PROGRAM_REGION_START + prog->text_off,
+    .max_call_depth   = (uint32_t)FD_VM_MAX_CALL_DEPTH,
+    .stack_frame_size = (uint32_t)FD_VM_STACK_FRAME_SZ,
+    .flags            = tier == FD_VM_JITCODE_TIER_FULL ? 0U : TRJITT_HOST_FLAG_QUICK,
+  };
+  TrjittHostProgram * out = NULL;
+  int64_t rc = g_trjitt.fn_compile_reg( prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
+                                        key_cnt ? keys : NULL, key_cnt,
+                                        prog->func_pairs, prog->func_pairs_cnt, &out );
+  if( FD_UNLIKELY( rc != 0 || !out ) ) return NULL;
+  *code_sz = g_trjitt.fn_code_len( out );
+  *code    = g_trjitt.fn_code_ptr( out );
+  if( FD_UNLIKELY( !*code || !*code_sz ) ) {
+    g_trjitt.fn_free( out );
+    return NULL;
+  }
+  return out;
+}
+
+static void
+trjitt_compiler_free( void * ctx,
+                      void * handle ) {
+  (void)ctx;
+  g_trjitt.fn_free( (TrjittHostProgram *)handle );
+}
+
+#if defined(__x86_64__)
+
+/* Checks of a compiler library when it is loaded, by running small
+   programs.  What they cover is not visible in the library's interface
+   and differs between versions of it. */
+
+#define INS( op, dst, src, off, imm ) ( (ulong)(op) | ((ulong)(dst)<<8) | ((ulong)(src)<<12) | ((ulong)(ushort)(short)(off)<<16) | ((ulong)(uint)(imm)<<32) )
+
+/* A context for a program without account data, run by a probe */
+static void
+trjitt_probe_ctx( TrjittNativeCtx *            ctx,
+                  fd_vm_jitcode_prog_t const * p,
+                  uchar *                      stack ) {
+  memset( ctx, 0, sizeof(TrjittNativeCtx) );
+  ctx->regs[ 10 ]   = FD_VM_MEM_MAP_STACK_REGION_START + FD_VM_STACK_FRAME_SZ;
+  ctx->cu           = 100000L;
+  ctx->rodata_ptr   = (uint8_t *)(uintptr_t)p->text;
+  ctx->rodata_len   = p->text_sz;
+  ctx->rodata_vaddr = p->sbpf_version >= 3UL ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
+  ctx->stack_ptr    = stack; ctx->stack_len  = FD_VM_STACK_MAX;
+  ctx->stack_wptr   = stack; ctx->stack_wlen = FD_VM_STACK_MAX;
+}
+
+static TrjittExtRegion g_probe_region;
+static uint            g_probe_callbacks;
+
+static int64_t
+trjitt_probe_callback( TrjittNativeCtx * ctx ) {
+  g_probe_callbacks++;
+  if( ctx->fault_kind != TRJITT_FAULT_STORE_AV ) { ctx->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT; return 1L; }
+  g_probe_region.len   = 64UL;
+  g_probe_region.flags = TRJITT_EXT_REGION_WRITABLE;
+  ctx->fault_vaddr = 0UL;
+  ctx->fault_len   = 0U;
+  ctx->fault_kind  = 0U;
+  ctx->exit_code   = 0U;
+  return 0L;
+}
+
+/* A store to a copy-on-write region, and one past the end of a growable
+   or copy-on-write region, must ask the host and then go ahead: that is
+   how a program resizes an account.  Libraries exist that report an
+   access violation for the latter instead, with which a valid
+   transaction fails.  Returns 1 if the library does it right. */
+static int
+trjitt_probe_growth( fd_vm_jitcode_compiler_t const * compiler ) {
+  uchar * stack = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
+  int     ok    = !!stack;
+  for( uint variant = 0U; ok && variant < 12U; variant++ ) {
+    uint const  tier  = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+    int  const  v3    = !!(variant & 2U);
+    uint const  kind  = variant >> 2; /* 0: within copy-on-write, 1: past growable, 2: past copy-on-write */
+    ulong const text[ 4 ] = {
+      INS( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 77 ),
+      INS( FD_SBPF_OP_STXDW,     1, 2, kind ? 40 : 0, 0 ),
+      INS( FD_SBPF_OP_LDXDW,     0, 1, kind ? 40 : 0, 0 ),
+      INS( FD_SBPF_OP_EXIT,      0, 0, 0, 0 ),
+    };
+    fd_vm_jitcode_prog_t p = { .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = v3 ? 3UL : 0UL };
+    uchar const *       code;
+    ulong               code_sz;
+    TrjittHostProgram * h = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+    if( FD_UNLIKELY( !h ) ) { ok = 0; break; }
+    static uchar data[ 64 ] __attribute__((aligned(16)));
+    memset( data, 0, sizeof(data) );
+    g_probe_callbacks = 0U;
+    g_probe_region    = (TrjittExtRegion){
+      .vm_addr = FD_VM_MEM_MAP_INPUT_REGION_START, .len = 16UL, .host_ptr = data,
+      .flags   = kind == 1U ? (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_GROWABLE) : TRJITT_EXT_REGION_COW
+    };
+    TrjittNativeCtx ctx;
+    trjitt_probe_ctx( &ctx, &p, stack );
+    ctx.regs[ 1 ]          = FD_VM_MEM_MAP_INPUT_REGION_START;
+    ctx.syscall_trampoline = trjitt_probe_callback;
+    ctx.ext_regions_ptr    = &g_probe_region;
+    ctx.ext_regions_count  = 1UL;
+    int64_t rc = g_trjitt.fn_exec( h, &ctx );
+    ok = rc == TRJITT_HOST_EXIT_OK && ctx.regs[ 0 ] == 77UL && g_probe_callbacks == 1U && data[ kind ? 40 : 0 ] == 77U;
+    if( FD_UNLIKELY( !ok ) ) FD_LOG_WARNING(( "the JIT library does not support resizing accounts in place (variant %u: exit %ld, %u callbacks); it is too old", variant, (long)rc, g_probe_callbacks ));
+    g_trjitt.fn_free( h );
+  }
+  if( stack ) trjitt_munmap_la48( stack, FD_VM_STACK_MAX );
+  return ok;
+}
+
+/* Measures what a call between guest functions leaves on the native
+   stack, by running a program that calls itself n times, directly or
+   through a register, for various n.  On success every program that went
+   n calls deep has written at least *out_base+n*(*out_sz) bytes. */
+static int
+trjitt_probe_frames( fd_vm_jitcode_compiler_t const * compiler,
+                     uint *                           out_base,
+                     uint *                           out_sz ) {
+  uchar * jstack = trjitt_mmap_zero_la48( FD_TRJITT_JSTACK_SZ );
+  uchar * stack  = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
+  int     ok     = jstack && stack && g_trjitt.fn_fn_ptr;
+  ulong   used[ 8 ][ FD_VM_MAX_CALL_DEPTH ];
+  ulong const n_max = FD_VM_MAX_CALL_DEPTH - 1UL;
+  ulong   base = ULONG_MAX, sz = ULONG_MAX;
+  for( uint variant = 0U; ok && variant < 8U; variant++ ) {
+    uint const  tier    = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+    int  const  v3      = !!(variant & 2U);
+    int  const  by_reg  = !!(variant & 4U);
+    ulong const text[ 9 ] = {
+      INS( FD_SBPF_OP_STXDW,    10, 1, -8, 0 ),      /* f: a store to this frame */
+      INS( FD_SBPF_OP_JEQ_IMM,   1, 0,  6, 0 ),
+      INS( FD_SBPF_OP_ADD64_IMM, 1, 0,  0, -1 ),
+      INS( FD_SBPF_OP_MOV64_IMM, 7, 0,  0, 1 ),      /* r7 = address of f */
+      INS( FD_SBPF_OP_LSH64_IMM, 7, 0,  0, 32 ),
+      by_reg ? INS( FD_SBPF_OP_CALL_REG, v3 ? 7 : 0, 0, 0, v3 ? 0 : 7 )
+             : INS( FD_SBPF_OP_CALL_IMM, 0, 1, 0, v3 ? -6 : (int)fd_pchash( 0U ) ),
+      INS( FD_SBPF_OP_MOV64_IMM, 0, 0,  0, 0 ),
+      INS( FD_SBPF_OP_EXIT,      0, 0,  0, 0 ),
+      INS( FD_SBPF_OP_EXIT,      0, 0,  0, 0 ),
+    };
+    uint const pairs[ 2 ] = { fd_pchash( 0U ), 0U };
+    fd_vm_jitcode_prog_t p = {
+      .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = v3 ? 3UL : 0UL,
+      .func_pairs = v3 ? NULL : pairs, .func_pairs_cnt = v3 ? 0UL : 1UL
+    };
+    uchar const *       code;
+    ulong               code_sz;
+    TrjittHostProgram * h  = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+    trjitt_fn_t         fn = h ? g_trjitt.fn_fn_ptr( h ) : NULL;
+    ok = !!fn;
+    for( ulong n = 0UL; ok && n < n_max; n++ ) {
+      fd_vm_trjitt_inv_t inv;
+      memset( &inv, 0, offsetof(fd_vm_trjitt_inv_t, inline_regions) );
+      trjitt_probe_ctx( &inv.ctx, &p, stack );
+      inv.ctx.regs[ 1 ] = n;
+      trjitt_call_on_stack( fn, &inv.ctx, jstack + FD_TRJITT_JSTACK_SZ );
+      used[ variant ][ n ] = trjitt_jstack_used( jstack );
+      ok = inv.ctx.exit_code == TRJITT_HOST_EXIT_OK && used[ variant ][ n ] != ULONG_MAX &&
+           ( !n || used[ variant ][ n ] > used[ variant ][ n-1UL ] );
+      if( FD_LIKELY( ok && n ) ) sz = fd_ulong_min( sz, used[ variant ][ n ] - used[ variant ][ n-1UL ] );
+    }
+    if( FD_LIKELY( ok ) ) base = fd_ulong_min( base, used[ variant ][ 0 ] );
+    if( h ) g_trjitt.fn_free( h );
+  }
+  for( uint variant = 0U; ok && variant < 8U; variant++ ) {
+    for( ulong n = 0UL; n < n_max; n++ ) ok &= used[ variant ][ n ] >= base + n * sz;
+  }
+  if( jstack ) trjitt_munmap_la48( jstack, FD_TRJITT_JSTACK_SZ );
+  if( stack  ) trjitt_munmap_la48( stack,  FD_VM_STACK_MAX );
+  if( FD_UNLIKELY( !ok ) ) {
+    FD_LOG_WARNING(( "native call frames do not show how deep a program went: all of its stack and heap will be cleaned after each run" ));
     return 0;
   }
+  *out_base = (uint)base;
+  *out_sz   = (uint)sz;
+  return 1;
+}
 
-  if( !g_trjitt.lib_loaded ) {
-    void * handle = NULL;
-    if( lib_path && *lib_path ) {
-      handle = dlopen( lib_path, RTLD_NOW | RTLD_LOCAL );
-      if( !handle ) {
-        FD_LOG_WARNING(( "fd_vm_trjitt_init_pre_sandbox: dlopen('%s') failed (%s); falling back to C interpreter",
-                         lib_path, dlerror() ));
-        g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-        pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
-        return -1;
+#undef INS
+
+#endif
+
+int
+fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
+  ulong const text[ 2 ] = { 0xb7UL, 0x95UL }; /* mov64 r0, 0; exit */
+  fd_vm_jitcode_prog_t prog = {
+    .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = FD_SBPF_V0
+  };
+  for( uint tier = FD_VM_JITCODE_TIER_QUICK; tier <= FD_VM_JITCODE_TIER_FULL; tier++ ) {
+    uchar const * code;
+    ulong         code_sz;
+    void * h = compiler->compile( compiler->ctx, &prog, tier, &code, &code_sz );
+    if( FD_UNLIKELY( !h ) ) return 0;
+    compiler->free( compiler->ctx, h );
+  }
+#if defined(__x86_64__)
+  if( FD_UNLIKELY( !trjitt_probe_growth( compiler ) ) ) return 0;
+  uint base, sz;
+  if( FD_LIKELY( trjitt_probe_frames( compiler, &base, &sz ) ) ) {
+    compiler->frame_base = base;
+    compiler->frame_sz   = sz;
+  }
+#endif
+  return 1;
+}
+
+fd_vm_jitcode_compiler_t *
+fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
+                       char const *               lib_path ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+  if( FD_UNLIKELY( !trjitt_load_lib( lib_path ) ) ) return NULL;
+
+  /* Native code is a function of the program, this library build and,
+     potentially, the features of the CPU it was compiled on. */
+  FILE * f = fopen( lib_path, "rb" );
+  if( FD_UNLIKELY( !f ) ) {
+    FD_LOG_WARNING(( "fopen(%s) failed (%i-%s)", lib_path, errno, fd_io_strerror( errno ) ));
+    return NULL;
+  }
+  fd_sha256_t _sha[1];
+  fd_sha256_t * sha = fd_sha256_init( fd_sha256_join( fd_sha256_new( _sha ) ) );
+  static uchar buf[ 1UL<<16 ];
+  for(;;) {
+    ulong n = fread( buf, 1UL, sizeof(buf), f );
+    if( !n ) break;
+    fd_sha256_append( sha, buf, n );
+  }
+  int read_err = ferror( f );
+  fclose( f );
+  if( FD_UNLIKELY( read_err ) ) {
+    FD_LOG_WARNING(( "reading %s failed", lib_path ));
+    return NULL;
+  }
+#if defined(__x86_64__)
+  uint r[ 12 ] = {0};
+  __cpuid      ( 1U,     r[ 0 ], r[ 1 ], r[ 2 ],  r[ 3 ]  );
+  r[ 1 ] &= 0xffffU; /* the high half names the core cpuid ran on */
+  r[ 2 ] &= ~(1U<<27); /* OSXSAVE */
+  __cpuid_count( 7U, 0U, r[ 4 ], r[ 5 ], r[ 6 ],  r[ 7 ]  );
+  __cpuid_count( 7U, 1U, r[ 8 ], r[ 9 ], r[ 10 ], r[ 11 ] );
+  fd_sha256_append( sha, r, sizeof(r) );
+#endif
+  fd_sha256_fini( sha, out->id );
+  out->frame_base = 0U;
+  out->frame_sz   = 0U;
+  out->compile = trjitt_compiler_compile;
+  out->free    = trjitt_compiler_free;
+  out->ctx     = NULL;
+  return out;
+}
+
+int
+fd_vm_trjitt_init( char const * lib_path,
+                   char const * mode_str,
+                   uint         workers ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+
+  int mode = trjitt_parse_mode_str(
+      mode_str, (lib_path && *lib_path) ? FD_VM_TRJITT_MODE_TIERED : FD_VM_TRJITT_MODE_INTERP );
+
+  int err = 0;
+  pthread_mutex_lock( &g_trjitt.sync_compile_lock );
+  if( mode != FD_VM_TRJITT_MODE_INTERP ) {
+    if( FD_LIKELY( trjitt_load_lib( lib_path ) ) ) {
+      fd_vm_jitcode_compiler_t c = { .compile = trjitt_compiler_compile, .free = trjitt_compiler_free };
+      if( FD_LIKELY( fd_vm_trjitt_compiler_warm( &c ) ) ) {
+        g_trjitt.frame_base = c.frame_base;
+        g_trjitt.frame_sz   = c.frame_sz;
+        if( mode == FD_VM_TRJITT_MODE_TIERED ) trjitt_start_workers( workers );
+        trjitt_prealloc_thread();
+      } else {
+        mode = FD_VM_TRJITT_MODE_INTERP;
+        err  = -1;
       }
-    } else if( dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) != NULL ) {
-      handle = RTLD_DEFAULT;
     } else {
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-      pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
-      return -1;
-    }
-
-    int syms_ok =
-      trjitt_load_sym( &g_trjitt.fn_ctx_size,          sizeof(g_trjitt.fn_ctx_size),          handle, "trjitt_host_ctx_size"                ) &&
-      trjitt_load_sym( &g_trjitt.fn_compile_reg,       sizeof(g_trjitt.fn_compile_reg),       handle, "trjitt_host_compile_with_registries" ) &&
-      trjitt_load_sym( &g_trjitt.fn_exec,              sizeof(g_trjitt.fn_exec),              handle, "trjitt_host_exec"                    ) &&
-      trjitt_load_sym( &g_trjitt.fn_free,              sizeof(g_trjitt.fn_free),              handle, "trjitt_host_free"                    ) &&
-      trjitt_load_sym( &g_trjitt.fn_code_len,          sizeof(g_trjitt.fn_code_len),          handle, "trjitt_host_code_len"                ) &&
-      trjitt_load_sym( &g_trjitt.fn_active_preset,     sizeof(g_trjitt.fn_active_preset),     handle, "trjitt_host_active_preset"           ) &&
-      trjitt_load_sym( &g_trjitt.fn_enable_inline_mem, sizeof(g_trjitt.fn_enable_inline_mem), handle, "trjitt_host_enable_inline_mem"       );
-
-    (void)trjitt_load_sym( &g_trjitt.fn_fn_ptr,           sizeof(g_trjitt.fn_fn_ptr),           handle, "trjitt_host_fn_ptr"       );
-    (void)trjitt_load_sym( &g_trjitt.fn_lean_init_thread, sizeof(g_trjitt.fn_lean_init_thread), handle, "lean_initialize_thread"   );
-    (void)trjitt_load_sym( &g_trjitt.fn_lean_fini_thread, sizeof(g_trjitt.fn_lean_fini_thread), handle, "lean_finalize_thread"     );
-    (void)trjitt_load_sym( &g_trjitt.fn_lean_abi_ver,     sizeof(g_trjitt.fn_lean_abi_ver),     handle, "lean_svm_jit_abi_version" );
-
-    if( FD_UNLIKELY( !syms_ok || g_trjitt.fn_ctx_size() != sizeof(TrjittNativeCtx) ) ) {
-      FD_LOG_WARNING(( "fd_vm_trjitt_init_pre_sandbox: ABI mismatch or missing symbol in '%s'; falling back to C interpreter",
-                       lib_path ? lib_path : "RTLD_DEFAULT" ));
-      if( handle && handle != RTLD_DEFAULT ) dlclose( handle );
-      g_trjitt.mode = FD_VM_TRJITT_MODE_INTERP;
-      pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
-      return -1;
-    }
-
-    g_trjitt.dl_handle  = handle;
-    g_trjitt.lib_loaded = 1;
-  }
-
-  g_trjitt.mode = desired_mode;
-
-  if( desired_mode == FD_VM_TRJITT_MODE_TIERED && workers > 0U && g_trjitt.num_workers == 0U ) {
-    if( !g_trjitt.q_buf ) {
-      uint q_cap = (uint)trjitt_env_ulong( "EMBERDANCER_JIT_QUEUE_CAP", 2048UL, 16UL, 65536UL );
-      g_trjitt.q_buf = (fd_vm_trjitt_job_t *)calloc( (size_t)q_cap, sizeof(fd_vm_trjitt_job_t) );
-      if( g_trjitt.q_buf ) g_trjitt.q_cap = q_cap;
-    }
-    if( g_trjitt.q_buf ) {
-      uint n_w     = workers > FD_TRJITT_MAX_WORKERS ? FD_TRJITT_MAX_WORKERS : workers;
-      uint spawned = 0U;
-      for( uint w = 0U; w < n_w; w++ ) {
-        if( pthread_create( &g_trjitt.workers[ spawned ], NULL, trjitt_bg_worker_main,
-                            (void *)(uintptr_t)spawned ) == 0 ) {
-          spawned++;
-        }
-      }
-      g_trjitt.num_workers = spawned;
+      mode = FD_VM_TRJITT_MODE_INTERP;
+      err  = -1;
     }
   }
-
-  /* Pre-allocate calling tile thread's TLS node + LA48 stack/heap mappings across
-     all SIMD-0268 CPI depths (0..9) before fd_sandbox_enter installs seccomp! */
-  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
-  if( tls ) {
-    ulong prealloc_depths = 10UL;
-    if( prealloc_depths > g_trjitt.max_cpi_depth ) prealloc_depths = g_trjitt.max_cpi_depth;
-    for( ulong d = 0UL; d < prealloc_depths; d++ ) {
-      (void)trjitt_acquire_scratch( tls, d, FD_VM_STACK_MAX, FD_VM_HEAP_MAX );
-    }
-  }
-
+  __atomic_store_n( &g_trjitt.mode, mode, __ATOMIC_RELEASE );
   pthread_mutex_unlock( &g_trjitt.sync_compile_lock );
-  return 0;
+  return err;
 }
 
 int
 fd_vm_trjitt_mode( void ) {
-  return trjitt_ensure_init();
+  return trjitt_mode();
 }
 
 void
 fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out ) {
   if( !out ) return;
-  (void)trjitt_ensure_init();
   out->mode               = g_trjitt.mode;
   out->lib_loaded         = g_trjitt.lib_loaded;
   out->bg_workers         = g_trjitt.num_workers;
@@ -2765,11 +3237,12 @@ fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out ) {
   out->max_exec_stall_ns  = __atomic_load_n( &g_trjitt.stat_max_exec_stall_ns,  __ATOMIC_RELAXED );
   out->scratch_clean_ticks = TRJITT_STAT_SUM( stat_scratch_clean_ticks );
   out->digest_ticks        = TRJITT_STAT_SUM( stat_digest_ticks );
+  out->scratch_bytes       = TRJITT_STAT_SUM( stat_scratch_bytes );
+  out->store_extends       = TRJITT_STAT_SUM( stat_store_extends );
 }
 
 void
 fd_vm_trjitt_reset_stats( void ) {
-  (void)trjitt_ensure_init();
   __atomic_store_n( &g_trjitt.stat_total_calls,        0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_native_calls,       0UL, __ATOMIC_RELAXED );
@@ -2787,7 +3260,7 @@ fd_vm_trjitt_reset_stats( void ) {
 
 void
 fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms ) {
-  if( trjitt_ensure_init() == FD_VM_TRJITT_MODE_INTERP ) return;
+  if( trjitt_mode() == FD_VM_TRJITT_MODE_INTERP ) return;
 
   fd_vm_trjitt_wait_idle( drain_timeout_ms );
 
@@ -2807,7 +3280,7 @@ fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms ) {
 
 void
 fd_vm_trjitt_wait_idle( ulong timeout_ms ) {
-  if( trjitt_ensure_init() != FD_VM_TRJITT_MODE_TIERED || g_trjitt.num_workers == 0U ) return;
+  if( trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || g_trjitt.num_workers == 0U ) return;
   struct timespec deadline;
   clock_gettime( CLOCK_REALTIME, &deadline );
   deadline.tv_sec  += (time_t)(timeout_ms / 1000UL);

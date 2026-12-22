@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24468744UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24472864UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -137,6 +137,7 @@ static char const * const jw_redacted_keys[] = {
   "tiles.rpc.rpc_listen_address",
   "development.bundle.ssl_key_log_file",
   "development.emberdancer.trjitt_lib",
+  "development.emberdancer.jit_store_path",
   "development.ledger_input.path",
   "capture.dump_proto_dir",
   "capture.dump_syscall_name_filter",
@@ -560,7 +561,10 @@ fd_config_to_json( fd_config_t const * config,
     jw_obj_open( &w, "emberdancer" );
       jw_path ( &w, "trjitt_lib",         config->development.emberdancer.trjitt_lib );
       jw_str  ( &w, "vm_mode",            config->development.emberdancer.vm_mode );
-      jw_ulong( &w, "jit_workers",        config->development.emberdancer.jit_workers );
+      jw_ulong( &w, "jit_tile_count",     config->development.emberdancer.jit_tile_count );
+      jw_ulong( &w, "jit_code_size_mib",  config->development.emberdancer.jit_code_size_mib );
+      jw_path ( &w, "jit_store_path",     config->development.emberdancer.jit_store_path );
+      jw_ulong( &w, "jit_store_size_mib", config->development.emberdancer.jit_store_size_mib );
       jw_bool ( &w, "token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath );
     jw_obj_close( &w );
     jw_obj_open( &w, "hugetlbfs" );

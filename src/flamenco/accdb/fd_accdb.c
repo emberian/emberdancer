@@ -3304,13 +3304,18 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
   return result;
 }
 
-void
-fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
-                          fd_accdb_fork_id_t  fork_id,
-                          ulong               cnt,
-                          fd_pubkey_t const * pubkeys,
-                          ulong *             out_lamports,
-                          uint *              out_data_len ) {
+/* batch_meta looks cnt accounts up in the index.  Fills out_lamports
+   and out_data_len if not NULL.  Prefetches the cache line header and
+   up to prefetch_sz bytes of data of those that are in the cache. */
+
+static void
+batch_meta( fd_accdb_t *        accdb,
+            fd_accdb_fork_id_t  fork_id,
+            ulong               cnt,
+            fd_pubkey_t const * pubkeys,
+            ulong *             out_lamports,
+            uint *              out_data_len,
+            ulong               prefetch_sz ) {
   if( FD_UNLIKELY( !cnt ) ) return;
 
   FD_COMPILER_MFENCE();
@@ -3358,14 +3363,42 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
         fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
         lamports = FD_VOLATILE_CONST( m->lamports );
         if( FD_LIKELY( lamports ) ) data_len = FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( m->executable_size ) );
+        if( prefetch_sz ) {
+          /* The line can be given to another account at any time.  It is
+             only prefetched, never read, so that does not matter. */
+          ulong d = FD_VOLATILE_CONST( m->data );
+          if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) {
+            uchar const * l  = (uchar const *)line_at( accdb, FD_ACCDB_DATA_CIDX( d ) );
+            ulong         sz = sizeof(fd_accdb_cache_line_t)+fd_ulong_min( (ulong)data_len, prefetch_sz );
+            for( ulong b=0UL; b<sz; b+=64UL ) __builtin_prefetch( l+b, 0, 3 );
+          }
+        }
       }
-      out_lamports[ off+i ] = lamports;
-      out_data_len[ off+i ] = data_len;
+      if( out_lamports ) out_lamports[ off+i ] = lamports;
+      if( out_data_len ) out_data_len[ off+i ] = data_len;
     }
   }
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+}
+
+void
+fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
+                          fd_accdb_fork_id_t  fork_id,
+                          ulong               cnt,
+                          fd_pubkey_t const * pubkeys,
+                          ulong *             out_lamports,
+                          uint *              out_data_len ) {
+  batch_meta( accdb, fork_id, cnt, pubkeys, out_lamports, out_data_len, 0UL );
+}
+
+void
+fd_accdb_prefetch( fd_accdb_t *        accdb,
+                   fd_accdb_fork_id_t  fork_id,
+                   ulong               cnt,
+                   fd_pubkey_t const * pubkeys ) {
+  batch_meta( accdb, fork_id, cnt, pubkeys, NULL, NULL, 1024UL );
 }
 
 /* background_preevict (the accdb tile) refills a class's free lines up

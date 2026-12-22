@@ -72,13 +72,16 @@ static int g_env_verify_fastpath = 0;
 
 static fd_exec_conveyor_stats_t g_conveyor_stats;
 
-/* Collision-free O(1) exact sBPF CU cache for straight-line equivalence
-   classes of canonical spl_token_2022.so:
-     key = ((op_kind * 25 + (src_shape * 5 + dst_shape)) * 4 + flags2) * 76
-           + (is_newer * 38 + fee_branch)
-   Max key = (2 * 25 + 24) * 4 * 76 + 75 = 22,571 < 24,576. */
-#define FD_T22_CU_TABLE_CAP (24576U)
-static uint g_t22_exact_cu[ FD_T22_CU_TABLE_CAP ];
+/* Compute units canonical spl_token_2022.so charges for TransferChecked
+   between two accounts of the same layout, with a base mint that is
+   writable in the instruction and a read-only authority.  Constants of
+   that one program image, whose hash is checked before they are used.
+   Every other Token-2022 transfer runs in the VM: its cost depends on
+   the fee arithmetic and the extension layout, and a cost learned from
+   whichever transaction came first would let two validators charge the
+   same transaction differently. */
+#define FD_T22_CU_BASE            (1791UL) /* both accounts 165 bytes */
+#define FD_T22_CU_IMMUTABLE_OWNER (2031UL) /* both accounts 170 bytes, ImmutableOwner */
 
 static int
 conveyor_env_bool( char const * name,
@@ -107,19 +110,6 @@ conveyor_env_ulong( char const * name,
   return r;
 }
 
-static inline uint
-t22_make_cu_key( uint op_kind,
-                 uint src_shape,
-                 uint dst_shape,
-                 uint mint_wr,
-                 uint auth_wr,
-                 uint is_newer,
-                 uint fee_branch ) {
-  uint shape_idx = src_shape * 5U + dst_shape;
-  uint flags2    = ((mint_wr & 1U) << 1U) | (auth_wr & 1U);
-  return ((op_kind * 25U + shape_idx) * 4U + flags2) * 76U + (is_newer * 38U + fee_branch);
-}
-
 static void
 conveyor_init_once( void ) {
   FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", g_spl_token_id.uc  ) != NULL );
@@ -130,10 +120,6 @@ conveyor_init_once( void ) {
   g_env_strict_vm_cpi   = conveyor_env_bool( "EMBERDANCER_STRICT_VM_CPI",         0 );
   g_env_verify_fastpath = conveyor_env_bool( "EMBERDANCER_VERIFY_TOKEN_FASTPATH", 0 );
   g_env_token_fastpath  = conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH",        g_env_verify_fastpath );
-
-  /* Seed Lean-proved base & ImmutableOwner ATA constants from Token2022Static.lean */
-  g_t22_exact_cu[ t22_make_cu_key( 1U, 0U, 0U, 1U, 0U, 0U, 0U ) ] = 1791U;
-  g_t22_exact_cu[ t22_make_cu_key( 1U, 1U, 1U, 1U, 0U, 0U, 0U ) ] = 2031U;
 }
 
 static inline void
@@ -323,80 +309,26 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
   return kind;
 }
 
-/* Classify standard Token-2022 account TLV layout:
-     0 : 165 B base account (no extensions)
-     1 : 170 B [AccountType=2, ImmutableOwner(tag=7, len=0)]
-     2 : 178 B [AccountType=2, TransferFeeAmount(tag=2, len=8)]
-     3 : 182 B [AccountType=2, TransferFeeAmount(tag=2, len=8), ImmutableOwner(tag=7, len=0)]
-     4 : 182 B [AccountType=2, ImmutableOwner(tag=7, len=0), TransferFeeAmount(tag=2, len=8)]
-    -1 : any other length or extension TLV -> zero-risk VM fallthrough! */
+/* Layout of a Token-2022 account the fast path knows: 0 for 165 bytes
+   (no extensions), 1 for 170 bytes holding only ImmutableOwner, -1 for
+   anything else. */
 static inline int
 t22_classify_acct_tlv( uchar const * data,
-                       ulong         dlen,
-                       ulong *       out_fee_off ) {
-  *out_fee_off = 0UL;
+                       ulong         dlen ) {
   if( dlen == 165UL ) return 0;
-  if( dlen < 170UL || data[ 165 ] != 2U ) return -1;
-
-  ushort tag0 = 0U, len0 = 0U;
-  memcpy( &tag0, data + 166UL, 2UL );
-  memcpy( &len0, data + 168UL, 2UL );
-
-  if( dlen == 170UL ) {
-    return (tag0 == 7U && len0 == 0U) ? 1 : -1;
-  }
-  if( dlen == 178UL ) {
-    if( tag0 == 2U && len0 == 8U ) {
-      *out_fee_off = 170UL;
-      return 2;
-    }
-    return -1;
-  }
-  if( dlen == 182UL ) {
-    if( tag0 == 2U && len0 == 8U ) {
-      ushort tag1 = 0U, len1 = 0U;
-      memcpy( &tag1, data + 178UL, 2UL );
-      memcpy( &len1, data + 180UL, 2UL );
-      if( tag1 == 7U && len1 == 0U ) {
-        *out_fee_off = 170UL;
-        return 3;
-      }
-      return -1;
-    }
-    if( tag0 == 7U && len0 == 0U ) {
-      ushort tag1 = 0U, len1 = 0U;
-      memcpy( &tag1, data + 170UL, 2UL );
-      memcpy( &len1, data + 172UL, 2UL );
-      if( tag1 == 2U && len1 == 8U ) {
-        *out_fee_off = 174UL;
-        return 4;
-      }
-      return -1;
-    }
-  }
-  return -1;
-}
-
-static inline int
-t22_mint_padding_all_zero( uchar const * mint_data ) {
-  /* Bytes [82..165) = 83 bytes must be 0 in extended Token-2022 mints */
-  uchar acc = mint_data[ 82 ] | mint_data[ 83 ] | mint_data[ 84 ];
-  for( ulong off = 85UL; off + 8UL <= 165UL; off += 8UL ) {
-    ulong w = 0UL;
-    memcpy( &w, mint_data + off, 8UL );
-    if( FD_UNLIKELY( w != 0UL ) ) return 0;
-  }
-  return acc == 0U;
+  if( dlen != 170UL || data[ 165 ] != 2U ) return -1;
+  ushort tag = 0U, len = 0U;
+  memcpy( &tag, data + 166UL, 2UL );
+  memcpy( &len, data + 168UL, 2UL );
+  return (tag == 7U && len == 0U) ? 1 : -1;
 }
 
 /* Execute the guard-checked native fast-path without modifying state if any
    precondition fails (returns 0 on fallthrough, 1 if handled). */
 static int
 conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
-                                  struct fd_progcache_rec const * cache_entry,
                                   uchar                           is_deprecated,
                                   int                             prog_kind,
-                                  int                             allow_calibrate,
                                   int *                           out_instr_err ) {
   fd_instr_info_t const * instr   = instr_ctx->instr;
   fd_txn_out_t *          txn_out = instr_ctx->txn_out;
@@ -408,10 +340,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   ushort const req_accts = (tag == 12U) ? 4U : 3U;
   if( instr->acct_cnt != req_accts ) return 0;
   if( tag == 12U && instr->data_sz < 10U ) return 0;
-  if( prog_kind == FD_TOKEN_KIND_TOKEN2022 ) {
-    if( tag == 3U  && instr->data_sz != 9U  ) return 0;
-    if( tag == 12U && instr->data_sz != 10U ) return 0;
-  }
+  if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag != 12U || instr->data_sz != 10U ) ) return 0;
 
   ulong const heap_size = txn_out->details.compute_budget.heap_size;
   if( FD_UNLIKELY( heap_size > FD_VM_HEAP_MAX ) ) return 0;
@@ -535,10 +464,15 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     return 1;
   }
 
-  /* ---- Case 2: Canonical SPL Token-2022 (Base / ImmutableOwner / TransferFeeConfig) ---- */
-  if( FD_UNLIKELY( fd_instr_acc_is_signer_idx( instr, (uchar)src_idx, NULL ) ||
-                   fd_instr_acc_is_signer_idx( instr, (uchar)dst_idx, NULL ) ||
-                   (tag == 12U && fd_instr_acc_is_signer_idx( instr, (uchar)mint_idx, NULL )) ) ) {
+  /* ---- Case 2: canonical Token-2022 TransferChecked, base mint, both
+     accounts of the same known layout (tag 12 was checked above) ---- */
+  if( FD_UNLIKELY( fd_instr_acc_is_signer_idx( instr, (uchar)src_idx,  NULL ) ||
+                   fd_instr_acc_is_signer_idx( instr, (uchar)dst_idx,  NULL ) ||
+                   fd_instr_acc_is_signer_idx( instr, (uchar)mint_idx, NULL ) ) ) {
+    return 0;
+  }
+  if( FD_UNLIKELY( !fd_instr_acc_is_writable_idx( instr, (uchar)mint_idx ) ||
+                    fd_instr_acc_is_writable_idx( instr, (uchar)auth_idx ) ) ) {
     return 0;
   }
 
@@ -554,10 +488,9 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   memcpy( &dst_pk_w0, dst_b.acc->pubkey, 8UL );
   if( FD_UNLIKELY( src_pk_w0 == dst_pk_w0 ) ) return 0;
 
-  ulong src_fee_off = 0UL, dst_fee_off = 0UL;
-  int src_shape = t22_classify_acct_tlv( src_data, src_len, &src_fee_off );
-  int dst_shape = t22_classify_acct_tlv( dst_data, dst_len, &dst_fee_off );
-  if( FD_UNLIKELY( src_shape < 0 || dst_shape < 0 ) ) return 0;
+  int const shape = t22_classify_acct_tlv( src_data, src_len );
+  if( FD_UNLIKELY( shape < 0 || shape != t22_classify_acct_tlv( dst_data, dst_len ) ) ) return 0;
+  ulong const vm_cus = shape ? FD_T22_CU_IMMUTABLE_OWNER : FD_T22_CU_BASE;
 
   if( FD_UNLIKELY( src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
   uint src_del_tag = 0U, src_nat_tag = 0U, dst_nat_tag = 0U;
@@ -573,120 +506,17 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   memcpy( &dst_amt, dst_data + 64UL, 8UL );
   if( FD_UNLIKELY( src_amt < amount ) ) return 0;
 
-  ulong fee        = 0UL;
-  uint  op_kind    = 0U;
-  uint  mint_wr    = 0U;
-  uint  is_newer   = 0U;
-  uint  fee_branch = 0U;
-
-  if( tag == 3U ) {
-    if( FD_UNLIKELY( src_shape > 1 || dst_shape > 1 ) ) return 0;
-    if( FD_UNLIKELY( memcmp( src_data, dst_data, 32UL ) != 0 ) ) return 0;
-    op_kind = 0U;
-  } else {
-    if( FD_UNLIKELY( memcmp( mint_b.acc->owner, g_token_2022_id.uc, 32UL ) != 0 ) ) return 0;
-    mint_wr = (uint)!!fd_instr_acc_is_writable_idx( instr, (uchar)mint_idx );
-    uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
-    ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
-    if( FD_UNLIKELY( mint_len < 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) {
-      return 0;
-    }
-    if( FD_UNLIKELY( memcmp( src_data, mint_b.acc->pubkey, 32UL ) != 0 ||
-                     memcmp( dst_data, mint_b.acc->pubkey, 32UL ) != 0 ) ) {
-      return 0;
-    }
-
-    if( mint_len == 82UL ) {
-      if( FD_UNLIKELY( src_shape > 1 || dst_shape > 1 ) ) return 0;
-      op_kind = 1U;
-    } else if( mint_len == 278UL ) {
-      if( FD_UNLIKELY( src_shape < 2 || dst_shape < 2 ) ) return 0;
-      if( FD_UNLIKELY( !t22_mint_padding_all_zero( mint_data ) || mint_data[ 165 ] != 1U ) ) return 0;
-      ushort mtag = 0U, mlen = 0U;
-      memcpy( &mtag, mint_data + 166UL, 2UL );
-      memcpy( &mlen, mint_data + 168UL, 2UL );
-      if( FD_UNLIKELY( mtag != 1U || mlen != 108U ) ) return 0;
-
-      fd_sol_sysvar_clock_t clock[ 1 ];
-      if( FD_UNLIKELY( !fd_sysvar_cache_clock_read( instr_ctx->sysvar_cache, clock ) ) ) return 0;
-
-      ulong newer_epoch = 0UL;
-      memcpy( &newer_epoch, mint_data + 260UL, 8UL );
-      is_newer = (clock->epoch >= newer_epoch) ? 1U : 0U;
-
-      ulong  max_fee = 0UL;
-      ushort bps     = 0U;
-      if( is_newer ) {
-        memcpy( &max_fee, mint_data + 268UL, 8UL );
-        memcpy( &bps,     mint_data + 276UL, 2UL );
-      } else {
-        memcpy( &max_fee, mint_data + 250UL, 8UL );
-        memcpy( &bps,     mint_data + 258UL, 2UL );
-      }
-      if( FD_UNLIKELY( bps > 10000U ) ) return 0;
-
-      if( bps == 0U ) {
-        fee        = 0UL;
-        fee_branch = 0U;
-      } else {
-        uint128 prod = (uint128)amount * (uint128)bps;
-        ulong lo = (ulong)prod;
-        ulong hi = (ulong)(prod >> 64U);
-        uint round_k = (lo > 18446744073709541616UL) ? 2U : ((hi == 9999UL) ? 1U : 0U);
-        uint128 num = prod + (uint128)9999U;
-        ulong x = (ulong)num;
-        ulong y = (ulong)(num >> 64U);
-        uint div_k   = (y != 0UL) ? 2U : ((x >= 16384UL) ? 1U : 0U);
-        ulong raw_f  = (ulong)(num / (uint128)10000U);
-        uint capped  = (max_fee < raw_f) ? 1U : 0U;
-        fee          = capped ? max_fee : raw_f;
-        uint fzero   = (fee == 0UL) ? 1U : 0U;
-        fee_branch   = 1U + ((round_k * 3U + div_k) * 2U + capped) * 2U + fzero;
-      }
-      op_kind = 2U;
-    } else {
-      return 0;
-    }
+  if( FD_UNLIKELY( memcmp( mint_b.acc->owner, g_token_2022_id.uc, 32UL ) != 0 ) ) return 0;
+  uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
+  ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
+  if( FD_UNLIKELY( mint_len != 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) return 0;
+  if( FD_UNLIKELY( memcmp( src_data, mint_b.acc->pubkey, 32UL ) != 0 ||
+                   memcmp( dst_data, mint_b.acc->pubkey, 32UL ) != 0 ) ) {
+    return 0;
   }
 
-  ulong const net = amount - fee;
-  if( FD_UNLIKELY( dst_amt + net < dst_amt ) ) return 0;
-  ulong dst_wh = 0UL;
-  if( fee > 0UL ) {
-    memcpy( &dst_wh, dst_data + dst_fee_off, 8UL );
-    if( FD_UNLIKELY( dst_wh + fee < dst_wh ) ) return 0;
-  }
-
-  uint const auth_wr = (uint)!!fd_instr_acc_is_writable_idx( instr, (uchar)auth_idx );
-  uint const cu_key  = t22_make_cu_key( op_kind, (uint)src_shape, (uint)dst_shape,
-                                        mint_wr, auth_wr, is_newer, fee_branch );
-  FD_TEST( cu_key < FD_T22_CU_TABLE_CAP );
-
-  uint vm_cus = __atomic_load_n( &g_t22_exact_cu[ cu_key ], __ATOMIC_RELAXED );
-  if( FD_UNLIKELY( vm_cus == 0U ) ) {
-    if( !allow_calibrate || pre_insn_cus <= heap_cost + 8192UL ) return 0;
-
-    /* Drop all borrows before invoking one-time exact VM calibration */
-    fd_borrowed_account_drop( &auth_b );
-    fd_borrowed_account_drop( &dst_b  );
-    if( tag == 12U ) fd_borrowed_account_drop( &mint_b );
-    fd_borrowed_account_drop( &src_b  );
-
-    int cal_rc = fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );
-    if( FD_LIKELY( cal_rc == FD_EXECUTOR_INSTR_SUCCESS ) ) {
-      ulong post_cu = txn_out->details.compute_budget.compute_meter;
-      if( pre_insn_cus >= heap_cost + post_cu ) {
-        ulong used = pre_insn_cus - heap_cost - post_cu;
-        if( used > 0UL && used < 65536UL ) {
-          __atomic_store_n( &g_t22_exact_cu[ cu_key ], (uint)used, __ATOMIC_RELAXED );
-        }
-      }
-    }
-    *out_instr_err = cal_rc;
-    return 1;
-  }
-
-  if( FD_UNLIKELY( pre_insn_cus < heap_cost + (ulong)vm_cus ) ) return 0;
+  if( FD_UNLIKELY( dst_amt + amount < dst_amt ) ) return 0;
+  if( FD_UNLIKELY( pre_insn_cus < heap_cost + vm_cus ) ) return 0;
 
   uchar * src_mut = NULL; ulong slen_mut = 0UL;
   uchar * dst_mut = NULL; ulong dlen_mut = 0UL;
@@ -696,33 +526,22 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   }
 
   ulong new_src = src_amt - amount;
-  ulong new_dst = dst_amt + net;
+  ulong new_dst = dst_amt + amount;
   memcpy( src_mut + 64UL, &new_src, 8UL );
   memcpy( dst_mut + 64UL, &new_dst, 8UL );
-  if( fee > 0UL ) {
-    ulong new_wh = dst_wh + fee;
-    memcpy( dst_mut + dst_fee_off, &new_wh, 8UL );
-  }
 
   fd_borrowed_account_drop( &auth_b );
   fd_borrowed_account_drop( &dst_b  );
-  if( tag == 12U ) fd_borrowed_account_drop( &mint_b );
+  fd_borrowed_account_drop( &mint_b );
   fd_borrowed_account_drop( &src_b  );
 
-  FD_TEST( fd_executor_consume_cus( txn_out, heap_cost + (ulong)vm_cus ) == 0 );
-  if( tag == 12U ) {
-    fd_log_collector_program_log( instr_ctx, "Instruction: TransferChecked", 28UL );
-  } else {
-    fd_log_collector_program_log( instr_ctx, "Instruction: Transfer",        21UL );
-  }
-  fd_log_collector_program_consumed( instr_ctx, (ulong)vm_cus, pre_insn_cus );
+  FD_TEST( fd_executor_consume_cus( txn_out, heap_cost + vm_cus ) == 0 );
+  fd_log_collector_program_log( instr_ctx, "Instruction: TransferChecked", 28UL );
+  fd_log_collector_program_consumed( instr_ctx, vm_cus, pre_insn_cus );
 
   if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook != NULL ) ) {
     fd_vm_mvcc_tls_access_hook( (ulong)(src_mut + 64UL), 8UL, 1U );
     fd_vm_mvcc_tls_access_hook( (ulong)(dst_mut + 64UL), 8UL, 1U );
-    if( fee > 0UL ) {
-      fd_vm_mvcc_tls_access_hook( (ulong)(dst_mut + dst_fee_off), 8UL, 1U );
-    }
   }
 
   __atomic_fetch_add( &g_conveyor_stats.token_fastpath_t22_hits, 1UL, __ATOMIC_RELAXED );
@@ -817,7 +636,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
 
   if( FD_LIKELY( !verify_mode ) ) {
     int handled = conveyor_try_token_fastpath_core(
-        instr_ctx, cache_entry, is_deprecated, prog_kind, 1, out_instr_err );
+        instr_ctx, is_deprecated, prog_kind, out_instr_err );
     if( !handled ) {
       __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
     }
@@ -864,42 +683,8 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
   ushort const         pre_log_lsz  = log ? log->log_sz : 0U;
   uchar const          pre_log_warn = log ? log->warn   : 0U;
 
-  /* If Token-2022 CU slot isn't calibrated yet, calibrate once then restore so
-     verify_mode still tests the true native fast-path on this very call! */
-  t_in_fastpath_verify = 1;
   int fast_rc = FD_EXECUTOR_INSTR_SUCCESS;
-  int handled = conveyor_try_token_fastpath_core(
-      instr_ctx, cache_entry, is_deprecated, prog_kind, 0, &fast_rc );
-  if( !handled && prog_kind == FD_TOKEN_KIND_TOKEN2022 ) {
-    /* Calibrate once, restore pre-state, and re-try pure native fast-path */
-    int cal_handled = conveyor_try_token_fastpath_core(
-        instr_ctx, cache_entry, is_deprecated, prog_kind, 1, &fast_rc );
-    if( cal_handled ) {
-      for( ushort k = 0U; k < instr->acct_cnt; k++ ) {
-        ushort tidx = pre_acc[ k ].idx_in_txn;
-        fd_acc_t * a = txn_out->accounts.account[ tidx ];
-        a->lamports  = pre_acc[ k ].lamports;
-        a->data_len  = pre_acc[ k ].data_len;
-        memcpy( a->owner, pre_acc[ k ].owner, 32UL );
-        txn_out->accounts.touched[ tidx ] = pre_acc[ k ].touched;
-        if( pre_acc[ k ].data_len > 0UL && a->data ) {
-          memcpy( a->data, pre_acc[ k ].data, pre_acc[ k ].data_len );
-        }
-      }
-      txn_out->details.compute_budget.compute_meter  = pre_cu;
-      txn_out->details.compute_budget.depleted_units = pre_depleted;
-      txn_out->err                                   = pre_err;
-      txn_out->details.return_data                   = pre_ret;
-      if( log ) {
-        log->buf_sz = pre_log_bsz;
-        log->log_sz = pre_log_lsz;
-        log->warn   = pre_log_warn;
-      }
-      handled = conveyor_try_token_fastpath_core(
-          instr_ctx, cache_entry, is_deprecated, prog_kind, 0, &fast_rc );
-    }
-  }
-  t_in_fastpath_verify = 0;
+  int handled = conveyor_try_token_fastpath_core( instr_ctx, is_deprecated, prog_kind, &fast_rc );
 
   if( !handled ) {
     __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
@@ -1459,6 +1244,7 @@ conveyor_prepare_worker_rt( fd_runtime_t *       rt,
   rt->status_cache           = NULL;
   rt->fuzz.enabled           = 1;
   rt->fuzz.reclaim_accounts  = 1;
+  rt->sysvar_bank_seq        = 0UL; /* a worker still holds the previous block's sysvars */
 }
 
 /* Returns 1 if an instruction of the transaction just executed on rt

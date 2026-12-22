@@ -67,6 +67,10 @@ struct __attribute__((aligned(64))) fd_progcache_rec {
   ushort      size_class   : 3; /* the class the record's slot belongs to, set at acquire */
 
   uint free_next; /* next record in the class's free list; a stale popper may read it concurrently */
+
+  /* State of this program's native code, 0 when the record is acquired.
+     Atomically accessed; see flamenco/vm/fd_vm_jitcode.h. */
+  uint native;
 };
 
 FD_STATIC_ASSERT( sizeof(fd_progcache_rec_t)==128, layout );
