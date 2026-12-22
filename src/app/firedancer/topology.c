@@ -161,6 +161,26 @@ setup_topo_pda_cache( fd_topo_t *  topo,
 }
 
 fd_topo_obj_t *
+setup_topo_lthash_memo( fd_topo_t *  topo,
+                        char const * wksp_name ) {
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "lthash_memo", wksp_name );
+  ulong execrp_tile_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  for( ulong i=0UL; i<execrp_tile_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "lthash_memo", obj->id ) );
+  return obj;
+}
+
+fd_topo_obj_t *
+setup_topo_signer_cache( fd_topo_t *  topo,
+                         char const * wksp_name ) {
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "signer_cache", wksp_name );
+  ulong execrp_tile_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  for( ulong i=0UL; i<execrp_tile_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  FD_TEST( fd_pod_insert_ulong( topo->props, "signer_cache", obj->id ) );
+  return obj;
+}
+
+fd_topo_obj_t *
 setup_topo_execrp_result( fd_topo_t *  topo,
                           char const * wksp_name,
                           ulong        execrp_tile_cnt ) {
@@ -1248,6 +1268,12 @@ fd_topo_initialize( config_t * config ) {
 
   fd_topob_wksp( topo, "pda_cache" );
   setup_topo_pda_cache( topo, "pda_cache" );
+
+  fd_topob_wksp( topo, "lthash_memo" );
+  setup_topo_lthash_memo( topo, "lthash_memo" );
+
+  fd_topob_wksp( topo, "signer_cache" );
+  setup_topo_signer_cache( topo, "signer_cache" );
 
   fd_topob_wksp( topo, "bpf_frames" );
   if( FD_UNLIKELY( jit_enabled ) ) setup_topo_jit( topo, config );

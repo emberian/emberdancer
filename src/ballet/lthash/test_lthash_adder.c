@@ -180,6 +180,59 @@ test_lthash_adder_no_avx_regression( void ) {
   fd_lthash_adder_delete( adder );
 }
 
+/* Every number of waiting inputs, of sizes from none to a full block of
+   the batch, on a sum that is not zero.  An input that is changed has to
+   change the sum. */
+
+static void
+test_lthash_adder_partial( void ) {
+  fd_rng_t rng_[1];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_, 99U, 0UL ) );
+  fd_lthash_adder_t adder[1];
+  fd_lthash_adder_new( adder );
+  for( ulong iter=0UL; iter<4000UL; iter++ ) {
+    ulong cnt = iter%(FD_LTHASH_ADDER_PARA_MAX+1UL);
+    fd_lthash_value_t sum[1], check[1], changed[1], tmp[1];
+    for( ulong i=0UL; i<FD_LTHASH_LEN_ELEMS; i++ ) sum->words[ i ] = fd_rng_ushort( rng );
+    *check = *changed = *sum;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      ulong sz = fd_rng_ulong_roll( rng, 513UL );
+      test_lthash_adder_fill( rng, sz );
+      fd_blake3_t blake[1];
+      fd_blake3_fini_2048( fd_blake3_append( fd_blake3_init( blake ), test_lthash_adder_buf, sz ), tmp->bytes );
+      fd_lthash_add( check, tmp );
+      fd_lthash_adder_push( adder, sum, test_lthash_adder_buf, sz );
+    }
+    fd_lthash_adder_flush( adder, sum );
+    FD_TEST( fd_lthash_eq( sum, check ) );
+    FD_TEST( !cnt || !fd_lthash_eq( sum, changed ) );
+    fd_lthash_adder_flush( adder, sum ); /* nothing is left */
+    FD_TEST( fd_lthash_eq( sum, check ) );
+  }
+  fd_lthash_adder_delete( adder );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+static void
+bench_lthash_adder_partial( void ) {
+  uchar input[ 246 ]; /* a token account */
+  fd_memset( input, 0x41, sizeof(input) );
+  fd_lthash_value_t out[1] = {0};
+  fd_lthash_adder_t adder[1];
+  fd_lthash_adder_new( adder );
+  for( ulong cnt=1UL; cnt<=16UL; cnt++ ) {
+    ulong iter = 40000UL;
+    long  dt   = -fd_log_wallclock();
+    for( ulong rem=iter; rem; rem-- ) {
+      for( ulong i=0UL; i<cnt; i++ ) fd_lthash_adder_push( adder, out, input, sizeof(input) );
+      fd_lthash_adder_flush( adder, out );
+    }
+    dt += fd_log_wallclock();
+    FD_LOG_NOTICE(( "%2lu inputs of 246 bytes: %.0f ns, %.0f ns each", cnt, (double)dt/(double)iter, (double)dt/(double)(iter*cnt) ));
+  }
+  fd_lthash_adder_delete( adder );
+}
+
 static void
 bench_lthash_adder( void ) {
   FD_LOG_NOTICE(( "Benchmarking lthash_adder (128 byte input)" ));

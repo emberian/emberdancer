@@ -404,6 +404,44 @@ slower now and then.
   now reports how long an execution tile waited for its CPU and warns if
   the times are not to be used.
 
+### Signatures and hashes in the tiles
+
+Everything that is not a transaction took 22 ms of tile time per slot:
+signatures 8.4, account hashes 9.2, vote rewards 3.6, certificates 0.9 and
+PoH 0.02. Execution tiles count this now (`TaskDurationNanos`,
+`TaskProcessed`), and `test_replay_multitile` prints it.
+
+- **Tables of keys that sign often** (`fd_ed25519_lane_cache`). The 200
+  slots have 196,021 signatures by 13,804 keys, and the three busiest keys
+  made a quarter of them. For a key that has signed twice, the tiles share
+  tables of [2^(64g)](-A) for g from 0 to 3. A group of eight then takes 60
+  doublings instead of 252 and decodes no key: 3.6 to 4.0 us per signature
+  instead of 7.6. A single unknown key in the group costs most of what that
+  gains, so replay puts transactions by known signers in tasks of their
+  own. All signatures of the 200 slots on one Zen 5c core took 1.67 s
+  before and 1.02 s now. Without the tasks of their own it is 1.25 s, and
+  with a cache in each of eight tiles instead of a shared one 1.35. Results are those
+  of `fd_ed25519_verify` for every input. An entry has a version, and who
+  used it looks at the version again before believing the result.
+- **Hashes of account versions** (`fd_lthash_memo`). A block subtracts the
+  hash of each account it writes as it was, which is the hash that an
+  earlier block added. The tiles share those of accounts above 439 bytes.
+  They are found by address, owner, lamports, size, and the cache line that
+  holds the data with its sequence number (`fd_accdb_acc_version`). It
+  keeps two versions of an account, because a block may add the new hash
+  before it subtracts the old one. Half of the bytes are no longer hashed.
+  For smaller accounts it costs as much to fetch a hash from another
+  tile's cache as to compute it. Those go through `fd_lthash_adder`, which
+  now fills up a batch of ten or more with empty messages and subtracts
+  their hashes.
+
+What did not help: batches of 16 accounts instead of 8 while transactions
+run. What is not worth it: the sum of the signers' keys for a certificate is
+already the sum of all keys minus the missing ones, with one final
+exponentiation, and all certificates of a slot take 0.9 ms together.
+
+`--lthash-memo 0` and `--signer-cache 0` turn them off in the test.
+
 ### Chains on kept paths in the tiles
 
 `[development.emberdancer.kept_paths]` brings

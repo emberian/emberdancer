@@ -862,9 +862,38 @@ FD_UNIT_TEST( execrp_cert_verify ) {
   fd_bls_hash_msg( pl, fd_alpenglow_cert_payload( good, FD_VOTE_SERDE_TAG_NOTAR, sv, pl ), hm+0 );
   good->slot++; fd_bls_hash_msg( pl, fd_alpenglow_cert_payload( good, FD_VOTE_SERDE_TAG_NOTAR, sv, pl ), hm+1 ); good->slot--;
 
-  /* bad 0 malformed sig, 1 signed another slot, 2 good, 3 good with its
-     H(m), 4 good with another payload's H(m) */
-  for( ulong bad=0UL; bad<=4UL; bad++ ) {
+  /* The same cert by ranks 0 to 4 only, and a signature that is on the
+     curve but not in the subgroup.  Ranks go by stake and then key. */
+  ulong of_rank[ CERT_VAL_CNT ];
+  for( ulong i=0UL; i<CERT_VAL_CNT; i++ ) {
+    fd_pubkey_t          vote = { .ul = { 0x7000UL+i } };
+    fd_vote_stakes_ele_t ele[1];
+    FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, fork_id, &vote, ele ) && ele->rank<CERT_VAL_CNT );
+    of_rank[ ele->rank ] = i;
+  }
+  fd_block_footer_cert_t five[1];
+  fd_bls_agg_null( agg );
+  for( ulong r=0UL; r<5UL; r++ ) {
+    fd_bls_sig_t one[1]; fd_bls_sec_sign( sec+of_rank[ r ], msg, sz, one );
+    fd_bls_sig_add( &agg->sig, &agg->sig, one );
+    fd_bls_set_insert( agg->set, r );
+  }
+  FD_TEST( fd_block_footer_cert_from_agg( five, 1UL, bid.uc, agg ) );
+  uchar stray[ FD_BLS_SIG_COMPRESSED_SZ ] = { 0x80 };
+  for( uchar x=1;; x++ ) {
+    blst_p2_affine q;
+    stray[ FD_BLS_SIG_COMPRESSED_SZ-1UL ] = x;
+    if( blst_p2_uncompress( &q, stray )==BLST_SUCCESS && !blst_p2_affine_in_g2( &q ) ) break;
+    FD_TEST( x<255 );
+  }
+
+  /* 0 malformed sig, 1 signed another slot, 2 good, 3 good with its
+     H(m), 4 good with another payload's H(m), 5 a signer left out, 6 a
+     signer added, 7 no signer, 8 stray sig, 9 the point at infinity as
+     sig, 10 60% of the stake where 60% are needed, 11 where 80% are, 12
+     a signer whose rank does not exist */
+  static int const cert_err[ 13 ] = { 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1 };
+  for( ulong bad=0UL; bad<13UL; bad++ ) {
     ulong in_chunk = env->execrp->replay_in->chunk0;
     fd_execrp_cert_verify_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
     in_msg->bank_idx      = env->bank_idx;
@@ -872,10 +901,17 @@ FD_UNIT_TEST( execrp_cert_verify ) {
     in_msg->tag           = FD_VOTE_SERDE_TAG_NOTAR;
     in_msg->shred_version = sv;
     *in_msg->cert         = *good;
-    in_msg->has_hm        = bad>=3UL;
+    in_msg->has_hm        = bad==3UL || bad==4UL;
     in_msg->hm            = hm[ bad==4UL ];
     if( bad==0UL ) in_msg->cert->sig[ 9 ] ^= 1; /* malformed */
     if( bad==1UL ) in_msg->cert->slot      = 2UL; /* signed another slot */
+    if( bad==5UL ) fd_bls_set_remove( in_msg->cert->signer_set, 3UL );
+    if( bad==6UL ) { *in_msg->cert = *five; fd_bls_set_insert( in_msg->cert->signer_set, 6UL ); in_msg->cert->nbits = good->nbits; }
+    if( bad==7UL ) fd_bls_set_null( in_msg->cert->signer_set );
+    if( bad==8UL ) memcpy( in_msg->cert->sig, stray, FD_BLS_SIG_COMPRESSED_SZ );
+    if( bad==9UL ) { memset( in_msg->cert->sig, 0, FD_BLS_SIG_COMPRESSED_SZ ); in_msg->cert->sig[ 0 ] = 0xc0; }
+    if( bad==10UL || bad==11UL ) { *in_msg->cert = *five; in_msg->quorum = bad==10UL ? FD_VOTOR_QUORUM_THRESHOLD_NUMER : FD_VOTOR_STRONG_QUORUM_THRESHOLD_NUMER; }
+    if( bad==12UL ) fd_bls_set_insert( in_msg->cert->signer_set, CERT_VAL_CNT );
 
     fd_stem_context_t stem[1];
     test_stem( env->execrp, stem );
@@ -886,8 +922,8 @@ FD_UNIT_TEST( execrp_cert_verify ) {
     FD_TEST( stem->seqs[ env->execrp->execrp_replay_out->idx ]==seq+1UL );
     fd_execrp_task_done_msg_t const * out_msg = test_assert_out_msg( env, seq, FD_EXECRP_TT_CERT_VERIFY );
     FD_TEST( out_msg->bank_idx==env->bank_idx );
-    FD_TEST( out_msg->cert_verify->err==( bad<2UL || bad==4UL ) );
-    FD_TEST( out_msg->cert_verify->has_hm==( bad==2UL ) ); /* hashed here and verified */
+    FD_TEST( out_msg->cert_verify->err==cert_err[ bad ] );
+    FD_TEST( out_msg->cert_verify->has_hm==( bad==2UL || bad==10UL ) ); /* hashed here and verified */
     if( bad==2UL ) FD_TEST( fd_bls_hash_eq( &out_msg->cert_verify->hm, hm+0 ) );
   }
 
@@ -967,33 +1003,48 @@ FD_UNIT_TEST( execrp_lthash ) {
   *lthash_before   = bank->f.lthash;
   ulong cap_before = bank->f.capitalization;
 
-  /* Each account alone.  SUB reads the parent fork, ADD this bank's. */
-  fd_lthash_value_t const * sum = &env->execrp->result->lthash;
-  for( ulong i=0UL; i<TEST_LTHASH_ACCT_CNT; i++ ) {
-    test_lthash_run( env, FD_EXECRP_TT_LTHASH_SUB, key+i, 1UL );
-    FD_TEST( fd_lthash_eq( sum, sub_expected+i ) );
-    test_lthash_run( env, FD_EXECRP_TT_LTHASH_ADD, key+i, 1UL );
-    FD_TEST( fd_lthash_eq( sum, add_expected+i ) );
-  }
+  /* Without a table of hashes, then with one: first empty, then full */
+  void * memo_mem = aligned_alloc( fd_lthash_memo_align(), fd_lthash_memo_footprint( 64UL ) );
+  FD_TEST( memo_mem );
+  for( ulong pass=0UL; pass<3UL; pass++ ) {
+    env->execrp->lthash_memo = pass ? env->execrp->lthash_memo : NULL;
+    if( pass==1UL ) FD_TEST( (env->execrp->lthash_memo = fd_lthash_memo_join( fd_lthash_memo_new( memo_mem, 64UL ) )) );
+    ulong remembered = env->execrp->metrics.lthash_remembered_cnt;
+    fd_pubkey_t many[ FD_EXECRP_LTHASH_BATCH_MAX ];
 
-  /* Batches of 1, 2, 5 and 9 return the sum of their accounts' hashes.
-     Five and nine take a full group of four and a remainder, two a
-     partial group, and the zero-lamport and missing accounts sit
-     inside the larger batches. */
-  ulong const batch_cnt[ 4 ] = { 1UL, 2UL, 5UL, TEST_LTHASH_ACCT_CNT };
-  for( ulong b=0UL; b<4UL; b++ ) {
-    ulong cnt = batch_cnt[ b ];
-    fd_lthash_value_t sub_sum[1]; fd_lthash_zero( sub_sum );
-    fd_lthash_value_t add_sum[1]; fd_lthash_zero( add_sum );
-    for( ulong i=0UL; i<cnt; i++ ) {
-      fd_lthash_add( sub_sum, sub_expected+i );
-      fd_lthash_add( add_sum, add_expected+i );
+    /* Each account alone.  SUB reads the parent fork, ADD this bank's. */
+    fd_lthash_value_t const * sum = &env->execrp->result->lthash;
+    for( ulong i=0UL; i<TEST_LTHASH_ACCT_CNT; i++ ) {
+      test_lthash_run( env, FD_EXECRP_TT_LTHASH_SUB, key+i, 1UL );
+      FD_TEST( fd_lthash_eq( sum, sub_expected+i ) );
+      test_lthash_run( env, FD_EXECRP_TT_LTHASH_ADD, key+i, 1UL );
+      FD_TEST( fd_lthash_eq( sum, add_expected+i ) );
     }
-    test_lthash_run( env, FD_EXECRP_TT_LTHASH_SUB, key, cnt );
-    FD_TEST( fd_lthash_eq( sum, sub_sum ) );
-    test_lthash_run( env, FD_EXECRP_TT_LTHASH_ADD, key, cnt );
-    FD_TEST( fd_lthash_eq( sum, add_sum ) );
+
+    /* Batches of 1, 2, 5 and 9 return the sum of their accounts' hashes.
+       Five and nine take a full group of four and a remainder, two a
+       partial group, and the zero-lamport and missing accounts sit
+       inside the larger batches.  The largest repeat accounts and are
+       held in several brackets. */
+    ulong const batch_cnt[ 6 ] = { 1UL, 2UL, 5UL, TEST_LTHASH_ACCT_CNT, 31UL, FD_EXECRP_LTHASH_BATCH_MAX };
+    for( ulong b=0UL; b<6UL; b++ ) {
+      ulong cnt = batch_cnt[ b ];
+      fd_lthash_value_t sub_sum[1]; fd_lthash_zero( sub_sum );
+      fd_lthash_value_t add_sum[1]; fd_lthash_zero( add_sum );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        many[ i ] = key[ i%TEST_LTHASH_ACCT_CNT ];
+        fd_lthash_add( sub_sum, sub_expected+i%TEST_LTHASH_ACCT_CNT );
+        fd_lthash_add( add_sum, add_expected+i%TEST_LTHASH_ACCT_CNT );
+      }
+      test_lthash_run( env, FD_EXECRP_TT_LTHASH_SUB, many, cnt );
+      FD_TEST( fd_lthash_eq( sum, sub_sum ) );
+      test_lthash_run( env, FD_EXECRP_TT_LTHASH_ADD, many, cnt );
+      FD_TEST( fd_lthash_eq( sum, add_sum ) );
+    }
+    FD_TEST( ( env->execrp->metrics.lthash_remembered_cnt>remembered )==!!pass );
   }
+  env->execrp->lthash_memo = NULL;
+  free( memo_mem );
 
   /* The exec tile only hashes.  Folding the values in is replay's job. */
   FD_TEST( fd_lthash_eq( &bank->f.lthash, lthash_before ) );

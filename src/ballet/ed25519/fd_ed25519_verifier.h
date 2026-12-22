@@ -88,6 +88,16 @@ fd_ed25519_verifier_leave( fd_ed25519_verifier_t * verifier );
 void *
 fd_ed25519_verifier_delete( void * shverifier );
 
+/* fd_ed25519_verifier_attach_lanes makes verifier use the tables of
+   signers in shcache (see fd_ed25519_lane_cache.h) for groups of
+   signatures.  Any number of verifiers can use the same cache, and it
+   does not change results.  Does nothing in a build that has no use for
+   it.  Returns NULL if shcache is not such a cache. */
+
+fd_ed25519_verifier_t *
+fd_ed25519_verifier_attach_lanes( fd_ed25519_verifier_t * verifier,
+                                  void *                  shcache );
+
 /* fd_ed25519_verifier_verify returns what fd_ed25519_verify returns
    for msg, sig and public_key. */
 

@@ -241,11 +241,13 @@ main( int     argc,
   FD_LOG_NOTICE(( "OK: lthash_adder" ));
 
   test_lthash_adder_no_avx_regression();
+  test_lthash_adder_partial();
   FD_LOG_NOTICE(( "OK: lthash_adder no-AVX regression" ));
 
   bench_lthash_seq();
 
   bench_lthash_adder();
+  bench_lthash_adder_partial();
 
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

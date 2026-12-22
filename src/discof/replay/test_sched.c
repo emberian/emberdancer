@@ -61,7 +61,7 @@ delete_sched( fd_sched_t * sched ) {
    Both are pinned as differences, since the absolute footprint moves
    by a cache line or two with the machine target through the duplicate
    account checker. */
-#define TEST_SCHED_PER_SLOT_FOOTPRINT   (9586UL)
+#define TEST_SCHED_PER_SLOT_FOOTPRINT   (9618UL)
 #define TEST_SCHED_DEPTH_STEP_FOOTPRINT (980680704UL)
 
 static void
@@ -1350,12 +1350,15 @@ build_multisig_test_txn( uchar * payload,
 }
 
 /* Ingest block 2 as a header followed by one microblock whose txn_cnt
-   transactions carry txn_sig_cnt[ i ] signatures each.  The block is
-   left open: no FEC set is marked last in block. */
+   transactions carry txn_sig_cnt[ i ] signatures each.  Transactions
+   with the same signer[ i ] have the same signers.  If signer is NULL
+   every transaction has its own.  The block is left open: no FEC set is
+   marked last in block. */
 
 static void
 ingest_multisig_block( fd_sched_t *  sched,
                        ulong const * txn_sig_cnt,
+                       ulong const * signer,
                        ulong         txn_cnt ) {
   fd_hash_t start_poh[ 1 ];
   fd_hash_t mblk_hash[ 1 ];
@@ -1376,6 +1379,13 @@ ingest_multisig_block( fd_sched_t *  sched,
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     uchar txn_payload[ FD_TXN_MTU ];
     ulong txn_sz = build_multisig_test_txn( txn_payload, txn_sig_cnt[ i ], (uchar)(0x30UL+i) );
+    uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+    FD_TEST( fd_txn_parse( txn_payload, txn_sz, txn_mem, NULL ) );
+    for( ulong j=0UL; j<txn_sig_cnt[ i ]; j++ ) {
+      uchar * key = txn_payload+((fd_txn_t *)txn_mem)->acct_addr_off+32UL*j;
+      fd_memset( key, 0x5a, 32UL );
+      FD_STORE( ulong, key, ( signer ? signer[ i ] : 1000UL+i )*64UL+j );
+    }
     FD_TEST( fec0_sz+txn_sz<=sizeof(fec0) );
     fd_memcpy( fec0+fec0_sz, txn_payload, txn_sz );
     fec0_sz += txn_sz;
@@ -1441,7 +1451,7 @@ run_sigverify_batch_case( ulong group ) {
   static ulong const txn_sig_cnt[] = { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, FD_TXN_SIG_MAX, 1, 1, 1, 5, 4 };
   ulong const txn_cnt = sizeof(txn_sig_cnt)/sizeof(txn_sig_cnt[0]);
 
-  ingest_multisig_block( sched, txn_sig_cnt, txn_cnt );
+  ingest_multisig_block( sched, txn_sig_cnt, NULL, txn_cnt );
 
   /* Sigverify tasks stay in flight until nothing else is ready, so
      several exec tiles hold a task at once. */
@@ -1520,6 +1530,95 @@ run_sigverify_batch_case( ulong group ) {
   delete_sched( sched );
 }
 
+/* Transactions by signers that have signed twice before get tasks of
+   their own.  Only what is left when nothing else can come is mixed.
+   Each kind stays in order and none is lost. */
+
+static void
+run_sigverify_known_case( void ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_sigverify_group( sched, 8UL );
+
+  /* Of three transactions two are by signer 1 or 2.  Every fifth one of
+     those has a second signature. */
+  ulong txn_sig_cnt[ 60 ], signer[ 60 ]; int known[ 60 ];
+  ulong seen[ 3 ][ 2 ] = {0};
+  ulong known_cnt = 0UL;
+  for( ulong i=0UL; i<60UL; i++ ) {
+    ulong who = i%3UL;
+    signer     [ i ] = who ? who : 1000UL+i;
+    txn_sig_cnt[ i ] = who && i%5UL==0UL ? 2UL : 1UL;
+    known      [ i ] = !!who;
+    for( ulong j=0UL; j<txn_sig_cnt[ i ]; j++ ) known[ i ] &= seen[ who ][ j ]>=2UL;
+    if( who ) for( ulong j=0UL; j<txn_sig_cnt[ i ]; j++ ) seen[ who ][ j ]++;
+    known_cnt += (ulong)known[ i ];
+  }
+  FD_TEST( known_cnt>24UL );
+  ingest_multisig_block( sched, txn_sig_cnt, signer, 60UL );
+
+  int   done[ 60 ] = {0};
+  long  last[ 2 ] = { -1L, -1L };
+  ulong done_cnt = 0UL, mixed_cnt = 0UL;
+  ulong pending[ TEST_EXEC_CNT ]; /* tiles with a task, which they finish when nothing else is ready */
+  ulong pending_cnt = 0UL;
+  for( ulong step=0UL; step<1000UL; step++ ) {
+    fd_sched_task_t task[ 1 ];
+    if( !fd_sched_task_next_ready( sched, task ) ) {
+      if( !pending_cnt ) break;
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_SIGVERIFY, ULONG_MAX, pending[ --pending_cnt ], NULL ) );
+      continue;
+    }
+    switch( task->task_type ) {
+      case FD_SCHED_TT_BLOCK_START:
+        FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_START, ULONG_MAX, ULONG_MAX, NULL ) );
+        break;
+      case FD_SCHED_TT_TXN_EXEC:
+        FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, task->txn_exec->txn_idx, task->txn_exec->exec_idx, NULL ) );
+        break;
+      case FD_SCHED_TT_TXN_SIGVERIFY: {
+        fd_sched_txn_sigverify_t const * sv = task->txn_sigverify;
+        ulong sig_cnt = 0UL, kind_cnt[ 2 ] = {0};
+        for( ulong i=0UL; i<sv->cnt; i++ ) {
+          ulong at = fd_sched_get_txn_info( sched, sv->txn_idx[ i ] )->index_in_slot;
+          FD_TEST( at<60UL && !done[ at ] );
+          int k = known[ at ];
+          FD_TEST( (long)at>last[ k ] );
+          last[ k ] = (long)at;
+          done[ at ] = 1;
+          done_cnt++;
+          kind_cnt[ k ]++;
+          sig_cnt += txn_sig_cnt[ at ];
+        }
+        FD_TEST( sig_cnt<=8UL );
+        if( kind_cnt[ 0 ] && kind_cnt[ 1 ] ) mixed_cnt++;
+        else                                 FD_TEST( sig_cnt>=7UL || done_cnt==60UL ); /* 7 if two did not fit */
+        FD_TEST( pending_cnt<TEST_EXEC_CNT );
+        pending[ pending_cnt++ ] = sv->exec_idx;
+        break;
+      }
+      case FD_SCHED_TT_POH_HASH: {
+        fd_execrp_poh_hash_done_msg_t msg[ 1 ];
+        msg->cnt = task->poh_hash->cnt;
+        for( ulong i=0UL; i<task->poh_hash->cnt; i++ ) repeat_hash( msg->hash+i, task->poh_hash->hash+i, task->poh_hash->hashcnt );
+        FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_POH_HASH, ULONG_MAX, task->poh_hash->exec_idx, msg ) );
+        break;
+      }
+      case FD_SCHED_TT_LTHASH_SUB:
+      case FD_SCHED_TT_LTHASH_ADD: {
+        fd_lthash_value_t v[ 1 ]; fd_lthash_zero( v );
+        FD_TEST( !fd_sched_task_done( sched, task->task_type, ULONG_MAX, task->lthash->exec_idx, v ) );
+        break;
+      }
+      default:
+        FD_LOG_ERR(( "unexpected task type %lu", task->task_type ));
+    }
+  }
+  FD_TEST( done_cnt==60UL && mixed_cnt<=1UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+  delete_sched( sched );
+}
+
 /* A sigverify task of a block that is abandoned while it is in flight
    retires normally and nothing more of the block is dispatched; the
    block leaves the dispatcher once the task completes. */
@@ -1532,7 +1631,7 @@ run_sigverify_abandon_case( void ) {
 
   static ulong const txn_sig_cnt[] = { 1, 2, 1 };
   ulong const txn_cnt = sizeof(txn_sig_cnt)/sizeof(txn_sig_cnt[0]);
-  ingest_multisig_block( sched, txn_sig_cnt, txn_cnt );
+  ingest_multisig_block( sched, txn_sig_cnt, NULL, txn_cnt );
 
   ulong sv_task_cnt = 0UL;
   for( ulong step=0UL; step<1000UL; step++ ) {
@@ -5655,6 +5754,7 @@ main( int     argc,
   run_lthash_writer_bound_full_case();
   run_sigverify_batch_case( 1UL );
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_batch_case( 8UL ); /* the group is capped at FD_ED25519_VERIFIER_GROUP */
+  if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_known_case();
   run_sigverify_abandon_case();
 
   fd_wksp_delete_anonymous( test_wksp );

@@ -32,6 +32,13 @@ $(call make-unit-test,test_hashes,test_hashes,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_hashes)
 endif
 
+$(call add-hdrs,fd_lthash_memo.h)
+$(call add-objs,fd_lthash_memo,fd_flamenco)
+ifdef FD_HAS_HOSTED
+$(call make-unit-test,test_lthash_memo,test_lthash_memo,fd_flamenco fd_tango fd_ballet fd_util)
+$(call run-unit-test,test_lthash_memo)
+endif
+
 $(call add-hdrs,fd_pubkey_utils.h)
 $(call add-objs,fd_pubkey_utils,fd_flamenco)
 

@@ -1,4 +1,5 @@
 #include "fd_ed25519_verifier.h"
+#include "fd_ed25519_lane_cache.h"
 
 #define FD_ED25519_VERIFIER_MAGIC (0xfd3d25519e71f1e0UL) /* fd ed25519 verifier ver 0 */
 
@@ -19,6 +20,14 @@
 #define BATCH_MIN (ULONG_MAX)
 #endif
 
+/* What verifying takes on Zen 4, in us: a group of any size through
+   fd_ed25519_verify_batch8, one of any size by keys of which the lane
+   cache has the tables, and one signature by itself. */
+
+#define COST_BATCH  (60UL)
+#define COST_CACHED (28UL)
+#define COST_SINGLE (18UL)
+
 /* cache_ent_cnt_resolve maps a FD_ED25519_VERIFIER_CACHE_* value or a
    cache entry count to the entry count to allocate, 0 for no cache
    and ULONG_MAX for an invalid value. */
@@ -35,6 +44,7 @@ struct __attribute__((aligned(FD_ED25519_VERIFIER_ALIGN))) fd_ed25519_verifier {
   ulong                magic;
   ulong                cache_ent_cnt; /* 0 without a cache */
   fd_ed25519_cache_t * cache;         /* NULL without a cache, else the join of the region after sha */
+  fd_ed25519_lane_join_t lanes[ 1 ];    /* cache is NULL unless one is attached */
   fd_sha512_t *        sha_ptr[ FD_ED25519_VERIFIER_BATCH ]; /* scratch of one fd_ed25519_verify_batch8 call */
   fd_sha512_t          sha    [ FD_ED25519_VERIFIER_BATCH ];
 };
@@ -69,6 +79,7 @@ fd_ed25519_verifier_new( void * mem,
   fd_ed25519_verifier_t * verifier = (fd_ed25519_verifier_t *)mem;
   verifier->cache_ent_cnt = ent_cnt;
   verifier->cache         = NULL;
+  memset( verifier->lanes, 0, sizeof(fd_ed25519_lane_join_t) );
   for( ulong j=0UL; j<FD_ED25519_VERIFIER_BATCH; j++ ) {
     if( FD_UNLIKELY( !fd_sha512_new( verifier->sha+j ) ) ) { FD_LOG_WARNING(( "fd_sha512_new failed" )); return NULL; }
   }
@@ -119,6 +130,12 @@ fd_ed25519_verifier_delete( void * shverifier ) {
   return shverifier;
 }
 
+fd_ed25519_verifier_t *
+fd_ed25519_verifier_attach_lanes( fd_ed25519_verifier_t * verifier,
+                                  void *                  shcache ) {
+  return fd_ed25519_lane_cache_join( verifier->lanes, shcache ) ? verifier : NULL;
+}
+
 int
 fd_ed25519_verifier_verify( fd_ed25519_verifier_t * verifier,
                             uchar const             msg[],
@@ -128,6 +145,58 @@ fd_ed25519_verifier_verify( fd_ed25519_verifier_t * verifier,
   if( verifier->cache ) return fd_ed25519_verify_cached( msg, msg_sz, sig, public_key, verifier->sha_ptr[ 0 ], verifier->cache );
   return fd_ed25519_verify( msg, msg_sz, sig, public_key, verifier->sha_ptr[ 0 ] );
 }
+
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
+
+/* verify_lanes verifies a group of n in [BATCH_MIN,8] signatures: those
+   by keys that the lane cache has together, and the others together or
+   one by one.  If that takes longer than all of them as one group, that
+   is what it does. */
+
+static void
+verify_lanes( fd_ed25519_verifier_t * verifier,
+              uchar const * const     msgs[],
+              ulong const             msg_szs[],
+              uchar const * const     sigs[],
+              uchar const * const     public_keys[],
+              int                     results[],
+              ulong                   n ) {
+  fd_ed25519_lane_join_t * lanes = verifier->lanes;
+
+  /* Known keys first in idx, the others from the end */
+  fd_ed25519_lane_ref_t ref[ FD_ED25519_VERIFIER_BATCH ];
+  ulong idx[ FD_ED25519_VERIFIER_BATCH ];
+  ulong hit_cnt = 0UL, miss_cnt = 0UL;
+  for( ulong j=0UL; j<n; j++ ) {
+    if( FD_LIKELY( fd_ed25519_lane_cache_query( lanes, public_keys[ j ], &ref[ hit_cnt ] ) ) ) idx[ hit_cnt++ ] = j;
+    else idx[ n-1UL-miss_cnt++ ] = j;
+  }
+
+  uchar const * msg   [ FD_ED25519_VERIFIER_BATCH ];
+  ulong         msg_sz[ FD_ED25519_VERIFIER_BATCH ];
+  uchar const * sig   [ FD_ED25519_VERIFIER_BATCH ];
+  uchar const * pub   [ FD_ED25519_VERIFIER_BATCH ];
+  int           res   [ FD_ED25519_VERIFIER_BATCH ];
+  for( ulong i=0UL; i<n; i++ ) {
+    ulong j = idx[ i ];
+    msg[ i ] = msgs[ j ]; msg_sz[ i ] = msg_szs[ j ]; sig[ i ] = sigs[ j ]; pub[ i ] = public_keys[ j ];
+  }
+
+  ulong miss_cost = miss_cnt>=BATCH_MIN ? COST_BATCH : miss_cnt*COST_SINGLE;
+  if( FD_LIKELY( hit_cnt && COST_CACHED+miss_cost<COST_BATCH &&
+                 fd_ed25519_lane_cache_verify( lanes, msg, msg_sz, sig, pub, ref, verifier->sha_ptr, res, hit_cnt ) ) ) {
+    for( ulong i=hit_cnt; i<n; i++ ) res[ i ] = fd_ed25519_verifier_verify( verifier, msg[ i ], msg_sz[ i ], sig[ i ], pub[ i ] );
+  } else {
+    fd_ed25519_verify_batch8( msg, msg_sz, sig, pub, verifier->sha_ptr, res, n );
+  }
+
+  for( ulong i=0UL; i<n; i++ ) results[ idx[ i ] ] = res[ i ];
+  for( ulong i=hit_cnt; i<n; i++ ) {
+    if( FD_LIKELY( res[ i ]==FD_ED25519_SUCCESS ) ) fd_ed25519_lane_cache_offer( lanes, pub[ i ] );
+  }
+}
+
+#endif
 
 void
 fd_ed25519_verifier_verify_sigs( fd_ed25519_verifier_t * verifier,
@@ -141,6 +210,12 @@ fd_ed25519_verifier_verify_sigs( fd_ed25519_verifier_t * verifier,
 
   for( ulong j=0UL; j<sig_cnt; j+=FD_ED25519_VERIFIER_BATCH ) {
     ulong n = fd_ulong_min( sig_cnt-j, FD_ED25519_VERIFIER_BATCH );
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
+    if( n>=BATCH_MIN && verifier->lanes->cache ) {
+      verify_lanes( verifier, msgs+j, msg_szs+j, sigs+j, public_keys+j, results+j, n );
+      continue;
+    }
+#endif
     if( n>=BATCH_MIN ) {
       fd_ed25519_verify_batch8( msgs+j, msg_szs+j, sigs+j, public_keys+j, verifier->sha_ptr, results+j, n );
       continue;

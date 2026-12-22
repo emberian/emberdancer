@@ -150,6 +150,7 @@ struct fd_sched_txn_info {
    ulong exec_tile_idx;
    ulong sigverify_exec_tile_idx;
    uint  compute_units_consumed; /* possibly zero if is_committable is zero */
+   uint  sigverify_next_idx;     /* next in its sigverify queue */
    ulong max_compute_units;
    ulong transaction_fee;
    ulong priority_fee;

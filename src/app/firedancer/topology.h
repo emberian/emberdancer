@@ -31,6 +31,18 @@ fd_topo_obj_t *
 setup_topo_pda_cache( fd_topo_t *  topo,
                       char const * wksp_name );
 
+/* setup_topo_lthash_memo adds the table through which the execrp tiles
+   share the LtHash of account versions.  They must exist already. */
+fd_topo_obj_t *
+setup_topo_lthash_memo( fd_topo_t *  topo,
+                        char const * wksp_name );
+
+/* setup_topo_signer_cache adds the tables of keys that sign often, which
+   the execrp tiles share.  They must exist already. */
+fd_topo_obj_t *
+setup_topo_signer_cache( fd_topo_t *  topo,
+                         char const * wksp_name );
+
 fd_topo_obj_t *
 setup_topo_execrp_result( fd_topo_t *  topo,
                           char const * wksp_name,

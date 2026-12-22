@@ -100,23 +100,9 @@ fd_lthash_adder_push( fd_lthash_adder_t * adder,
 /* fd_lthash_adder_flush commits all previously enqueued additions to
    sum. */
 
-static inline void
+void
 fd_lthash_adder_flush( fd_lthash_adder_t * adder,
-                       fd_lthash_value_t * sum ) {
-# if FD_LTHASH_ADDER_PARA_CNT>1
-  uint batch_cnt = adder->batch_cnt;
-  for( uint i=0U; i<batch_cnt; i++ ) {
-    fd_lthash_value_t value[1];
-    fd_blake3_t blake[1];
-    fd_blake3_init( blake );
-    fd_blake3_append( blake, (void const *)adder->batch_ptrs[ i ], adder->batch_sz[ i ] );
-    fd_blake3_fini_2048( blake, value->bytes );
-    fd_lthash_add( sum, value );
-  }
-# endif
-  adder->batch_cnt = 0U;
-  (void)sum;
-}
+                       fd_lthash_value_t * sum );
 
 /* fd_lthash_adder_push_solana_account wraps fd_lthash_adder_push for
    Solana account inputs. */

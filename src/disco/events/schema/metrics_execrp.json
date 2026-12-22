@@ -445,6 +445,45 @@
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
         },
+        "task_processed": {
+            "type": "Tuple",
+            "description": "Tasks from the replay tile completed, by type",
+            "field_number": 506275812,
+            "aliases": {
+                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards", "txn_chain"]
+            },
+            "fields": {
+                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution" },
+                "txn_sigverify": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction signature verification" },
+                "poh_hash":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "PoH hashing" },
+                "lthash_sub":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the parent fork" },
+                "lthash_add":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the block's fork" },
+                "cert_verify":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer certificate verification" },
+                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" },
+                "txn_chain":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Execution of a chain of dependent transactions" }
+            }
+        },
+        "task_duration_nanos": {
+            "type": "Tuple",
+            "description": "Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos",
+            "field_number": 350741170,
+            "aliases": {
+                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards", "txn_chain"]
+            },
+            "fields": {
+                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution" },
+                "txn_sigverify": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction signature verification" },
+                "poh_hash":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "PoH hashing" },
+                "lthash_sub":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the parent fork" },
+                "lthash_add":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the block's fork" },
+                "cert_verify":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer certificate verification" },
+                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" },
+                "txn_chain":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Execution of a chain of dependent transactions" }
+            }
+        },
+        "oob_lthash_account_hashed":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches that were hashed", "field_number": 300939730 },
+        "oob_lthash_hashed_bytes":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Data bytes of the accounts of out-of-band lthash batches that were hashed", "field_number": 293746952 },
+        "oob_lthash_account_remembered": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches whose hash was known from an earlier batch", "field_number": 395230060 },
         "pda_remembered":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the tile's own table", "field_number": 422871668 },
         "pda_shared":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the table all execution tiles share", "field_number": 504649949 },
         "pda_derived":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses computed, and then remembered in both tables", "field_number": 395598095 }

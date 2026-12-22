@@ -4,6 +4,7 @@
 
 #include "../../discof/fd_startup.h"
 #include "../../discof/replay/fd_execrp.h"
+#include "../../flamenco/runtime/fd_lthash_memo.h"
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/fd_runtime.h"
@@ -14,6 +15,7 @@
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
 #include "../../flamenco/vm/syscall/fd_vm_syscall.h"
@@ -53,6 +55,8 @@ struct fd_execrp_tile {
 
   fd_ed25519_verifier_t * verifier;
   fd_footer_cache_t *     footer_cache;
+  fd_lthash_memo_t *      lthash_memo; /* NULL if the topology has none */
+  fd_lthash_adder_t       lthash_adder[1]; /* empty between tasks */
 
   /* Capture context for debugging runtime execution. */
   fd_capture_ctx_t *    capture_ctx;
@@ -89,6 +93,13 @@ struct fd_execrp_tile {
   fd_exec_fission_txn_result_t chain_result[ FD_EXEC_FISSION_CHAIN_MAX ];
 
   struct {
+    ulong task_cnt  [ FD_METRICS_ENUM_EXECRP_TASK_TYPE_CNT ]; /* indexed by FD_EXECRP_TT_*-1 */
+    ulong task_ticks[ FD_METRICS_ENUM_EXECRP_TASK_TYPE_CNT ];
+
+    ulong lthash_hashed_cnt;
+    ulong lthash_hashed_bytes;
+    ulong lthash_remembered_cnt;
+
     ulong sigverify_cnt;
     ulong poh_hash_cnt;
 
@@ -112,6 +123,15 @@ struct fd_execrp_tile {
 };
 
 typedef struct fd_execrp_tile fd_execrp_tile_t;
+
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_TXN_EXEC_IDX     ==FD_EXECRP_TT_TXN_EXEC     -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_TXN_SIGVERIFY_IDX==FD_EXECRP_TT_TXN_SIGVERIFY-1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_POH_HASH_IDX     ==FD_EXECRP_TT_POH_HASH     -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_LTHASH_SUB_IDX   ==FD_EXECRP_TT_LTHASH_SUB   -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_LTHASH_ADD_IDX   ==FD_EXECRP_TT_LTHASH_ADD   -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_CERT_VERIFY_IDX  ==FD_EXECRP_TT_CERT_VERIFY  -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_REWARDS_IDX      ==FD_EXECRP_TT_REWARDS      -1UL, execrp_task_metric );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_TXN_CHAIN_IDX    ==FD_EXECRP_TT_TXN_CHAIN    -1UL, execrp_task_metric );
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -147,6 +167,8 @@ static void
 metrics_write( fd_execrp_tile_t * ctx ) {
   fd_accdb_flush_metrics( ctx->accdb );
 
+  FD_MCNT_ENUM_COPY( EXECRP, TASK_PROCESSED,        ctx->metrics.task_cnt      );
+  FD_MCNT_ENUM_COPY( EXECRP, TASK_DURATION_NANOS,   ctx->metrics.task_ticks    );
   FD_MCNT_SET      ( EXECRP, SIGNATURE_CHECKED,    ctx->metrics.sigverify_cnt );
   FD_MCNT_SET      ( EXECRP, POH_HASH_COMPUTED,     ctx->metrics.poh_hash_cnt  );
   FD_MCNT_ENUM_COPY( EXECRP, TXN_PROCESSED,             ctx->metrics.txn_result    );
@@ -178,6 +200,9 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, INSTRUCTION_EXECUTED,   runtime->metrics.instr_cum );
   FD_MCNT_SET( EXECRP, CPI_EXECUTED,           runtime->metrics.cpi_cum   );
   FD_MCNT_SET( EXECRP, ACCOUNT_LTHASH_SKIPPED, runtime->metrics.lthash_unchanged_cnt );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_HASHED,     ctx->metrics.lthash_hashed_cnt     );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_HASHED_BYTES,       ctx->metrics.lthash_hashed_bytes   );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_REMEMBERED, ctx->metrics.lthash_remembered_cnt );
   FD_MCNT_SET( EXECRP, BANK_SWITCHED, runtime->metrics.bank_switch_cnt );
 
   fd_txncache_join_metrics_t const * txncache = fd_txncache_join_metrics( ctx->txncache );
@@ -358,6 +383,94 @@ execute_chain( fd_execrp_tile_t *  ctx,
   }
 }
 
+/* Accounts of an LtHash task that are held at the same time */
+#define LTHASH_ACQUIRE_MAX (16UL)
+
+/* Data size up to which fd_lthash_adder hashes accounts side by side */
+#define LTHASH_SMALL_MAX (512UL-73UL)
+
+static void
+lthash_todo( fd_execrp_tile_t *     ctx,
+             ulong                  cnt,
+             fd_acc_t const **      acc,
+             uchar const **         pubkey,
+             uchar const **         owner,
+             ulong const *          lamports,
+             int const *            executable,
+             uchar const **         data,
+             ulong const *          data_len,
+             fd_lthash_value_t **   hash,
+             fd_lthash_value_t *    sum ) {
+  fd_hashes_account_lthash_xn( cnt, pubkey, owner, lamports, executable, data, data_len, hash );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_lthash_add( sum, hash[ i ] );
+    if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, acc[ i ], hash[ i ] );
+  }
+}
+
+/* lthash_batch adds the hashes of cnt<=LTHASH_ACQUIRE_MAX accounts as
+   they are on the fork to sum.  Small ones may be left in the tile's
+   adder.  A larger one is hashed unless its version was before: the
+   hash that a block's delta adds for an account is the one that a later
+   block subtracts.  To copy a hash from another tile costs as much as
+   hashing a small account. */
+
+static void
+lthash_batch( fd_execrp_tile_t *     ctx,
+              fd_accdb_fork_id_t     fork_id,
+              fd_acct_addr_t const * acct,
+              ulong                  cnt,
+              fd_lthash_value_t *    sum ) {
+  fd_acc_t      acc     [ LTHASH_ACQUIRE_MAX ];
+  uchar const * pubkey  [ LTHASH_ACQUIRE_MAX ];
+  int           writable[ LTHASH_ACQUIRE_MAX ] = { 0 };
+  for( ulong i=0UL; i<cnt; i++ ) pubkey[ i ] = acct[ i ].b;
+  fd_accdb_acquire( ctx->accdb, fork_id, cnt, pubkey, writable, acc );
+
+  fd_acc_t const *    todo      [ FD_BLAKE3_XN_MAX ];
+  uchar const *       todo_key  [ FD_BLAKE3_XN_MAX ];
+  uchar const *       owner     [ FD_BLAKE3_XN_MAX ];
+  ulong               lamports  [ FD_BLAKE3_XN_MAX ];
+  int                 executable[ FD_BLAKE3_XN_MAX ];
+  uchar const *       data      [ FD_BLAKE3_XN_MAX ];
+  ulong               data_len  [ FD_BLAKE3_XN_MAX ];
+  fd_lthash_value_t   hash      [ FD_BLAKE3_XN_MAX ];
+  fd_lthash_value_t * hash_out  [ FD_BLAKE3_XN_MAX ];
+  ulong               todo_cnt = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_acc_t const * a = &acc[ i ];
+    if( FD_UNLIKELY( !a->lamports ) ) continue; /* hashes to zero */
+    if( FD_LIKELY( a->data_len<=LTHASH_SMALL_MAX ) ) {
+      fd_lthash_adder_push_solana_account( ctx->lthash_adder, sum, a->pubkey, a->data, a->data_len, a->lamports, (uchar)!!a->executable, a->owner );
+      ctx->metrics.lthash_hashed_cnt++;
+      ctx->metrics.lthash_hashed_bytes += a->data_len;
+      continue;
+    }
+    if( ctx->lthash_memo && fd_lthash_memo_query( ctx->lthash_memo, ctx->accdb, a, &hash[ todo_cnt ] ) ) {
+      fd_lthash_add( sum, &hash[ todo_cnt ] );
+      ctx->metrics.lthash_remembered_cnt++;
+      continue;
+    }
+    todo      [ todo_cnt ] = a;
+    todo_key  [ todo_cnt ] = a->pubkey;
+    owner     [ todo_cnt ] = a->owner;
+    lamports  [ todo_cnt ] = a->lamports;
+    executable[ todo_cnt ] = a->executable;
+    data      [ todo_cnt ] = a->data;
+    data_len  [ todo_cnt ] = a->data_len;
+    hash_out  [ todo_cnt ] = &hash[ todo_cnt ];
+    todo_cnt++;
+    ctx->metrics.lthash_hashed_cnt++;
+    ctx->metrics.lthash_hashed_bytes += a->data_len;
+    if( FD_UNLIKELY( todo_cnt==FD_BLAKE3_XN_MAX ) ) {
+      lthash_todo( ctx, todo_cnt, todo, todo_key, owner, lamports, executable, data, data_len, hash_out, sum );
+      todo_cnt = 0UL;
+    }
+  }
+  if( todo_cnt ) lthash_todo( ctx, todo_cnt, todo, todo_key, owner, lamports, executable, data, data_len, hash_out, sum );
+  fd_accdb_release( ctx->accdb, cnt, acc );
+}
+
 static inline void
 after_credit( fd_execrp_tile_t *  ctx,
               fd_stem_context_t * stem,
@@ -387,6 +500,7 @@ returnable_frag( fd_execrp_tile_t *  ctx,
     if( FD_UNLIKELY( chunk < ctx->replay_in->chunk0 || chunk > ctx->replay_in->wmark ) ) {
       FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->replay_in->chunk0, ctx->replay_in->wmark ));
     }
+    long task_start = fd_tickcount();
     switch( sig>>32 ) {
       case FD_EXECRP_TT_TXN_EXEC: {
         /* Execute. */
@@ -495,32 +609,10 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         out_msg->lthash->cnt = msg->cnt;
         fd_lthash_value_t * sum = &ctx->result->lthash;
         fd_lthash_zero( sum );
-        for( ulong i=0UL; i<msg->cnt; i+=FD_BLAKE3_XN_MAX ) {
-          ulong               acc_cnt = fd_ulong_min( msg->cnt-i, FD_BLAKE3_XN_MAX );
-          fd_acc_t            acc       [ FD_BLAKE3_XN_MAX ];
-          uchar const *       pubkey    [ FD_BLAKE3_XN_MAX ];
-          int                 writable  [ FD_BLAKE3_XN_MAX ] = { 0 };
-          uchar const *       owner     [ FD_BLAKE3_XN_MAX ];
-          ulong               lamports  [ FD_BLAKE3_XN_MAX ];
-          int                 executable[ FD_BLAKE3_XN_MAX ];
-          uchar const *       data      [ FD_BLAKE3_XN_MAX ];
-          ulong               data_len  [ FD_BLAKE3_XN_MAX ];
-          fd_lthash_value_t   hash      [ FD_BLAKE3_XN_MAX ];
-          fd_lthash_value_t * hash_out  [ FD_BLAKE3_XN_MAX ];
-          for( ulong j=0UL; j<acc_cnt; j++ ) pubkey[ j ] = msg->acct[ i+j ].b;
-          fd_accdb_acquire( ctx->accdb, fork_id, acc_cnt, pubkey, writable, acc );
-          for( ulong j=0UL; j<acc_cnt; j++ ) {
-            owner     [ j ] = acc[ j ].owner;
-            lamports  [ j ] = acc[ j ].lamports;
-            executable[ j ] = acc[ j ].executable;
-            data      [ j ] = acc[ j ].data;
-            data_len  [ j ] = acc[ j ].data_len;
-            hash_out  [ j ] = hash+j;
-          }
-          fd_hashes_account_lthash_xn( acc_cnt, pubkey, owner, lamports, executable, data, data_len, hash_out );
-          fd_accdb_release( ctx->accdb, acc_cnt, acc );
-          for( ulong j=0UL; j<acc_cnt; j++ ) fd_lthash_add( sum, hash+j );
+        for( ulong i=0UL; i<msg->cnt; i+=LTHASH_ACQUIRE_MAX ) {
+          lthash_batch( ctx, fork_id, msg->acct+i, fd_ulong_min( msg->cnt-i, LTHASH_ACQUIRE_MAX ), sum );
         }
+        fd_lthash_adder_flush( ctx->lthash_adder, sum );
         out_msg->lthash->slot       = bank->f.slot;
         out_msg->lthash->tick_start = tick_start;
         out_msg->lthash->tick_end   = fd_tickcount();
@@ -530,6 +622,8 @@ returnable_frag( fd_execrp_tile_t *  ctx,
       }
       default: FD_LOG_CRIT(( "unexpected signature %lu", sig ));
     }
+    ctx->metrics.task_cnt  [ (sig>>32)-1UL ]++;
+    ctx->metrics.task_ticks[ (sig>>32)-1UL ] += (ulong)( fd_tickcount()-task_start );
   } else FD_LOG_CRIT(( "invalid in_idx %lu", in_idx ));
 
   FD_MGAUGE_SET( EXECRP, IS_PROCESSING, 0UL );
@@ -610,6 +704,14 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong result_obj_id = fd_pod_query_ulong( topo->props, "execrp_result", ULONG_MAX );
   FD_TEST( result_obj_id!=ULONG_MAX );
   ctx->result = (fd_execrp_result_t *)fd_topo_obj_laddr( topo, result_obj_id )+tile->kind_id;
+
+  ulong signer_cache_obj_id = fd_pod_query_ulong( topo->props, "signer_cache", ULONG_MAX );
+  if( FD_LIKELY( signer_cache_obj_id!=ULONG_MAX ) ) FD_TEST( fd_ed25519_verifier_attach_lanes( ctx->verifier, fd_topo_obj_laddr( topo, signer_cache_obj_id ) ) );
+
+  ulong lthash_memo_obj_id = fd_pod_query_ulong( topo->props, "lthash_memo", ULONG_MAX );
+  ctx->lthash_memo = NULL;
+  FD_TEST( fd_lthash_adder_new( ctx->lthash_adder ) );
+  if( FD_LIKELY( lthash_memo_obj_id!=ULONG_MAX ) ) FD_TEST( (ctx->lthash_memo = fd_lthash_memo_join( fd_topo_obj_laddr( topo, lthash_memo_obj_id ) )) );
 
   ulong pda_cache_obj_id = fd_pod_query_ulong( topo->props, "pda_cache", ULONG_MAX );
   if( FD_LIKELY( pda_cache_obj_id!=ULONG_MAX ) ) FD_TEST( !fd_vm_pda_shared_attach( fd_topo_obj_laddr( topo, pda_cache_obj_id ) ) );

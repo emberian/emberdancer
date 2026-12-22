@@ -10,6 +10,8 @@
 #include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
+#include "../../flamenco/runtime/fd_lthash_memo.h"
+#include "../../ballet/ed25519/fd_ed25519_lane_cache.h"
 #include "../../disco/shred/fd_rnonce_ss.h"
 #include "../../discof/backup/fd_backup_shmem.h"
 
@@ -190,6 +192,58 @@ fd_topo_obj_callbacks_t fd_obj_cb_pda_cache = {
   .footprint = pda_cache_footprint,
   .align     = pda_cache_align,
   .new       = pda_cache_new,
+};
+
+static ulong
+lthash_memo_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                   fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_lthash_memo_align();
+}
+
+static ulong
+lthash_memo_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                       fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_lthash_memo_footprint( FD_LTHASH_MEMO_ENT_CNT_DEFAULT );
+}
+
+static void
+lthash_memo_new( fd_topo_t const *     topo,
+                 fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_lthash_memo_new( fd_topo_obj_laddr( topo, obj->id ), FD_LTHASH_MEMO_ENT_CNT_DEFAULT ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_lthash_memo = {
+  .name      = "lthash_memo",
+  .footprint = lthash_memo_footprint,
+  .align     = lthash_memo_align,
+  .new       = lthash_memo_new,
+};
+
+static ulong
+signer_cache_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                    fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return FD_ED25519_LANE_CACHE_ALIGN;
+}
+
+static ulong
+signer_cache_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                        fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_ed25519_lane_cache_footprint( FD_ED25519_LANE_CACHE_ENT_CNT_DEFAULT );
+}
+
+static void
+signer_cache_new( fd_topo_t const *     topo,
+                  fd_topo_obj_t const * obj ) {
+  ulong seed;
+  FD_TEST( fd_rng_secure( &seed, sizeof(ulong) ) );
+  FD_TEST( fd_ed25519_lane_cache_new( fd_topo_obj_laddr( topo, obj->id ), FD_ED25519_LANE_CACHE_ENT_CNT_DEFAULT, seed ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_signer_cache = {
+  .name      = "signer_cache",
+  .footprint = signer_cache_footprint,
+  .align     = signer_cache_align,
+  .new       = signer_cache_new,
 };
 
 static ulong

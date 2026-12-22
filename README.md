@@ -69,6 +69,18 @@ Time of all 8 execution tiles together, per slot. Each column adds up to 8 × it
 | **Waiting for a transaction that may run** | `287.9` | `80.0` | `43.1` | Dependency chains, and tasks in flight to and from `replay` |
 | **Wall time per slot** | **`54.4`** | **`19.4`** | **`13.7`** | |
 
+**The row of signatures and hashes is `16.8` now.** The table is from before two changes, measured since on the same server in 3 runs each, taken in turn, 8 tiles, kept paths on:
+
+| ms of Tile Time per Slot | Before | After | What changed |
+|---|---:|---:|---|
+| **Transaction signatures** | `8.4` | **`6.2`** | 9 of 10 are by a key that signed shortly before. The tiles share tables of such keys |
+| **`LtHash`** | `9.2` | **`6.1`** | The hash a block subtracts for an account is one that an earlier block added. It is remembered |
+| **Vote rewards** | `3.6` | `3.6` | |
+| **BLS certificates** | `0.9` | `0.9` | Keys, their sum and hashed messages were remembered already |
+| **PoH** | `0.02` | `0.02` | |
+| **Together** | **`22.1`** | **`16.8`** | |
+| **Wall time, 200 slots** | `2.60 s` `[2.50 – 3.00]` | **`2.43 s`** `[2.39 – 2.66]` | |
+
 **Why `3.3×` faster programs make replay `2.8×` faster**: programs are only two thirds of the work upstream's tiles do. Signatures, proofs, hashing and account copies cost the same as before and are now more than half of it. Upstream's 8 tiles also spend two thirds of their time waiting for the longest chain, so what counts is how fast that chain runs.
 
 Mean per transaction, in µs, upstream → emberdancer (warm, no kept paths):

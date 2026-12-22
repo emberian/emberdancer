@@ -124,6 +124,10 @@ FD_STATIC_ASSERT( FD_SCHED_LTHASH_BATCH_BUSY_MAX>=1UL && FD_SCHED_LTHASH_BATCH_B
 FD_STATIC_ASSERT( FD_SCHED_LTHASH_TXN_WRITERS_MAX+FD_SCHED_LTHASH_START_WRITES_MAX==FD_RDISP_MAX_WRITERS_PER_BLOCK, lthash_writers );
 
 
+/* Signers that signers_known() remembers */
+#define FD_SCHED_SIGNER_LG_MAX (14)
+#define FD_SCHED_SIGNER_MAX    (1UL<<FD_SCHED_SIGNER_LG_MAX)
+
 #define FD_SCHED_MAGIC (0xace8a79c181f89b6UL) /* echo -n "fd_sched_v0" | sha512sum | head -c 16 */
 
 struct fd_sched_mblk {
@@ -292,7 +296,12 @@ struct fd_sched_block {
   ulong               mblk_pool_max_popcnt;  /* Peak mblk pool occupancy. */
   ulong               block_pool_max_popcnt; /* Peak block pool occupancy. */
   uint                txn_idx_tail;           /* Most recently parsed rdisp pool index. */
-  uint                txn_sigverify_next_idx; /* Next rdisp pool index to dispatch for sigverify, or 0 if caught up. */
+  struct {
+    uint head;                                /* rdisp pool index of the first transaction, or 0 if empty */
+    uint tail;
+    uint sig_cnt;                             /* signatures of the transactions in it */
+  } sigverify_queue[ 2 ];                     /* Transactions to dispatch for sigverify, in parse order.
+                                                 1: every signer is known, see signers_known(). */
   uint                parse_mblk_idx;         /* mblk pool index currently receiving parsed transactions. */
   uint                footer_in_flight_cnt;
 
@@ -469,7 +478,7 @@ typedef struct fd_sched_block fd_sched_block_t;
 
 FD_STATIC_ASSERT( sizeof(fd_sched_mblk_t)==104UL, fd_sched_mblk );
 FD_STATIC_ASSERT( sizeof(fd_sched_txn_info_t)==184UL, fd_sched_txn_info );
-FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==9472UL, fd_sched_block );
+FD_STATIC_ASSERT( sizeof(fd_sched_block_t)==9504UL, fd_sched_block );
 FD_STATIC_ASSERT( FD_ALPENGLOW_FOOTER_CERT_MAX<(1UL<<3), fd_sched_block_cert_bits ); /* cert_cnt and cert_next */
 FD_STATIC_ASSERT( sizeof(fd_hash_t)==sizeof(((fd_microblock_hdr_t *)0)->hash), unexpected poh hash size );
 
@@ -642,6 +651,7 @@ struct fd_sched {
   uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compare in maybe_mixin. */
   uint                  bypass_alut_resolution:1; /* Test/fuzz: skip ALUT resolution (no accdb). */
   uint                  cert_dispatch:1;          /* Set if footer certs can go out as tasks ahead of BLOCK_END.  Off when replay verifies them all at block end. */
+  ulong                 signer[ FD_SCHED_SIGNER_MAX ]; /* See signers_known(). */
   ulong                 sigverify_group; /* Signature count a sigverify task collects, FD_ED25519_VERIFIER_GROUP in production */
   long                  txn_in_flight_last_tick;
   long                  next_ready_last_tick;
@@ -725,6 +735,9 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
 static int
 dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx, int exec_tile_idx, fd_sched_task_t * out );
+
+static void
+sigverify_queue_push( fd_sched_t * sched, fd_sched_block_t * block, uint txn_idx );
 
 static uint
 shred_split( fd_sched_block_t * block,
@@ -2313,6 +2326,7 @@ fd_sched_new( void *     mem,
   sched->chain_ctx              = NULL;
   memset( sched->chain_left, 0, sizeof(sched->chain_left) );
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
+  memset( sched->signer, 0, sizeof(sched->signer) );
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
   sched->lthash_oob_reserved    = 0UL;
   sched->lthash_oob_block_max   = FD_SCHED_LTHASH_OOB_BLOCK_MAX;
@@ -4140,7 +4154,7 @@ add_block( fd_sched_t * sched,
   block->mblk_pool_max_popcnt        = sched->depth - sched->mblk_pool_free_cnt;
   block->block_pool_max_popcnt       = sched->block_pool_popcnt;
   block->txn_idx_tail                = 0U;
-  block->txn_sigverify_next_idx      = 0U;
+  memset( block->sigverify_queue, 0, sizeof(block->sigverify_queue) );
   block->parse_mblk_idx              = UINT_MAX;
 
   mblk_slist_remove_all( block->mblks_unhashed, sched->mblk_pool );
@@ -4687,12 +4701,10 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
     }
   }
 
-  /* This transaction either needs to be consumed by sigverify or PoH.
-     If either of the two are caught up, mark it for consumption.
-     Otherwise, link it to the tail of the chain. */
+  /* This transaction needs to be consumed by PoH.  If PoH is caught up,
+     mark it for consumption.  Otherwise, link it to the tail of the
+     chain. */
 
-  ulong sigverify_dispatched_cnt = (ulong)block->txn_sigverify_done_cnt + (ulong)block->txn_sigverify_in_flight_cnt;
-  int   sigverify_caught_up      = sigverify_dispatched_cnt==block->txn_parsed_cnt;
 #if !FD_SCHED_SKIP_POH
   fd_sched_mblk_t * parse_mblk = sched->mblk_pool + block->parse_mblk_idx;
   int poh_caught_up = parse_mblk->curr_txn_idx==block->txn_parsed_cnt;
@@ -4704,9 +4716,6 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
     FD_TEST( block->txn_idx_tail<sched->depth );
     sched->txn_info_pool[ block->txn_idx_tail ].next_idx = (uint)txn_idx;
   }
-  /* If either consumer is caught up, update next pointer to the new
-     transaction. */
-  if( FD_LIKELY( sigverify_caught_up ) ) block->txn_sigverify_next_idx = (uint)txn_idx;
 #if !FD_SCHED_SKIP_POH
   if( FD_LIKELY( poh_caught_up ) ) parse_mblk->mixin_txn_idx = (uint)txn_idx;
 #endif
@@ -4724,6 +4733,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
   fd_memcpy( txn_p->payload, payload, pay_sz );
   fd_memcpy( TXN(txn_p),     txn,     txn_sz );
+  sigverify_queue_push( sched, block, (uint)txn_idx );
   txn_bitset_remove( sched->exec_done_set, txn_idx );
   txn_bitset_remove( sched->sigverify_done_set, txn_idx );
   txn_bitset_remove( sched->poh_mixin_done_set, txn_idx );
@@ -4768,31 +4778,76 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 #undef CHECK
 #undef CHECK_LEFT
 
-/* Build a sigverify task out of the queued transactions in parse order
-   and dispatch it to exec_tile_idx.  Transactions join the task while
-   their signatures fit in a group of sched->sigverify_group; a
-   transaction with more signatures than a group goes alone.  A task
-   short of a group waits for more transactions, unless none can come
-   (the block is fully ingested) or nothing of the block is in flight
-   to wait on.  Returns whether a task was dispatched. */
+/* signers_known returns whether each signer of the transaction has
+   signed at least twice before, as far as the table remembers, and
+   counts this time.  An exec tile then likely has tables for them,
+   which make a group of signatures twice as fast if all of its signers
+   have some (see fd_ed25519_lane_cache.h).  An entry is the hash of a
+   signer with the count, up to 2, in its low bits.  A collision only
+   puts a transaction in the slower group. */
+static int
+signers_known( fd_sched_t * sched, fd_txn_p_t const * txn_p ) {
+  fd_txn_t const * txn   = TXN( txn_p );
+  int              known = 1;
+  for( ulong i=0UL; i<txn->signature_cnt; i++ ) {
+    uchar const * key   = txn_p->payload+txn->acct_addr_off+FD_TXN_ACCT_ADDR_SZ*i;
+    ulong         hash  = fd_ulong_hash( FD_LOAD( ulong, key )^FD_LOAD( ulong, key+16UL ) );
+    ulong *       entry = &sched->signer[ hash>>( 64-FD_SCHED_SIGNER_LG_MAX ) ];
+    ulong         tag   = hash & ~3UL;
+    ulong         cnt   = ( *entry & ~3UL )==tag ? *entry & 3UL : 0UL;
+    known  &= cnt>=2UL;
+    *entry  = tag | fd_ulong_min( cnt+1UL, 2UL );
+  }
+  return known;
+}
+
+static void
+sigverify_queue_push( fd_sched_t * sched, fd_sched_block_t * block, uint txn_idx ) {
+  fd_txn_p_t const * txn_p = sched->txn_pool+txn_idx;
+  /* Without groups there is nothing to gain from another order */
+  int q = sched->sigverify_group>1UL && signers_known( sched, txn_p );
+  sched->txn_info_pool[ txn_idx ].sigverify_next_idx = 0U;
+  uint tail = block->sigverify_queue[ q ].tail;
+  if( block->sigverify_queue[ q ].head ) sched->txn_info_pool[ tail ].sigverify_next_idx = txn_idx;
+  else                                   block->sigverify_queue[ q ].head = txn_idx;
+  block->sigverify_queue[ q ].tail     = txn_idx;
+  block->sigverify_queue[ q ].sig_cnt += (uint)TXN( txn_p )->signature_cnt;
+}
+
+/* Build a sigverify task out of the queued transactions and dispatch it
+   to exec_tile_idx.  Transactions whose signers are all known are
+   grouped apart from the others, both in parse order.  Transactions
+   join the task while their signatures fit in a group of
+   sched->sigverify_group; a transaction with more signatures than a
+   group goes alone.  If neither queue has enough for a group, they wait
+   for more transactions, unless none can come (the block is fully
+   ingested) or nothing of the block is in flight to wait on.  Then a
+   task takes what there is from both.  Returns whether a task was
+   dispatched. */
 static int
 dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx, int exec_tile_idx, fd_sched_task_t * out ) {
   fd_sched_txn_sigverify_t * sigverify = out->txn_sigverify;
-  ulong queued_cnt = block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt;
-  ulong group      = sched->sigverify_group;
-  ulong sig_cnt    = 0UL;
-  ulong cnt        = 0UL;
-  uint  txn_idx    = block->txn_sigverify_next_idx;
-  while( cnt<queued_cnt ) {
-    FD_TEST( txn_idx && txn_idx<sched->depth );
-    ulong txn_sig_cnt = (ulong)TXN( sched->txn_pool+txn_idx )->signature_cnt;
-    if( FD_UNLIKELY( sig_cnt+txn_sig_cnt>group && cnt ) ) break;
-    sig_cnt += txn_sig_cnt;
-    sigverify->txn_idx[ cnt++ ] = txn_idx;
-    txn_idx = sched->txn_info_pool[ txn_idx ].next_idx;
-    if( FD_LIKELY( sig_cnt>=group ) ) break;
+  ulong group   = sched->sigverify_group;
+  ulong sig_cnt = 0UL;
+  ulong cnt     = 0UL;
+
+  int first = 1, last = 0; /* the queues to take from */
+  if(      block->sigverify_queue[ 1 ].sig_cnt>=group ) last  = 1;
+  else if( block->sigverify_queue[ 0 ].sig_cnt>=group ) first = 0;
+  else if( FD_UNLIKELY( !block->fec_eos && block_in_flight_cnt( block ) ) ) return 0;
+
+  for( int q=first; q>=last; q-- ) {
+    while( block->sigverify_queue[ q ].head && sig_cnt<group ) {
+      uint txn_idx = block->sigverify_queue[ q ].head;
+      FD_TEST( txn_idx<sched->depth );
+      ulong txn_sig_cnt = (ulong)TXN( sched->txn_pool+txn_idx )->signature_cnt;
+      if( FD_UNLIKELY( sig_cnt+txn_sig_cnt>group && cnt ) ) break;
+      sig_cnt += txn_sig_cnt;
+      sigverify->txn_idx[ cnt++ ] = txn_idx;
+      block->sigverify_queue[ q ].head     = sched->txn_info_pool[ txn_idx ].sigverify_next_idx;
+      block->sigverify_queue[ q ].sig_cnt -= (uint)txn_sig_cnt;
+    }
   }
-  if( FD_UNLIKELY( cnt==queued_cnt && sig_cnt<group && !block->fec_eos && block_in_flight_cnt( block ) ) ) return 0;
   FD_TEST( cnt && cnt<=FD_SCHED_SIGVERIFY_SIG_PARA );
 
   out->task_type = FD_SCHED_TT_TXN_SIGVERIFY;
@@ -4810,7 +4865,6 @@ dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx
   sched->tile_to_bank_idx[ exec_tile_idx ] = bank_idx;
   block->sigverify_task_in_flight_cnt++;
   block->txn_sigverify_in_flight_cnt += (uint)cnt;
-  block->txn_sigverify_next_idx = txn_idx;
   exec_ready_bitsets_check( sched );
   return 1;
 }

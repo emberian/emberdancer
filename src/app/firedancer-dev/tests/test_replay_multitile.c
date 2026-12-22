@@ -1246,6 +1246,8 @@ main( int     argc,
   char const * jit_store = fd_env_strip_cmdline_cstr( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
   int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
   int          paths    = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
+  int          lt_memo  = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
+  int          signers  = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
   int          cached   = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
   int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
@@ -1281,6 +1283,12 @@ main( int     argc,
 
   config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths );
   fd_topo_t * topo = &config->topo;
+#if !IS_UPSTREAM
+  if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
+  if( !signers ) FD_TEST( !fd_pod_remove( topo->props, "signer_cache" ) );
+#else
+  (void)lt_memo; (void)signers;
+#endif
   identity_write();
   initialize_accdb_fd            ( config );
   initialize_epoch_credits_fd    ( config );
@@ -1498,6 +1506,15 @@ main( int     argc,
                   slot_cnt, EXEC_MS( TXN_REGIME_DURATION_NANOS_LOAD ), EXEC_MS( TXN_REGIME_DURATION_NANOS_EXECUTE ), EXEC_MS( TXN_REGIME_DURATION_NANOS_COMMIT ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP ), EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT ), EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP_CPI ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT_CPI ), EXEC_MS( VM_REGIME_DURATION_NANOS_INTERPRETER ) ));
+#if !IS_UPSTREAM
+# define TASK( t ) tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TASK_PROCESSED_##t##_OFF ), EXEC_MS( TASK_DURATION_NANOS_##t )
+  FD_LOG_NOTICE(( "tasks, all %lu slots, number and ms summed over execrp tiles: txn %lu %.1f chain %lu %.1f sigverify %lu %.1f poh %lu %.1f lthash_sub %lu %.1f lthash_add %lu %.1f cert %lu %.1f rewards %lu %.1f",
+                  slot_cnt, TASK( TXN_EXEC ), TASK( TXN_CHAIN ), TASK( TXN_SIGVERIFY ), TASK( POH_HASH ), TASK( LTHASH_SUB ), TASK( LTHASH_ADD ), TASK( CERT_VERIFY ), TASK( REWARDS ) ));
+# undef TASK
+  FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered",
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF )>>20,
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ) ));
+#endif
   FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
                   (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));
   double delay_ms = (double)( childs_run_delay()-delay0 )/1e6;

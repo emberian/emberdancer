@@ -154,6 +154,12 @@ backtest_topo( config_t * config ) {
   fd_topob_wksp( topo, "pda_cache" );
   setup_topo_pda_cache( topo, "pda_cache" );
 
+  fd_topob_wksp( topo, "lthash_memo" );
+  setup_topo_lthash_memo( topo, "lthash_memo" );
+
+  fd_topob_wksp( topo, "signer_cache" );
+  setup_topo_signer_cache( topo, "signer_cache" );
+
   /**********************************************************************/
   /* Add the native code tiles to topo                                  */
   /**********************************************************************/
