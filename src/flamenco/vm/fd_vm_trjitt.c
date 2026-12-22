@@ -2060,6 +2060,21 @@ trjitt_fast_tlb_ld( fd_vm_t const * v,
   return 0UL;
 }
 
+/* Same for a load that may lie in any input region.  Loads have no side
+   effects to reproduce, so the region last used stays as it is. */
+static inline ulong
+trjitt_fast_ld( fd_vm_t const * v,
+                ulong           vaddr,
+                ulong           sz ) {
+  ulong haddr = trjitt_fast_tlb_ld( v, vaddr, sz );
+  if( FD_LIKELY( haddr || (vaddr >> 32) != FD_VM_INPUT_REGION || !v->input_mem_regions_cnt ) ) return haddr;
+  ulong                        off = vaddr & FD_VM_OFFSET_MASK;
+  fd_vm_input_region_t const * r   = &v->input_mem_regions[ fd_vm_get_input_mem_region_idx( v, off ) ];
+  ulong                        rel = off - r->vaddr_offset;
+  if( FD_UNLIKELY( off < r->vaddr_offset || sz > (ulong)r->region_sz || rel > (ulong)r->region_sz - sz ) ) return 0UL;
+  return r->haddr + rel;
+}
+
 static inline ulong
 trjitt_fast_tlb_st( fd_vm_t const * v,
                     ulong           vaddr,
@@ -2148,7 +2163,7 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
           return 0;
         }
         ulong hdst = trjitt_fast_tlb_st( v, dst, sz );
-        ulong hsrc = trjitt_fast_tlb_ld( v, src, sz );
+        ulong hsrc = trjitt_fast_ld( v, src, sz );
         if( FD_LIKELY( hdst && hsrc && trjitt_non_overlapping( hdst, hsrc, sz ) ) ) {
           memcpy( (void *)hdst, (void const *)hsrc, (size_t)sz );
           c->cu              -= (int64_t)cost;
@@ -2172,7 +2187,7 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
           return 0;
         }
         ulong hdst = trjitt_fast_tlb_st( v, dst, sz );
-        ulong hsrc = trjitt_fast_tlb_ld( v, src, sz );
+        ulong hsrc = trjitt_fast_ld( v, src, sz );
         if( FD_LIKELY( hdst && hsrc ) ) {
           memmove( (void *)hdst, (void const *)hsrc, (size_t)sz );
           c->cu              -= (int64_t)cost;
@@ -2212,8 +2227,8 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
       ulong out_va = c->regs[4];
       ulong cost   = (sz >= 2500UL) ? (sz / FD_VM_CPI_BYTES_PER_UNIT) : FD_VM_MEM_OP_BASE_COST;
       if( FD_LIKELY( sz <= (ulong)LONG_MAX && (ulong)c->cu >= cost ) ) {
-        ulong hm0  = sz ? trjitt_fast_tlb_ld( v, m0_va, sz ) : 1UL;
-        ulong hm1  = sz ? trjitt_fast_tlb_ld( v, m1_va, sz ) : 1UL;
+        ulong hm0  = sz ? trjitt_fast_ld( v, m0_va, sz ) : 1UL;
+        ulong hm1  = sz ? trjitt_fast_ld( v, m1_va, sz ) : 1UL;
         ulong hout = trjitt_fast_tlb_st( v, out_va, 4UL );
         if( FD_LIKELY( hm0 && hm1 && hout &&
                        (!fd_vm_is_check_align_enabled( v ) || ((hout & 3UL) == 0UL)) ) ) {

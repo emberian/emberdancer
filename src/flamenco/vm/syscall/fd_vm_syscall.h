@@ -1128,6 +1128,17 @@ fd_vm_derive_pda( fd_vm_t *           vm,
                   uchar *             bump_seed,
                   fd_pubkey_t *       out );
 
+/* fd_vm_derive_pda_memo is fd_vm_derive_pda without a bump seed, through
+   the memo cache. */
+
+int
+fd_vm_derive_pda_memo( fd_vm_t *           vm,
+                       fd_pubkey_t const * program_id,
+                       void const * *      seed_haddrs,
+                       ulong *             seed_szs,
+                       ulong               seeds_cnt,
+                       fd_pubkey_t *       out );
+
 int
 fd_vm_translate_and_check_program_address_inputs( fd_vm_t *             vm,
                                                   ulong                 seeds_vaddr,

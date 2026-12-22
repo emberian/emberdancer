@@ -24,7 +24,8 @@
    The table is thread-local static storage: lookups take no locks and
    no atomics, and nothing is allocated after startup. */
 
-#define FD_VM_PDA_CACHE_ENT_CNT        (2048UL) /* power of 2 */
+#define FD_VM_PDA_CACHE_LG_ENT_CNT     (11)
+#define FD_VM_PDA_CACHE_ENT_CNT        (1UL<<FD_VM_PDA_CACHE_LG_ENT_CNT)
 #define FD_VM_PDA_CACHE_SEEDS_MAX      (8UL)
 #define FD_VM_PDA_CACHE_SEED_BYTES_MAX (128UL)
 
@@ -40,7 +41,7 @@ struct fd_vm_pda_cache_ent {
   uchar seed_bytes;                                   /* sum of seed_lens */
   uchar seed_lens [ FD_VM_PDA_CACHE_SEEDS_MAX ];      /* zero beyond seeds_cnt */
   uchar program_id[ 32 ];
-  uchar flat_seeds[ FD_VM_PDA_CACHE_SEED_BYTES_MAX ]; /* the seeds, concatenated */
+  uchar flat_seeds[ FD_VM_PDA_CACHE_SEED_BYTES_MAX+8UL ]; /* the seeds, concatenated, then room to pad to a word */
   uchar out_pubkey[ 32 ];
 };
 typedef struct fd_vm_pda_cache_ent fd_vm_pda_cache_ent_t;
@@ -61,6 +62,7 @@ typedef struct fd_vm_pda_cache_stat fd_vm_pda_cache_stat_t;
 static fd_vm_pda_cache_stat_t g_pda_cache_stat[ FD_VM_PDA_CACHE_STAT_SLOT_CNT ];
 static ulong                  g_pda_cache_stat_next = 0UL;
 static int                    g_pda_cache_enabled   = -1; /* -1: EMBERDANCER_PDA_CACHE (default 1) */
+static int                    g_pda_cache_verify    = -1; /* -1: EMBERDANCER_VERIFY_PDA_CACHE (default 0) */
 
 static FD_TL fd_vm_pda_cache_ent_t    t_pda_cache[ FD_VM_PDA_CACHE_ENT_CNT ];
 static FD_TL fd_vm_pda_cache_stat_t * t_pda_cache_stat = NULL;
@@ -100,6 +102,20 @@ fd_vm_pda_cache_enabled( void ) {
   return enabled;
 }
 
+/* With EMBERDANCER_VERIFY_PDA_CACHE=1 every hit is also derived afresh,
+   and a difference is fatal. */
+
+static inline int
+fd_vm_pda_cache_verify( void ) {
+  int verify = g_pda_cache_verify;
+  if( FD_UNLIKELY( verify<0 ) ) {
+    char const * s = getenv( "EMBERDANCER_VERIFY_PDA_CACHE" );
+    verify = s && s[0]=='1' && !s[1];
+    FD_VOLATILE( g_pda_cache_verify ) = verify;
+  }
+  return verify;
+}
+
 static inline fd_vm_pda_cache_stat_t *
 fd_vm_pda_cache_stat( void ) {
   fd_vm_pda_cache_stat_t * stat = t_pda_cache_stat;
@@ -137,10 +153,16 @@ fd_vm_pda_cache_key( fd_vm_pda_cache_ent_t * key,
   key->seed_bytes = (uchar)seed_bytes;
   memcpy( key->program_id, program_id, 32UL );
 
-  /* seed_lens and program_id are adjacent */
-  ulong h = fd_hash( seeds_cnt, key->seed_lens, sizeof(key->seed_lens) + sizeof(key->program_id) );
-  h       = fd_hash( h, key->flat_seeds, seed_bytes );
-  return &t_pda_cache[ h & (FD_VM_PDA_CACHE_ENT_CNT-1UL) ];
+  /* The hash only picks a slot.  Seeds made to collide cost a miss. */
+  FD_STORE( ulong, key->flat_seeds + seed_bytes, 0UL );
+  ulong h = seeds_cnt;
+# define MIX( w ) h = fd_ulong_rotate_left( h ^ (w), 29 ) * 0x9e3779b97f4a7c15UL
+  MIX( FD_LOAD( ulong, key->seed_lens       ) );
+  MIX( FD_LOAD( ulong, key->program_id      ) );
+  MIX( FD_LOAD( ulong, key->program_id+16UL ) );
+  for( ulong off=0UL; off<seed_bytes; off+=8UL ) MIX( FD_LOAD( ulong, key->flat_seeds+off ) );
+# undef MIX
+  return &t_pda_cache[ h >> (64-FD_VM_PDA_CACHE_LG_ENT_CNT) ];
 }
 
 /* fd_vm_pda_cache_match returns 1 iff ent holds a result of the given
@@ -258,6 +280,43 @@ fd_vm_derive_pda( fd_vm_t *           vm,
   return FD_VM_SUCCESS;
 }
 
+/* A derivation this thread has done before is answered from the memo
+   cache.  Outputs and return code are those of fd_vm_derive_pda.  Seeds
+   it rejects are never cached, so it still reports them. */
+
+int
+fd_vm_derive_pda_memo( fd_vm_t *           vm,
+                       fd_pubkey_t const * program_id,
+                       void const * *      seed_haddrs,
+                       ulong *             seed_szs,
+                       ulong               seeds_cnt,
+                       fd_pubkey_t *       out ) {
+  fd_vm_pda_cache_ent_t   key[1];
+  fd_vm_pda_cache_ent_t * ent = fd_vm_pda_cache_key( key, program_id, seed_haddrs, seed_szs, seeds_cnt );
+
+  if( FD_LIKELY( ent && fd_vm_pda_cache_match( ent, key, 0 ) ) ) {
+    fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();
+    stat->hit_cnt++;
+    stat->skip_cnt++;
+    int err = ent->valid==FD_VM_PDA_CACHE_CREATE ? FD_VM_SUCCESS : FD_VM_SYSCALL_ERR_INVALID_PDA;
+    if( FD_LIKELY( !err ) ) memcpy( out->uc, ent->out_pubkey, FD_PUBKEY_FOOTPRINT );
+    if( FD_UNLIKELY( fd_vm_pda_cache_verify() ) ) {
+      fd_pubkey_t fresh[1];
+      int fresh_err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, NULL, fresh );
+      if( FD_UNLIKELY( fresh_err!=err || ( !err && !fd_pubkey_eq( fresh, out ) ) ) ) FD_LOG_ERR(( "pda cache: a cached create differs from the derivation" ));
+    }
+    return err;
+  }
+
+  int err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, NULL, out );
+  if( ent ) {
+    fd_vm_pda_cache_stat()->miss_cnt++;
+    if(      err==FD_VM_SUCCESS                 ) fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE,      0, out  );
+    else if( err==FD_VM_SYSCALL_ERR_INVALID_PDA ) fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE_ONCV, 0, NULL );
+  }
+  return err;
+}
+
 /* fd_vm_translate_and_check_program_address_inputs is responsible for doing
    the preflight checks and translation of the seeds and program id.
    https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L782 */
@@ -368,31 +427,8 @@ fd_vm_syscall_sol_create_program_address( /**/            void *  _vm,
   }
 
   fd_pubkey_t derived[1];
-  uchar *     bump_seed = NULL;
+  err = fd_vm_derive_pda_memo( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, derived );
 
-  /* A derivation this thread has done before is answered from the memo
-     cache.  The result goes through the same code below as a fresh
-     one. */
-  fd_vm_pda_cache_ent_t   cache_key[1];
-  fd_vm_pda_cache_ent_t * cache_ent = fd_vm_pda_cache_key( cache_key, program_id, seed_haddrs, seed_szs, seeds_cnt );
-  if( cache_ent && fd_vm_pda_cache_match( cache_ent, cache_key, 0 ) ) {
-    fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();
-    stat->hit_cnt++;
-    stat->skip_cnt++;
-    if( cache_ent->valid==FD_VM_PDA_CACHE_CREATE ) {
-      memcpy( derived->uc, cache_ent->out_pubkey, FD_PUBKEY_FOOTPRINT );
-      err = FD_VM_SUCCESS;
-    } else {
-      err = FD_VM_SYSCALL_ERR_INVALID_PDA;
-    }
-  } else {
-    err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
-    if( cache_ent ) {
-      fd_vm_pda_cache_stat()->miss_cnt++;
-      if(      err==FD_VM_SUCCESS                 ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_CREATE,      0, derived );
-      else if( err==FD_VM_SYSCALL_ERR_INVALID_PDA ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_CREATE_ONCV, 0, NULL    );
-    }
-  }
   /* Agave does their translation before the calculation, so if the translation fails we should fail
      the syscall.
 
@@ -485,6 +521,15 @@ fd_vm_syscall_sol_try_find_program_address( void *  _vm,
         bump_seed[0] = cache_ent->bump;
         memcpy( derived->uc, cache_ent->out_pubkey, FD_PUBKEY_FOOTPRINT );
         found = 1;
+        if( FD_UNLIKELY( fd_vm_pda_cache_verify() ) ) {
+          fd_pubkey_t fresh[1];
+          for( uint b=255U; b>=(uint)bump_seed[0]; b-- ) {
+            uchar b8       = (uchar)b;
+            int   fresh_err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, &b8, fresh );
+            int   want      = b==(uint)bump_seed[0] ? FD_VM_SUCCESS : FD_VM_SYSCALL_ERR_INVALID_PDA;
+            if( FD_UNLIKELY( fresh_err!=want || ( !want && !fd_pubkey_eq( fresh, derived ) ) ) ) FD_LOG_ERR(( "pda cache: a cached find differs from the search" ));
+          }
+        }
       }
     }
     fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();

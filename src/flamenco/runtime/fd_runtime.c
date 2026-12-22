@@ -1901,8 +1901,11 @@ fd_runtime_block_footer_end( fd_bank_t *                         bank,
 ulong
 fd_runtime_find_index_of_account( fd_txn_out_t const * txn_out,
                                   fd_pubkey_t const *  pubkey ) {
-  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
-    if( FD_UNLIKELY( !memcmp( pubkey, &txn_out->accounts.keys[ txn_out->accounts.cnt-1UL-i ], sizeof(fd_pubkey_t) ) ) ) return txn_out->accounts.cnt-1UL-i;
+  ulong w0 = FD_LOAD( ulong, pubkey->uc );
+  for( ulong i=txn_out->accounts.cnt; i; i-- ) {
+    fd_pubkey_t const * key = &txn_out->accounts.keys[ i-1UL ];
+    if( FD_LIKELY( FD_LOAD( ulong, key->uc )!=w0 ) ) continue;
+    if( FD_LIKELY( fd_pubkey_eq( key, pubkey ) ) ) return i-1UL;
   }
   return ULONG_MAX;
 }
@@ -1982,11 +1985,10 @@ fd_txn_account_is_demotion( const int        idx,
 uint
 fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
                                            ulong               accounts_cnt ) {
+  ulong w0 = FD_LOAD( ulong, fd_solana_bpf_loader_upgradeable_program_id.uc );
   for( ulong j=0; j<accounts_cnt; j++ ) {
-    const fd_pubkey_t * acc = &account_keys[j];
-    if ( memcmp( acc->uc, fd_solana_bpf_loader_upgradeable_program_id.key, sizeof(fd_pubkey_t) ) == 0 ) {
-      return 1U;
-    }
+    if( FD_LIKELY( FD_LOAD( ulong, account_keys[j].uc )!=w0 ) ) continue;
+    if( fd_pubkey_eq( &account_keys[j], &fd_solana_bpf_loader_upgradeable_program_id ) ) return 1U;
   }
   return 0U;
 }

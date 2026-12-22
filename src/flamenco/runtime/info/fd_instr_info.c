@@ -26,6 +26,7 @@ fd_instr_info_init_from_txn_instr( fd_instr_info_t *      instr,
   memcpy( instr->data, txn_in->txn->payload+txn_instr->data_off, instr->data_sz );
 
   uchar acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+  uint  bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
 
   for( ushort i=0; i<instr->acct_cnt; i++ ) {
     ushort acc_idx = instr_acc_idxs[i];
@@ -35,7 +36,7 @@ fd_instr_info_init_from_txn_instr( fd_instr_info_t *      instr,
                                        acc_idx,
                                        acc_idx,
                                        i,
-                                       (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, instr_acc_idxs[i] ),
+                                       (uchar)fd_runtime_account_is_writable_idx_flat( acc_idx, &txn_out->accounts.keys[ acc_idx ], txn_descriptor, bpf_upgradeable ),
                                        (uchar)fd_txn_is_signer( txn_descriptor, instr_acc_idxs[i] ) );
 
   }

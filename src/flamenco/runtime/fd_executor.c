@@ -774,11 +774,15 @@ fd_executor_validate_account_locks( fd_bank_t *          bank,
 
   /* Duplicate account check
      https://github.com/anza-xyz/agave/blob/v4.5.0/accounts-db/src/account_locks.rs#L172-L173 */
-  for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    for( ushort j=(ushort)(i+1U); j<txn_out->accounts.cnt; j++ ) {
-      if( FD_UNLIKELY( !memcmp( &txn_out->accounts.keys[i], &txn_out->accounts.keys[j], sizeof(fd_pubkey_t) ) ) ) {
-        return FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE;
-      }
+  ulong w0[ MAX_TX_ACCOUNT_LOCKS ]; /* the first word tells nearly all pairs apart */
+  ulong cnt = txn_out->accounts.cnt;
+  for( ulong i=0UL; i<cnt; i++ ) w0[ i ] = FD_LOAD( ulong, txn_out->accounts.keys[ i ].uc );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong same = 0UL;
+    for( ulong j=i+1UL; j<cnt; j++ ) same |= (ulong)( w0[ j ]==w0[ i ] );
+    if( FD_LIKELY( !same ) ) continue;
+    for( ulong j=i+1UL; j<cnt; j++ ) {
+      if( FD_UNLIKELY( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &txn_out->accounts.keys[ j ] ) ) ) return FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE;
     }
   }
 
@@ -1388,8 +1392,9 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     for( uint s=0U; s<spec_bind->cnt; s++ ) spec_bind->acct[ s ].idx_in_txn = -1;
   }
 
+  uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
+    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx_flat( i, &txn_out->accounts.keys[ i ], txn, bpf_upgradeable );
     txn_out->accounts.account_acquired[ i ] = 0U;
     txn_out->accounts.account[ i ]          = NULL;
     runtime->accounts.refcnt[ i ]           = 0UL;
