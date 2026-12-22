@@ -3848,6 +3848,107 @@ run_lthash_batch_abandon_case( void ) {
   delete_sched( sched );
 }
 
+/* Chains.  The class of a transaction is what the caller put down for
+   its signature tag. */
+static ulong
+test_chain_class( void *             ctx,
+                  fd_txn_p_t const * txn,
+                  ulong              slot FD_PARAM_UNUSED ) {
+  return ((ulong const *)ctx)[ txn->payload[ 2 ] ];
+}
+
+/* Replays one block of seven transactions, which wait for each other
+   like this (left to right):
+
+     1 --- 2 --- 4 --- 5
+      \            /
+       --- 3 -----     6 (alone)     7 (waits for 6 and for 5)
+
+   class is by number.  Every dispatch is checked against want: what goes
+   along with a transaction that is dispatched, in order, 0 at the end,
+   negative if it should be flagged as plain. */
+static void
+run_chain_case( ulong const class[ 8 ],
+                int const   want[ 8 ][ 8 ] ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_chain_class( sched, test_chain_class, (void *)class );
+
+  fd_pubkey_t payer[ 8 ]; for( ulong i=0UL; i<8UL; i++ ) fd_memset( payer[ i ].uc, (int)(0x81UL+i), sizeof(fd_pubkey_t) );
+  fd_pubkey_t acct [ 8 ]; for( ulong i=0UL; i<8UL; i++ ) fd_memset( acct [ i ].uc, (int)(0xc1UL+i), sizeof(fd_pubkey_t) );
+  /* accounts written: one per edge */
+  static int const writes[ 8 ][ 4 ] = { {0}, { 1, 2, 0 }, { 1, 3, 0 }, { 2, 4, 0 }, { 3, 4, 5, 0 }, { 5, 6, 0 }, { 7, 0 }, { 7, 6, 0 } };
+  static uchar  payload[ 7 ][ FD_TXN_MTU ];
+  uchar const * txns   [ 7 ];
+  ulong         txn_sz [ 7 ];
+  for( ulong i=1UL; i<8UL; i++ ) {
+    fd_pubkey_t w[ 3 ]; ulong n = 0UL;
+    for( ; writes[ i ][ n ]; n++ ) w[ n ] = acct[ writes[ i ][ n ] ];
+    txns  [ i-1UL ] = payload[ i-1UL ];
+    txn_sz[ i-1UL ] = build_legacy_test_txn( payload[ i-1UL ], &payer[ i ], w, n, (uchar)i );
+  }
+  static uchar encoded[ 16384 ];
+  ulong sz = encode_lthash_batch( encoded, txns, txn_sz, 7UL );
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x2c3d4e5f60718293UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t task[ 1 ];
+  fd_sched_task_t held[ 8 ]; ulong held_cnt = 0UL;
+  int   ended = 0;
+  ulong seen  = 0UL; /* by number */
+  for( ulong step=0UL; !ended; step++ ) {
+    FD_TEST( step<200UL );
+    for(;;) {
+      while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+      if( !fd_sched_task_next_ready( sched, task ) ) break;
+      if( task->task_type==FD_SCHED_TT_TXN_EXEC ) { FD_TEST( held_cnt<8UL ); held[ held_cnt++ ] = *task; continue; }
+      if( task->task_type==FD_SCHED_TT_BLOCK_END ) ended = 1;
+      lthash_drive_task( sched, task, ctx );
+    }
+    if( !held_cnt ) continue;
+    /* One tile at a time finishes, all that it was given */
+    fd_sched_txn_exec_t const * e = held[ 0 ].txn_exec;
+    ulong tag = fd_sched_get_txn( sched, e->txn_idx )->payload[ 2 ];
+    FD_TEST( e->chain_class==class[ tag ] );
+    FD_TEST( !(seen & (1UL<<tag)) );
+    seen |= 1UL<<tag;
+    ulong idx[ 8 ] = { e->txn_idx };
+    ulong exec_idx = e->exec_idx;
+    ulong cnt      = e->chain_cnt;
+    FD_TEST( cnt<7UL );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      idx[ i+1UL ] = e->chain[ i ];
+      ulong q = fd_sched_get_txn( sched, e->chain[ i ] )->payload[ 2 ];
+      FD_TEST( q==(ulong)fd_int_abs( want[ tag ][ i ] ) && !e->chain_fast[ i ]==( want[ tag ][ i ]<0 ) );
+      FD_TEST( !(seen & (1UL<<q)) );
+      seen |= 1UL<<q;
+    }
+    FD_TEST( !want[ tag ][ cnt ] );
+    held_cnt--;
+    memmove( held, held+1UL, held_cnt*sizeof(fd_sched_task_t) );
+    for( ulong i=0UL; i<=cnt; i++ ) FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx[ i ], exec_idx, NULL ) );
+  }
+  FD_TEST( seen==0xfeUL );
+  delete_sched( sched );
+}
+
+static void
+test_chains( void ) {
+  /* All plain: 2 goes with 1, and 3, which 1 releases as well, is left
+     to another tile.  4 waits for both.  7 cannot come
+     along because 6 is still on its tile. */
+  run_chain_case( (ulong const[ 8 ]){ 0 }, (int const[ 8 ][ 8 ]){ {0}, { -2 }, {0}, { -4, -5 } } );
+  /* Fast ones take whatever is ready */
+  run_chain_case( (ulong const[ 8 ]){ 0, 1, 1, 1, 1, 1, 1, 1 }, (int const[ 8 ][ 8 ]){ {0}, { 2, 3, 4, 5 }, {0}, {0}, {0}, {0}, {0}, {0} } );
+  /* Both kinds in one chain: 3 is fast and goes before 2, so what then
+     waits for 2 does not come along */
+  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 1, 0, 1, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, { 3 }, { -4, 5 } } );
+  /* A class that is tried takes no others and joins no others */
+  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 0, 77, 77, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, { -2 }, {0}, {0}, { 5 }, {0}, {0}, {0} } );
+}
+
 /* A subtraction batch and the transaction in flight with it land in
    either order.  The three transactions chain through A, so only the
    first is on a tile, the lowest, when the four subtractions go out to
@@ -5534,6 +5635,7 @@ main( int     argc,
   run_lthash_batch_case();
   run_lthash_batch_held_case();
   run_lthash_batch_abandon_case();
+  test_chains();
   run_lthash_batch_completion_order_case( 0 );
   run_lthash_batch_completion_order_case( 1 );
   run_lthash_bubble_case();

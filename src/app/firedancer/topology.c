@@ -252,7 +252,7 @@ setup_topo_fission( fd_topo_t *         topo,
   FD_TEST( fd_pod_insert_int  ( topo->props, "fission_verify", config->development.emberdancer.kept_paths_verify ) );
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     fd_topo_tile_t * tile   = &topo->tiles[ i ];
-    int              is_jit = !strcmp( tile->name, "jit" ) && !tile->kind_id;
+    int              is_jit = !strcmp( tile->name, "jit" ) && tile->kind_id+1UL==fd_topo_tile_name_cnt( topo, "jit" ); /* the one that records */
     int              is_exec = !strcmp( tile->name, "execrp" );
     if( is_jit || is_exec || !strcmp( tile->name, "replay" ) ) fd_topob_tile_uses( topo, tile, shm_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     if( is_jit || is_exec ) fd_topob_tile_uses( topo, tile, code_obj, is_jit ? FD_SHMEM_JOIN_MODE_READ_WRITE : FD_SHMEM_JOIN_MODE_READ_ONLY );

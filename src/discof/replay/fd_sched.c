@@ -2802,32 +2802,49 @@ chain_build( fd_sched_t *          sched,
              fd_sched_block_t *    block,
              fd_sched_txn_exec_t * exec ) {
   exec->chain_cnt   = 0UL;
-  exec->chain_class = 0UL;
+  exec->chain_class = FD_SCHED_CLASS_PLAIN;
   sched->chain_left[ exec->exec_idx ] = 0UL;
   if( FD_LIKELY( !sched->chain_class || block->lthash_inband || (sched->txn_info_pool[ exec->txn_idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED) ) ) return;
   ulong class = sched->chain_class( sched->chain_ctx, sched->txn_pool+exec->txn_idx, block->slot );
-  if( FD_LIKELY( !class ) ) return;
   exec->chain_class = class;
+  int trial = class!=FD_SCHED_CLASS_PLAIN && class!=FD_SCHED_CLASS_FAST;
 
   fd_rdisp_chain_t * scratch = sched->chain_scratch;
   fd_rdisp_chain_init( scratch );
   ulong last = exec->txn_idx;
-  ulong max = class==1UL ? FD_SCHED_CHAIN_MAX-1UL : FD_SCHED_CHAIN_TRIAL_MAX-1UL;
-  while( exec->chain_cnt<max && fd_rdisp_chain_add( sched->rdisp, scratch, last ) ) {
-    /* In block order, so that a chain ends as late as possible */
-    uint best = UINT_MAX;
-    for( uint i=0U; i<scratch->ready_cnt; ) {
+  ulong max  = trial ? FD_SCHED_CHAIN_TRIAL_MAX-1UL : FD_SCHED_CHAIN_MAX-1UL;
+  while( exec->chain_cnt<max ) {
+    /* Those in ready are fast and could have come earlier.  What is
+       added now waited for the last member. */
+    for( uint i=0U; i<scratch->ready_cnt; i++ ) if( scratch->ready[ i ]==(uint)last ) { scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ]; break; }
+    uint old_cnt = scratch->ready_cnt;
+    if( FD_UNLIKELY( !fd_rdisp_chain_add( sched->rdisp, scratch, last ) ) ) break;
+
+    /* The first one in block order, so that a chain ends as late as
+       possible, and a plain one only if there is no other. */
+    uint best  = UINT_MAX;
+    uint plain = UINT_MAX;
+#   define FIRST( a, b ) ( (a)==UINT_MAX || sched->txn_info_pool[ (b) ].index_in_slot<sched->txn_info_pool[ (a) ].index_in_slot ? (b) : (a) )
+    for( uint i=0U; i<old_cnt; i++ ) best = FIRST( best, scratch->ready[ i ] );
+    uint keep = old_cnt;
+    for( uint i=old_cnt; i<scratch->ready_cnt; i++ ) {
       uint idx = scratch->ready[ i ];
-      if( FD_UNLIKELY( (sched->txn_info_pool[ idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED) || sched->chain_class( sched->chain_ctx, sched->txn_pool+idx, block->slot )!=class ) ) {
-        scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ];
-        continue;
-      }
-      if( best==UINT_MAX || sched->txn_info_pool[ idx ].index_in_slot<sched->txn_info_pool[ best ].index_in_slot ) best = idx;
-      i++;
+      if( FD_UNLIKELY( sched->txn_info_pool[ idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED ) ) continue;
+      ulong c = sched->chain_class( sched->chain_ctx, sched->txn_pool+idx, block->slot );
+      if( trial ? c==class : c==FD_SCHED_CLASS_FAST ) {
+        if( !trial ) scratch->ready[ keep++ ] = idx;
+        best = FIRST( best, idx );
+      } else if( !trial && c==FD_SCHED_CLASS_PLAIN ) plain = FIRST( plain, idx );
     }
+#   undef FIRST
+    scratch->ready_cnt = keep;
+    int fast = best!=UINT_MAX;
+    if( !fast ) best = plain;
     if( best==UINT_MAX ) break;
     fd_rdisp_chain_claim( sched->rdisp, best );
-    exec->chain[ exec->chain_cnt++ ] = best;
+    exec->chain     [ exec->chain_cnt ] = best;
+    exec->chain_fast[ exec->chain_cnt ] = (uchar)fast;
+    exec->chain_cnt++;
     last = best;
   }
 

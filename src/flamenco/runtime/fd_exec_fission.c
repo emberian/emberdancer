@@ -35,6 +35,8 @@
  * ============================================================================ */
 
 #define SIM_MAX_TX_ACCOUNTS   (128U)
+#define SIM_HOST_LIMITS       (1U) /* the limits are in the transaction, not in its instructions */
+#define SIM_HOST_FEE          (2U) /* the fee has been taken */
 #define SIM_OK                (0U)
 #define SIM_ERR_CUSTOM        (10U)
 #define SIM_ERR_OTHER         (33U)
@@ -43,7 +45,7 @@
 #define FISSION_HOW_FULL      (1U)
 #define FISSION_BAIL_CNT      (16U)
 #define FISSION_JIT_QUICK     (2U) /* LEAN_SVM_MODE_QUICK */
-#define FISSION_JIT_COMPACT   (4U) /* LEAN_SVM_MODE_COMPACT: the fastest compiler that keeps to the jit tile's system calls */
+#define FISSION_JIT_NONE      (0x100U) /* TRJITT_SIM_MODE_INTERPRET: decoded only, which is all that recording needs */
 
 typedef struct { uint kind; uint ix_index; uint custom_code; } sim_err_t;
 typedef struct { ulong slot; long epoch_start_timestamp; ulong epoch; ulong leader_schedule_epoch; long unix_timestamp; } sim_clock_t;
@@ -61,10 +63,13 @@ typedef struct {
   uchar            recent_blockhash[ 32 ];
   sim_ix_t const * instructions;
   uint             instructions_len;
+  uint             host_rules;
   void const *     address_table_lookups;
   uint             address_table_lookups_len;
+  uint             cu_limit;
   void const *     signatures;
   uint             signatures_len;
+  uint             heap_bytes;
   uchar const *    message_bytes;
   uint             message_bytes_len;
 } sim_tx_t;
@@ -344,6 +349,7 @@ struct fission_txn {
   ulong family;         /* digest of its structure */
   uint  cu_limit;
   uint  loaded_limit;
+  fd_hash_t msg_hash;   /* as the status cache has it, if that was asked */
 };
 typedef struct fission_txn fission_txn_t;
 
@@ -367,6 +373,23 @@ struct fission_worker {
 };
 typedef struct fission_worker fission_worker_t;
 
+/* Names the bytes of an account that holds a program (see
+   fd_accdb_acc_version).  With known 0 nothing is known of them. */
+struct fission_image {
+  int   known;
+  uint  line;
+  ulong seq;
+};
+typedef struct fission_image fission_image_t;
+
+static inline int
+fission_image_eq( fission_image_t const * a,
+                  fission_image_t const * b ) {
+  return a->known && b->known && a->line==b->line && a->seq==b->seq;
+}
+
+#define FISSION_TILE_PROG_CNT (2048UL) /* a power of two, some times FISSION_SHM_PROG_CNT */
+
 #define FISSION_PROG_QUEUED (0)
 #define FISSION_PROG_READY  (1)
 #define FISSION_PROG_BAD    (2)
@@ -377,6 +400,8 @@ struct fission_prog {
   ulong       elf_sz;
   void *      prog;
   int         state;
+  uint        want;    /* in shared memory: chains that stopped because it was not loaded yet */
+  fission_image_t image; /* in shared memory, under its lock: an account that held these bytes */
   ulong       block;   /* the last block that named it */
 };
 typedef struct fission_prog fission_prog_t;
@@ -390,7 +415,7 @@ struct fission {
   fd_runtime_t *          tile_runtime;
   fd_txn_out_t *          tile_out;
   fd_exec_fission_txn_result_t * tile_result; /* per transaction of the chain */
-  struct { fd_pubkey_t key; ulong bank_seq; ulong elf_sz; fission_prog_t * prog; } tile_prog[ 64 ]; /* found in this block already */
+  struct { fd_pubkey_t key; ulong bank_seq; ulong elf_sz; fission_image_t image; fission_prog_t * prog; } tile_prog[ FISSION_TILE_PROG_CNT ]; /* found already */
 
   fission_lib_t         lib;
   void *                engine;
@@ -546,7 +571,7 @@ fission_abi( void ) {
 static ulong
 fission_path_abi( void ) {
   ulong const size[] = { sizeof(path_acct_t), sizeof(path_outcome_t), sizeof(path_stats_t), sizeof(sim_tx_t), sizeof(sim_ix_t), sizeof(sim_clock_t), sizeof(sim_options_t) };
-  ulong h = 1UL; /* version */
+  ulong h = 2UL; /* version */
   for( ulong i=0UL; i<sizeof(size)/sizeof(ulong); i++ ) h = (h^size[ i ])*0x100000001B3UL;
   return h;
 }
@@ -653,17 +678,19 @@ fission_compiler_main( void * _f ) {
    are waiting.  Called by several workers at once, for different
    programs, while no entry is in use for a block. */
 static fission_prog_t *
-fission_shm_prog_query( fission_t *         f,
-                        fd_pubkey_t const * key,
-                        uchar const *       elf,
-                        ulong               elf_sz );
+fission_shm_prog_query( fission_t *             f,
+                        fd_pubkey_t const *     key,
+                        uchar const *           elf,
+                        ulong                   elf_sz,
+                        fission_image_t const * image );
 
 static fission_prog_t *
-fission_prog_query( fission_t *         f,
-                    fd_pubkey_t const * key,
-                    uchar const *       elf,
-                    ulong               elf_sz ) {
-  if( f->shm ) return fission_shm_prog_query( f, key, elf, elf_sz );
+fission_prog_query( fission_t *             f,
+                    fd_pubkey_t const *     key,
+                    uchar const *           elf,
+                    ulong                   elf_sz,
+                    fission_image_t const * image ) {
+  if( f->shm ) return fission_shm_prog_query( f, key, elf, elf_sz, image );
   fission_prog_t * p = NULL;
   pthread_mutex_lock( &f->lock );
   for( ulong i=0UL; i<f->prog_cnt && !p; i++ ) if( fd_pubkey_eq( &f->prog[ i ].key, key ) ) p = &f->prog[ i ];
@@ -976,13 +1003,17 @@ fission_msg_is_copy( fission_t *        f,
 
 /* Writes transaction t in the form the library takes: lookup tables
    resolved, and the accounts sorted so that the header gives exactly
-   the write locks that the runtime grants. */
+   the write locks that the runtime grants.  With host_rules, the library
+   is given the limits and leaves the fee to this runtime.  Then it does
+   not matter how a transaction states them, nor whether another one
+   states others. */
 static int
 fission_prepare_txn( fission_t *        f,
                      fission_worker_t * k,
                      fd_txn_out_t *     out,
                      fd_txncache_t *    txncache,
-                     ulong              t ) {
+                     ulong              t,
+                     int                host_rules ) {
   fd_exec_wave_txn_t const * m   = &f->meta[ t ];
   fd_txn_p_t const *         tp  = &f->txns[ t ];
   fd_txn_t const *           txn = TXN( tp );
@@ -995,7 +1026,7 @@ fission_prepare_txn( fission_t *        f,
 
   fd_txn_in_t txn_in = { .txn = tp, .index_in_slot = t };
   uchar full = 0;
-  if( FD_UNLIKELY( txn->transaction_version==FD_TXN_V1 ) ) full = 1;
+  if( FD_UNLIKELY( txn->transaction_version==FD_TXN_V1 && !host_rules ) ) full = 1;
   if( FD_UNLIKELY( fission_txn_static( f->bank, &txn_in, out ) ) ) full = 1;
   /* A recent blockhash, or else it uses a nonce or is not valid */
   if( FD_UNLIKELY( !fd_txn_blockhash_is_recent( f->bank, &txn_in ) ) ) full = 1;
@@ -1004,6 +1035,7 @@ fission_prepare_txn( fission_t *        f,
     fd_hash_t const * bh = (fd_hash_t const *)( tp->payload+txn->recent_blockhash_off );
     fd_executor_txn_msg_hash( &txn_in, &out->details.blake_txn_msg_hash );
     if( FD_UNLIKELY( fd_txncache_query( txncache, f->bank->txncache_fork_id, bh->uc, out->details.blake_txn_msg_hash.uc ) ) ) return 0;
+    x->msg_hash = out->details.blake_txn_msg_hash;
   }
 
   fd_compute_budget_details_t const * cb = &out->details.compute_budget;
@@ -1063,7 +1095,7 @@ fission_prepare_txn( fission_t *        f,
   x->family = family;
 
   /* The library's idea of a default limit is another one */
-  if( FD_UNLIKELY( !cb->has_compute_units_limit_update && cb->compute_unit_limit!=fd_ulong_min( 1400000UL, 200000UL*non_cb ) ) ) full = 1;
+  if( FD_UNLIKELY( !host_rules && !cb->has_compute_units_limit_update && cb->compute_unit_limit!=fd_ulong_min( 1400000UL, 200000UL*non_cb ) ) ) full = 1;
 
   memset( s, 0, sizeof(sim_tx_t) );
   s->num_required_signatures = (uchar)sig;
@@ -1073,6 +1105,11 @@ fission_prepare_txn( fission_t *        f,
   s->static_accounts         = keys;
   s->instructions            = ix;
   s->instructions_len        = txn->instr_cnt;
+  if( host_rules ) {
+    s->host_rules = SIM_HOST_LIMITS|SIM_HOST_FEE;
+    s->cu_limit   = x->cu_limit;
+    s->heap_bytes = (uint)cb->heap_size;
+  }
   memcpy( s->recent_blockhash, tp->payload+txn->recent_blockhash_off, 32UL );
   f->full[ t ] = full;
   return 1;
@@ -1090,7 +1127,7 @@ fission_prepare_work( fission_t * f,
     ulong t0 = fission_take( f, FISSION_TX_CHUNK );
     if( t0>=f->txn_cnt || FD_VOLATILE_CONST( f->ruled_out ) ) return;
     for( ulong t=t0; t<fd_ulong_min( t0+FISSION_TX_CHUNK, f->txn_cnt ); t++ ) {
-      if( FD_UNLIKELY( !fission_prepare_txn( f, k, out, tc, t ) ) ) { FD_VOLATILE( f->ruled_out ) = 1; return; }
+      if( FD_UNLIKELY( !fission_prepare_txn( f, k, out, tc, t, 0 ) ) ) { FD_VOLATILE( f->ruled_out ) = 1; return; }
       fd_exec_wave_txn_t const * m = &f->meta[ t ];
       for( ulong j=0UL; j<m->acct_cnt; j++ ) {
         /* Most are where the last transaction had them */
@@ -1226,10 +1263,11 @@ fission_snapshot( fission_t *  f,
    its entry, or NULL if the account is not a program or one of the two
    builtins that the library knows. */
 static int
-fission_program_of( fission_t *        f,
-                    fd_accdb_t *       accdb,
-                    sim_acct_t const * r,
-                    fission_prog_t * * out ) {
+fission_program_of( fission_t *             f,
+                    fd_accdb_t *            accdb,
+                    sim_acct_t const *      r,
+                    fission_image_t const * r_image,
+                    fission_prog_t * *      out ) {
   fd_bank_t *         bank  = f->bank;
   fd_pubkey_t const * key   = (fd_pubkey_t const *)r->pubkey;
   fd_pubkey_t const * owner = (fd_pubkey_t const *)r->owner;
@@ -1237,6 +1275,7 @@ fission_program_of( fission_t *        f,
   ulong               elf_sz = 0UL;
   fd_acc_t            pd[ 1 ];
   int                 has_pd = 0;
+  fission_image_t     image  = *r_image;
   *out = NULL;
   if( fd_pubkey_eq( owner, &fd_solana_native_loader_id ) ) {
     return fd_pubkey_eq( key, &fd_solana_system_program_id ) || fd_pubkey_eq( key, &fd_solana_compute_budget_program_id );
@@ -1251,12 +1290,13 @@ fission_program_of( fission_t *        f,
        deployed in this slot. */
     *pd    = fd_accdb_read_one( accdb, bank->parent_accdb_fork_id, st->inner.program.programdata_address.uc );
     has_pd = 1;
+    image.known = fd_accdb_acc_version( accdb, pd, &image.line, &image.seq );
     if( FD_LIKELY( pd->lamports && pd->data_len>=PROGRAMDATA_METADATA_SIZE && !fd_bpf_loader_program_get_state2( pd->data, pd->data_len, st ) &&
                    st->discriminant==FD_BPF_STATE_PROGRAM_DATA && st->inner.program_data.slot<bank->f.slot ) ) {
       elf = pd->data+PROGRAMDATA_METADATA_SIZE; elf_sz = pd->data_len-PROGRAMDATA_METADATA_SIZE;
     }
   }
-  if( FD_LIKELY( elf ) ) *out = fission_prog_query( f, key, elf, elf_sz );
+  if( FD_LIKELY( elf ) ) *out = fission_prog_query( f, key, elf, elf_sz, &image );
   if( has_pd ) fd_accdb_unread_one( accdb, pd );
   return !!*out;
 }
@@ -1268,7 +1308,8 @@ fission_find_program( fission_t *  f,
                       fd_accdb_t * accdb,
                       ulong        i ) {
   sim_acct_t const * r = f->exe[ i ];
-  if( FD_UNLIKELY( !fission_program_of( f, accdb, r, &f->exe_prog[ i ] ) ) ) fission_note_special( f, (fd_pubkey_t const *)r->pubkey );
+  fission_image_t image = {0};
+  if( FD_UNLIKELY( !fission_program_of( f, accdb, r, &image, &f->exe_prog[ i ] ) ) ) fission_note_special( f, (fd_pubkey_t const *)r->pubkey );
 }
 
 /* Builds the snapshot on one worker while the others look for the
@@ -2055,6 +2096,16 @@ decline:
 #define CHAIN_PATH_MAX   (1024U)
 #define CHAIN_MISS_MAX   (4UL)     /* full executions after which a chain that has little else ends */
 
+/* When a path is worth recording.  On a path a transaction takes 10 to
+   20 us, most of it for the checks around it, so one that the runtime
+   executes in little more is left to it.  And there is room for some
+   thousand paths, while many transactions never come back on the same
+   one: a kind gets a few, and more as it makes use of them. */
+#define CHAIN_WORTH_NS   (30000UL)
+#define CHAIN_NOT_WORTH  (8U)      /* in vain as often as this, to find out once that a kind is not */
+#define CHAIN_PATHS_FREE (4U)
+#define CHAIN_PATHS_USES (4U)      /* that earn a kind another path */
+
 /* Where a chain's time goes, for the report */
 #define CHAIN_STAGE_PREPARE (0) /* the transaction's own checks */
 #define CHAIN_STAGE_LOAD    (1) /* reading accounts and finding programs */
@@ -2074,6 +2125,7 @@ struct chain_acct {
   ulong            cost;    /* of the transactions that write it */
   fission_prog_t * prog;
   uchar            special; /* transactions that name it are not for a chain */
+  uchar            tip;     /* what it gains goes to bank->f.tips */
   uchar            dirty;
 };
 typedef struct chain_acct chain_acct_t;
@@ -2106,8 +2158,8 @@ chain_trial_start( chain_trial_t * r,
                    uint            good,
                    uint            vain,
                    ulong           block ) {
-  if(      good!=r->good ) r->tries = 0U; /* as long as something is found, there is more */
-  else if( vain!=r->vain ) r->tries++;
+  if( good!=r->good ) r->tries  = 0U; /* as long as something is found, there is more */
+  else                r->tries += fd_uint_min( vain-r->vain, CHAIN_NOT_WORTH );
   r->good       = good;
   r->vain       = vain;
   r->last_block = block;
@@ -2124,6 +2176,8 @@ struct chain_kind {
   uint  full;       /* executed by the runtime in a chain, lately */
   uint  good;       /* counts transactions on kept paths, and new paths */
   uint  vain;       /* counts paths that could not be recorded, and chains that nothing can come of */
+  uint  made;       /* its paths since the store is in use */
+  uint  used;       /* transactions on them */
   uint  trial;      /* the chain of this block it is tried in */
   chain_trial_t tried;
 };
@@ -2218,6 +2272,7 @@ struct fission_chains {
   fission_run_t     run;
   ulong             recheck;
   int               pending;   /* something that is not there yet may put more of it on paths */
+  int               not_worth; /* a transaction took the runtime no longer than a path would */
 
   /* The thread that records.  In a tile it is another process, and
      outcome, vain and job are in shared memory. */
@@ -2266,6 +2321,28 @@ fission_chains_delete( fission_t * f ) {
   free( c );
   f->chains = NULL;
 }
+
+/* What tiles share of it.  The counters are as in chain_kind_t. */
+struct fission_shm_kind {
+  ulong key;
+  ulong block; /* the last one there is news from */
+  uint  held;
+  uint  full;
+  uint  good;
+  uint  vain;
+  uint  made;
+  uint  used;
+};
+typedef struct fission_shm_kind fission_shm_kind_t;
+
+static fission_shm_kind_t *
+fission_shm_kind_query( fd_exec_fission_shm_t * shm,
+                        ulong                   key );
+
+static fission_shm_kind_t *
+fission_shm_kind_get( fd_exec_fission_shm_t * shm,
+                      ulong                   key,
+                      ulong                   block );
 
 /* ---- the recorder ---- */
 
@@ -2326,7 +2403,8 @@ static void
 chain_kind_news( fission_t * f,
                  ulong       key,
                  ulong       block,
-                 int         good );
+                 int         good,
+                 uint        cnt );
 
 /* Notes whether something came of a job */
 static void
@@ -2334,7 +2412,14 @@ chain_note( fission_t *         f,
             chain_job_t const * j,
             int                 ok ) {
   fission_chains_t * c = f->chains;
-  chain_kind_news( f, j->kind, j->block, ok );
+  chain_kind_news( f, j->kind, j->block, ok, 1U );
+  if( ok ) {
+    if( f->shm ) __atomic_fetch_add( &fission_shm_kind_get( f->shm, j->kind, j->block )->made, 1U, __ATOMIC_RELAXED );
+    else {
+      chain_kind_t * set = &c->kind[ chain_kind_set( j->kind ) ];
+      for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( set[ i ].key==j->kind ) __atomic_fetch_add( &set[ i ].made, 1U, __ATOMIC_RELAXED );
+    }
+  }
   chain_vain_t * v = &c->vain[ j->structure & (CHAIN_KIND_CNT-1UL) ];
   if( !ok ) {
     if( v->structure!=j->structure ) { v->structure = j->structure; v->cnt = 0U; }
@@ -2415,8 +2500,7 @@ static ulong
 chain_kind_key( fission_t const *          f,
                 fd_txn_p_t const *         tp,
                 fd_exec_wave_txn_t const * m ) {
-  fd_txn_t const * txn = TXN( tp );
-  if( m->is_barrier || m->credit_cnt || m->credit_sync || !m->is_sbpf_candidate || m->acct_cnt>FD_EXEC_SPEC_BIND_MAX || txn->transaction_version==FD_TXN_V1 ) return 0UL;
+  if( m->is_barrier || m->credit_cnt || m->credit_sync || !m->is_sbpf_candidate || m->acct_cnt>FD_EXEC_SPEC_BIND_MAX ) return 0UL;
   return chain_instr_key( f->tab_seed, tp, m->keys, m->acct_cnt );
 }
 
@@ -2433,6 +2517,10 @@ fission_shm_is_warm( uint held,
                      uint full ) {
   return held>=8U && full<=held;
 }
+
+static int
+fission_kind_is_warm( fd_exec_fission_shm_t * shm,
+                      ulong                   key );
 
 static inline int
 chain_kind_is_warm( chain_kind_t const * k ) {
@@ -2639,6 +2727,7 @@ fd_exec_fission_plan_chains( fd_exec_wave_pool_t *      pool,
       c->env   = env;
       c->renew = 0;
       memset( c->vain, 0, CHAIN_KIND_CNT*sizeof(chain_vain_t) );
+      for( ulong i=0UL; i<CHAIN_KIND_CNT; i++ ) c->kind[ i ].made = c->kind[ i ].used = 0U;
       ok = !!c->paths;
     }
     if( FD_UNLIKELY( ok && !c->recorder_started ) ) ok = c->recorder_started = !pthread_create( &c->recorder, NULL, chain_recorder_main, f );
@@ -2697,6 +2786,7 @@ chain_load( fission_t *        f,
     int            wr [ FISSION_LOAD_MAX ];
     fd_acc_t       acc[ FISSION_LOAD_MAX ];
     chain_acct_t * rec[ FISSION_LOAD_MAX ];
+    fission_image_t image[ FISSION_LOAD_MAX ];
     ulong          cnt = 0UL;
     for( ; j<m->acct_cnt && cnt<FISSION_LOAD_MAX; j++ ) {
       ulong s;
@@ -2708,6 +2798,7 @@ chain_load( fission_t *        f,
       r->cost     = 0UL;
       r->prog     = NULL;
       r->special  = 1;
+      r->tip      = (uchar)!!fd_pack_tip_is_tip_account( fd_type_pun_const( &r->key ) );
       r->dirty    = 0;
       memset( &r->a, 0, sizeof(sim_acct_t) );
       memset( r->owner, 0, 32UL );
@@ -2719,6 +2810,7 @@ chain_load( fission_t *        f,
     for( ulong i=0UL; i<cnt && ok; i++ ) {
       chain_acct_t * r  = rec[ i ];
       ulong          sz = acc[ i ].lamports ? acc[ i ].data_len : 0UL;
+      image[ i ].known  = fd_accdb_acc_version( accdb, &acc[ i ], &image[ i ].line, &image[ i ].seq );
       ok = chain_acct_room( k, r, sz );
       if( FD_UNLIKELY( !ok ) ) break;
       if( acc[ i ].lamports ) memcpy( r->owner, acc[ i ].owner, 32UL );
@@ -2738,9 +2830,9 @@ chain_load( fission_t *        f,
       chain_acct_t *      r     = rec[ i ];
       fd_pubkey_t const * owner = (fd_pubkey_t const *)r->owner;
       r->special = fd_pubkey_eq( &r->key, &fd_sysvar_instructions_id ) || fd_pubkey_eq( owner, &fd_solana_stake_program_id ) ||
-                   fd_pubkey_eq( owner, &fd_solana_vote_program_id ) || fd_pack_tip_is_tip_account( fd_type_pun_const( &r->key ) );
+                   fd_pubkey_eq( owner, &fd_solana_vote_program_id );
       if( !r->special && r->a.lamports && ( fd_pubkey_eq( owner, &fd_solana_native_loader_id ) || fd_executor_pubkey_is_bpf_loader( owner ) ) ) {
-        r->special = !fission_program_of( f, accdb, &r->a, &r->prog );
+        r->special = !fission_program_of( f, accdb, &r->a, &image[ i ], &r->prog );
       }
     }
   }
@@ -2804,17 +2896,43 @@ chain_job_alloc( chain_job_t * j,
   return p;
 }
 
+/* Can this account pay the fee and still be what it was?  The runtime
+   lets others pay as well, and executes their transactions. */
+static int
+chain_can_pay( fission_t const *    f,
+               chain_acct_t const * payer,
+               ulong                fee ) {
+  return !payer->a.data_len && !payer->a.executable && fd_pubkey_eq( (fd_pubkey_t const *)payer->owner, &fd_solana_system_program_id ) &&
+         payer->a.lamports>=fee && payer->a.lamports-fee>=fd_rent_exempt_minimum_balance( &f->bank->f.rent, 0UL );
+}
+
+/* Has this kind made enough use of its paths to get another one? */
+static int
+chain_kind_earned( fission_t *          f,
+                   chain_kind_t const * k ) {
+  uint made = k->made, used = k->used;
+  if( f->shm ) {
+    fission_shm_kind_t const * q = fission_shm_kind_query( f->shm, k->key );
+    if( FD_UNLIKELY( !q ) ) return 1;
+    made = __atomic_load_n( &q->made, __ATOMIC_RELAXED );
+    used = __atomic_load_n( &q->used, __ATOMIC_RELAXED );
+  }
+  return made<CHAIN_PATHS_FREE+used/CHAIN_PATHS_USES;
+}
+
 /* Sets up a job with transaction t and the accounts it names as they are
-   now.  Returns NULL if its path is not to be recorded, at least not
-   now: then c->pending is set if that is only because the recorder is
-   busy. */
+   now, but with the fee taken.  Returns NULL if its path is not to be
+   recorded, at least not now: then c->pending is set if that is only
+   because the recorder is busy. */
 static chain_job_t *
 chain_job_open( fission_t *            f,
                 ulong                  t,
                 sim_tx_t const *       s,
-                chain_acct_t * const * rec ) {
+                chain_acct_t * const * rec,
+                ulong                  fee ) {
   fission_chains_t * c   = f->chains;
   ulong const        cnt = s->static_accounts_len;
+  if( FD_UNLIKELY( !chain_kind_earned( f, &c->kind[ c->kind_of[ t ]-1U ] ) ) ) return NULL;
   ulong const kind = c->kind[ c->kind_of[ t ]-1U ].key;
   ulong h  = kind;
   ulong sz = 8192UL;
@@ -2867,7 +2985,7 @@ chain_job_open( fission_t *            f,
     ulong              room = fd_ulong_align_up( a->data_len, 64UL );
     uchar *            p    = chain_job_alloc( j, 64UL+room );
     memcpy( p, rec[ i ]->owner, 32UL );
-    FD_STORE( ulong, p+56UL, a->lamports );
+    FD_STORE( ulong, p+56UL, a->lamports-( i ? 0UL : fee ) );
     if( a->data_len ) memcpy( p+64UL, a->data, a->data_len );
     memset( p+64UL+a->data_len, 0, room-a->data_len );
     j->acct[ i ] = (path_acct_t){ .mem = p+56UL, .owner = p, .data_len = a->data_len, .program = rec[ i ]->prog ? rec[ i ]->prog->prog : NULL, .executable = a->executable };
@@ -2910,7 +3028,7 @@ chain_job_submit( fission_t *            f,
   j->outcome = f->outcome[ run->tag ];
   j->err     = run->err;
   j->units   = run->units_consumed;
-  j->fee     = run->fee_lamports;
+  j->fee     = 0UL; /* see chain_job_open */
   c->pending = 1;
   if( f->shm ) { /* programs are the recorder's, which keeps them as long as it keeps the job */
     __atomic_store_n( &j->state, CHAIN_JOB_FILLED, __ATOMIC_RELEASE );
@@ -2980,14 +3098,15 @@ chain_txn( fission_t *        f,
   fd_txn_out_t *     out = fission_out( f, w );
   ulong              lap = g_fission_report ? fission_now_ns() : 0UL;
   long               tick0 = f->tile_result ? fd_tickcount() : 0L;
-  if( FD_UNLIKELY( !fission_prepare_txn( f, k, out, rt->status_cache, t ) || f->full[ t ] ) ) return CHAIN_TXN_STOP;
+  if( FD_UNLIKELY( !fission_prepare_txn( f, k, out, rt->status_cache, t, 1 ) || f->full[ t ] ) ) return CHAIN_TXN_STOP;
   chain_lap( c, &lap, CHAIN_STAGE_PREPARE );
   sim_tx_t const * s = &f->sim_tx[ t ];
   if( FD_UNLIKELY( !chain_load( f, k, rt->accdb, t ) ) ) return CHAIN_TXN_STOP;
 
   chain_acct_t * rec [ SIM_MAX_TX_ACCOUNTS ];
   path_acct_t    acct[ SIM_MAX_TX_ACCOUNTS ];
-  ulong const    cnt = s->static_accounts_len;
+  ulong const    cnt    = s->static_accounts_len;
+  int            queued = 0;
   for( ulong j=0UL; j<cnt; j++ ) {
     chain_acct_t * r = rec[ j ] = chain_acct_query( f, (fd_pubkey_t const *)( s->static_accounts+32UL*j ), NULL );
     if( FD_UNLIKELY( r->special ) ) return CHAIN_TXN_STOP;
@@ -3000,23 +3119,32 @@ chain_txn( fission_t *        f,
       }
       int state = __atomic_load_n( &r->prog->state, __ATOMIC_ACQUIRE );
       if( FD_UNLIKELY( state==FISSION_PROG_QUEUED ) ) {
-        c->pending = 1;
-        if( !*_held ) c->quit[ c->node_of[ t ] ] = 1; /* the others most likely need it too */
+        __atomic_fetch_add( &r->prog->want, 1U, __ATOMIC_RELAXED );
+        queued = 1;
+        continue; /* it may not be the only one */
       }
       if( FD_UNLIKELY( state!=FISSION_PROG_READY ) ) return CHAIN_TXN_STOP;
       prog = r->prog->prog;
     }
     acct[ j ] = (path_acct_t){ .mem = chain_acct_mem( r ), .owner = r->owner, .data_len = r->a.data_len, .program = prog, .executable = r->a.executable };
   }
+  if( FD_UNLIKELY( queued ) ) {
+    c->pending = 1;
+    if( !*_held ) c->quit[ c->node_of[ t ] ] = 1; /* the others most likely need it too */
+    return CHAIN_TXN_STOP;
+  }
 
-  int ran = 0;
+  int   ran    = 0;
+  ulong run_ns = 0UL;
   #define RUN() do {                                                                              \
     sim_acct_t state[ SIM_MAX_TX_ACCOUNTS ];                                                      \
     ulong      n = 0UL;                                                                           \
     for( ulong j=0UL; j<cnt; j++ ) if( rec[ j ]->dirty ) state[ n++ ] = rec[ j ]->a;              \
     memset( &c->run, 0, offsetof( fission_run_t, post ) );                                        \
     f->in_chain = 1;                                                                              \
-    ran = !fission_execute( f, w, t, state, n, &c->run );                                         \
+    ulong t0 = fission_now_ns();                                                                  \
+    ran    = !fission_execute( f, w, t, state, n, &c->run );                                      \
+    run_ns = fission_now_ns()-t0;                                                                 \
     f->in_chain = 0;                                                                              \
   } while(0)
 
@@ -3025,13 +3153,29 @@ chain_txn( fission_t *        f,
   if( FD_UNLIKELY( check ) ) { RUN(); if( FD_UNLIKELY( !ran ) ) return CHAIN_TXN_STOP; }
   chain_lap( c, &lap, CHAIN_STAGE_FULL );
 
+  /* The fee is taken whatever becomes of the transaction, and paths
+     start from there. */
+  chain_acct_t * payer = rec[ 0 ];
+  ulong const    fee   = f->tx[ t ].execution_fee+f->tx[ t ].priority_fee;
+  int const      pays  = chain_can_pay( f, payer, fee );
+  ulong          tips  = 0UL;
   path_outcome_t o[ 1 ];
-  int            held = f->lib.path_run( c->paths, s, acct, &c->clock, o );
+  int            held = 0;
+  if( FD_LIKELY( pays ) ) {
+    FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports-fee );
+    held = f->lib.path_run( c->paths, s, acct, &c->clock, o );
+    if( FD_LIKELY( held ) ) o->fee_lamports = fee;
+    else                    FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports );
+  }
   fission_outcome_t const * oc;
   chain_lap( c, &lap, CHAIN_STAGE_PATH );
   if( FD_LIKELY( held ) ) {
+    if( FD_LIKELY( o->err.kind==SIM_OK ) ) for( ulong j=0UL; j<cnt; j++ ) { /* as fd_execute_txn */
+      if( FD_UNLIKELY( rec[ j ]->tip ) ) tips += fd_ulong_sat_sub( FD_LOAD( ulong, acct[ j ].mem ), rec[ j ]->a.lamports );
+    }
     if( FD_UNLIKELY( check ) ) {
       char const * differs = chain_differs( s, rec, o, &c->run );
+      if( !differs && tips!=f->outcome[ c->run.tag ].tips ) differs = "tips";
       FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.confirmed, 1UL );
       if( FD_UNLIKELY( differs ) ) {
         FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.contradicted, 1UL );
@@ -3046,14 +3190,18 @@ chain_txn( fission_t *        f,
       r->dirty      = 1;
       r->a.lamports = FD_LOAD( ulong, chain_acct_mem( r ) );
     }
+    payer->dirty      = 1;
+    payer->a.lamports = FD_LOAD( ulong, chain_acct_mem( payer ) );
     oc = &c->outcome[ o->tag ];
     (*_held)++;
   } else {
-    chain_job_t * j = chain_job_open( f, t, s, rec );
+    chain_job_t * j = pays ? chain_job_open( f, t, s, rec, fee ) : NULL;
     if( !ran ) RUN();
+    int worth = run_ns>=CHAIN_WORTH_NS || g_fission_sync;
+    c->not_worth |= !worth;
     if( FD_UNLIKELY( !ran ) ) { if( j ) chain_job_drop( f, j ); return CHAIN_TXN_STOP; }
     if( FD_UNLIKELY( !chain_take_over( f, k, s, rec, &c->run ) ) ) { if( j ) chain_job_drop( f, j ); return CHAIN_TXN_BAD; }
-    if( j ) chain_job_submit( f, j, rec, &c->run );
+    if( j ) { if( FD_LIKELY( worth && c->run.fee_lamports==fee ) ) chain_job_submit( f, j, rec, &c->run ); else chain_job_drop( f, j ); }
     oc = &f->outcome[ c->run.tag ];
     o->units_consumed = c->run.units_consumed;
     o->fee_lamports   = c->run.fee_lamports;
@@ -3068,15 +3216,17 @@ chain_txn( fission_t *        f,
     f->lib.path_drop( c->paths, o->path );
     return CHAIN_TXN_BAD;
   }
+  k->tips += tips;
+  if( f->tile_result ) f->tile_result[ t ].tips += tips;
   if( FD_UNLIKELY( oc->has_nonce ) ) f->full[ t ] = 2; /* not for the status cache */
   for( ulong j=0UL; j<cnt; j++ ) {
     if( j<(ulong)( s->num_required_signatures-s->num_readonly_signed ) || ( j>=s->num_required_signatures && j<(ulong)( s->static_accounts_len-s->num_readonly_unsigned ) ) ) rec[ j ]->cost += cost;
   }
   chain_kind_t * kind = &c->kind[ c->kind_of[ t ]-1U ];
-  if( held ) kind->held++; else kind->full++;
+  if( held ) { kind->held++; kind->used++; } else kind->full++;
   if( FD_UNLIKELY( kind->held+kind->full>=1024U ) ) { kind->held /= 2U; kind->full /= 2U; }
   if( f->shm ) fission_shm_note_kind( f->shm, kind->key, held, f->block );
-  if( held ) chain_kind_news( f, kind->key, f->block, 1 );
+  if( held ) chain_kind_news( f, kind->key, f->block, 1, 1U );
   if( f->tile_result ) { f->tile_result[ t ].tick_start = tick0; f->tile_result[ t ].tick_end = fd_tickcount(); }
   chain_lap( c, &lap, CHAIN_STAGE_SETTLE );
   return CHAIN_TXN_DONE;
@@ -3103,6 +3253,7 @@ chain_run( fission_t * f,
   memset( c->tab, 0, sizeof(c->tab) );
   c->acct_cnt = 0UL;
   c->pending  = 0;
+  c->not_worth = 0;
 
   fd_runtime_sysvar_cache_refresh( rt, bank );
   fd_sol_sysvar_clock_t clock[ 1 ];
@@ -3115,14 +3266,18 @@ chain_run( fission_t * f,
       rc = chain_txn( f, k, w, t, &held, &full );
       if( FD_UNLIKELY( rc!=CHAIN_TXN_DONE ) ) break;
       t = c->node_next[ t ];
-      if( FD_UNLIKELY( full>=CHAIN_MISS_MAX && full>held && !g_fission_sync ) ) { /* the DAG does this better */
+      /* What waits for a member waits for the whole chain.  So one that is
+         only being tried ends when the runtime has executed a transaction:
+         its path is on the way to the recorder. */
+      if( FD_UNLIKELY( full && f->shm && !fission_kind_is_warm( f->shm, c->kind[ c->kind_of[ first ]-1U ].key ) ) ||
+          FD_UNLIKELY( full>=CHAIN_MISS_MAX && full>held && !g_fission_sync ) ) { /* the DAG does this better */
         c->quit[ c->node_of[ first ] ] = 1;
         break;
       }
     }
   }
 
-  if( !held && !c->pending ) chain_kind_news( f, c->kind[ c->kind_of[ first ]-1U ].key, f->block, 0 );
+  if( !held && !c->pending ) chain_kind_news( f, c->kind[ c->kind_of[ first ]-1U ].key, f->block, 0, c->not_worth ? CHAIN_NOT_WORTH : 1U );
 
   /* All of it, or nothing */
   ulong lap = fission_now_ns();
@@ -3149,11 +3304,9 @@ chain_run( fission_t * f,
     if( k->tips ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, k->tips );
     (void)fd_runtime_add_txn_totals( bank, &k->totals );
     if( rt->status_cache ) for( uint i=first; i!=t; i=c->node_next[ i ] ) {
-      fd_txn_in_t in = { .txn = &f->txns[ i ], .index_in_slot = i };
-      fd_hash_t   msg_hash;
+      fd_txn_p_t const * tp = &f->txns[ i ];
       if( FD_UNLIKELY( f->full[ i ] ) ) continue;
-      fd_executor_txn_msg_hash( &in, &msg_hash );
-      fd_txncache_insert( rt->status_cache, bank->txncache_fork_id, in.txn->payload+TXN( in.txn )->recent_blockhash_off, msg_hash.uc );
+      fd_txncache_insert( rt->status_cache, bank->txncache_fork_id, tp->payload+TXN( tp )->recent_blockhash_off, f->tx[ i ].msg_hash.uc );
     }
     c->block_held += held;
     c->block_full += full;
@@ -3198,8 +3351,9 @@ fd_exec_fission_end_block( fd_exec_wave_pool_t * pool ) {
  * ============================================================================ */
 
 #define FISSION_SHM_MAGIC    (0xf17eda2cef155104UL)
-#define FISSION_SHM_PROG_CNT (128UL)
-#define FISSION_SHM_ELF_SZ   (64UL<<20)
+#define FISSION_SHM_PROG_CNT (512UL)
+#define FISSION_SHM_ELF_SZ   (256UL<<20)
+#define FISSION_SHM_RENEW    (4096UL) /* slots between discarding everything for want of room */
 #define FISSION_SHM_PATH_SZ  (96UL<<20)
 #define FISSION_SHM_JOB_SZ   (4UL<<20)
 #define FISSION_TILE_ARENA   (48UL<<20) /* a chain's accounts, and copies of what the runtime left */
@@ -3219,17 +3373,6 @@ fission_calls_new( void ) {
   return 0;
 }
 
-/* The counters are as in chain_kind_t */
-struct fission_shm_kind {
-  ulong key;
-  ulong block; /* the last one there is news from */
-  uint  held;
-  uint  full;
-  uint  good;
-  uint  vain;
-};
-typedef struct fission_shm_kind fission_shm_kind_t;
-
 /* Everything below that a tile may change while others look at it is
    accessed with atomics, or belongs to whoever holds the lock or has
    moved a job to a state of its own.
@@ -3248,6 +3391,7 @@ struct __attribute__((aligned(4096))) fd_exec_fission_shm {
   ulong  env;       /* chain_env of the blocks that paths are good for */
   int    renew;     /* somebody wants another store, */
   ulong  renew_env; /* for these blocks */
+  ulong  renew_slot; /* before this one, what finds no room does without */
 
   int             lock;    /* for the two below, and for jobs */
   ulong           elf_used;
@@ -3353,6 +3497,17 @@ fission_shm_ask_renew( fd_exec_fission_shm_t * shm,
   __atomic_store_n( &shm->renew,     1,   __ATOMIC_RELEASE );
 }
 
+/* Something finds no room in this slot.  Starting over loses every path
+   there is, so that has to be rare.  Returns 0 if it is not time. */
+static int
+fission_shm_no_room( fd_exec_fission_shm_t * shm,
+                     ulong                   slot ) {
+  ulong next = __atomic_load_n( &shm->renew_slot, __ATOMIC_RELAXED );
+  if( FD_LIKELY( slot<next ) ) return 0;
+  if( __atomic_compare_exchange_n( &shm->renew_slot, &next, slot+FISSION_SHM_RENEW, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) fission_shm_ask_renew( shm, shm->env );
+  return 1;
+}
+
 /* Returns NULL if nothing is known of that kind */
 static fission_shm_kind_t *
 fission_shm_kind_query( fd_exec_fission_shm_t * shm,
@@ -3360,6 +3515,13 @@ fission_shm_kind_query( fd_exec_fission_shm_t * shm,
   fission_shm_kind_t * set = &shm->kind[ chain_kind_set( key ) ];
   for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( __atomic_load_n( &set[ i ].key, __ATOMIC_ACQUIRE )==key ) return &set[ i ];
   return NULL;
+}
+
+static int
+fission_kind_is_warm( fd_exec_fission_shm_t * shm,
+                      ulong                   key ) {
+  fission_shm_kind_t const * k = fission_shm_kind_query( shm, key );
+  return k && fission_shm_is_warm( __atomic_load_n( &k->held, __ATOMIC_RELAXED ), __atomic_load_n( &k->full, __ATOMIC_RELAXED ) );
 }
 
 static fission_shm_kind_t *
@@ -3378,6 +3540,8 @@ fission_shm_kind_get( fd_exec_fission_shm_t * shm,
   __atomic_store_n( &k->full, 0U,  __ATOMIC_RELAXED );
   __atomic_store_n( &k->good, 0U,  __ATOMIC_RELAXED );
   __atomic_store_n( &k->vain, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->made, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->used, 0U,  __ATOMIC_RELAXED );
   __atomic_store_n( &k->block, block, __ATOMIC_RELAXED );
   __atomic_store_n( &k->key,   key,   __ATOMIC_RELEASE );
   return k;
@@ -3390,6 +3554,7 @@ fission_shm_note_kind( fd_exec_fission_shm_t * shm,
                        ulong                   block ) {
   fission_shm_kind_t * k = fission_shm_kind_get( shm, key, block );
   uint n = __atomic_add_fetch( held ? &k->held : &k->full, 1U, __ATOMIC_RELAXED );
+  if( held ) __atomic_fetch_add( &k->used, 1U, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( n>=64U ) ) { /* what was long ago counts less */
     __atomic_store_n( &k->held, __atomic_load_n( &k->held, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
     __atomic_store_n( &k->full, __atomic_load_n( &k->full, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
@@ -3402,54 +3567,75 @@ static void
 chain_kind_news( fission_t * f,
                  ulong       key,
                  ulong       block,
-                 int         good ) {
+                 int         good,
+                 uint        cnt ) {
   if( f->shm ) {
     fission_shm_kind_t * k = fission_shm_kind_get( f->shm, key, block );
-    __atomic_fetch_add( good ? &k->good : &k->vain, 1U, __ATOMIC_RELAXED );
+    __atomic_fetch_add( good ? &k->good : &k->vain, cnt, __ATOMIC_RELAXED );
     return;
   }
   chain_kind_t * set = &f->chains->kind[ chain_kind_set( key ) ];
-  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( set[ i ].key==key ) __atomic_fetch_add( good ? &set[ i ].good : &set[ i ].vain, 1U, __ATOMIC_RELAXED );
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( set[ i ].key==key ) __atomic_fetch_add( good ? &set[ i ].good : &set[ i ].vain, cnt, __ATOMIC_RELAXED );
 }
 
 /* As fission_prog_query, with a table that all tiles share.  The caller
    is busy. */
 static fission_prog_t *
-fission_shm_prog_query( fission_t *         f,
-                        fd_pubkey_t const * key,
-                        uchar const *       elf,
-                        ulong               elf_sz ) {
-  /* A program does not change within a block, so one comparison of the
-     image per block is enough. */
+fission_shm_prog_query( fission_t *             f,
+                        fd_pubkey_t const *     key,
+                        uchar const *           elf,
+                        ulong                   elf_sz,
+                        fission_image_t const * image ) {
+  /* Images have up to 10 MiB, and chains wait while they are compared.
+     A program does not change within a block, and if its bytes are where
+     they were in an earlier one, they are the same. */
   fd_exec_fission_shm_t * shm = f->shm;
-  ulong s = fd_hash( f->tab_seed, key, sizeof(fd_pubkey_t) ) & 63UL;
-  if( FD_LIKELY( f->tile_prog[ s ].prog && f->tile_prog[ s ].bank_seq==f->bank->bank_seq && f->tile_prog[ s ].elf_sz==elf_sz &&
-                 fd_pubkey_eq( &f->tile_prog[ s ].key, key ) ) ) return f->tile_prog[ s ].prog;
-
+  ulong s = fd_hash( f->tab_seed, key, sizeof(fd_pubkey_t) ) & (FISSION_TILE_PROG_CNT-1UL);
+  while( f->tile_prog[ s ].prog && !fd_pubkey_eq( &f->tile_prog[ s ].key, key ) ) s = (s+1UL) & (FISSION_TILE_PROG_CNT-1UL);
+  __typeof__(&f->tile_prog[ 0 ]) have = &f->tile_prog[ s ]; /* never full: there are fewer programs */
   fission_prog_t * p = NULL;
+  if( FD_LIKELY( have->prog && have->elf_sz==elf_sz && ( have->bank_seq==f->bank->bank_seq || fission_image_eq( &have->image, image ) ) ) ) p = have->prog;
+  if( FD_UNLIKELY( p && g_fission_mode==FD_EXEC_FISSION_VERIFY && memcmp( p->elf, elf, elf_sz ) ) ) FD_LOG_ERR(( "fd_exec_fission: slot %lu: a program is taken for another one", f->bank->f.slot ));
+  if( FD_LIKELY( p ) ) return p;
+
   ulong cnt = __atomic_load_n( &shm->prog_cnt, __ATOMIC_ACQUIRE );
+  for( ulong i=0UL; i<cnt && !p; i++ ) { /* another tile may have compared these bytes */
+    fission_prog_t * q = &shm->prog[ i ];
+    if( FD_LIKELY( !fd_pubkey_eq( &q->key, key ) || q->elf_sz!=elf_sz ) ) continue;
+    fission_spin_lock( &shm->lock );
+    int same = fission_image_eq( &q->image, image );
+    fission_spin_unlock( &shm->lock );
+    if( same ) p = q;
+  }
+  if( FD_UNLIKELY( p && g_fission_mode==FD_EXEC_FISSION_VERIFY && memcmp( p->elf, elf, elf_sz ) ) ) FD_LOG_ERR(( "fd_exec_fission: slot %lu: a program is taken for another one", f->bank->f.slot ));
   for( ulong i=0UL; i<cnt && !p; i++ ) {
     fission_prog_t * q = &shm->prog[ i ];
-    if( fd_pubkey_eq( &q->key, key ) && q->elf_sz==elf_sz && !memcmp( q->elf, elf, elf_sz ) ) p = q;
+    if( FD_LIKELY( !fd_pubkey_eq( &q->key, key ) || q->elf_sz!=elf_sz || memcmp( q->elf, elf, elf_sz ) ) ) continue;
+    p = q;
+    fission_spin_lock( &shm->lock );
+    q->image = *image;
+    fission_spin_unlock( &shm->lock );
   }
   if( FD_UNLIKELY( !p ) ) {
+    int wait = 1;
     fission_spin_lock( &shm->lock );
     ulong n   = shm->prog_cnt;
     ulong end = shm->elf_used+fd_ulong_align_up( elf_sz, 64UL );
     if( FD_LIKELY( n==cnt && n<FISSION_SHM_PROG_CNT && end<=FISSION_SHM_ELF_SZ ) ) {
       p  = &shm->prog[ n ];
-      *p = (fission_prog_t){ .key = *key, .elf = fission_shm_elf( shm )+shm->elf_used, .elf_sz = elf_sz, .state = FISSION_PROG_QUEUED };
+      *p = (fission_prog_t){ .key = *key, .elf = fission_shm_elf( shm )+shm->elf_used, .elf_sz = elf_sz, .state = FISSION_PROG_QUEUED, .image = *image };
       memcpy( p->elf, elf, elf_sz );
       shm->elf_used = end;
       __atomic_store_n( &shm->prog_cnt, n+1UL, __ATOMIC_RELEASE );
-    } else if( n==cnt ) fission_shm_ask_renew( shm, shm->env );
+    } else if( n==cnt ) wait = fission_shm_no_room( shm, f->block );
     fission_spin_unlock( &shm->lock );
-    if( FD_UNLIKELY( !p ) ) { f->chains->pending = 1; return NULL; } /* another tile was faster, or no room */
+    if( FD_UNLIKELY( !p ) ) { f->chains->pending |= wait; return NULL; } /* another tile was faster, or no room */
   }
-  f->tile_prog[ s ].key      = *key;
-  f->tile_prog[ s ].bank_seq = f->bank->bank_seq;
-  f->tile_prog[ s ].elf_sz   = elf_sz;
-  f->tile_prog[ s ].prog     = p;
+  have->key      = *key;
+  have->bank_seq = f->bank->bank_seq;
+  have->elf_sz   = elf_sz;
+  have->image    = *image;
+  have->prog     = p;
   return p;
 }
 
@@ -3486,7 +3672,7 @@ fd_exec_fission_admit( fd_exec_fission_admit_t * a,
                        ulong                     slot ) {
   fd_txn_t const * txn = TXN( tp );
   ulong acct_cnt = (ulong)txn->acct_addr_cnt+(ulong)txn->addr_table_adtl_cnt;
-  if( FD_UNLIKELY( txn->transaction_version==FD_TXN_V1 || acct_cnt>FD_EXEC_SPEC_BIND_MAX ) ) return 0UL;
+  if( FD_UNLIKELY( acct_cnt>FD_EXEC_SPEC_BIND_MAX ) ) return 0UL;
   fd_pubkey_t const * keys = (fd_pubkey_t const *)( tp->payload+txn->acct_addr_off );
   int sbpf = 0;
   for( ulong i=0UL; i<txn->instr_cnt; i++ ) {
@@ -3658,7 +3844,9 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_runtime_t *                 runtime,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
+                          ulong                          begin,
                           ulong                          first,
+                          ulong                          end,
                           fd_exec_fission_txn_result_t * result ) {
   fission_t *             f     = tile->f;
   fission_chains_t *      c     = f->chains;
@@ -3670,7 +3858,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   f->bank         = bank;
   f->txns         = chain->txn;
   f->meta         = tile->meta;
-  f->txn_cnt      = chain->cnt;
+  f->txn_cnt      = end;
   f->block        = bank->f.slot;
   f->tile_runtime = runtime;
   f->tile_out     = txn_out;
@@ -3687,17 +3875,17 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
     return first;
   }
 
-  if( !first ) {
+  if( first==begin ) {
     memset( f->msg_tab, 0, f->msg_cap*sizeof(ulong) );
     f->ruled_out = 0;
-    c->quit[ 0 ] = 0;
+    c->quit[ begin ] = 0;
     fd_runtime_sysvar_cache_refresh( runtime, bank );
-    for( ulong i=0UL; i<chain->cnt; i++ ) {
-      tile->node_of  [ i ] = 0U;
-      tile->node_next[ i ] = i+1UL<chain->cnt ? (uint)i+1U : UINT_MAX;
+    for( ulong i=begin; i<end; i++ ) {
+      tile->node_of  [ i ] = (uint)begin;
+      tile->node_next[ i ] = i+1UL<end ? (uint)i+1U : UINT_MAX;
       if( FD_UNLIKELY( !fission_tile_resolve( f, &chain->txn[ i ], &tile->meta[ i ], i ) ) ) f->ruled_out = 1;
     }
-    if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &chain->txn[ 0 ] ), f->block, 0 );
+    if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &chain->txn[ begin ] ), f->block, 0, 1U );
   }
   f->outcome_cnt = 0UL;
   c->block_held  = c->block_full = 0UL;
@@ -3708,13 +3896,13 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   uint next = chain_run( f, 0U, (uint)first );
   runtime->log  = log;
   runtime->fuzz = fuzz;
-  if( next==UINT_MAX ) next = (uint)chain->cnt;
+  if( next==UINT_MAX ) next = (uint)end;
 
   fission_tile_leave( tile );
   FD_ATOMIC_FETCH_AND_ADD( &shm->stats.held, c->block_held );
   FD_ATOMIC_FETCH_AND_ADD( &shm->stats.full, c->block_full );
-  if( !first ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.chains, (ulong)( next>first ) );
-  if( next<chain->cnt ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.left, 1UL );
+  if( first==begin ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.chains, (ulong)( next>first ) );
+  if( next<end ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.left, 1UL );
   return next;
 }
 
@@ -3731,7 +3919,10 @@ fd_exec_fission_tile_poll( fd_exec_fission_tile_t * tile ) {
       if( !__atomic_compare_exchange_n( &j->state, &want, CHAIN_JOB_TRYING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) continue;
       __atomic_fetch_sub( &shm->recorded, 1U, __ATOMIC_RELAXED );
       int ok = chain_try( f, j, (long)j->path );
-      if( ok ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.published, 1UL );
+      if( ok ) {
+        FD_ATOMIC_FETCH_AND_ADD( &shm->stats.published, 1UL );
+        FD_LOG_INFO(( "slot %lu: path %u of structure %016lx in use", j->slot, j->path, j->structure ));
+      }
       fission_spin_lock( &shm->lock );
       chain_note( f, j, ok );
       __atomic_store_n( &j->state, CHAIN_JOB_FREE, __ATOMIC_RELEASE );
@@ -3751,8 +3942,8 @@ struct fd_exec_fission_recorder {
   int       turn;
 };
 
-/* Has the library load a small program, for which it gets some memory
-   once in a way that no sandbox allows. */
+/* Has the library load a small program: what it sets up on first use, it
+   sets up before the tile enters its sandbox. */
 static int
 fission_warm( fission_t * f ) {
   uchar elf[ 64+56+16 ] = { 0x7f, 'E', 'L', 'F', 2, 1, 1 }; /* one segment of code: mov64 r0, 0; exit */
@@ -3769,8 +3960,8 @@ fission_warm( fission_t * f ) {
   FD_STORE( ulong, elf+120, 0xb7UL        );
   FD_STORE( ulong, elf+128, 0x95UL        );
   void * prog = NULL;
-  int rc = f->lib.store_get( f->store, elf, sizeof(elf), FISSION_JIT_COMPACT, &prog );
-  if( FD_UNLIKELY( rc ) ) { FD_LOG_WARNING(( "the library does not load a program (%i)", rc )); return 0; }
+  int rc = f->lib.store_get( f->store, elf, sizeof(elf), FISSION_JIT_NONE, &prog );
+  if( FD_UNLIKELY( rc ) ) { FD_LOG_WARNING(( "the library does not load a program without compiling it (%i): it may be an older version", rc )); return 0; }
   f->lib.program_release( prog );
   return 1;
 }
@@ -3810,6 +4001,7 @@ fission_recorder_renew( fission_t * f,
   shm->elf_used = 0UL;
   shm->recorded = 0U;
   memset( shm->vain, 0, sizeof(shm->vain) );
+  for( ulong i=0UL; i<CHAIN_KIND_CNT; i++ ) shm->kind[ i ].made = shm->kind[ i ].used = 0U;
   for( ulong i=0UL; i<CHAIN_JOB_CNT; i++ ) {
     shm->job[ i ].state  = CHAIN_JOB_FREE;
     shm->job[ i ].mem    = fission_shm_job_mem( shm )+i*FISSION_SHM_JOB_SZ;
@@ -3833,24 +4025,29 @@ fission_recorder_renew( fission_t * f,
   __atomic_store_n( &shm->paths, c->paths, __ATOMIC_SEQ_CST );
 }
 
-/* Loads a program that is waiting.  Returns 0 if there is none. */
+/* Loads the program that most chains have stopped for.  Returns 0 if
+   none is waiting. */
 static int
 fission_recorder_load( fission_t * f ) {
   fd_exec_fission_shm_t * shm = f->shm;
-  ulong cnt = __atomic_load_n( &shm->prog_cnt, __ATOMIC_ACQUIRE );
+  ulong            cnt  = __atomic_load_n( &shm->prog_cnt, __ATOMIC_ACQUIRE );
+  fission_prog_t * p    = NULL;
+  uint             most = 0U;
   for( ulong i=0UL; i<cnt; i++ ) {
-    fission_prog_t * p = &shm->prog[ i ];
-    if( FD_LIKELY( __atomic_load_n( &p->state, __ATOMIC_RELAXED )!=FISSION_PROG_QUEUED ) ) continue;
-    void * prog = NULL;
-    ulong  t0   = fission_now_ns();
-    int    rc   = f->lib.store_get( f->store, p->elf, p->elf_sz, FISSION_JIT_COMPACT, &prog ); /* recording interprets */
-    FD_BASE58_ENCODE_32_BYTES( p->key.uc, key_b58 );
-    FD_LOG_INFO(( "program %s of %lu bytes ready to be recorded after %.1f ms (%i)", key_b58, p->elf_sz, (double)( fission_now_ns()-t0 )/1e6, rc ));
-    p->prog = rc ? NULL : prog;
-    __atomic_store_n( &p->state, rc ? FISSION_PROG_BAD : FISSION_PROG_READY, __ATOMIC_RELEASE );
-    return 1;
+    fission_prog_t * q = &shm->prog[ i ];
+    if( FD_LIKELY( __atomic_load_n( &q->state, __ATOMIC_RELAXED )!=FISSION_PROG_QUEUED ) ) continue;
+    uint want = __atomic_load_n( &q->want, __ATOMIC_RELAXED );
+    if( !p || want>most ) { p = q; most = want; }
   }
-  return 0;
+  if( FD_LIKELY( !p ) ) return 0;
+  void * prog = NULL;
+  ulong  t0   = fission_now_ns();
+  int    rc   = f->lib.store_get( f->store, p->elf, p->elf_sz, FISSION_JIT_NONE, &prog );
+  FD_BASE58_ENCODE_32_BYTES( p->key.uc, key_b58 );
+  FD_LOG_INFO(( "program %s of %lu bytes, which %u chains stopped for, ready to be recorded after %.1f ms (%i)", key_b58, p->elf_sz, most, (double)( fission_now_ns()-t0 )/1e6, rc ));
+  p->prog = rc ? NULL : prog;
+  __atomic_store_n( &p->state, rc ? FISSION_PROG_BAD : FISSION_PROG_READY, __ATOMIC_RELEASE );
+  return 1;
 }
 
 /* Records a path that is waiting.  Returns 0 if there is none. */
@@ -3871,7 +4068,7 @@ fission_recorder_record( fission_t * f ) {
     } else {
       shm->stats.given_up++;
       FD_LOG_INFO(( "slot %lu: no path recorded for a transaction of structure %016lx (reason %ld)", j->slot, j->structure, -id ));
-      if( id==-PATH_BAIL_FULL ) fission_shm_ask_renew( shm, shm->env );
+      if( id==-PATH_BAIL_FULL ) fission_shm_no_room( shm, j->slot );
       fission_spin_lock( &shm->lock );
       chain_note( f, j, 0 );
       __atomic_store_n( &j->state, CHAIN_JOB_FREE, __ATOMIC_RELEASE );
@@ -3892,8 +4089,8 @@ fd_exec_fission_recorder_poll( fd_exec_fission_recorder_t * r ) {
   }
   if( FD_UNLIKELY( !f->chains->paths ) ) return 0;
 
-  /* In turns: loading takes some 100 ms for a large program, and after a
-     start many are waiting. */
+  /* In turns, so that neither keeps the other waiting: after a start
+     there is a lot of both. */
   r->turn = !r->turn;
   return r->turn ? fission_recorder_record( f ) || fission_recorder_load  ( f )
                  : fission_recorder_load  ( f ) || fission_recorder_record( f );

@@ -76,9 +76,13 @@
        them with EMBERDANCER_VERIFY_FISSION=1.
 
      - A chain ends before a transaction that names a stake or vote
-       account, a tip account or the instructions sysvar, or that uses a
-       nonce.  The DAG's workers execute it, and the chain goes on after
-       it.
+       account or the instructions sysvar, or that uses a nonce.  The
+       DAG's workers execute it, and the chain goes on after it.
+
+     - The runtime takes the fee and works out the limits before a path
+       is tried.  So paths serve transactions of all versions, and those
+       that differ only in what they pay.  Paths that derive an address
+       are for the seeds they were recorded with.
 
      - A path is good for accounts of the same owners and sizes, and the
        same programs by content: after an upgrade nothing recorded before
@@ -229,6 +233,7 @@ struct fd_exec_fission_chain {
   ulong      cnt;
   ulong      txn_idx      [ FD_EXEC_FISSION_CHAIN_MAX ];
   ulong      index_in_slot[ FD_EXEC_FISSION_CHAIN_MAX ];
+  uchar      on_path      [ FD_EXEC_FISSION_CHAIN_MAX ]; /* 0 if this one is for the ordinary executor */
   fd_txn_p_t txn          [ FD_EXEC_FISSION_CHAIN_MAX ];
 };
 typedef struct fd_exec_fission_chain fd_exec_fission_chain_t;
@@ -317,18 +322,22 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
                           ulong                   tile_idx,
                           int                     verify );
 
-/* fd_exec_fission_tile_run executes and commits transactions of the
-   tile's buffer from first on, all of them or none.  Returns the first
-   one that it did not get to: that one is for the ordinary executor, and
-   those after it can be handed in again.  result[ i ] is filled in for
-   those it executed.  txn_out is overwritten. */
+/* fd_exec_fission_tile_run executes and commits transactions [first,end)
+   of the tile's buffer, all of them or none.  All of [begin,end) have
+   on_path set.  Returns the first one that it did not get to: that one is
+   for the ordinary executor, and those after it can be handed in again
+   with the same begin and end, the first time with first==begin.
+   result[ i ] is filled in for those it executed.  txn_out is
+   overwritten. */
 
 ulong
 fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_runtime_t *                 runtime,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
+                          ulong                          begin,
                           ulong                          first,
+                          ulong                          end,
                           fd_exec_fission_txn_result_t * result );
 
 /* fd_exec_fission_tile_poll tries a newly recorded path, if there is

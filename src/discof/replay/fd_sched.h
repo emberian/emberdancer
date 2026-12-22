@@ -232,15 +232,21 @@ typedef struct fd_sched_block_end fd_sched_block_end_t;
    chain[0,chain_cnt), for one exec tile to execute in this order.
    fd_sched_task_done has to be called for each, in the same order. */
 #define FD_SCHED_CHAIN_MAX       (128UL) /* transactions of a chain, with the first one */
-#define FD_SCHED_CHAIN_TRIAL_MAX (16UL)  /* of a class other than 1 */
+#define FD_SCHED_CHAIN_TRIAL_MAX (16UL)  /* of a class to be tried */
+
+/* Classes of transactions, as fd_sched_set_chain_class's function gives
+   them.  Any other number is a class to be tried. */
+#define FD_SCHED_CLASS_PLAIN (0UL) /* executed like any transaction */
+#define FD_SCHED_CLASS_FAST  (1UL) /* executed much faster in a chain */
 struct fd_sched_txn_exec {
   ulong bank_idx;
   ulong slot;
   ulong txn_idx;
   ulong exec_idx;
-  ulong chain_class; /* what the caller's class function said of them, 0 if there is none */
+  ulong chain_class; /* of txn_idx */
   ulong chain_cnt;
-  uint  chain[ FD_SCHED_CHAIN_MAX-1UL ];
+  uint  chain     [ FD_SCHED_CHAIN_MAX-1UL ];
+  uchar chain_fast[ FD_SCHED_CHAIN_MAX-1UL ]; /* 0 if this one is FD_SCHED_CLASS_PLAIN */
 };
 typedef struct fd_sched_txn_exec fd_sched_txn_exec_t;
 
@@ -693,9 +699,15 @@ fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolut
 
 /* fd_sched_set_chain_class makes the scheduler look for chains.  class
    returns the class of a transaction that is about to be dispatched in
-   the block of this slot, 0 if it is to go alone.  A chain is of one
-   class.  It is not asked about blocks that hash accounts as they are
-   written.  NULL, the default, for no chains. */
+   the block of this slot.  A chain of a class to be tried has no others
+   in it.  Plain and fast ones can follow each other.  Unless it is fast,
+   a transaction joins a chain only if it waits for the member before it
+   and for nothing outside the chain: on another tile it could not start
+   earlier, and here it starts without a round trip to the caller, with
+   what it needs in the caches.  Whatever else that member releases is
+   left to other tiles.
+   It is not asked about blocks that hash accounts as they are written.
+   NULL, the default, for no chains. */
 typedef ulong (* fd_sched_chain_class_fn_t)( void * ctx, fd_txn_p_t const * txn, ulong slot );
 void
 fd_sched_set_chain_class( fd_sched_t *              sched,

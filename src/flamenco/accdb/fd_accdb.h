@@ -869,6 +869,24 @@ fd_accdb_cache_class_thresholds( fd_accdb_t * accdb,
     FD_MCNT_SET      ( TILE, ACCDB_COPIED_BYTES,              _m->bytes_copied                 ); \
   } while(0)
 
+/* fd_accdb_acc_version names the bytes of an account that is acquired
+   for reading: the cache line that holds its owner and data, and the
+   line's seq.  A line's bytes only change after its seq has, and seq
+   never goes back (except in fd_accdb_reset), so whoever finds an
+   account with the same two values later finds the same owner and data.
+   The values are good until acc is released, given that no one writes
+   the account on its fork meanwhile (see fd_accdb_acquire).  Returns 1
+   and sets both, or 0 if acc is held in no line (there is no such
+   account). */
+
+#define FD_ACCDB_ACC_VERSION_LINE_NULL (UINT_MAX)
+
+int
+fd_accdb_acc_version( fd_accdb_t *     accdb,
+                      fd_acc_t const * acc,
+                      uint *           line,
+                      ulong *          line_seq );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_accdb_fd_accdb_h */

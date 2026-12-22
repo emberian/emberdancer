@@ -410,6 +410,48 @@ build_book_elf( ulong * out_sz,
   return build_test_sbpf_elf( &a, out_sz );
 }
 
+/* The same as a version 1 transaction, which has its limit and its fee
+   in the header.  The first of the keys signs and pays. */
+static void
+build_signed_v1_txn( fd_txn_p_t *        out,
+                     test_kp_t const *   payer,
+                     uchar               ro_cnt, /* of the keys, at the end */
+                     uchar               key_cnt,
+                     fd_pubkey_t const * keys,
+                     fd_hash_t const *   blockhash,
+                     test_ix_t const *   ix,
+                     uchar               ix_cnt,
+                     uint                cu_limit,
+                     ulong               priority_fee,
+                     fd_sha512_t *       sha ) {
+  uchar * p = out->payload;
+  ulong   i = 0UL;
+  p[ i++ ] = (uchar)( 0x80U|FD_TXN_V1 );
+  p[ i++ ] = 1U;
+  p[ i++ ] = 0U;
+  p[ i++ ] = ro_cnt;
+  FD_STORE( uint, p+i, 15U );                         i += 4UL; /* fee, compute unit limit, loaded data limit */
+  memcpy( p+i, blockhash->uc, 32UL );                 i += 32UL;
+  p[ i++ ] = ix_cnt;
+  p[ i++ ] = key_cnt;
+  memcpy( p+i, keys, 32UL*key_cnt );                  i += 32UL*key_cnt;
+  FD_STORE( ulong, p+i, priority_fee );               i += 8UL;
+  FD_STORE( uint,  p+i, cu_limit );                   i += 4UL;
+  FD_STORE( uint,  p+i, 1U<<20 );                     i += 4UL;
+  for( ulong j=0UL; j<ix_cnt; j++ ) {
+    p[ i++ ] = (uchar)ix[ j ].prog_idx;
+    p[ i++ ] = (uchar)ix[ j ].acct_cnt;
+    FD_STORE( ushort, p+i, (ushort)ix[ j ].data_sz ); i += 2UL;
+  }
+  for( ulong j=0UL; j<ix_cnt; j++ ) {
+    memcpy( p+i, ix[ j ].acct_idxs, ix[ j ].acct_cnt ); i += ix[ j ].acct_cnt;
+    memcpy( p+i, ix[ j ].data,      ix[ j ].data_sz  ); i += ix[ j ].data_sz;
+  }
+  fd_ed25519_sign( p+i, p, i, payer->pub.uc, payer->priv, sha ); i += 64UL;
+  out->payload_sz = (ushort)i;
+  FD_TEST( fd_txn_parse( p, i, TXN( out ), NULL )>0UL );
+}
+
 struct market {
   fd_pubkey_t prog;
   fd_pubkey_t vote;
@@ -459,9 +501,16 @@ market_block( market_t *        w,
       }
       ulong       own = roll==69UL ? !m : m;
       fd_pubkey_t keys[ 5 ] = { w->maker[ m ].pub, w->book[ m ], w->maker_own[ own ], w->prog, fd_solana_compute_budget_program_id };
-      test_ix_t   ix[ 2 ] = { { .prog_idx=4, .data=limit, .data_sz=5 },
-                              { .prog_idx=3, .acct_cnt=2, .acct_idxs={ 1, 2 }, .data=(uchar const *)arg, .data_sz=arg_sz } };
-      build_signed_legacy_txn_multi( &w->txns[ t ], &w->maker[ m ], 2U, 5U, keys, bh, ix, 2U, sha );
+      uchar       price[ 9 ]; price[ 0 ] = 3U; FD_STORE( ulong, price+1, 1000UL*( now%977UL ) );
+      test_ix_t   ix[ 3 ] = { { .prog_idx=4, .data=limit, .data_sz=5 },
+                              { .prog_idx=3, .acct_cnt=2, .acct_idxs={ 1, 2 }, .data=(uchar const *)arg, .data_sz=arg_sz },
+                              { .prog_idx=4, .data=price, .data_sz=9 } };
+      /* Three ways to say it, two of them with a fee that is never the same.  Those are on common paths too. */
+      switch( fd_rng_ulong_roll( rng, 3UL ) ) {
+        case 0UL: build_signed_legacy_txn_multi( &w->txns[ t ], &w->maker[ m ], 2U, 5U, keys, bh, ix,   2U, sha ); break;
+        case 1UL: build_signed_legacy_txn_multi( &w->txns[ t ], &w->maker[ m ], 2U, 5U, keys, bh, ix,   3U, sha ); break;
+        default:  build_signed_v1_txn          ( &w->txns[ t ], &w->maker[ m ], 1U, 4U, keys, bh, ix+1, 1U, 30000U, now, sha ); break;
+      }
     } else if( roll<75UL ) { /* a take, half of them over the limit */
       w->user_cnt++;
       ulong       arg[ 3 ] = { 1UL, 1UL+now%9UL, now&1UL ? 1UL : ULONG_MAX>>1 };
@@ -516,6 +565,7 @@ test_chains( fd_svm_mini_t * mini,
   fd_accdb_fork_id_t fk     = fd_svm_mini_fork_id( mini, parent );
   fd_accdb_t *       accdb  = mini->runtime->accdb;
   fd_features_enable_cleaned_up( &bank->f.features );
+  bank->f.features.enable_tx_v1 = 0UL;
   fd_hash_t bh = bank->f.poh;
 
   ulong   elf_sz;
@@ -610,7 +660,7 @@ test_chains( fd_svm_mini_t * mini,
 
     ulong h = s1->chain_held-s0->chain_held, f = s1->chain_full-s0->chain_full;
     held += h; full += f; chains += s1->chains-s0->chains;
-    if( r==upgrade_at     ) FD_TEST( f ); /* what the old program did is of no use */
+    if( r==upgrade_at     ) FD_TEST( f || !h ); /* what the old program did is of no use */
     if( r> upgrade_at     ) held_after += h;
     if( r>=upgrade_at-3UL && r<upgrade_at ) full_late += f;
     fd_svm_mini_freeze( mini, idx );

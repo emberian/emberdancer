@@ -325,8 +325,8 @@ execute_txn( fd_execrp_tile_t *  ctx,
   ctx->metrics.txn_commit_cum_ticks += commit_ticks_dt;
 }
 
-/* Executes the chain in this tile's buffer: as far as it goes on kept
-   paths, and what is not for them one by one. */
+/* Executes the chain in this tile's buffer: what may be on kept paths
+   as far as that goes, and the rest one by one. */
 static void
 execute_chain( fd_execrp_tile_t *  ctx,
                fd_stem_context_t * stem,
@@ -334,10 +334,16 @@ execute_chain( fd_execrp_tile_t *  ctx,
   fd_exec_fission_chain_t const * chain = ctx->fission_chain;
   FD_CHECK_CRIT( ctx->fission && cnt && cnt<=FD_EXEC_FISSION_CHAIN_MAX && cnt==chain->cnt, "invalid chain" );
   ctx->slot = ctx->bank->f.slot;
+  ulong begin = 0UL; /* [begin,end) may be on kept paths */
+  ulong end   = 0UL;
   for( ulong i=0UL; i<cnt; ) {
-    long  start = fd_tickcount();
-    ulong next  = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, i, ctx->chain_result );
-    if( next>i ) ctx->metrics.txn_exec_cum_ticks += (ulong)( fd_tickcount()-start );
+    ulong next = i;
+    if( FD_LIKELY( chain->on_path[ i ] ) ) {
+      if( i>=end ) { begin = i; for( end=i+1UL; end<cnt && chain->on_path[ end ]; end++ ); }
+      long start = fd_tickcount();
+      next = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, begin, i, end, ctx->chain_result );
+      if( next>i ) ctx->metrics.txn_exec_cum_ticks += (ulong)( fd_tickcount()-start );
+    }
     for( ; i<next; i++ ) {
       ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->chain_result[ i ].txn_err ) ]++;
       ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( &chain->txn[ i ] ) ) ]++;

@@ -3074,8 +3074,8 @@ chain_class( void *             admit,
   return fd_exec_fission_admit( admit, txn, slot );
 }
 
-/* Sends an execution task with a class, one transaction or more, by way
-   of the tile's buffer in shared memory. */
+/* Sends an execution task that is a chain, or that may be on a kept
+   path, by way of the tile's buffer in shared memory. */
 static void
 dispatch_chain( fd_replay_tile_t *          ctx,
                 fd_stem_context_t *         stem,
@@ -3091,6 +3091,7 @@ dispatch_chain( fd_replay_tile_t *          ctx,
     ulong txn_idx = i ? exec->chain[ i-1UL ] : exec->txn_idx;
     chain->txn_idx      [ i ] = txn_idx;
     chain->index_in_slot[ i ] = fd_sched_get_txn_info( ctx->sched, txn_idx )->index_in_slot;
+    chain->on_path      [ i ] = i ? exec->chain_fast[ i-1UL ] : (uchar)( exec->chain_class!=FD_SCHED_CLASS_PLAIN );
     fd_txn_p_copy( &chain->txn[ i ], fd_sched_get_txn( ctx->sched, txn_idx ) );
   }
   fd_exec_fission_admitted( ctx->fission_admit, exec->chain_class, exec->slot );
@@ -3126,7 +3127,7 @@ dispatch_task( fd_replay_tile_t *  ctx,
       if( FD_UNLIKELY( !bank->first_transaction_scheduled_nanos ) ) bank->first_transaction_scheduled_nanos = fd_clock_tile_now( ctx->clock );
 
       FD_TEST( task->txn_exec->exec_idx<ctx->exec_cnt );
-      if( FD_UNLIKELY( task->txn_exec->chain_class ) ) {
+      if( FD_UNLIKELY( task->txn_exec->chain_class!=FD_SCHED_CLASS_PLAIN || task->txn_exec->chain_cnt ) ) {
         dispatch_chain( ctx, stem, task->txn_exec, bank );
         break;
       }

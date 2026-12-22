@@ -1413,6 +1413,10 @@ main( int     argc,
   /* Replay */
 
   static double ms[ SLOT_MAX ];
+#if !IS_UPSTREAM
+  static ulong  held   [ SLOT_MAX ]; /* transactions on kept paths up to and with this slot */
+  static long   held_at[ SLOT_MAX ];
+#endif
   ulong const   good_cnt = dup ? slot_cnt-1UL : slot_cnt;
   ulong         sent     = 0UL;
   long          t0       = 0L;
@@ -1438,6 +1442,14 @@ main( int     argc,
     if( FD_UNLIKELY( msg_txn_cnt!=rows[ done ].txn_cnt ) ) FD_LOG_ERR(( "slot %lu: %lu transactions, expected %lu", msg->slot, msg_txn_cnt, rows[ done ].txn_cnt ));
     fd_sha256_append( sha, msg->bank_hash.uc, 32UL );
     ms[ done ] = (double)( msg->completion_time_nanos-msg->preparation_begin_nanos )/1e6;
+#if !IS_UPSTREAM
+    if( paths ) {
+      fd_exec_fission_shm_stats_t st[ 1 ];
+      fd_exec_fission_shm_stats( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "fission", ULONG_MAX ) ), st );
+      held   [ done ] = st->held;
+      held_at[ done ] = fd_log_wallclock();
+    }
+#endif
     if( done>=warm_cnt ) txn_cnt += rows[ done ].txn_cnt;
     t1 = fd_log_wallclock();
   }
@@ -1538,6 +1550,17 @@ main( int     argc,
     fd_exec_fission_shm_stats( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "fission", ULONG_MAX ) ), st );
     FD_LOG_NOTICE(( "kept paths: %lu chains, %lu transactions on paths, %lu executed in full in a chain, %lu left to the ordinary executor; %lu paths recorded in %.1f ms, %lu confirmed, %lu attempts given up, renewed %lu times",
                     st->chains, st->held, st->full, st->left, st->recorded, (double)st->record_ns/1e6, st->published, st->given_up, st->renewed ));
+    /* How soon they are in use: the first one, and half as many per slot as in the second half of the run */
+    ulong first = warm_cnt;
+    while( first<good_cnt && !held[ first ] ) first++;
+    if( FD_LIKELY( n>=40UL && first<good_cnt ) ) {
+      ulong  mid  = warm_cnt+n/2UL;
+      double rate = (double)( held[ good_cnt-1UL ]-held[ mid ] )/(double)( good_cnt-1UL-mid );
+      ulong  half = first;
+      while( half+5UL<mid && (double)( held[ half+5UL ]-held[ half ] )<2.5*rate ) half++;
+      FD_LOG_NOTICE(( "kept paths: first used in slot %lu, %.0f ms after the start; from slot %lu, %.0f ms after the start, on at least half as often as later (%.0f transactions per slot)",
+                      first-warm_cnt+1UL, (double)( held_at[ first ]-t0 )/1e6, half-warm_cnt+1UL, (double)( held_at[ half ]-t0 )/1e6, rate ));
+    }
     FD_TEST( slot_cnt<120UL || st->held ); /* it takes some blocks until kinds are known and recorded */
   }
 

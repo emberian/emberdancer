@@ -68,7 +68,7 @@ fd_fission_attach( fd_topo_t const *      topo,
   ulong code_obj_id = fd_pod_query_ulong( topo->props, "fissioncode", ULONG_MAX );
   if( FD_LIKELY( shm_obj_id==ULONG_MAX || code_obj_id==ULONG_MAX ) ) return NULL;
   int records = !strcmp( tile->name, "jit" );
-  if( records && tile->kind_id ) return NULL; /* one is enough, and only one can */
+  if( records && tile->kind_id+1UL!=fd_topo_tile_name_cnt( topo, "jit" ) ) return NULL; /* one is enough, and only one can */
 
   int prot = records ? PROT_READ|PROT_WRITE : PROT_READ|PROT_EXEC;
   if( FD_UNLIKELY( getpid()!=gettid() ) ) prot = PROT_READ|PROT_WRITE|PROT_EXEC;

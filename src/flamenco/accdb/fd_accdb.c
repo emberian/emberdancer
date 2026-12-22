@@ -3197,6 +3197,21 @@ fd_accdb_prior_version( fd_accdb_t *     accdb,
   return 1;
 }
 
+FD_STATIC_ASSERT( FD_ACCDB_ACC_CIDX_INVAL==FD_ACCDB_ACC_VERSION_LINE_NULL, acc_version );
+
+int
+fd_accdb_acc_version( fd_accdb_t *     accdb,
+                      fd_acc_t const * acc,
+                      uint *           line,
+                      ulong *          line_seq ) {
+  if( FD_UNLIKELY( acc->_writable || acc->_cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) return 0;
+  ulong seq = FD_VOLATILE_CONST( line_at( accdb, acc->_cidx )->seq );
+  if( FD_UNLIKELY( seq&1UL ) ) return 0;
+  *line     = acc->_cidx;
+  *line_seq = seq;
+  return 1;
+}
+
 fd_acc_t
 fd_accdb_read_one( fd_accdb_t *       accdb,
                    fd_accdb_fork_id_t fork_id,

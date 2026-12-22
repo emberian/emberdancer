@@ -34,6 +34,7 @@ struct fd_jit_tile_ctx {
   fd_progcache_join_t      progcache[1];
   fd_vm_jitcode_store_t *  store;
   fd_exec_fission_recorder_t * recorder; /* NULL if this tile records no paths */
+  int                          alone;    /* there is no other jit tile */
 };
 typedef struct fd_jit_tile_ctx fd_jit_tile_ctx_t;
 
@@ -69,9 +70,11 @@ static inline void
 before_credit( fd_jit_tile_ctx_t * ctx,
                fd_stem_context_t * stem FD_PARAM_UNUSED,
                int *               charge_busy ) {
-  /* Both, so that neither waits for the other to run out of work */
-  int busy = fd_vm_jitcode_svc_poll( ctx->svc );
-  if( FD_UNLIKELY( ctx->recorder ) ) busy |= fd_exec_fission_recorder_poll( ctx->recorder );
+  /* The other jit tiles compile too, but nobody else records: this one
+     compiles when there is nothing to record.  If it is the only one it
+     does both in turns. */
+  int busy = ctx->recorder && fd_exec_fission_recorder_poll( ctx->recorder );
+  if( !busy || ctx->alone ) busy |= fd_vm_jitcode_svc_poll( ctx->svc );
   if( FD_UNLIKELY( busy ) ) {
     *charge_busy = 1;
     return;
@@ -148,6 +151,7 @@ privileged_init( fd_topo_t const *      topo,
     }
   }
 
+  ctx->alone = fd_topo_tile_name_cnt( topo, "jit" )==1UL;
   void * code;
   fd_exec_fission_shm_t * fission_shm = fd_fission_attach( topo, tile, &code );
   if( FD_UNLIKELY( fission_shm ) ) {
