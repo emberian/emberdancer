@@ -359,6 +359,17 @@ That is the case the fission engine is made for.
   before instead of 32 KB of each: 59 KB, 21% fewer ticks, and 11 times
   fewer callbacks. The rest is in use. The prop AMM goes 10 frames deep,
   and the usual allocator starts at the far end of its 32 KB.
+- **Tracking both ends of the heap costs more than it saves.** That
+  allocator leaves the middle untouched, so a version kept only the two
+  ends open to stores and cleared only those. Native code compares a
+  store with one limit; the far end needs a look into the region table.
+  On one Zen 5 core the 200 slots spent about a tenth less on clearing
+  and took 2.1% more instructions and 1.3% more cycles in total. Not
+  kept.
+- **A cross-program call seldom changes the caller's regions.** Of
+  237,967 calls 212,008 (89%) changed no size and no write permission,
+  and native code goes on with the translations it had. The others
+  refresh only the regions that changed.
 - **Committing the ring copies all of it** to change 4 KB. The copies in
   and out of the accounts database are 8% of execution samples. Other
   ways to copy (AVX-512, `rep movsb`, streaming, writing only lines that
@@ -392,6 +403,24 @@ and 2.2%. The gauntlet blocks show no difference beyond the noise. The
 counts for the 200 slots include decoding the block and its footer, which
 is about half of the cycles. With the memory calls alone, before the
 stack and heap change, the count was 0.2% higher and the time the same.
+
+## Signatures
+
+The 200 slots carry 196,021 signatures. The block executor verified them
+one at a time and now takes eight at once. One worker, all 200 bank
+hashes equal to the signed footers in every run:
+
+| CPU | | Signatures ms | Whole blocks ms |
+|---|---|---:|---:|
+| Zen 5 (Ryzen AI 9 HX PRO 370), isolated core at 4 GHz | before | 3,565 and 3,591 | 13,025 and 13,068 |
+| | after | 1,328 and 1,342 | 10,738 and 10,857 |
+| EPYC Genoa, shared machine at load 11 to 15 | before | 3,568 and 3,570 | 17,216 and 17,098 |
+| | after | 1,481 and 1,490 | 13,863 and 14,973 |
+| Zen 5, built without AVX-512, first 40 slots | before | 709 and 716 | 2,588 and 2,606 |
+| | after | 423 and 423 | 2,305 and 2,316 |
+
+The execution tiles verified in sets of eight before, so nothing changes
+for them.
 
 ## Checks
 

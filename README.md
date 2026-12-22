@@ -142,7 +142,7 @@ This engine runs in the block harness and not in the validator's tiles. Kept pat
 | Primitive | RX 6750 XT (Device-Resident) | RX 6750 XT (incl. PCIe Copy) | vs. 8-Thread CPU (i9-12900) | When It Wins in Full Replay |
 |---|---:|---:|---:|---|
 | **`BLAKE3 + LtHash`** *(165 B accounts)* | **`44.4 M accounts/s`** | `12.2 M accounts/s` | **`16.2×`** | Wins at `1–4` CPU workers; above `8` workers CPU account-gather dominates |
-| **`Ed25519` Batch Verify** | **`1.17 M sigs/s`** | **`1.13 M sigs/s`** | **`3.0×`** | **Wins at every worker count**, freeing all CPU cores for execution |
+| **`Ed25519` Batch Verify** | **`1.17 M sigs/s`** | **`1.13 M sigs/s`** | **`3.0×`** | Wins at every worker count on this CPU, which has no AVX-512. With AVX-512 one core verifies about `130,000/s`, so eight come close to the GPU |
 | **Reed–Solomon `32:32` Coding** | **`463 Gbit/s`** | `17 Gbit/s` | **`3.9×`** *(device)* | Wins only when chained on-device without host round-trip |
 
 ---

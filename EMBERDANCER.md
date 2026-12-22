@@ -38,7 +38,11 @@ machine load they were taken under; the machine was never quiet.
    pool, or by a lookahead thread that verified this slot while the
    previous one executed. A lookahead verdict is used only if the
    transactions it covered are byte-identical to the block being
-   executed.
+   executed. They go to `fd_ed25519_verifier` in sets of eight, as in
+   the execution tiles: with AVX-512 IFMA a set is verified at once,
+   without it one signature after the other with a cache of signers. One
+   core takes 7 us per signature that way (see
+   [`MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)).
 2. Builds the conflict DAG: two transactions are ordered when one
    writes an account the other reads or writes (fee payers count as
    written), using the runtime's own writable-account predicate. Loader

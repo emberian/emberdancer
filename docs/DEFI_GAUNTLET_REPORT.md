@@ -214,8 +214,10 @@ over two to four rounds, ms:
 | 8 | 89 to 107 | **21 to 33** | **18 to 25** | 40 to 46 |
 | 16 | 61 to 84 | **17 to 26** | **15 to 20** | 25 to 52 |
 
-- **Signatures belong on the GPU** at any worker count: 16,384 in about
-  25 ms.
+- **Signatures belong on the GPU** at any worker count on this CPU:
+  16,384 in about 25 ms. These tables are from before the workers
+  verified eight signatures at a time. A core with AVX-512 now takes
+  about 7 us per signature, 115 ms for this block.
 - **The account hash does not, from eight workers on.** The GPU itself
   takes 3 ms, but collecting the accounts for it takes one thread 20 to
   45 ms. `EMBERDANCER_GPU_LTHASH=0` leaves the hash to the workers.
