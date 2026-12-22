@@ -715,15 +715,15 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       /* Shared-vault engine and PDA memo cache counters, cumulative
          since process start */
       fd_exec_opt_vault_stats_t ov[1];
-      ulong                     pda_hit, pda_miss, pda_skip;
+      ulong                     pda_hit, pda_miss, pda_skip, pda_shared;
       fd_exec_opt_vault_get_stats( ov );
-      fd_vm_pda_cache_stats( &pda_hit, &pda_miss, &pda_skip );
+      fd_vm_pda_cache_stats( &pda_hit, &pda_miss, &pda_skip, &pda_shared );
       fprintf( stderr,
                "optv_stats slot %lu blocks %lu waves %lu spec %lu accepted %lu unchanged %lu credits %lu debits %lu "
-               "changed %lu stale %lu serial %lu tracked_vms %lu pda_hit %lu pda_miss %lu pda_skip %lu\n",
+               "changed %lu stale %lu serial %lu tracked_vms %lu pda_hit %lu pda_miss %lu pda_skip %lu pda_shared %lu\n",
                runner->bank->f.slot, ov->opt_blocks, ov->opt_waves, ov->speculative_txns_run, ov->parallel_committed_txns,
                ov->unchanged_checks_ok, ov->credit_merges, ov->debit_merges, ov->changed_fallbacks, ov->stale_fallbacks,
-               ov->serial_txns_run, ov->tracked_vms, pda_hit, pda_miss, pda_skip );
+               ov->serial_txns_run, ov->tracked_vms, pda_hit, pda_miss, pda_skip, pda_shared );
 
       fd_exec_credit_stats_t cr[1];
       fd_exec_credit_get_stats( cr );

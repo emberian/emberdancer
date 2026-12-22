@@ -380,6 +380,74 @@ fd_sha256_core_riscv( uint *        state,
 #error "Unsupported FD_SHA256_CORE_IMPL"
 #endif
 
+#if FD_SHA256_CORE_IMPL==1
+
+struct fd_sha256_lane {
+  vu_t feba;
+  vu_t hgdc;
+  vu_t w[4]; /* the last 16 words of the message schedule, w[i&3] the oldest 4 */
+};
+typedef struct fd_sha256_lane fd_sha256_lane_t;
+
+/* Rounds 4 i to 4 i+3 of one message */
+static inline __attribute__((always_inline)) void
+fd_sha256_lane_step( fd_sha256_lane_t * l,
+                     int                i ) {
+  vu_t wk = vu_add( l->w[ i&3 ], vu_ld( fd_sha256_K+4*i ) );
+  l->hgdc = _mm_sha256rnds2_epu32( l->hgdc, l->feba, wk );
+  l->feba = _mm_sha256rnds2_epu32( l->feba, l->hgdc, vu_permute( wk, 2,3,0,1 ) );
+  if( i<12 ) {
+    vu_t t = vu_add( _mm_sha256msg1_epu32( l->w[ i&3 ], l->w[ (i+1)&3 ] ), _mm_alignr_epi8( l->w[ (i+3)&3 ], l->w[ (i+2)&3 ], 4 ) );
+    l->w[ i&3 ] = _mm_sha256msg2_epu32( t, l->w[ (i+3)&3 ] );
+  }
+}
+
+static inline __attribute__((always_inline)) void
+fd_sha256_lane_load( fd_sha256_lane_t * l,
+                     uchar const *      block ) {
+  for( ulong j=0UL; j<4UL; j++ ) l->w[ j ] = vu_bswap( vu_ldu( block+16UL*j ) );
+}
+
+void
+fd_sha256_core2( uint          state0[ 8 ],
+                 uint          state1[ 8 ],
+                 uchar const * block0,
+                 uchar const * block1,
+                 ulong         block_cnt ) {
+  fd_sha256_lane_t a[1], b[1];
+  vu_t s0 = vu_ld( state0 ), t0 = vu_ld( state0+4 );
+  vu_t s1 = vu_ld( state1 ), t1 = vu_ld( state1+4 );
+  a->feba = vu_permute2( t0, s0, 1, 0, 1, 0 ); a->hgdc = vu_permute2( t0, s0, 3, 2, 3, 2 );
+  b->feba = vu_permute2( t1, s1, 1, 0, 1, 0 ); b->hgdc = vu_permute2( t1, s1, 3, 2, 3, 2 );
+  for( ulong k=0UL; k<block_cnt; k++ ) {
+    vu_t afeba = a->feba, ahgdc = a->hgdc, bfeba = b->feba, bhgdc = b->hgdc;
+    fd_sha256_lane_load( a, block0+64UL*k );
+    fd_sha256_lane_load( b, block1+64UL*k );
+#   define STEP2(i) fd_sha256_lane_step( a, (i) ); fd_sha256_lane_step( b, (i) )
+    STEP2( 0); STEP2( 1); STEP2( 2); STEP2( 3); STEP2( 4); STEP2( 5); STEP2( 6); STEP2( 7);
+    STEP2( 8); STEP2( 9); STEP2(10); STEP2(11); STEP2(12); STEP2(13); STEP2(14); STEP2(15);
+#   undef STEP2
+    a->feba = vu_add( a->feba, afeba ); a->hgdc = vu_add( a->hgdc, ahgdc );
+    b->feba = vu_add( b->feba, bfeba ); b->hgdc = vu_add( b->hgdc, bhgdc );
+  }
+  vu_st( state0, vu_permute2( a->feba, a->hgdc, 3, 2, 3, 2 ) ); vu_st( state0+4, vu_permute2( a->feba, a->hgdc, 1, 0, 1, 0 ) );
+  vu_st( state1, vu_permute2( b->feba, b->hgdc, 3, 2, 3, 2 ) ); vu_st( state1+4, vu_permute2( b->feba, b->hgdc, 1, 0, 1, 0 ) );
+}
+
+#else
+
+void
+fd_sha256_core2( uint          state0[ 8 ],
+                 uint          state1[ 8 ],
+                 uchar const * block0,
+                 uchar const * block1,
+                 ulong         block_cnt ) {
+  fd_sha256_core( state0, block0, block_cnt );
+  fd_sha256_core( state1, block1, block_cnt );
+}
+
+#endif
+
 fd_sha256_t *
 fd_sha256_init( fd_sha256_t * sha ) {
   sha->state[0] = FD_SHA256_INITIAL_A;

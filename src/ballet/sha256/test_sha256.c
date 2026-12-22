@@ -163,6 +163,30 @@ main( int     argc,
     }
   } while(0);
 
+  /* Two messages side by side against one at a time: every number of
+     blocks up to 4, random contents and chaining values */
+  for( ulong iter=0UL; iter<20000UL; iter++ ) {
+    uint  state[ 2 ][ 8 ] __attribute__((aligned(64)));
+    uchar msg  [ 2 ][ 5UL*64UL ] __attribute__((aligned(64)));
+    uchar want [ 2 ][ 32 ];
+    ulong block_cnt = 1UL+(iter&3UL);
+    for( ulong i=0UL; i<2UL; i++ ) {
+      for( ulong j=0UL; j<sizeof(msg[ i ]); j++ ) msg[ i ][ j ] = fd_rng_uchar( rng );
+      /* A message whose padding ends the last block */
+      ulong sz = 64UL*( block_cnt+1UL )-9UL-fd_rng_ulong_roll( rng, 55UL );
+      fd_sha256_hash( msg[ i ], sz, want[ i ] );
+      memset( msg[ i ]+sz, 0, sizeof(msg[ i ])-sz );
+      msg[ i ][ sz ] = 0x80;
+      FD_STORE( ulong, msg[ i ]+64UL*( block_cnt+1UL )-8UL, fd_ulong_bswap( 8UL*sz ) );
+      /* The first block by the streaming calculation */
+      fd_sha256_init( sha );
+      fd_sha256_append( sha, msg[ i ], 64UL );
+      memcpy( state[ i ], sha->state, 32UL );
+    }
+    fd_sha256_core2( state[ 0 ], state[ 1 ], msg[ 0 ]+64UL, msg[ 1 ]+64UL, block_cnt );
+    for( ulong i=0UL; i<2UL; i++ ) for( ulong j=0UL; j<8UL; j++ ) FD_TEST( fd_uint_bswap( state[ i ][ j ] )==FD_LOAD( uint, want[ i ]+4UL*j ) );
+  }
+
   if( bench ) {
     /* do a quick benchmark of sha-256 on small and large UDP payload
       packets from UDP/IP4/VLAN/Ethernet */

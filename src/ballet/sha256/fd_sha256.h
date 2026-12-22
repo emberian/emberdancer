@@ -148,6 +148,21 @@ fd_sha256_hash( void const * data,
                 ulong        sz,
                 void *       hash );
 
+/* fd_sha256_core2 runs the compression function over block_cnt (positive)
+   64 byte blocks of two messages, updating the 8 word chaining values
+   state0 and state1 (native byte order, 16 byte aligned).  On targets
+   with SHA-NI the rounds of the two are interleaved: a round
+   instruction has more latency than it occupies the unit, so two
+   messages take little longer than one.  Padding is up to the caller.
+   For callers who hash many messages that differ in a few bytes. */
+
+void
+fd_sha256_core2( uint          state0[ 8 ],
+                 uint          state1[ 8 ],
+                 uchar const * block0,
+                 uchar const * block1,
+                 ulong         block_cnt );
+
 FD_PROTOTYPES_END
 
 #if 0 /* SHA256 batch API details */

@@ -11,7 +11,9 @@
    produce, depends on the seed bytes and the program id alone.  Programs
    derive the same few addresses over and over (an associated token
    account is searched for on every swap that names one), so each thread
-   remembers recent derivations in a direct-mapped table.
+   remembers recent derivations in a direct-mapped table.  Behind these
+   tables is a larger one that all threads of the process share: what one
+   worker derived, the others need not.
 
    An entry holds its whole key: a lookup hits only on byte equality of
    the seed count, every seed length, every seed byte and the program
@@ -21,13 +23,22 @@
    translation and return codes are handled by the callers below exactly
    as on a miss.
 
-   The table is thread-local static storage: lookups take no locks and
-   no atomics, and nothing is allocated after startup. */
+   A thread's own table is thread-local: lookups take no locks and no
+   atomics.  An entry of the shared table is guarded by a sequence
+   number, odd while a writer is in it: a reader takes nothing from an
+   entry whose number was odd or changed while it read, and a writer who
+   finds another one there gives up.  Nobody ever waits, and nothing is
+   allocated after startup. */
 
 #define FD_VM_PDA_CACHE_LG_ENT_CNT     (11)
 #define FD_VM_PDA_CACHE_ENT_CNT        (1UL<<FD_VM_PDA_CACHE_LG_ENT_CNT)
 #define FD_VM_PDA_CACHE_SEEDS_MAX      (8UL)
 #define FD_VM_PDA_CACHE_SEED_BYTES_MAX (128UL)
+
+/* The shared table: sets of two entries */
+#define FD_VM_PDA_SHARED_LG_SET_CNT    (14)
+#define FD_VM_PDA_SHARED_SET_CNT       (1UL<<FD_VM_PDA_SHARED_LG_SET_CNT)
+#define FD_VM_PDA_SHARED_WAY_CNT       (2UL)
 
 #define FD_VM_PDA_CACHE_EMPTY       ((uchar)0)
 #define FD_VM_PDA_CACHE_FIND        ((uchar)1) /* try_find_program_address found out_pubkey with bump */
@@ -46,6 +57,18 @@ struct fd_vm_pda_cache_ent {
 };
 typedef struct fd_vm_pda_cache_ent fd_vm_pda_cache_ent_t;
 
+struct __attribute__((aligned(64))) fd_vm_pda_shared_ent {
+  ulong                 seq; /* odd while being written */
+  fd_vm_pda_cache_ent_t ent;
+};
+typedef struct fd_vm_pda_shared_ent fd_vm_pda_shared_ent_t;
+
+/* The hash of what each entry holds, kept apart so that a miss, the only
+   outcome for a wallet seen for the first time, reads one cache line and
+   not the entries.  Only a hint: the entry holds the key. */
+static ulong                  g_pda_shared_tag[ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ];
+static fd_vm_pda_shared_ent_t g_pda_shared    [ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ];
+
 /* One counter slot per thread that has used the cache.  A slot is
    written by its thread only and never handed back, so the totals can
    be summed at any time from any thread. */
@@ -56,6 +79,7 @@ struct __attribute__((aligned(64))) fd_vm_pda_cache_stat {
   ulong hit_cnt;
   ulong miss_cnt;
   ulong skip_cnt; /* hash-and-curve-check derivations the hits did not have to do */
+  ulong shared_cnt; /* hits the thread owes to the shared table */
 };
 typedef struct fd_vm_pda_cache_stat fd_vm_pda_cache_stat_t;
 
@@ -76,7 +100,9 @@ fd_vm_pda_cache_set_enabled( int enabled ) {
 void
 fd_vm_pda_cache_stats( ulong * out_hit_cnt,
                        ulong * out_miss_cnt,
-                       ulong * out_skip_cnt ) {
+                       ulong * out_skip_cnt,
+                       ulong * out_shared_cnt ) {
+  ulong shared = 0UL;
   ulong hit  = 0UL;
   ulong miss = 0UL;
   ulong skip = 0UL;
@@ -85,10 +111,12 @@ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
     hit  += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].hit_cnt  );
     miss += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].miss_cnt );
     skip += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].skip_cnt );
+    shared += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].shared_cnt );
   }
   *out_hit_cnt  = hit;
   *out_miss_cnt = miss;
-  if( out_skip_cnt ) *out_skip_cnt = skip;
+  if( out_skip_cnt   ) *out_skip_cnt   = skip;
+  if( out_shared_cnt ) *out_shared_cnt = shared;
 }
 
 static inline int
@@ -127,8 +155,9 @@ fd_vm_pda_cache_stat( void ) {
   return stat;
 }
 
-/* fd_vm_pda_cache_key fills key with the derivation inputs and returns
-   the table slot they map to, or NULL if this derivation is not cached
+/* fd_vm_pda_cache_key fills key with the derivation inputs, sets *hash to
+   a hash of them and returns the slot they map to in the thread's own
+   table, or NULL if this derivation is not cached
    (cache off, more than 8 seeds or more than 128 seed bytes).  seed_szs
    are at most FD_VM_PDA_SEED_MEM_MAX each (checked at translation). */
 
@@ -137,7 +166,8 @@ fd_vm_pda_cache_key( fd_vm_pda_cache_ent_t * key,
                      fd_pubkey_t const *     program_id,
                      void const * *          seed_haddrs,
                      ulong const *           seed_szs,
-                     ulong                   seeds_cnt ) {
+                     ulong                   seeds_cnt,
+                     ulong *                 hash ) {
   if( FD_UNLIKELY( seeds_cnt>FD_VM_PDA_CACHE_SEEDS_MAX || !fd_vm_pda_cache_enabled() ) ) return NULL;
 
   ulong seed_bytes = 0UL;
@@ -146,7 +176,8 @@ fd_vm_pda_cache_key( fd_vm_pda_cache_ent_t * key,
     ulong seed_sz = seed_szs[ i ];
     if( FD_UNLIKELY( seed_sz>FD_VM_PDA_SEED_MEM_MAX || seed_bytes+seed_sz>FD_VM_PDA_CACHE_SEED_BYTES_MAX ) ) return NULL;
     key->seed_lens[ i ] = (uchar)seed_sz;
-    if( FD_LIKELY( seed_sz ) ) memcpy( key->flat_seeds + seed_bytes, seed_haddrs[ i ], seed_sz );
+    if(      FD_LIKELY( seed_sz==32UL ) ) memcpy( key->flat_seeds + seed_bytes, seed_haddrs[ i ], 32UL );
+    else if( FD_LIKELY( seed_sz       ) ) memcpy( key->flat_seeds + seed_bytes, seed_haddrs[ i ], seed_sz );
     seed_bytes += seed_sz;
   }
   key->seeds_cnt  = (uchar)seeds_cnt;
@@ -162,6 +193,7 @@ fd_vm_pda_cache_key( fd_vm_pda_cache_ent_t * key,
   MIX( FD_LOAD( ulong, key->program_id+16UL ) );
   for( ulong off=0UL; off<seed_bytes; off+=8UL ) MIX( FD_LOAD( ulong, key->flat_seeds+off ) );
 # undef MIX
+  *hash = h;
   return &t_pda_cache[ h >> (64-FD_VM_PDA_CACHE_LG_ENT_CNT) ];
 }
 
@@ -193,6 +225,124 @@ fd_vm_pda_cache_store( fd_vm_pda_cache_ent_t *       ent,
   memcpy( ent->seed_lens, key->seed_lens, sizeof(key->seed_lens) + sizeof(key->program_id) );
   memcpy( ent->flat_seeds, key->flat_seeds, (ulong)key->seed_bytes );
   if( out_pubkey ) memcpy( ent->out_pubkey, out_pubkey, 32UL );
+}
+
+/* The shared table takes its set from bits of the hash that the threads'
+   own tables do not use, or entries that collide there would here too.
+   0 marks a tag as empty. */
+
+static inline ulong
+fd_vm_pda_shared_set( ulong hash ) {
+  return ( hash>>16 ) & ( FD_VM_PDA_SHARED_SET_CNT-1UL );
+}
+
+/* fd_vm_pda_shared_query copies the shared result for key to ent, the
+   thread's own slot for it, and returns 1, or returns 0 if there is
+   none. */
+
+static int
+fd_vm_pda_shared_query( fd_vm_pda_cache_ent_t *       ent,
+                        fd_vm_pda_cache_ent_t const * key,
+                        ulong                         hash,
+                        int                           is_find ) {
+  ulong set = fd_vm_pda_shared_set( hash );
+  for( ulong way=0UL; way<FD_VM_PDA_SHARED_WAY_CNT; way++ ) {
+    if( FD_LIKELY( FD_VOLATILE_CONST( g_pda_shared_tag[ set ][ way ] )!=( hash|1UL ) ) ) continue;
+    fd_vm_pda_shared_ent_t const * shared = &g_pda_shared[ set ][ way ];
+    ulong seq = __atomic_load_n( &shared->seq, __ATOMIC_ACQUIRE );
+    if( FD_UNLIKELY( seq & 1UL ) ) continue;
+    fd_vm_pda_cache_ent_t copy = shared->ent;
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
+    if( FD_UNLIKELY( __atomic_load_n( &shared->seq, __ATOMIC_RELAXED )!=seq ) ) continue;
+    if( FD_UNLIKELY( !fd_vm_pda_cache_match( &copy, key, is_find ) ) ) continue;
+    *ent = copy;
+    fd_vm_pda_cache_stat()->shared_cnt++;
+    return 1;
+  }
+  return 0;
+}
+
+static void
+fd_vm_pda_shared_insert( fd_vm_pda_cache_ent_t const * ent,
+                         ulong                         hash ) {
+  static FD_TL ulong turn = 0UL;
+  ulong set = fd_vm_pda_shared_set( hash );
+  ulong way = 0UL;
+  while( way<FD_VM_PDA_SHARED_WAY_CNT && FD_VOLATILE_CONST( g_pda_shared_tag[ set ][ way ] ) ) way++;
+  if( way==FD_VM_PDA_SHARED_WAY_CNT ) way = turn++ % FD_VM_PDA_SHARED_WAY_CNT;
+
+  fd_vm_pda_shared_ent_t * shared = &g_pda_shared[ set ][ way ];
+  ulong seq = __atomic_load_n( &shared->seq, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( ( seq & 1UL ) || !__atomic_compare_exchange_n( &shared->seq, &seq, seq+1UL, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ) ) ) return;
+  __atomic_thread_fence( __ATOMIC_RELEASE );
+  shared->ent = *ent;
+  __atomic_store_n( &shared->seq, seq+2UL, __ATOMIC_RELEASE );
+  FD_VOLATILE( g_pda_shared_tag[ set ][ way ] ) = hash|1UL;
+}
+
+/* fd_vm_pda_cache_find returns 1 if ent, the thread's own slot for key,
+   holds the result for it, brought in from the shared table if need
+   be. */
+
+static inline int
+fd_vm_pda_cache_find( fd_vm_pda_cache_ent_t *       ent,
+                      fd_vm_pda_cache_ent_t const * key,
+                      ulong                         hash,
+                      int                           is_find ) {
+  return FD_LIKELY( fd_vm_pda_cache_match( ent, key, is_find ) ) || fd_vm_pda_shared_query( ent, key, hash, is_find );
+}
+
+/* A bump seed search hashes the same message over and over with one byte
+   changed.  fd_vm_pda_search_init hashes up to the last full block
+   before that byte and lays out the padded rest once for each of two
+   bump seeds; fd_vm_pda_search_hash2 finishes both.  The second hash
+   comes nearly free with the first, and is needed half of the time. */
+
+struct fd_vm_pda_search {
+  uint  mid[ 8 ] __attribute__((aligned(16)));
+  uchar tail[ 2 ][ 128 ];
+  ulong bump_off;
+  ulong block_cnt;
+};
+typedef struct fd_vm_pda_search fd_vm_pda_search_t;
+
+static void
+fd_vm_pda_search_init( fd_vm_pda_search_t * search,
+                       fd_sha256_t *        sha,
+                       fd_pubkey_t const *  program_id,
+                       void const * *       seed_haddrs,
+                       ulong const *        seed_szs,
+                       ulong                seeds_cnt ) {
+  fd_sha256_init( sha );
+  for( ulong i=0UL; i<seeds_cnt; i++ ) if( seed_szs[ i ] ) fd_sha256_append( sha, seed_haddrs[ i ], seed_szs[ i ] );
+
+  ulong   used = sha->buf_used; /* in [0,64) */
+  ulong   end  = used+1UL+32UL+21UL;
+  ulong   cnt  = ( end+1UL+8UL+63UL )/64UL;
+  uchar * t    = search->tail[ 0 ];
+  memcpy( search->mid, sha->state, 32UL );
+  memset( t, 0, 128UL );
+  memcpy( t, sha->buf, used );
+  memcpy( t+used+ 1UL, program_id, 32UL );
+  memcpy( t+used+33UL, "ProgramDerivedAddress", 21UL );
+  t[ end ] = 0x80U;
+  FD_STORE( ulong, t+64UL*cnt-8UL, fd_ulong_bswap( sha->bit_cnt+8UL*( 1UL+32UL+21UL ) ) );
+  memcpy( search->tail[ 1 ], t, 128UL );
+  search->bump_off  = used;
+  search->block_cnt = cnt;
+}
+
+static inline void
+fd_vm_pda_search_hash2( fd_vm_pda_search_t * search,
+                        uchar                bump,
+                        fd_pubkey_t          out[ 2 ] ) { /* for bump and bump-1 */
+  uint state[ 2 ][ 8 ] __attribute__((aligned(16)));
+  memcpy( state[ 0 ], search->mid, 32UL );
+  memcpy( state[ 1 ], search->mid, 32UL );
+  search->tail[ 0 ][ search->bump_off ] = bump;
+  search->tail[ 1 ][ search->bump_off ] = (uchar)( bump-1U );
+  fd_sha256_core2( state[ 0 ], state[ 1 ], search->tail[ 0 ], search->tail[ 1 ], search->block_cnt );
+  for( ulong i=0UL; i<2UL; i++ ) for( ulong j=0UL; j<8UL; j++ ) out[ i ].ui[ j ] = fd_uint_bswap( state[ i ][ j ] );
 }
 
 /* fd_compute_pda derives a PDA given:
@@ -291,10 +441,11 @@ fd_vm_derive_pda_memo( fd_vm_t *           vm,
                        ulong *             seed_szs,
                        ulong               seeds_cnt,
                        fd_pubkey_t *       out ) {
+  ulong                   hash = 0UL;
   fd_vm_pda_cache_ent_t   key[1];
-  fd_vm_pda_cache_ent_t * ent = fd_vm_pda_cache_key( key, program_id, seed_haddrs, seed_szs, seeds_cnt );
+  fd_vm_pda_cache_ent_t * ent = fd_vm_pda_cache_key( key, program_id, seed_haddrs, seed_szs, seeds_cnt, &hash );
 
-  if( FD_LIKELY( ent && fd_vm_pda_cache_match( ent, key, 0 ) ) ) {
+  if( FD_LIKELY( ent && fd_vm_pda_cache_find( ent, key, hash, 0 ) ) ) {
     fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();
     stat->hit_cnt++;
     stat->skip_cnt++;
@@ -311,8 +462,11 @@ fd_vm_derive_pda_memo( fd_vm_t *           vm,
   int err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, NULL, out );
   if( ent ) {
     fd_vm_pda_cache_stat()->miss_cnt++;
-    if(      err==FD_VM_SUCCESS                 ) fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE,      0, out  );
-    else if( err==FD_VM_SYSCALL_ERR_INVALID_PDA ) fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE_ONCV, 0, NULL );
+    if( FD_LIKELY( err==FD_VM_SUCCESS || err==FD_VM_SYSCALL_ERR_INVALID_PDA ) ) {
+      if( FD_LIKELY( !err ) ) fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE,      0, out  );
+      else                    fd_vm_pda_cache_store( ent, key, FD_VM_PDA_CACHE_CREATE_ONCV, 0, NULL );
+      fd_vm_pda_shared_insert( ent, hash );
+    }
   }
   return err;
 }
@@ -476,12 +630,7 @@ fd_vm_syscall_sol_try_find_program_address( void *  _vm,
   FD_VM_CU_UPDATE( vm, FD_VM_CREATE_PROGRAM_ADDRESS_UNITS );
 
   /* Similar to create_program_address but appends a 1 byte nonce that
-     decrements from 255 down to 1 until a valid PDA is found.
-
-     TODO: Solana Labs recomputes the SHA hash for each iteration here.  We
-     can leverage SHA's streaming properties to precompute all but the last
-     two blocks (1 data, 0 or 1 padding). PROBABLY NEED TO ADD CHECKPT / RESTORE
-     CALLS TO SHA TO SUPPORT THIS)*/
+     decrements from 255 down to 1 until a valid PDA is found. */
 
   uchar bump_seed[1];
 
@@ -511,10 +660,11 @@ fd_vm_syscall_sol_try_find_program_address( void *  _vm,
      A hit charges the same, provided the budget covers it; if not, the
      loop runs and exhausts the budget at the iteration it always
      would. */
+  ulong                   cache_hash = 0UL;
   fd_vm_pda_cache_ent_t   cache_key[1];
-  fd_vm_pda_cache_ent_t * cache_ent = fd_vm_pda_cache_key( cache_key, program_id, seed_haddrs, seed_szs, seeds_cnt );
+  fd_vm_pda_cache_ent_t * cache_ent = fd_vm_pda_cache_key( cache_key, program_id, seed_haddrs, seed_szs, seeds_cnt, &cache_hash );
   if( cache_ent ) {
-    if( fd_vm_pda_cache_match( cache_ent, cache_key, 1 ) ) {
+    if( fd_vm_pda_cache_find( cache_ent, cache_key, cache_hash, 1 ) ) {
       ulong reject_cost = (255UL - (ulong)cache_ent->bump) * FD_VM_CREATE_PROGRAM_ADDRESS_UNITS;
       if( FD_LIKELY( vm->cu>=reject_cost ) ) {
         vm->cu      -= reject_cost;
@@ -538,22 +688,32 @@ fd_vm_syscall_sol_try_find_program_address( void *  _vm,
   }
 
   if( !found ) {
+    /* With 16 seeds there is no room for a bump seed, and every
+       derivation of the search fails (see fd_vm_derive_pda). */
+    int                can_derive = seeds_cnt<FD_VM_PDA_SEEDS_MAX;
+    fd_vm_pda_search_t search[1];
+    fd_pubkey_t        pair[2];
+    if( FD_LIKELY( can_derive ) ) fd_vm_pda_search_init( search, vm->sha, program_id, seed_haddrs, seed_szs, seeds_cnt );
+
     for( ulong i=0UL; i<255UL; i++ ) {
       bump_seed[0] = (uchar)(255UL - i);
 
-      err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
-
       /* Stop looking if we have found a valid PDA */
-      if( FD_LIKELY( err==FD_VM_SUCCESS ) ) {
-        found = 1;
-        break;
-      } else if( FD_UNLIKELY( err!=FD_VM_SYSCALL_ERR_INVALID_PDA ) ) {
-        return err;
+      if( FD_LIKELY( can_derive ) ) {
+        if( !( i & 1UL ) ) fd_vm_pda_search_hash2( search, bump_seed[0], pair );
+        if( FD_LIKELY( !fd_ed25519_point_validate( pair[ i & 1UL ].key ) ) ) {
+          *derived = pair[ i & 1UL ];
+          found    = 1;
+          break;
+        }
       }
 
       FD_VM_CU_UPDATE( vm, FD_VM_CREATE_PROGRAM_ADDRESS_UNITS );
     }
-    if( found && cache_ent ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_FIND, bump_seed[0], derived );
+    if( found && cache_ent ) {
+      fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_FIND, bump_seed[0], derived );
+      fd_vm_pda_shared_insert( cache_ent, cache_hash );
+    }
   }
 
   if( FD_UNLIKELY( !found ) ) {

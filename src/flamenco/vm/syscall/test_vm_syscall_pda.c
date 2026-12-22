@@ -1,7 +1,8 @@
-#include "fd_vm_syscall.h"
+#include "fd_vm_syscall_pda.c" /* for the shared table */
 #include "../test_vm_util.h"
 #include "../../../ballet/ed25519/fd_curve25519.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 
 /* test_vm_syscall_pda checks sol_try_find_program_address and
@@ -188,7 +189,7 @@ test_find_random( fd_rng_t * rng ) {
   static pda_obs_t ref[1];
   ulong const CU = 100000000UL;
   ulong hit0, miss0, hit1, miss1;
-  fd_vm_pda_cache_stats( &hit0, &miss0, NULL );
+  fd_vm_pda_cache_stats( &hit0, &miss0, NULL, NULL );
 
   ulong cacheable = 0UL;
   for( ulong iter=0UL; iter<3000UL; iter++ ) {
@@ -210,7 +211,7 @@ test_find_random( fd_rng_t * rng ) {
   }
 
   /* The warm run of every cacheable case, and nothing else, is a hit */
-  fd_vm_pda_cache_stats( &hit1, &miss1, NULL );
+  fd_vm_pda_cache_stats( &hit1, &miss1, NULL, NULL );
   FD_TEST( cacheable>500UL && cacheable<2500UL );
   FD_TEST( hit1 - hit0==cacheable );
   FD_TEST( miss1 - miss0==cacheable );
@@ -246,9 +247,9 @@ test_find_cu_edges( fd_rng_t * rng ) {
         fd_vm_pda_cache_set_enabled( 0 );
         run_find( in, cu, HEAP_VADDR + OFF_OUT, HEAP_VADDR + OFF_BUMP, ref );
         fd_vm_pda_cache_set_enabled( 1 );
-        fd_vm_pda_cache_stats( &hit0, &miss0, NULL );
+        fd_vm_pda_cache_stats( &hit0, &miss0, NULL, NULL );
         run_find( in, cu, HEAP_VADDR + OFF_OUT, HEAP_VADDR + OFF_BUMP, hit );
-        fd_vm_pda_cache_stats( &hit1, &miss1, NULL );
+        fd_vm_pda_cache_stats( &hit1, &miss1, NULL, NULL );
         obs_eq( ref, hit, "try_find budget sweep" );
 
         if( cu>=need ) {
@@ -280,9 +281,9 @@ test_find_seed_count_quirks( fd_rng_t * rng ) {
     for( ulong i=0UL; i<16UL; i++ ) in->seed_sz[ i ] = rep ? fd_rng_ulong_roll( rng, 33UL ) : 0UL;
 
     ulong hit0, miss0, hit1, miss1;
-    fd_vm_pda_cache_stats( &hit0, &miss0, NULL );
+    fd_vm_pda_cache_stats( &hit0, &miss0, NULL, NULL );
     find_3way( in, CU, HEAP_VADDR + OFF_OUT, HEAP_VADDR + OFF_BUMP, ref );
-    fd_vm_pda_cache_stats( &hit1, &miss1, NULL );
+    fd_vm_pda_cache_stats( &hit1, &miss1, NULL, NULL );
     FD_TEST( ref->ret==FD_VM_SUCCESS && ref->r0==1UL );
     FD_TEST( ref->cu==CU - 256UL*U );
     FD_TEST( hit1==hit0 && miss1==miss0 );
@@ -428,14 +429,14 @@ test_skip_count_and_cost( fd_rng_t * rng ) {
   ulong h0, m0, s0, h1, m1, s1;
   long  warm_ns = 0L;
   fd_vm_pda_cache_set_enabled( 1 );
-  fd_vm_pda_cache_stats( &h0, &m0, &s0 );
+  fd_vm_pda_cache_stats( &h0, &m0, &s0, NULL );
   for( ulong i=0UL; i<N; i++ ) {
     run_find( &ins[ i ], CU, HEAP_VADDR + OFF_OUT, HEAP_VADDR + OFF_BUMP, obs );
     long t2 = fd_log_wallclock();
     run_find( &ins[ i ], CU, HEAP_VADDR + OFF_OUT, HEAP_VADDR + OFF_BUMP, obs );
     warm_ns += fd_log_wallclock() - t2;
   }
-  fd_vm_pda_cache_stats( &h1, &m1, &s1 );
+  fd_vm_pda_cache_stats( &h1, &m1, &s1, NULL );
   FD_TEST( h1 - h0==(ulong)N && m1 - m0==(ulong)N );
   FD_TEST( s1 - s0==expect_skip );
 
@@ -509,6 +510,113 @@ test_create( fd_rng_t * rng ) {
   }
 }
 
+/* The table all threads share.  THREAD_CNT threads derive addresses out
+   of one pool, too large for either table, so that entries are read,
+   replaced and fought over all the time.  Whatever a thread gets must be
+   what the definition says, and some of it must have come from others. */
+
+#define SHARED_THREAD_CNT (8UL)
+#define SHARED_POOL_CNT   (60000UL)
+
+typedef struct {
+  uchar seed[ 2 ][ 32 ];
+  uchar addr[ 32 ];
+  int   valid;
+} shared_case_t;
+
+static shared_case_t g_shared_pool[ SHARED_POOL_CNT ];
+static fd_pubkey_t   g_shared_prog;
+
+static void *
+shared_thread( void * arg ) {
+  static FD_TL fd_vm_t vm[1]; /* only its hash state is used */
+  fd_sha256_t _sha[1];
+  fd_rng_t    _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)(ulong)arg, 0UL ) );
+  vm->sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  for( ulong iter=0UL; iter<300000UL; iter++ ) {
+    /* Mostly a corner of the pool that everyone wants at the same time */
+    ulong                 span = ( iter & 3UL ) ? 5000UL : SHARED_POOL_CNT;
+    shared_case_t const * c    = &g_shared_pool[ fd_rng_ulong_roll( rng, span ) ];
+    void const *          seeds[ 2 ] = { c->seed[ 0 ], c->seed[ 1 ] };
+    ulong                 szs  [ 2 ] = { 32UL, 32UL };
+    fd_pubkey_t           out[1];
+    int err = fd_vm_derive_pda_memo( vm, &g_shared_prog, seeds, szs, 2UL, out );
+    FD_TEST( err==( c->valid ? FD_VM_SUCCESS : FD_VM_SYSCALL_ERR_INVALID_PDA ) );
+    if( c->valid ) FD_TEST( !memcmp( out->uc, c->addr, 32UL ) );
+  }
+  return NULL;
+}
+
+static void
+test_shared( fd_rng_t * rng ) {
+  for( ulong j=0UL; j<32UL; j++ ) g_shared_prog.uc[ j ] = fd_rng_uchar( rng );
+  for( ulong i=0UL; i<SHARED_POOL_CNT; i++ ) {
+    shared_case_t * c = &g_shared_pool[ i ];
+    pda_in_t in[1] = {0};
+    in->seeds_cnt = 2UL;
+    memcpy( in->prog, g_shared_prog.uc, 32UL );
+    for( ulong k=0UL; k<2UL; k++ ) {
+      in->seed_sz[ k ] = 32UL;
+      for( ulong j=0UL; j<32UL; j++ ) in->seed[ k ][ j ] = c->seed[ k ][ j ] = fd_rng_uchar( rng );
+    }
+    c->valid = ref_derive( in, 0, 0, c->addr );
+  }
+  fd_vm_pda_cache_set_enabled( 1 );
+  ulong hit0, miss0, shared0, hit1, miss1, shared1;
+  fd_vm_pda_cache_stats( &hit0, &miss0, NULL, &shared0 );
+  pthread_t thread[ SHARED_THREAD_CNT ];
+  for( ulong t=0UL; t<SHARED_THREAD_CNT; t++ ) FD_TEST( !pthread_create( &thread[ t ], NULL, shared_thread, (void *)( t+1UL ) ) );
+  for( ulong t=0UL; t<SHARED_THREAD_CNT; t++ ) FD_TEST( !pthread_join( thread[ t ], NULL ) );
+  fd_vm_pda_cache_stats( &hit1, &miss1, NULL, &shared1 );
+  FD_TEST( ( hit1-hit0 )+( miss1-miss0 )==SHARED_THREAD_CNT*300000UL );
+  FD_TEST( shared1-shared0>100000UL );
+  FD_LOG_NOTICE(( "%lu threads: %lu hits, of these %lu from the shared table, %lu derived", SHARED_THREAD_CNT, hit1-hit0, shared1-shared0, miss1-miss0 ));
+}
+
+/* All threads write and read one set of the shared table under one hash,
+   which no real pair of keys would share.  Entries are then overwritten
+   while they are read all the time.  A reader may find nothing, but must
+   never get a key with the address of another. */
+
+#define TORN_KEY_CNT (7UL)
+
+static fd_vm_pda_cache_ent_t g_torn[ TORN_KEY_CNT ];
+
+static void *
+torn_thread( void * arg ) {
+  ulong const hash = 0x123456789abcdef0UL;
+  ulong       hit  = 0UL;
+  ulong       x    = (ulong)arg;
+  for( ulong iter=0UL; iter<1000000UL; iter++ ) {
+    x = x*6364136223846793005UL+1442695040888963407UL;
+    fd_vm_pda_cache_ent_t const * want = &g_torn[ ( x>>33 )%TORN_KEY_CNT ];
+    if( ( x>>60 )<4UL ) { fd_vm_pda_shared_insert( want, hash ); continue; }
+    fd_vm_pda_cache_ent_t got[1];
+    if( !fd_vm_pda_shared_query( got, want, hash, 1 ) ) continue;
+    FD_TEST( got->bump==want->bump && !memcmp( got->out_pubkey, want->out_pubkey, 32UL ) );
+    hit++;
+  }
+  return (void *)hit;
+}
+
+static void
+test_shared_torn( void ) {
+  for( ulong i=0UL; i<TORN_KEY_CNT; i++ ) {
+    fd_vm_pda_cache_ent_t * e = &g_torn[ i ];
+    memset( e, (int)( i+1UL ), sizeof(*e) );
+    e->valid = FD_VM_PDA_CACHE_FIND;
+    e->seeds_cnt = 4;
+    memset( e->seed_lens, 0, sizeof(e->seed_lens) ); memset( e->seed_lens, 32, 4UL );
+    e->seed_bytes = 128;
+  }
+  pthread_t thread[ SHARED_THREAD_CNT ];
+  ulong     hit = 0UL;
+  for( ulong t=0UL; t<SHARED_THREAD_CNT; t++ ) FD_TEST( !pthread_create( &thread[ t ], NULL, torn_thread, (void *)( t+1UL ) ) );
+  for( ulong t=0UL; t<SHARED_THREAD_CNT; t++ ) { void * r; FD_TEST( !pthread_join( thread[ t ], &r ) ); hit += (ulong)r; }
+  FD_LOG_NOTICE(( "one set, %lu keys: %lu results read whole", TORN_KEY_CNT, hit ));
+  FD_TEST( hit );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -556,6 +664,9 @@ main( int     argc,
   test_find_key_exactness( rng );
   FD_LOG_NOTICE(( "try_find: more searches than table slots" ));
   test_find_eviction( rng );
+  FD_LOG_NOTICE(( "threads sharing what they derive" ));
+  test_shared( rng );
+  test_shared_torn();
   FD_LOG_NOTICE(( "create: random derivations, both outcomes, and no crosstalk with try_find" ));
   test_create( rng );
   FD_LOG_NOTICE(( "derivations avoided are counted exactly; cost of a search" ));
