@@ -11,6 +11,10 @@ be signed, and writes synthetic blocks that bench_spans.py replays with
   lattice  every transaction sells into one pool and buys from another;
            successive runs of transactions pair the pools differently
   wide     256 clones of one pool that share no writable account
+  venues   swaps across PumpSwap, Orca Whirlpool and Pump.fun, two venues
+           per transaction, between quote updates of a prop AMM's maker
+  wide-wsol  256 clones quoted in wrapped SOL, which share the protocol's
+           fee accounts as every such pool on mainnet does
 
 Usage:
   defi_gauntlet.py gen --cap-dir DIR --out-dir DIR --topology serial --txns 2048
@@ -125,6 +129,10 @@ ATA_PROG = b58dec("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
 WSOL = b58dec("So11111111111111111111111111111111111111112")
 PAMM = b58dec("pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA")
 PUMP = b58dec("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
+WHIRL = b58dec("whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc")
+DAMM = b58dec("dammHkt7jmytvbS3nHTxQNEcP59aE57nxwV21YdqEDN")
+MEMO = b58dec("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr")
+FEES = b58dec("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
 BUDGET = b58dec("ComputeBudget111111111111111111111111111111")
 ALT_PROG = b58dec("AddressLookupTab1e1111111111111111111111111")
 
@@ -162,6 +170,7 @@ GLOBALS = {pda([b"global_volume_accumulator"], PAMM)[0], pda([b"global_config"],
 # Capture
 # ---------------------------------------------------------------------------
 
+WHIRL_SWAP, WHIRL_SWAP_V2 = bytes.fromhex("f8c69e91e17587c8"), bytes.fromhex("2b04ed0b1ac91e62")
 SELL = bytes.fromhex("33e685a4017f83ad")
 BUY = bytes.fromhex("66063d1201daebea")
 BUY_EXACT_IN = bytes.fromhex("c62e1552b4d9e870")
@@ -170,6 +179,9 @@ BUY_EXACT_IN = bytes.fromhex("c62e1552b4d9e870")
 POOL, USER, CONFIG, BASE_MINT, QUOTE_MINT, USER_BASE, USER_QUOTE = range(7)
 POOL_BASE, POOL_QUOTE, FEE_RCPT, FEE_RCPT_ATA, BASE_PROG, QUOTE_PROG = range(7, 13)
 CREATOR_ATA, CREATOR_AUTH = 17, 18
+
+
+VENUES = {PAMM, PUMP, WHIRL, DAMM}
 
 
 class Account:
@@ -245,10 +257,9 @@ def scan_txn(b, r):
                     elif h == 3:
                         o = rd_packed(b, y)
                 alts.append((t, w, o))
-    if not any(keys[p] == PAMM and d[:8] in (SELL, BUY, BUY_EXACT_IN) for p, _, d in ixs if p < len(keys)):
+    if not any(keys[p] in VENUES for p, _, _ in ixs if p < len(keys)):
         return None
-    return keys, hdr, alts, [(a, d) for p, a, d in ixs
-                             if p < len(keys) and keys[p] == PAMM and d[:8] in (SELL, BUY, BUY_EXACT_IN)]
+    return keys, hdr, alts, [(keys[p], a, d) for p, a, d in ixs if p < len(keys)]
 
 
 class Capture:
@@ -257,6 +268,7 @@ class Capture:
     def __init__(self, cap_dir, jobs):
         self.paths = sorted(Path(cap_dir).glob("block-*.blockctx"), key=lambda p: int(p.stem.split("-")[1]))
         self.loc, self.swaps, tables, raw = {}, [], {}, []
+        self.txns = []  # [(program, [(key, writable)], data)] of every transaction that calls a venue directly
         with ProcessPoolExecutor(jobs) as ex:
             for path, (accs, tabs, swaps) in zip(self.paths, ex.map(scan_slot, map(str, self.paths))):
                 for k, v in accs.items():
@@ -277,8 +289,10 @@ class Capture:
                         wr.append(part == 1)
             if bad:
                 continue
-            for a, d in ixs:
-                self.swaps.append(([full[i] for i in a], [wr[i] for i in a], d))
+            for prog, a, d in ixs:
+                if prog == PAMM and d[:8] in (SELL, BUY, BUY_EXACT_IN):
+                    self.swaps.append(([full[i] for i in a], [wr[i] for i in a], d))
+            self.txns.append((hdr[0], full[:hdr[0]], [(prog, [(full[i], wr[i]) for i in a], d) for prog, a, d in ixs]))
 
     def __contains__(self, key):
         return key in self.loc
@@ -365,15 +379,18 @@ def token_account(proto, mint, owner, amount, native):
     return Account(lam, 0, proto.owner, bytes(d))
 
 
-def clone_pool(cap, src, idx):
+def clone_pool(cap, src, idx, keep_quote=False):
     """Copies a pool under new mints, with every derived address re-derived.
 
     Fee accounts belong to (recipient, quote mint), so a new quote mint
-    is what keeps two clones from sharing a writable account."""
+    is what keeps two clones from sharing a writable account.  With
+    keep_quote the clone stays a wrapped SOL pool with a coin creator of
+    its own, as on mainnet: the protocol's fee accounts are then the
+    writable accounts the clones share."""
     base = hashlib.sha256(b"gauntlet base mint %d" % idx).digest()
-    quote = hashlib.sha256(b"gauntlet quote mint %d" % idx).digest()
     keys = src.buy[0]
     old_base, old_quote = keys[BASE_MINT], keys[QUOTE_MINT]
+    quote = old_quote if keep_quote else hashlib.sha256(b"gauntlet quote mint %d" % idx).digest()
     bprog, qprog = keys[BASE_PROG], keys[QUOTE_PROG]
     pool = cap.get(src.key)
     d = bytearray(pool.data)
@@ -384,16 +401,27 @@ def clone_pool(cap, src, idx):
     d[8], d[11:43], d[43:75], d[75:107], d[139:171], d[171:203] = bump, creator, base, quote, pb, pq
     sub = {src.key: key, old_base: base, old_quote: quote, keys[POOL_BASE]: pb, keys[POOL_QUOTE]: pq,
            pda([b"pool-v2", old_base], PAMM)[0]: pda([b"pool-v2", base], PAMM)[0]}
-    new = {key: Account(pool.lamports, 0, PAMM, bytes(d))}
-    qm = cap.get(old_quote)
-    new[quote] = Account(qm.lamports, 0, qm.owner, qm.data)
+    new = {}
+    if keep_quote:
+        old_auth = pda([b"creator_vault", bytes(d[211:243])], PAMM)[0]
+        if keys[CREATOR_AUTH] != old_auth or keys[CREATOR_ATA] != ata(old_auth, quote, qprog):
+            raise ValueError("unexpected coin creator accounts")
+        d[211:243] = hashlib.sha256(b"gauntlet coin creator %d" % idx).digest()
+        auth = pda([b"creator_vault", bytes(d[211:243])], PAMM)[0]
+        a = cap.get(keys[CREATOR_ATA])
+        sub[old_auth], sub[keys[CREATOR_ATA]] = auth, ata(auth, quote, qprog)
+        new[sub[keys[CREATOR_ATA]]] = token_account(a, quote, auth, token_amount(a), True)
+    else:
+        qm = cap.get(old_quote)
+        new[quote] = Account(qm.lamports, 0, qm.owner, qm.data)
+    new[key] = Account(pool.lamports, 0, PAMM, bytes(d))
     bm = cap.get(old_base)
     new[base] = Account(bm.lamports, 0, bm.owner, bm.data.replace(old_base, base))
     for old, mint, addr in ((keys[POOL_BASE], base, pb), (keys[POOL_QUOTE], quote, pq)):
         a = cap.get(old)
-        new[addr] = token_account(a, mint, key, token_amount(a), False)
-    # Fee and creator accounts of the quote mint
-    for tmpl in (src.buy[0], src.sell[0]):
+        new[addr] = token_account(a, mint, key, token_amount(a), keep_quote and mint == quote)
+    # Fee and creator accounts of a new quote mint
+    for tmpl in () if keep_quote else (src.buy[0], src.sell[0]):
         for i, k in enumerate(tmpl):
             m = cap.meta(k)
             if i <= POOL_QUOTE or k in sub or k in user_roles(tmpl) or not m or m[1] != TOKEN or m[2] != 165:
@@ -418,6 +446,155 @@ def clone_pool(cap, src, idx):
 
 
 # ---------------------------------------------------------------------------
+# Other venues.  Each has leg( i, sell, user, revert ), which gives an instruction
+# that takes (sell) or pays SOL and the token accounts the trader needs for it.
+# ---------------------------------------------------------------------------
+
+
+class WhirlPool:
+    """An Orca Whirlpool with wrapped SOL as token A, traded through swap_v2.
+
+    Swaps are small enough to stay within the tick arrays of the captured swap."""
+
+    def __init__(self, cap, key, ticks):
+        self.cap, self.key, self.ticks = cap, key, ticks
+        d = cap.get(key).data
+        self.mints, self.vaults = (d[101:133], d[181:213]), (d[133:165], d[213:245])
+        self.progs = [cap.meta(m)[1] for m in self.mints]
+        self.reserves = [token_amount(cap.get(v)) for v in self.vaults]
+
+    def static(self):
+        return [self.key, *self.mints, *self.vaults, *self.ticks, pda([b"oracle", self.key], WHIRL)[0], MEMO]
+
+    def leg(self, i, sell, user, revert):
+        a_to_b = not sell  # paying SOL sells token A
+        amt = min(self.reserves[0 if a_to_b else 1] // 5_000_000, 10**7) + 1 + i % 977
+        atas = [ata(user, m, p) for m, p in zip(self.mints, self.progs)]
+        metas = [(self.progs[0], 0), (self.progs[1], 0), (MEMO, 0), (user, 1), (self.key, 1), (self.mints[0], 0), (self.mints[1], 0),
+                 (atas[0], 1), (self.vaults[0], 1), (atas[1], 1), (self.vaults[1], 1), *((t, 1) for t in self.ticks),
+                 (pda([b"oracle", self.key], WHIRL)[0], 1)]
+        data = WHIRL_SWAP_V2 + amt.to_bytes(8, "little") + (U64_MAX if revert else 0).to_bytes(8, "little") + bytes(16) + bytes([1, a_to_b, 0])
+        accs = {atas[k]: token_account(self.cap.get(self.vaults[k]), self.mints[k], user, 10**9 if k == 0 else amt * 10, k == 0) for k in (0, 1)}
+        return (WHIRL, metas, data), accs
+
+
+class PumpCurve:
+    """A Pump.fun bonding curve with a captured buy and sell."""
+
+    MINT, CURVE_ATA, USER_ATA, USER, BUY_PROG, SELL_PROG = 2, 4, 5, 6, 8, 9
+
+    def __init__(self, cap, key, buy, sell):
+        self.cap, self.key, self.buy, self.sell = cap, key, buy, sell
+
+    def static(self):
+        out = []
+        for metas, _ in (self.buy, self.sell):
+            own = self.roles(metas)
+            out += [k for k, _ in metas if k not in own]
+        return out
+
+    def roles(self, metas):
+        u, mint = metas[self.USER][0], metas[self.MINT][0]
+        prog = metas[self.BUY_PROG if metas is self.buy[0] else self.SELL_PROG][0]
+        return {u: lambda n: n, ata(u, mint, prog): lambda n: ata(n, mint, prog),
+                pda([b"user_volume_accumulator", u], PUMP)[0]: lambda n: pda([b"user_volume_accumulator", n], PUMP)[0]}
+
+    def leg(self, i, sell, user, revert):
+        metas, d = self.sell if sell else self.buy
+        own = self.roles(metas)
+        amt = 10**9 + i % 977
+        limit = (U64_MAX if sell else 1) if revert else (0 if sell else 10**9)
+        new = [(own[k](user) if k in own else k, w) for k, w in metas]
+        proto = self.cap.get(metas[self.CURVE_ATA][0])
+        accs = {new[self.USER_ATA][0]: token_account(proto, metas[self.MINT][0], user, amt * 10, False)}
+        return (PUMP, new, d[:8] + amt.to_bytes(8, "little") + limit.to_bytes(8, "little") + d[24:]), accs
+
+
+class PumpSwapPool:
+    """A Pool as one leg of a transaction across venues"""
+
+    def __init__(self, cap, pool):
+        self.cap, self.pool, self.key = cap, pool, pool.key
+
+    def static(self):
+        return static_keys([self.pool], _G["fee_alts"])
+
+    def leg(self, i, sell, user, revert):
+        t = self.pool.sell if sell else self.pool.buy
+        accs = trader_accounts(self.cap, self.pool, t, user, self.pool.base_reserve // 1000, self.pool.quote_reserve // 100)
+        return leg(self.pool, sell, i, user, _G["fee_alts"][i % len(_G["fee_alts"])], revert), accs
+
+
+def find_whirlpools(cap):
+    n, ticks = {}, {}
+    for _, _, ixs in cap.txns:
+        for prog, metas, d in ixs:
+            if prog == WHIRL and d[:8] in (WHIRL_SWAP, WHIRL_SWAP_V2):
+                v2 = d[:8] == WHIRL_SWAP_V2
+                key, t = metas[4 if v2 else 2][0], [k for k, _ in (metas[11:14] if v2 else metas[7:10])]
+                if key in cap and all(k in cap for k in t):
+                    n[key] = n.get(key, 0) + 1
+                    ticks.setdefault(key, t)
+    out = []
+    for key in sorted(ticks, key=lambda k: (-n[k], k)):
+        d = cap.get(key).data
+        mints = d[101:133], d[181:213]
+        if mints[0] == WSOL and all(k in cap for k in (*mints, d[133:165], d[213:245])) and cap.meta(mints[1])[1] == TOKEN:
+            out.append(WhirlPool(cap, key, ticks[key]))
+    return out
+
+
+def find_curves(cap):
+    seen = {}
+    for _, _, ixs in cap.txns:
+        for prog, metas, d in ixs:
+            if prog == PUMP and d[:8] in (SELL, BUY) and len(metas) == (16 if d[:8] == SELL else 18):
+                seen.setdefault(metas[PumpCurve.MINT][0], {}).setdefault(d[:8], []).append((metas, d))
+    out = []
+    for key, v in seen.items():
+        good = {}
+        for disc, lst in v.items():
+            for metas, d in lst:
+                user_ata = ata(metas[PumpCurve.USER][0], key, metas[PumpCurve.BUY_PROG if disc == BUY else PumpCurve.SELL_PROG][0])
+                if metas[PumpCurve.CURVE_ATA][0] in cap and metas[3][0] in cap and metas[PumpCurve.USER_ATA][0] == user_ata:
+                    good.setdefault(disc, (metas, d))
+        if len(good) == 2:
+            out.append((len(v[SELL]) + len(v[BUY]), key, PumpCurve(cap, key, good[BUY], good[SELL])))
+    return [c for _, _, c in sorted(out, key=lambda x: (-x[0], x[1]))]
+
+
+def maker_updates(cap, want, world):
+    """The prop AMM maker's captured quote updates, in order, for generated keys.
+
+    The program knows its makers by address, so the addresses are
+    replaced in its accounts as well."""
+    picked, keys = [], {}
+    for nsig, signers, ixs in cap.txns:
+        if len(picked) == want:
+            break
+        if any(p not in (DAMM, BUDGET) for p, _, _ in ixs) or not any(p == DAMM and d[:8].hex() == "33c29baf6d82606a" for p, _, d in ixs):
+            continue
+        for k in signers:
+            keys.setdefault(k, hashlib.sha256(b"gauntlet maker " + k).digest())
+        picked.append((signers, ixs))
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    new = {k: Ed25519PrivateKey.from_private_bytes(v).public_key().public_bytes_raw() for k, v in keys.items()}
+    for _, ixs in picked:
+        for _, metas, _ in ixs:
+            for k, _ in metas:
+                if k in cap and k not in new and k not in world:
+                    a = cap.get(k)
+                    if a.owner == DAMM:
+                        for o, n in new.items():
+                            a.data = a.data.replace(o, n)
+                    world[k] = a
+    for k, n in new.items():
+        world[n] = Account(10**12, 0, SYSTEM, b"")
+    return [([keys[k] for k in signers], [new[k] for k in signers],
+             [(p, [(new.get(k, k), w) for k, w in metas], d) for p, metas, d in ixs]) for signers, ixs in picked]
+
+
+# ---------------------------------------------------------------------------
 # Transactions
 # ---------------------------------------------------------------------------
 
@@ -430,11 +607,11 @@ def compact(n):
     return wr_varint(n)
 
 
-def build_txn(seed, payer, ixs, blockhash, table_key, table_idx):
-    """Signed v0 transaction. ixs: [(program, [(key, writable)], data)]."""
+def build_txn(seeds, signers, ixs, blockhash, table_key, table_idx):
+    """Signed v0 transaction. ixs: [(program, [(key, writable)], data)]. The first signer pays."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-    wr, order = {payer: True}, [payer]
+    wr, order = {k: True for k in signers}, list(signers)
     for prog, metas, _ in ixs:
         for k, w in metas:
             if k not in wr:
@@ -445,7 +622,7 @@ def build_txn(seed, payer, ixs, blockhash, table_key, table_idx):
         if p not in wr:
             order.append(p)
             wr[p] = False
-    looked = [k for k in order if k in table_idx and k != payer and k not in progs]
+    looked = [k for k in order if k in table_idx and k not in signers and k not in progs]
     lw = [k for k in looked if wr[k]]
     lr = [k for k in looked if not wr[k]]
     static = [k for k in order if k not in set(looked)]
@@ -453,7 +630,7 @@ def build_txn(seed, payer, ixs, blockhash, table_key, table_idx):
     sr = [k for k in static if not wr[k]]
     static = sw + sr
     pos = {k: i for i, k in enumerate(static + lw + lr)}
-    hdr = (1, 0, len(sr))
+    hdr = (len(signers), 0, len(sr))
     msg = bytes([0x80, *hdr]) + compact(len(static)) + b"".join(static) + blockhash + compact(len(ixs))
     pb_ix = []
     for prog, metas, data in ixs:
@@ -469,14 +646,14 @@ def build_txn(seed, payer, ixs, blockhash, table_key, table_idx):
         pb_alt = pb_bytes(7, pb_bytes(1, table_key) + (pb_bytes(2, pw) if pw else b"") + (pb_bytes(3, pr) if pr else b""))
     else:
         msg += compact(0)
-    sig = Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
-    wire = compact(1) + sig + msg
+    sigs = [Ed25519PrivateKey.from_private_bytes(s).sign(msg) for s in seeds]
+    wire = compact(len(sigs)) + b"".join(sigs) + msg
     if len(wire) > 1232:
         raise ValueError(f"transaction of {len(wire)} bytes")
     pb_hdr = pb_uint(1, hdr[0]) + pb_uint(2, hdr[1]) + pb_uint(3, hdr[2])
     pb_msg = pb_bytes(2, pb_hdr) + b"".join(pb_bytes(3, k) for k in static) + pb_bytes(5, blockhash)
     pb_msg += b"".join(pb_ix) + pb_alt  # version 0 is the absent field
-    return pb_bytes(1, pb_bytes(1, pb_msg) + pb_bytes(2, hashlib.sha256(msg).digest()) + pb_bytes(4, sig)), wire
+    return pb_bytes(1, pb_bytes(1, pb_msg) + pb_bytes(2, hashlib.sha256(msg).digest()) + b"".join(pb_bytes(4, x) for x in sigs)), wire
 
 
 def swap_ix(tmpl, user, u64a, u64b, fee_alt):
@@ -571,10 +748,12 @@ def _make(i):
     revert = i % g["revert_every"] == g["revert_every"] - 1 if g["revert_every"] else False
     accs = {user: Account(1_000_000_000, 0, SYSTEM, b"")}
     fee_alt = g["fee_alts"][i % len(g["fee_alts"])]
+    if topo == "venues":
+        return _make_venues(i, seed, user, accs, revert)
     if topo == "lattice":
         a, b = lattice_pair(i, n)
         legs = [(pools[a], True), (pools[b], False)]
-    elif topo == "wide":
+    elif topo in ("wide", "wide-wsol"):
         legs = [(pools[i % n], bool(i // n & 1))]
     else:
         legs = [(pools[0], bool(i & 1))]
@@ -586,7 +765,36 @@ def _make(i):
             accs.setdefault(k, v)
         ixs.append(leg(p, sell, i, user, fee_alt, revert and j == len(legs) - 1))
     tab_key, tab_idx = g["tables"][i % len(g["tables"])]
-    pb, wire = build_txn(seed, user, ixs, g["blockhash"], tab_key, tab_idx)
+    pb, wire = build_txn([seed], [user], ixs, g["blockhash"], tab_key, tab_idx)
+    return pb, wire, [(k, encode_account(k, a)) for k, a in accs.items()]
+
+
+# Venues of the two legs, in turn; every fourth transaction is the maker's
+VENUE_PAIRS = (("whirl", "pamm"), ("pamm", "pump"), ("pamm", "whirl"), ("pump", "whirl"), ("pump", "pamm"), ("whirl", "pump"))
+
+
+def venue_legs(i):
+    """Pools that swap transaction i sells into and buys from.  The step over each
+    venue's pools is odd, so that successive transactions pair them differently."""
+    v = _G["venues"]
+    a, b = VENUE_PAIRS[i % len(VENUE_PAIRS)]
+    r = i // len(VENUE_PAIRS)
+    pick = lambda n, k: v[n][(r * k + i % len(VENUE_PAIRS)) % len(v[n])]
+    return pick(a, 1), pick(b, 3)
+
+
+def _make_venues(i, seed, user, accs, revert):
+    g = _G
+    if i % 4 == 3 and i // 4 < len(g["maker"]):
+        seeds, signers, ixs = g["maker"][i // 4]
+        pb, wire = build_txn(seeds, signers, ixs, g["blockhash"], *g["maker_table"])
+        return pb, wire, []
+    n = i - (i + 1) // 4
+    a, b = venue_legs(n)
+    (ix1, acc1), (ix2, acc2) = a.leg(i, True, user, False), b.leg(i, False, user, revert)
+    for k, v in (*acc1.items(), *acc2.items()):
+        accs.setdefault(k, v)
+    pb, wire = build_txn([seed], [user], [BUDGET_IX, ix1, ix2], g["blockhash"], *g["pair_tables"][a.key, b.key])
     return pb, wire, [(k, encode_account(k, a)) for k, a in accs.items()]
 
 
@@ -606,12 +814,12 @@ def gen_main(args):
         ranked = [r for r in ranked if r[1].key == want] + [r for r in ranked if r[1].key != want]
     if args.topology == "serial":
         pools = [ranked[0][1]]
-    elif args.topology == "lattice":
+    elif args.topology in ("lattice", "venues"):
         pools = [p for _, p in ranked[:args.pools or 16]]
         if len(pools) < (args.pools or 16):
             sys.exit(f"only {len(pools)} pools have both templates")
     else:
-        pools = [clone_pool(cap, ranked[0][1], i) for i in range(args.pools or 256)]
+        pools = [clone_pool(cap, ranked[0][1], i, args.topology == "wide-wsol") for i in range(args.pools or 256)]
     for p in pools:
         get = lambda k: p.accounts.get(k) or cap.get(k)
         p.base_reserve = token_amount(get(p.buy[0][POOL_BASE]))
@@ -619,7 +827,7 @@ def gen_main(args):
 
     world, tables = {}, []
     fee_alts = [{}]
-    if args.topology == "lattice":
+    if args.topology in ("lattice", "wide-wsol", "venues"):
         fee_alts = fee_recipient_choices(cap, pools, world)
 
     seed_path = cap.paths[0]
@@ -635,7 +843,19 @@ def gen_main(args):
     blockhash = next(blockhash[u[0]:u[1]] for g, u in fields(blockhash, 0, len(blockhash)) if g == 1)
     slot = next(u for f, u in fields(bank, 0, len(bank)) if f == 4)
 
-    if args.topology == "wide":
+    if args.topology == "venues":
+        _G.update(fee_alts=fee_alts, venues={"pamm": [PumpSwapPool(cap, p) for p in pools], "whirl": find_whirlpools(cap)[:8],
+                                             "pump": find_curves(cap)[:8]},
+                  maker=maker_updates(cap, args.txns // 4, world))
+        if not all(_G["venues"].values()):
+            sys.exit("no usable pool of one of the venues in the capture")
+        need = {}
+        for n in range(args.txns):
+            a, b = venue_legs(n)
+            need.setdefault((a.key, b.key), list(dict.fromkeys(a.static() + b.static())) if (a.key, b.key) not in need else None)
+        tables = [*enumerate(need.values()), (len(need), list(dict.fromkeys(
+            k for _, signers, ixs in _G["maker"] for _, metas, _ in ixs for k, _ in metas if k not in signers)))]
+    elif args.topology in ("wide", "wide-wsol"):
         for i, p in enumerate(pools):
             tables.append((i, static_keys([p], fee_alts)))
     else:
@@ -650,9 +870,11 @@ def gen_main(args):
         for k in keys:
             if k in cap:
                 world.setdefault(k, cap.get(k))
+    if args.topology == "venues":
+        _G.update(pair_tables=dict(zip(need, tabs)), maker_table=tabs[-1])
     for p in pools:
         world.update(p.accounts)
-    for prog in (PAMM, PUMP, TOKEN, TOKEN22, ATA_PROG, b58dec("pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")):
+    for prog in (PAMM, PUMP, TOKEN, TOKEN22, ATA_PROG, FEES) + ((WHIRL, DAMM, MEMO) if args.topology == "venues" else ()):
         a = cap.get(prog)
         world[prog] = a
         if len(a.data) == 36:
@@ -860,7 +1082,7 @@ def main():
     g = sub.add_parser("gen")
     g.add_argument("--cap-dir", required=True)
     g.add_argument("--out-dir", required=True)
-    g.add_argument("--topology", choices=("serial", "lattice", "wide"), required=True)
+    g.add_argument("--topology", choices=("serial", "lattice", "wide", "wide-wsol", "venues"), required=True)
     g.add_argument("--txns", type=int, required=True)
     g.add_argument("--pools", type=int, default=0)
     g.add_argument("--pool", default="", help="template pool address")
