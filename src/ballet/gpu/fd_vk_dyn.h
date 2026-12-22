@@ -626,8 +626,28 @@ fd_vk_find_shader_compiler( char * out_bin, size_t cap, int * out_is_glslang ) {
   return -1;
 }
 
-/* Thread-safe content-addressed GLSL -> SPIR-V compiler backed by /dev/shm
-   (or /tmp).  Caller frees *out_spv with free(). */
+/* Resolves the SPIR-V cache directory: a directory private to the
+   effective user under $XDG_RUNTIME_DIR, /dev/shm or /tmp.  Cached SPIR-V
+   is loaded and executed without recompilation, so the directory must not
+   be writable by anyone else: a pre-existing directory that is a symlink,
+   owned by another user, or group/world writable is refused. */
+static inline int
+fd_vk_shader_cache_dir( char * out, size_t cap ) {
+  char const * base = getenv( "XDG_RUNTIME_DIR" );
+  if( !base || !base[0] || access( base, W_OK | X_OK ) != 0 ) {
+    base = (access( "/dev/shm", W_OK | X_OK ) == 0) ? "/dev/shm" : "/tmp";
+  }
+  int n = snprintf( out, cap, "%s/emberdancer-shaders-%lu", base, (unsigned long)geteuid() );
+  if( n <= 0 || (size_t)n >= cap ) return -1;
+  if( mkdir( out, 0700 ) != 0 && errno != EEXIST ) return -1;
+  struct stat st;
+  if( lstat( out, &st ) != 0 ) return -1;
+  if( !S_ISDIR( st.st_mode ) || st.st_uid != geteuid() || (st.st_mode & 022) != 0 ) return -1;
+  return 0;
+}
+
+/* Thread-safe content-addressed GLSL -> SPIR-V compiler backed by the
+   per-user cache directory.  Caller frees *out_spv with free(). */
 static inline int
 fd_vk_compile_glsl_to_spv( char const * glsl_src,
                            ulong        glsl_len,
@@ -645,7 +665,8 @@ fd_vk_compile_glsl_to_spv( char const * glsl_src,
     h *= 1099511628211UL;
   }
 
-  char const * dir = (access( "/dev/shm", W_OK | X_OK ) == 0) ? "/dev/shm" : "/tmp";
+  char dir[256];
+  if( fd_vk_shader_cache_dir( dir, sizeof(dir) ) != 0 ) return -1;
   char cache_spv[512];
   snprintf( cache_spv, sizeof(cache_spv), "%s/emberdancer_vk13_%s_%016lx.spv",
             dir, tag ? tag : "comp", h );

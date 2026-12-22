@@ -1,0 +1,1654 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushCfg {
+    uint lane_cnt;
+    uint lane_first;
+    uint max_steps;
+    uint flags;
+} push_cfg;
+
+layout(std430, binding = 0) readonly buffer ProgArena    { uvec4 prog_insns[];    };
+layout(std430, binding = 1) readonly buffer RodataArena  { uint  rodata_words[];  };
+layout(std430, binding = 2) coherent buffer InputArena   { uint  input_words[];   };
+layout(std430, binding = 3) coherent buffer DirtyBitmap  { uint  dirty_bmap[];    };
+layout(std430, binding = 4) coherent buffer SegTable     { uvec4 seg_descs[];     };
+layout(std430, binding = 5) coherent buffer ScratchArena { uint  scratch_words[]; };
+layout(std430, binding = 6) coherent buffer LaneTable    { uint  lane_words[];    };
+
+// Continuation status & yield codes (matching fd_vm_gpu.h)
+const uint STATUS_OK               =   0u;
+const uint STATUS_ERR_OUT_OF_CU    =   1u;
+const uint STATUS_ERR_DIV_ZERO     =   2u;
+const uint STATUS_ERR_DIV_OVERFLOW =   3u;
+const uint STATUS_ERR_ACCESS_VIOL  =   4u;
+const uint STATUS_ERR_CALL_DEPTH   =   5u;
+const uint STATUS_ERR_INVALID_INSN =   6u;
+const uint STATUS_ERR_CALLX_TARGET =   7u;
+const uint STATUS_ERR_ABORT        =   8u;
+const uint STATUS_ERR_PANIC        =   9u;
+const uint STATUS_ERR_SYSCALL      =  10u;
+const uint STATUS_YIELD_SYSCALL    = 240u;
+const uint STATUS_YIELD_CPI        = 241u;
+const uint STATUS_YIELD_REALLOC    = 242u;
+const uint STATUS_RUNNING          = 255u;
+
+// ScratchArena per-lane offsets (in 32-bit words)
+const uint SCRATCH_STACK_WOFF  =      0u;
+const uint SCRATCH_HEAP_WOFF   =  65536u;
+const uint SCRATCH_SHADOW_WOFF = 131072u;
+const uint SCRATCH_RETDAT_WOFF = 132608u;
+const uint SCRATCH_CRYPTO_WOFF = 132872u; // 248 words/lane for temporary Keccak/PDA state (0 VGPR spills!)
+const uint SCRATCH_LANE_WORDS  = 133120u;
+
+const uint SYSVAR_AREA_WORDS   =  16384u;
+const uint LANE_WORDS          =     64u;
+
+const uint LANE_FLAG_DEPRECATED  = 1u;
+const uint LANE_FLAG_CHECK_ALIGN = 2u;
+const uint LANE_FLAG_LOG_ENABLED = 4u;
+const uint LANE_FLAG_HAS_CTX     = 8u;
+
+// On-chip LDS register file & SHA-256 schedule (5.125 KiB LDS/Wave32 => 0 dynamic VGPR array spills!)
+shared uint64_t lds_reg[32][12];
+shared uint     lds_w[32][17];
+#define reg lds_reg[gl_LocalInvocationID.x]
+
+// Per-lane scalar architectural state in VGPRs
+uint64_t cu;
+uint64_t ic;
+uint     pc;
+uint     status;
+uint     frame_cnt;
+uint     frame_max;
+uint     stack_frame_sz;
+uint     heap_sz;
+uint     heap_max;
+uint     prog_insn_base;
+uint     prog_text_cnt;
+uint     prog_text_off;
+uint     prog_entry_pc;
+uint     prog_ro_woff;
+uint     prog_ro_len;
+uint     sbpf_ver;
+uint     lane_flags;
+uint     seg_base;
+uint     seg_cnt;
+uint     instr_stack_height;
+uint64_t rem_resize_growth;
+uint64_t resize_delta_added;
+uint     ret_data_len;
+uint     ret_data_dirty;
+uint     yield_sys_imm;
+uint64_t segv_vaddr;
+uint     segv_access_len;
+uint     segv_access_type;
+uint     lane_id;
+uint     scratch_base;
+
+// 1-entry MRU input segment cache
+uint     mru_idx;
+uint     mru_voff;
+uint     mru_cur_sz;
+uint     mru_arena_off;
+uint     mru_flags_res;
+
+uint64_t u64_pair(uint lo, uint hi) {
+    return uint64_t(lo) | (uint64_t(hi) << 32);
+}
+
+uint bswap32_u(uint x) {
+    return (x << 24) | ((x & 0xff00u) << 8) | ((x >> 8) & 0xff00u) | (x >> 24);
+}
+
+// ---------------------------------------------------------------------------
+// Deferred memory micro-op.  Every sBPF load/store instruction (generic Tier-0
+// decode and specialised Tier-1 blocks alike) records its request here and
+// the dispatch loop runs it through exec_mem_uop(), the only place in the
+// shader where an instruction-level address translation is expanded.  GLSL
+// has no out-of-line calls after SPIR-V -> NIR lowering, so every extra call
+// site of the translator is a full extra copy of it in the compiled kernel.
+// ---------------------------------------------------------------------------
+uint     mop;   // 0 = none, 1 = load, 2 = store
+uint     msz;   // 1, 2, 4 or 8 bytes
+uint     mreg;  // destination register of a load
+uint     mnext; // pc on success (pc is left on the faulting instruction otherwise)
+uint64_t mva;   // virtual address
+uint64_t mval;  // value to store (low msz bytes)
+
+// Set by resolve_input_seg when a write lands beyond the current length of a
+// writable input segment but inside its reserved address space.
+uint     grow_idx;
+
+// Pending guest-memory writes of a completed in-VRAM syscall, applied at one
+// site by exec_vram_syscall.  co_src: bit 31 selects lane_words (else
+// scratch_words), bits 0..30 are the source byte offset.
+uint     co_n;
+uint     co_kind0, co_ab0, co_src0, co_len0;
+uint     co_kind1, co_ab1, co_src1, co_len1;
+
+// Unsigned 64-bit quotient and remainder (b != 0).
+void udivmod64(uint64_t a, uint64_t b, out uint64_t q, out uint64_t r) {
+    if ((a >> 32) == 0ul && (b >> 32) == 0ul) {
+        q = uint64_t(uint(a) / uint(b));
+        r = uint64_t(uint(a) % uint(b));
+        return;
+    }
+    // Restoring division.  With b >= 2^63 the partial remainder can need 65
+    // bits, so the bit shifted out is kept as a carry.
+    uint64_t rem = 0ul, quo = 0ul;
+    [[dont_unroll]] for (int i = 63; i >= 0; --i) {
+        bool carry = (rem >> 63) != 0ul;
+        rem = (rem << 1) | ((a >> uint(i)) & 1ul);
+        if (carry || rem >= b) { rem -= b; quo |= (1ul << uint(i)); }
+    }
+    q = quo;
+    r = rem;
+}
+
+uint64_t mul64_hi(uint64_t a, uint64_t b, bool is_signed) {
+    uint64_t al = uint(a), bl = uint(b), ah = a >> 32, bh = b >> 32;
+    uint64_t mid1 = al * bh;
+    uint64_t mid2 = ah * bl;
+    uint64_t carry = ((al * bl) >> 32) + uint(mid1) + uint(mid2);
+    uint64_t hi = ah * bh + (mid1 >> 32) + (mid2 >> 32) + (carry >> 32);
+    if (is_signed) {
+        if (int64_t(a) < 0) hi -= b;
+        if (int64_t(b) < 0) hi -= a;
+    }
+    return hi;
+}
+
+void mark_dirty_input_range(uint byte_off, uint sz) {
+    if (sz == 0u) return;
+    uint first_line = byte_off >> 6;
+    uint last_line  = (byte_off + sz - 1u) >> 6;
+    for (uint ln = first_line; ln <= last_line; ln++) {
+        atomicOr(dirty_bmap[ln >> 5], 1u << (ln & 31u));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolved guest memory.  A translated slice is (kind, ab):
+//   kind 0 = invalid, 1 = program rodata, 2 = per-lane scratch (stack or heap),
+//   4 = input arena; ab is the absolute byte offset inside that buffer.
+// ---------------------------------------------------------------------------
+uint ld_word(uint kind, uint ab) {
+    uint wi = ab >> 2;
+    if (kind == 1u) return rodata_words[wi];
+    if (kind == 2u) return scratch_words[wi];
+    return input_words[wi];
+}
+
+void st_word(uint kind, uint ab, uint v) {
+    uint wi = ab >> 2;
+    if (kind == 2u) scratch_words[wi] = v;
+    else            input_words[wi]   = v;
+}
+
+uint ld_byte(uint kind, uint ab) {
+    return (ld_word(kind, ab) >> ((ab & 3u) * 8u)) & 0xffu;
+}
+
+void st_byte(uint kind, uint ab, uint bval) {
+    uint wi = ab >> 2;
+    uint sh = (ab & 3u) * 8u;
+    if (kind == 2u) {
+        uint old = scratch_words[wi];
+        scratch_words[wi] = (old & ~(0xffu << sh)) | ((bval & 0xffu) << sh);
+    } else {
+        uint old = input_words[wi];
+        input_words[wi] = (old & ~(0xffu << sh)) | ((bval & 0xffu) << sh);
+    }
+}
+
+void store_byte_to_scratch(uint base_woff, uint byte_off, uint bval) {
+    st_byte(2u, base_woff * 4u + byte_off, bval);
+}
+
+void set_segv(uint64_t vaddr, uint sz, uint acc_type) {
+    segv_vaddr       = vaddr;
+    segv_access_len  = sz;
+    segv_access_type = acc_type;
+    status           = STATUS_ERR_ACCESS_VIOL;
+}
+
+// Resolve an input region slice [0x400000000 + off, + sz).  Never mutates
+// segment state: a write that needs AccountInfo::realloc growth reports the
+// segment through grow_idx and fails.
+bool resolve_input_seg(uint off, uint sz, bool is_write, out uint out_arena_boff) {
+    out_arena_boff = 0u;
+    if (mru_idx < seg_cnt && off >= mru_voff) {
+        uint rel = off - mru_voff;
+        if (sz <= mru_cur_sz && rel <= mru_cur_sz - sz) {
+            if (is_write && (mru_flags_res & 0x80000000u) == 0u) return false;
+            out_arena_boff = mru_arena_off + rel;
+            return true;
+        }
+    }
+    if (seg_cnt == 0u) return false;
+
+    // Binary search largest seg.vaddr_offset <= off
+    uint lo = 0u, hi = seg_cnt;
+    while (lo + 1u < hi) {
+        uint mid = (lo + hi) >> 1;
+        if (off >= seg_descs[seg_base + mid].x) lo = mid;
+        else                                    hi = mid;
+    }
+    uvec4 seg = seg_descs[seg_base + lo];
+    if (off < seg.x) return false;
+    uint rel      = off - seg.x;
+    uint cur_sz   = seg.y;
+    uint res_sz   = seg.w & 0x7fffffffu;
+    bool writable = (seg.w & 0x80000000u) != 0u;
+
+    if (sz > cur_sz || rel > cur_sz - sz) {
+        if (is_write && writable && (uint64_t(rel) + uint64_t(sz)) <= uint64_t(res_sz)) grow_idx = lo;
+        return false;
+    }
+    if (is_write && !writable) return false;
+
+    mru_idx        = lo;
+    mru_voff       = seg.x;
+    mru_cur_sz     = cur_sz;
+    mru_arena_off  = seg.z;
+    mru_flags_res  = seg.w;
+    out_arena_boff = seg.z + rel;
+    return true;
+}
+
+// Agave/Firedancer direct-mapping AccountInfo::realloc growth of segment
+// grow_idx in VRAM: extends it to the largest length the reserved space and
+// the remaining per-transaction growth budget allow, zero-filling the newly
+// exposed bytes.  Returns false if the segment cannot grow.
+bool try_grow_input_seg() {
+    uvec4 seg    = seg_descs[seg_base + grow_idx];
+    uint  cur_sz = seg.y;
+    uint  res_sz = seg.w & 0x7fffffffu;
+
+    uint64_t max_acc = 10485760ul; // FD_RUNTIME_ACC_SZ_MAX = 10 MiB
+    uint64_t cap1    = min(uint64_t(res_sz), max_acc);
+    uint64_t cap2    = uint64_t(cur_sz) + rem_resize_growth;
+    uint     new_sz  = uint(min(cap1, cap2));
+    if (new_sz <= cur_sz) return false;
+
+    uint growth = new_sz - cur_sz;
+    for (uint z = cur_sz; z < new_sz; z++) {
+        st_byte(4u, seg.z + z, 0u);
+    }
+    mark_dirty_input_range(seg.z + cur_sz, growth);
+
+    rem_resize_growth  -= uint64_t(growth);
+    resize_delta_added += uint64_t(growth);
+    seg.y               = new_sz;
+    seg_descs[seg_base + grow_idx] = seg;
+    mru_idx             = 0xffffffffu;
+    return true;
+}
+
+// Translate virtual address [vaddr, vaddr + sz) to (kind, absolute byte offset).
+uint translate_vm_slice(uint64_t vaddr, uint sz, bool is_write, out uint out_ab) {
+    uint region = uint(vaddr >> 32);
+    uint off    = uint(vaddr);
+    out_ab = 0u;
+
+    if (region == 4u) {
+        uint aboff = 0u;
+        if (!resolve_input_seg(off, sz, is_write, aboff)) return 0u;
+        out_ab = aboff;
+        return 4u;
+    }
+    if (region == 2u) {
+        uint stk_cap = 262144u; // FD_VM_STACK_MAX
+        if (sz > stk_cap || off > stk_cap - sz) return 0u;
+        // SBPF v0/v3 fixed stack frames have no inter-frame gaps in Firedancer (FD_VM_STACK_FRAME_SZ=4096)
+        out_ab = (scratch_base + SCRATCH_STACK_WOFF) * 4u + off;
+        return 2u;
+    }
+    if (region == 3u) {
+        if (sz > heap_max || off > heap_max - sz) return 0u;
+        out_ab = (scratch_base + SCRATCH_HEAP_WOFF) * 4u + off;
+        return 2u;
+    }
+    if (region <= 1u) {
+        // Rodata lives at region 0 from SBPF v3 on and at region 1 before.
+        if (is_write || ((region == 0u) != (sbpf_ver >= 3u))) return 0u;
+        if (sz > prog_ro_len || off > prog_ro_len - sz) return 0u;
+        out_ab = prog_ro_woff * 4u + off;
+        return 1u;
+    }
+    return 0u;
+}
+
+// Runs the pending load/store micro-op.  On success pc advances to mnext; on
+// an access violation pc stays on the faulting instruction.
+void exec_mem_uop() {
+    bool is_store = (mop == 2u);
+    uint kind = 0u, ab = 0u;
+    [[dont_unroll]] for (uint attempt = 0u; attempt < 2u; attempt++) {
+        grow_idx = 0xffffffffu;
+        kind = translate_vm_slice(mva, msz, is_store, ab);
+        if (kind != 0u || attempt == 1u || grow_idx == 0xffffffffu) break;
+        if (!try_grow_input_seg()) break;
+    }
+    mop = 0u;
+    if (kind == 0u) {
+        set_segv(mva, msz, is_store ? 2u : 1u);
+        return;
+    }
+    bool word_ok = ((ab & 3u) == 0u) && (msz >= 4u);
+    if (is_store) {
+        if (kind == 4u) mark_dirty_input_range(ab, msz);
+        if (word_ok) {
+            st_word(kind, ab, uint(mval));
+            if (msz == 8u) st_word(kind, ab + 4u, uint(mval >> 32));
+        } else {
+            for (uint i = 0u; i < msz; i++) {
+                st_byte(kind, ab + i, uint(mval >> (i * 8u)) & 0xffu);
+            }
+        }
+    } else {
+        uint64_t v = 0ul;
+        if (word_ok) {
+            uint w0 = ld_word(kind, ab);
+            uint w1 = (msz == 8u) ? ld_word(kind, ab + 4u) : 0u;
+            v = u64_pair(w0, w1);
+        } else {
+            for (uint i = 0u; i < msz; i++) {
+                v |= uint64_t(ld_byte(kind, ab + i)) << (i * 8u);
+            }
+        }
+        reg[mreg] = v;
+    }
+    pc = mnext;
+}
+
+bool push_shadow_frame(uint ret_pc) {
+    uint sh_base = scratch_base + SCRATCH_SHADOW_WOFF + frame_cnt * 12u;
+    scratch_words[sh_base +  0u] = uint(reg[6]);
+    scratch_words[sh_base +  1u] = uint(reg[6] >> 32);
+    scratch_words[sh_base +  2u] = uint(reg[7]);
+    scratch_words[sh_base +  3u] = uint(reg[7] >> 32);
+    scratch_words[sh_base +  4u] = uint(reg[8]);
+    scratch_words[sh_base +  5u] = uint(reg[8] >> 32);
+    scratch_words[sh_base +  6u] = uint(reg[9]);
+    scratch_words[sh_base +  7u] = uint(reg[9] >> 32);
+    scratch_words[sh_base +  8u] = uint(reg[10]);
+    scratch_words[sh_base +  9u] = uint(reg[10] >> 32);
+    scratch_words[sh_base + 10u] = ret_pc;
+    scratch_words[sh_base + 11u] = 0u;
+    frame_cnt++;
+    if (frame_cnt >= frame_max) {
+        status = STATUS_ERR_CALL_DEPTH;
+        return false;
+    }
+    reg[10] += uint64_t(stack_frame_sz);
+    return true;
+}
+
+bool pop_shadow_frame(out uint out_ret_pc) {
+    if (frame_cnt == 0u) {
+        out_ret_pc = 0u;
+        return false;
+    }
+    frame_cnt--;
+    uint sh_base = scratch_base + SCRATCH_SHADOW_WOFF + frame_cnt * 12u;
+    reg[6]  = u64_pair(scratch_words[sh_base + 0u], scratch_words[sh_base + 1u]);
+    reg[7]  = u64_pair(scratch_words[sh_base + 2u], scratch_words[sh_base + 3u]);
+    reg[8]  = u64_pair(scratch_words[sh_base + 4u], scratch_words[sh_base + 5u]);
+    reg[9]  = u64_pair(scratch_words[sh_base + 6u], scratch_words[sh_base + 7u]);
+    reg[10] = u64_pair(scratch_words[sh_base + 8u], scratch_words[sh_base + 9u]);
+    out_ret_pc = scratch_words[sh_base + 10u];
+    return true;
+}
+
+// Check alignment the exact way Firedancer FD_VM_MEM_HADDR_{LD,ST} does:
+// regions 0,1,2,3 are 16B-aligned at voff 0; input sub-regions are 8B-aligned
+// in host space except unaligned sub-offsets within an input region.
+// Yielding on any alignment edge case delegates to Firedancer's exact C check!
+bool check_vaddr_aligned(uint64_t vaddr, uint align) {
+    if ((lane_flags & LANE_FLAG_CHECK_ALIGN) == 0u || align <= 1u) return true;
+    if ((vaddr >> 32) == 4ul) {
+        // Input region host alignment depends on sub-region haddr; verify offset alignment
+        return (uint(vaddr) & (align - 1u)) == 0u;
+    }
+    return (uint(vaddr) & (align - 1u)) == 0u;
+}
+
+// ---------------------------------------------------------------------------
+// In-VRAM Cryptographic Helpers: SHA-256, Keccak-256, GF(2^255-19) PDA Check
+// (Omitted in specialized Tier-1 ACO hot shaders when the target contract contains
+//  zero static SHA-256 / Keccak-256 / PDA syscalls, cutting compile latency <100 ms)
+// ---------------------------------------------------------------------------
+#ifndef FD_GPU_OMIT_CRYPTO
+
+const uint SHA256_K[64] = uint[](
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+);
+
+uint rotr32_u(uint x, uint n) { return (x >> n) | (x << (32u - n)); }
+
+void sha256_compress(inout uint h[8], uint blk_woff) {
+    uint lid = gl_LocalInvocationID.x;
+    [[dont_unroll]] for (uint i = 0u; i < 16u; i++) {
+        lds_w[lid][i] = scratch_words[blk_woff + i];
+    }
+    uint a = h[0], b = h[1], c = h[2], d = h[3];
+    uint e = h[4], f = h[5], g = h[6], hh = h[7];
+
+    [[dont_unroll]] for (uint r = 0u; r < 64u; r++) {
+        uint wi;
+        if (r < 16u) {
+            wi = lds_w[lid][r];
+        } else {
+            uint w15 = lds_w[lid][(r - 15u) & 15u];
+            uint w2  = lds_w[lid][(r -  2u) & 15u];
+            uint s0  = rotr32_u(w15, 7u) ^ rotr32_u(w15, 18u) ^ (w15 >> 3u);
+            uint s1  = rotr32_u(w2, 17u) ^ rotr32_u(w2, 19u) ^ (w2 >> 10u);
+            wi = lds_w[lid][r & 15u] + s0 + lds_w[lid][(r - 7u) & 15u] + s1;
+            lds_w[lid][r & 15u] = wi;
+        }
+        uint S1  = rotr32_u(e, 6u) ^ rotr32_u(e, 11u) ^ rotr32_u(e, 25u);
+        uint ch  = (e & f) ^ ((~e) & g);
+        uint t1  = hh + S1 + ch + SHA256_K[r] + wi;
+        uint S0  = rotr32_u(a, 2u) ^ rotr32_u(a, 13u) ^ rotr32_u(a, 22u);
+        uint maj = (a & b) ^ (a & c) ^ (b & c);
+        uint t2  = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+    h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+const uint64_t KECCAK_RC[24] = uint64_t[](
+    0x0000000000000001ul, 0x0000000000008082ul, 0x800000000000808aul, 0x8000000080008000ul,
+    0x000000000000808bul, 0x0000000080000001ul, 0x8000000080008081ul, 0x8000000000008009ul,
+    0x000000000000008aul, 0x0000000000000088ul, 0x0000000080008009ul, 0x000000008000000aul,
+    0x000000008000808bul, 0x800000000000008bul, 0x8000000000008089ul, 0x8000000000008003ul,
+    0x8000000000008002ul, 0x8000000000000080ul, 0x000000000000800aul, 0x800000008000000aul,
+    0x8000000080008081ul, 0x8000000000008080ul, 0x0000000080000001ul, 0x8000000080008008ul
+);
+
+const uint KECCAK_ROTC[24] = uint[](
+    1u, 3u, 6u, 10u, 15u, 21u, 28u, 36u, 45u, 55u, 2u, 14u,
+    27u, 41u, 56u, 8u, 25u, 43u, 62u, 18u, 39u, 61u, 20u, 44u
+);
+
+const uint KECCAK_PILN[24] = uint[](
+    10u, 7u, 11u, 17u, 18u, 3u, 5u, 16u, 8u, 21u, 24u, 4u,
+    15u, 23u, 19u, 13u, 12u, 2u, 20u, 14u, 22u, 9u, 6u, 1u
+);
+
+uint64_t rotl64_u(uint64_t x, uint n) { return (x << n) | (x >> (64u - n)); }
+
+uint64_t kc_ld(uint base, uint idx) {
+    return u64_pair(scratch_words[base + idx * 2u], scratch_words[base + idx * 2u + 1u]);
+}
+void kc_st(uint base, uint idx, uint64_t v) {
+    scratch_words[base + idx * 2u]      = uint(v);
+    scratch_words[base + idx * 2u + 1u] = uint(v >> 32);
+}
+
+void keccak_f1600_scratch(uint st_woff) {
+    uint bc_woff = st_woff + 50u; // 5 x u64 = 10 words
+    [[dont_unroll]] for (uint rnd = 0u; rnd < 24u; rnd++) {
+        [[dont_unroll]] for (uint i = 0u; i < 5u; i++) {
+            uint64_t x = kc_ld(st_woff, i) ^ kc_ld(st_woff, i + 5u) ^
+                         kc_ld(st_woff, i + 10u) ^ kc_ld(st_woff, i + 15u) ^ kc_ld(st_woff, i + 20u);
+            kc_st(bc_woff, i, x);
+        }
+        [[dont_unroll]] for (uint i = 0u; i < 5u; i++) {
+            uint64_t t = kc_ld(bc_woff, (i + 4u) % 5u) ^ rotl64_u(kc_ld(bc_woff, (i + 1u) % 5u), 1u);
+            [[dont_unroll]] for (uint j = 0u; j < 25u; j += 5u) {
+                kc_st(st_woff, j + i, kc_ld(st_woff, j + i) ^ t);
+            }
+        }
+        uint64_t t = kc_ld(st_woff, 1u);
+        [[dont_unroll]] for (uint i = 0u; i < 24u; i++) {
+            uint j = KECCAK_PILN[i];
+            uint64_t tmp = kc_ld(st_woff, j);
+            kc_st(st_woff, j, rotl64_u(t, KECCAK_ROTC[i]));
+            t = tmp;
+        }
+        [[dont_unroll]] for (uint j = 0u; j < 25u; j += 5u) {
+            [[dont_unroll]] for (uint i = 0u; i < 5u; i++) kc_st(bc_woff, i, kc_ld(st_woff, j + i));
+            [[dont_unroll]] for (uint i = 0u; i < 5u; i++) {
+                uint64_t cur = kc_ld(st_woff, j + i);
+                uint64_t b1  = kc_ld(bc_woff, (i + 1u) % 5u);
+                uint64_t b2  = kc_ld(bc_woff, (i + 2u) % 5u);
+                kc_st(st_woff, j + i, cur ^ ((~b1) & b2));
+            }
+        }
+        kc_st(st_woff, 0u, kc_ld(st_woff, 0u) ^ KECCAK_RC[rnd]);
+    }
+}
+
+// 0-spill GF(2^255-19) field arithmetic operating on 10-int slots in ScratchArena
+int fe_ld(uint off, int i)          { return int(scratch_words[off + uint(i)]); }
+void fe_st(uint off, int i, int v)  { scratch_words[off + uint(i)] = uint(v);   }
+
+void fe_carry_s(uint h_off) {
+    int c;
+    int h0 = fe_ld(h_off,0), h1 = fe_ld(h_off,1), h2 = fe_ld(h_off,2), h3 = fe_ld(h_off,3), h4 = fe_ld(h_off,4);
+    int h5 = fe_ld(h_off,5), h6 = fe_ld(h_off,6), h7 = fe_ld(h_off,7), h8 = fe_ld(h_off,8), h9 = fe_ld(h_off,9);
+    c = (h0 + (1 << 25)) >> 26; h1 += c; h0 -= c << 26;
+    c = (h4 + (1 << 25)) >> 26; h5 += c; h4 -= c << 26;
+    c = (h1 + (1 << 24)) >> 25; h2 += c; h1 -= c << 25;
+    c = (h5 + (1 << 24)) >> 25; h6 += c; h5 -= c << 25;
+    c = (h2 + (1 << 25)) >> 26; h3 += c; h2 -= c << 26;
+    c = (h6 + (1 << 25)) >> 26; h7 += c; h6 -= c << 26;
+    c = (h3 + (1 << 24)) >> 25; h4 += c; h3 -= c << 25;
+    c = (h7 + (1 << 24)) >> 25; h8 += c; h7 -= c << 25;
+    c = (h8 + (1 << 25)) >> 26; h9 += c; h8 -= c << 26;
+    c = (h9 + (1 << 24)) >> 25; h0 += c * 19; h9 -= c << 25;
+    c = (h0 + (1 << 25)) >> 26; h1 += c; h0 -= c << 26;
+    fe_st(h_off,0,h0); fe_st(h_off,1,h1); fe_st(h_off,2,h2); fe_st(h_off,3,h3); fe_st(h_off,4,h4);
+    fe_st(h_off,5,h5); fe_st(h_off,6,h6); fe_st(h_off,7,h7); fe_st(h_off,8,h8); fe_st(h_off,9,h9);
+}
+
+void fe_mul_s(uint h_off, uint f_off, uint g_off) {
+    uint lid = gl_LocalInvocationID.x;
+    int64_t acc = 0l;
+    [[dont_unroll]] for (int k = 0; k < 10; k++) {
+        [[dont_unroll]] for (int i = 0; i <= k; i++) {
+            int j = k - i;
+            int64_t sc = ((i & 1) == 1 && (j & 1) == 1) ? 2l : 1l;
+            acc += sc * int64_t(fe_ld(f_off, i)) * int64_t(fe_ld(g_off, j));
+        }
+        [[dont_unroll]] for (int i = k + 1; i < 10; i++) {
+            int j = k + 10 - i;
+            int64_t sc = ((i & 1) == 1 && (j & 1) == 1) ? 38l : 19l;
+            acc += sc * int64_t(fe_ld(f_off, i)) * int64_t(fe_ld(g_off, j));
+        }
+        int bits = ((k & 1) == 0) ? 26 : 25;
+        int64_t bias = 1l << (bits - 1);
+        int64_t c = (acc + bias) >> bits;
+        lds_w[lid][uint(k)] = uint(int(acc - (c << bits)));
+        acc = c;
+    }
+    int64_t h0_64 = int64_t(int(lds_w[lid][0])) + acc * 19l;
+    int64_t c0    = (h0_64 + (1l << 25)) >> 26;
+    int     h0    = int(h0_64 - (c0 << 26));
+    int64_t h1_64 = int64_t(int(lds_w[lid][1])) + c0;
+    int64_t c1    = (h1_64 + (1l << 24)) >> 25;
+    int     h1    = int(h1_64 - (c1 << 25));
+    int     h2    = int(int64_t(int(lds_w[lid][2])) + c1);
+    fe_st(h_off, 0, h0);
+    fe_st(h_off, 1, h1);
+    fe_st(h_off, 2, h2);
+    [[dont_unroll]] for (int k = 3; k < 10; k++) fe_st(h_off, k, int(lds_w[lid][uint(k)]));
+}
+
+void fe_copy_s(uint dst_off, uint src_off) {
+    [[dont_unroll]] for (int k = 0; k < 10; k++) fe_st(dst_off, k, fe_ld(src_off, k));
+}
+
+bool pda_is_on_curve_s(uint b_woff, uint fe_base) {
+    uint b0 = scratch_words[b_woff + 0u], b1 = scratch_words[b_woff + 1u], b2 = scratch_words[b_woff + 2u], b3 = scratch_words[b_woff + 3u];
+    uint b4 = scratch_words[b_woff + 4u], b5 = scratch_words[b_woff + 5u], b6 = scratch_words[b_woff + 6u], w7 = scratch_words[b_woff + 7u] & 0x7fffffffu;
+
+    uint f_y   = fe_base +  0u;
+    uint f_u   = fe_base + 10u;
+    uint f_v   = fe_base + 20u;
+    uint f_w   = fe_base + 30u;
+    uint f_p58 = fe_base + 40u;
+    uint f_w2  = fe_base + 50u;
+    uint f_d   = fe_base + 60u;
+
+    fe_st(f_y, 0, int(  b0                       & 0x3ffffffu));
+    fe_st(f_y, 1, int(((b0 >> 26) | (b1 <<  6)) & 0x1ffffffu));
+    fe_st(f_y, 2, int(((b1 >> 19) | (b2 << 13)) & 0x3ffffffu));
+    fe_st(f_y, 3, int(((b2 >> 13) | (b3 << 19)) & 0x1ffffffu));
+    fe_st(f_y, 4, int( (b3 >>  6)               & 0x3ffffffu));
+    fe_st(f_y, 5, int(  b4                       & 0x1ffffffu));
+    fe_st(f_y, 6, int(((b4 >> 25) | (b5 <<  7)) & 0x3ffffffu));
+    fe_st(f_y, 7, int(((b5 >> 19) | (b6 << 13)) & 0x1ffffffu));
+    fe_st(f_y, 8, int(((b6 >> 12) | (w7 << 20)) & 0x3ffffffu));
+    fe_st(f_y, 9, int( (w7 >>  6)               & 0x1ffffffu));
+
+    const int ED_D[10] = int[](
+        -10913610, 13857413, -15372611, 6949391, 114729,
+        -8787816, -6275908, -3247719, -18696448, -12055116
+    );
+    [[dont_unroll]] for (int k = 0; k < 10; k++) fe_st(f_d, k, ED_D[k]);
+
+    // Field-arithmetic schedule: x = (u/v)^((p+3)/8) style square-root check
+    // expressed as one multiply site driven by a step counter.
+    //   0: u = y*y          1: v = u*d  (then u -= 1, v += 1)
+    //   2: w = u*v          3: w2 = w*w (then p58 = w)
+    //   4 .. 505: for i = 250..0 { u = p58*p58; p58 = (i != 1) ? u*w : u }
+    //   506: u = p58*p58    507: v = u*u    508: u = v*w2 (then carry u)
+    [[dont_unroll]] for (uint s = 0u; s < 509u; s++) {
+        uint h_off = f_u, a_off = f_p58, b_off = f_p58;
+        bool do_mul = true;
+        if      (s ==   0u) { h_off = f_u;  a_off = f_y; b_off = f_y;  }
+        else if (s ==   1u) { h_off = f_v;  a_off = f_u; b_off = f_d;  }
+        else if (s ==   2u) { h_off = f_w;  a_off = f_u; b_off = f_v;  }
+        else if (s ==   3u) { h_off = f_w2; a_off = f_w; b_off = f_w;  }
+        else if (s == 506u) { h_off = f_u;  a_off = f_p58; b_off = f_p58; }
+        else if (s == 507u) { h_off = f_v;  a_off = f_u; b_off = f_u;  }
+        else if (s == 508u) { h_off = f_u;  a_off = f_v; b_off = f_w2; }
+        else {
+            uint k = s - 4u;
+            uint i = 250u - (k >> 1);
+            if ((k & 1u) == 0u) { h_off = f_u; a_off = f_p58; b_off = f_p58; }
+            else if (i != 1u)   { h_off = f_p58; a_off = f_u; b_off = f_w; }
+            else                { do_mul = false; fe_copy_s(f_p58, f_u); }
+        }
+        if (do_mul) fe_mul_s(h_off, a_off, b_off);
+
+        if (s == 1u || s == 508u) {
+            uint n_carry = (s == 1u) ? 2u : 1u;
+            if (s == 1u) {
+                fe_st(f_u, 0, fe_ld(f_u, 0) - 1);
+                fe_st(f_v, 0, fe_ld(f_v, 0) + 1);
+            }
+            [[dont_unroll]] for (uint t = 0u; t < n_carry; t++) {
+                fe_carry_s((t == 0u) ? f_u : f_v);
+            }
+        } else if (s == 3u) {
+            fe_copy_s(f_p58, f_w);
+        }
+    }
+
+    int t0 = fe_ld(f_u,0), t1 = fe_ld(f_u,1), t2 = fe_ld(f_u,2), t3 = fe_ld(f_u,3), t4 = fe_ld(f_u,4);
+    int t5 = fe_ld(f_u,5), t6 = fe_ld(f_u,6), t7 = fe_ld(f_u,7), t8 = fe_ld(f_u,8), t9 = fe_ld(f_u,9);
+
+    // Shift signed centered limbs [-2^25, 2^25] into strictly non-negative limbs by adding 2*p:
+    t0 += 2 * ((1 << 26) - 19);
+    t1 += 2 * ((1 << 25) - 1);
+    t2 += 2 * ((1 << 26) - 1);
+    t3 += 2 * ((1 << 25) - 1);
+    t4 += 2 * ((1 << 26) - 1);
+    t5 += 2 * ((1 << 25) - 1);
+    t6 += 2 * ((1 << 26) - 1);
+    t7 += 2 * ((1 << 25) - 1);
+    t8 += 2 * ((1 << 26) - 1);
+    t9 += 2 * ((1 << 25) - 1);
+
+    [[dont_unroll]] for (int pass = 0; pass < 2; pass++) {
+        int c;
+        c = t0 >> 26; t0 &= 0x3ffffff; t1 += c;
+        c = t1 >> 25; t1 &= 0x1ffffff; t2 += c;
+        c = t2 >> 26; t2 &= 0x3ffffff; t3 += c;
+        c = t3 >> 25; t3 &= 0x1ffffff; t4 += c;
+        c = t4 >> 26; t4 &= 0x3ffffff; t5 += c;
+        c = t5 >> 25; t5 &= 0x1ffffff; t6 += c;
+        c = t6 >> 26; t6 &= 0x3ffffff; t7 += c;
+        c = t7 >> 25; t7 &= 0x1ffffff; t8 += c;
+        c = t8 >> 26; t8 &= 0x3ffffff; t9 += c;
+        c = t9 >> 25; t9 &= 0x1ffffff; t0 += 19 * c;
+    }
+
+    int q = (t0 + 19) >> 26;
+    q = (t1 + q) >> 25; q = (t2 + q) >> 26; q = (t3 + q) >> 25; q = (t4 + q) >> 26;
+    q = (t5 + q) >> 25; q = (t6 + q) >> 26; q = (t7 + q) >> 25; q = (t8 + q) >> 26; q = (t9 + q) >> 25;
+    t0 += 19 * q;
+    int c;
+    c = t0 >> 26; t0 &= 0x3ffffff; t1 += c;
+    c = t1 >> 25; t1 &= 0x1ffffff; t2 += c;
+    c = t2 >> 26; t2 &= 0x3ffffff; t3 += c;
+    c = t3 >> 25; t3 &= 0x1ffffff; t4 += c;
+    c = t4 >> 26; t4 &= 0x3ffffff; t5 += c;
+    c = t5 >> 25; t5 &= 0x1ffffff; t6 += c;
+    c = t6 >> 26; t6 &= 0x3ffffff; t7 += c;
+    c = t7 >> 25; t7 &= 0x1ffffff; t8 += c;
+    c = t8 >> 26; t8 &= 0x3ffffff; t9 += c;
+    t9 &= 0x1ffffff;
+
+    int nz = t1 | t2 | t3 | t4 | t5 | t6 | t7 | t8 | t9;
+    return (nz == 0) && (t0 == 0 || t0 == 1);
+}
+
+// Compute SHA-256(seed_scratch[0..prefix_len) || opt_bump || pid[0..32) || "ProgramDerivedAddress")
+void pda_sha256_eval_s(uint seed_woff, uint prefix_len,
+                       bool has_bump, uint bump_byte,
+                       uint pid_woff, uint blk_woff, uint out_woff) {
+    const uint PDA_MARKER[6] = uint[](
+        0x676f7250u, 0x446d6172u, 0x76697265u, 0x64416465u, 0x73657264u, 0x00000073u
+    );
+    uint total_len = prefix_len + (has_bump ? 1u : 0u) + 32u + 21u;
+    uint h[8] = uint[](
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    );
+
+    uint n_blocks = ((total_len + 9u + 63u) >> 6);
+    [[dont_unroll]] for (uint b = 0u; b < n_blocks; b++) {
+        [[dont_unroll]] for (uint w = 0u; w < 16u; w++) {
+            uint word_be = 0u;
+            [[dont_unroll]] for (uint k = 0u; k < 4u; k++) {
+                uint pos = b * 64u + w * 4u + k;
+                uint bv  = 0u;
+                if (pos < prefix_len) {
+                    bv = (scratch_words[seed_woff + (pos >> 2)] >> ((pos & 3u) * 8u)) & 0xffu;
+                } else if (has_bump && pos == prefix_len) {
+                    bv = bump_byte & 0xffu;
+                } else {
+                    uint tpos = pos - prefix_len - (has_bump ? 1u : 0u);
+                    if (tpos < 32u) {
+                        bv = (scratch_words[pid_woff + (tpos >> 2)] >> ((tpos & 3u) * 8u)) & 0xffu;
+                    } else if (tpos < 53u) {
+                        uint mpos = tpos - 32u;
+                        bv = (PDA_MARKER[mpos >> 2] >> ((mpos & 3u) * 8u)) & 0xffu;
+                    } else if (pos == total_len) {
+                        bv = 0x80u;
+                    }
+                }
+                word_be = (word_be << 8) | bv;
+            }
+            scratch_words[blk_woff + w] = word_be;
+        }
+        if (b + 1u == n_blocks) {
+            scratch_words[blk_woff + 14u] = 0u;
+            scratch_words[blk_woff + 15u] = total_len * 8u;
+        }
+        sha256_compress(h, blk_woff);
+    }
+    [[dont_unroll]] for (uint i = 0u; i < 8u; i++) {
+        scratch_words[out_woff + i] = bswap32_u(h[i]);
+    }
+}
+#endif // !FD_GPU_OMIT_CRYPTO
+
+// Strict UTF-8 validation as a one-byte-per-iteration state machine.
+bool check_utf8_slice(uint kind, uint ab, uint len) {
+    uint need = 0u, lo = 0x80u, hi = 0xbfu;
+    for (uint i = 0u; i < len; i++) {
+        uint b = ld_byte(kind, ab + i);
+        if (need == 0u) {
+            if (b < 0x80u) continue;
+            if (b < 0xc2u) return false;
+            if (b < 0xe0u) {
+                need = 1u; lo = 0x80u; hi = 0xbfu;
+            } else if (b < 0xf0u) {
+                need = 2u;
+                lo = (b == 0xe0u) ? 0xa0u : 0x80u;
+                hi = (b == 0xedu) ? 0x9fu : 0xbfu;
+            } else if (b <= 0xf4u) {
+                need = 3u;
+                lo = (b == 0xf0u) ? 0x90u : 0x80u;
+                hi = (b == 0xf4u) ? 0x8fu : 0xbfu;
+            } else {
+                return false;
+            }
+        } else {
+            if (b < lo || b > hi) return false;
+            lo = 0x80u; hi = 0xbfu;
+            need--;
+        }
+    }
+    return need == 0u;
+}
+
+// Reads one (addr: u64, len: u64) slice descriptor from resolved memory.
+void ld_slice_desc(uint kind, uint ab, out uint64_t out_addr, out uint64_t out_len) {
+    uint64_t a = 0ul, l = 0ul;
+    for (uint i = 0u; i < 8u; i++) {
+        a |= uint64_t(ld_byte(kind, ab + i))      << (i * 8u);
+        l |= uint64_t(ld_byte(kind, ab + 8u + i)) << (i * 8u);
+    }
+    out_addr = a;
+    out_len  = l;
+}
+
+// In-VRAM syscall fast paths.  Returns 0 when the syscall completed (cu and
+// r0 updated, guest writes queued in co_*), 1 to hand the untouched syscall
+// to the host C handler, 2 to hand a CPI to the host.  Nothing visible to the
+// guest is modified before a non-zero return, so the host re-executes the
+// call from the same state with Firedancer's exact error and log machinery.
+uint vram_syscall(uint sys_id) {
+    if (sys_id == 1u || sys_id == 2u) return 2u;
+    if (sys_id == 0u || sys_id > 26u) return 1u;
+
+    uint cbase = scratch_base + SCRATCH_CRYPTO_WOFF;
+
+    // ---- Phase A: argument checks and fixed slice requests --------------
+    // Slot 0: primary output / destination.  Slot 1: source or slice vector.
+    // Slots 2, 3: extra fixed pointers.
+    uint     q_mask = 0u, q_wr = 0u;
+    uint64_t q_va0 = 0ul, q_va1 = 0ul, q_va2 = 0ul, q_va3 = 0ul;
+    uint     q_sz0 = 0u,  q_sz1 = 0u,  q_sz2 = 0u,  q_sz3 = 0u;
+    uint64_t cost = 0ul;
+    uint     usz  = 0u;
+
+    if (sys_id >= 3u && sys_id <= 6u) {
+        // 3: sol_memcpy_  4: sol_memmove_  5: sol_memset_  6: sol_memcmp_
+        uint64_t sz = reg[3];
+        cost = max(10ul, sz / 250ul);
+        if (cu < cost || sz > 0x3ffffffful) return 1u;
+        usz = uint(sz);
+        if (sys_id == 6u) {
+            if (!check_vaddr_aligned(reg[4], 4u)) return 1u;
+            q_mask = 1u; q_wr = 1u; q_va0 = reg[4]; q_sz0 = 4u;
+            if (usz != 0u) {
+                q_mask = 7u;
+                q_va1 = reg[1]; q_sz1 = usz;
+                q_va2 = reg[2]; q_sz2 = usz;
+            }
+        } else {
+            if (sys_id == 3u) {
+                uint64_t d = reg[1], s = reg[2];
+                bool v_ov = (d < s) ? (sz > s - d) : (sz > d - s);
+                if (v_ov && sz > 0ul) return 1u;
+            }
+            if (sz == 0ul) {
+                cu    -= cost;
+                reg[0] = 0ul;
+                return 0u;
+            }
+            q_mask = 1u; q_wr = 1u; q_va0 = reg[1]; q_sz0 = usz;
+            if (sys_id != 5u) { q_mask = 3u; q_va1 = reg[2]; q_sz1 = usz; }
+        }
+    } else if (sys_id == 7u) {
+        // sol_alloc_free_
+        if (reg[2] != 0ul) {
+            reg[0] = 0ul;
+            return 0u;
+        }
+        uint align = ((lane_flags & LANE_FLAG_CHECK_ALIGN) != 0u) ? 8u : 1u;
+        uint64_t aligned = (uint64_t(heap_sz) + uint64_t(align - 1u)) & ~uint64_t(align - 1u);
+        uint64_t end_sz  = aligned + reg[1];
+        if (end_sz < aligned || end_sz > uint64_t(heap_max)) {
+            reg[0] = 0ul;
+        } else {
+            heap_sz = uint(end_sz);
+            reg[0]  = 0x300000000ul + aligned;
+        }
+        return 0u;
+    } else if (sys_id == 8u) {
+        // sol_multi3
+        uint64_t alo = reg[1], ahi = reg[2], blo = reg[3], bhi = reg[4];
+        uint64_t lo  = alo * blo;
+        uint64_t hi  = mul64_hi(alo, blo, false) + alo * bhi + ahi * blo;
+        reg[0] = lo;
+        reg[2] = hi;
+        return 0u;
+    } else if (sys_id <= 12u) {
+#ifdef FD_GPU_OMIT_CRYPTO
+        return 1u;
+#else
+        if (sys_id <= 10u) {
+            // 9: sol_sha256  10: sol_keccak256
+            if (reg[2] > 20000ul || cu < 85ul) return 1u;
+            q_mask = 1u; q_wr = 1u; q_va0 = reg[3]; q_sz0 = 32u;
+            if (reg[2] > 0ul) {
+                if (!check_vaddr_aligned(reg[1], 8u)) return 1u;
+                q_mask = 3u; q_va1 = reg[1]; q_sz1 = uint(reg[2]) * 16u;
+            }
+        } else {
+            // 11: sol_create_program_address  12: sol_try_find_program_address
+            bool find_bump = (sys_id == 12u);
+            if (cu < 1500ul || reg[2] > (find_bump ? 15ul : 16ul) || !check_vaddr_aligned(reg[1], 8u)) return 1u;
+            q_mask = 5u; q_wr = 1u;
+            q_va0 = reg[4]; q_sz0 = 32u;
+            q_va2 = reg[3]; q_sz2 = 32u;
+            if (reg[2] > 0ul) { q_mask |= 2u; q_va1 = reg[1]; q_sz1 = uint(reg[2]) * 16u; }
+            if (find_bump)    { q_mask |= 8u; q_wr |= 8u; q_va3 = reg[5]; q_sz3 = 1u; }
+        }
+#endif
+    } else if (sys_id <= 17u) {
+        // 13..17: Clock, Rent, EpochSchedule, EpochRewards, LastRestartSlot getters
+        if ((lane_flags & LANE_FLAG_HAS_CTX) == 0u || (lane_flags & LANE_FLAG_DEPRECATED) != 0u) return 1u;
+        if (reg[1] >= 0x400000000ul) return 1u;
+        uint sv_sz  = (sys_id == 13u) ? 40u :
+                      (sys_id == 14u) ? 24u :
+                      (sys_id == 15u) ? 40u :
+                      (sys_id == 16u) ? 96u : 8u;
+        uint sv_aln = (sys_id == 16u) ? 16u : 8u;
+        if ((lane_words[0] & (1u << (sys_id - 13u))) == 0u) return 1u;
+        cost = 100ul + uint64_t(sv_sz);
+        if (cu < cost || !check_vaddr_aligned(reg[1], sv_aln)) return 1u;
+        usz = sv_sz;
+        q_mask = 1u; q_wr = 1u; q_va0 = reg[1]; q_sz0 = sv_sz;
+    } else if (sys_id == 18u) {
+        // sol_get_sysvar
+        if ((lane_flags & LANE_FLAG_HAS_CTX) == 0u || (lane_flags & LANE_FLAG_DEPRECATED) != 0u) return 1u;
+        uint64_t off64 = reg[3], sz64 = reg[4];
+        cost = 100ul + max(10ul, sz64 / 250ul);
+        if (cu < cost || reg[2] >= 0x400000000ul || sz64 > 0x1ffffffful) return 1u;
+        if (off64 + sz64 < off64) return 1u;
+        usz = uint(sz64);
+        q_mask = 4u; q_va2 = reg[1]; q_sz2 = 32u;
+        if (usz > 0u) { q_mask |= 1u; q_wr = 1u; q_va0 = reg[2]; q_sz0 = usz; }
+    } else if (sys_id == 19u) {
+        // sol_set_return_data
+        if ((lane_flags & LANE_FLAG_HAS_CTX) == 0u) return 1u;
+        uint64_t sz = reg[2];
+        cost = 100ul + (sz / 250ul);
+        if (cu < cost || sz > 1024ul) return 1u;
+        usz = uint(sz);
+        if (usz > 0u) { q_mask = 2u; q_va1 = reg[1]; q_sz1 = usz; }
+    } else if (sys_id == 20u) {
+        // sol_get_return_data
+        if (cu < 100ul) return 1u;
+        usz = uint(min(uint64_t(ret_data_len), reg[2]));
+        cost = 100ul + ((usz > 0u) ? (uint64_t(usz + 32u) / 250ul) : 0ul);
+        if (cu < cost) return 1u;
+        if (usz > 0u) {
+            bool ov = (reg[1] < reg[3]) ? (uint64_t(usz) > reg[3] - reg[1]) : (32ul > reg[1] - reg[3]);
+            if (ov) return 1u;
+            q_mask = 5u; q_wr = 5u;
+            q_va0 = reg[1]; q_sz0 = usz;
+            q_va2 = reg[3]; q_sz2 = 32u;
+        }
+    } else if (sys_id == 21u) {
+        // sol_get_stack_height
+        if (cu < 100ul) return 1u;
+        cu    -= 100ul;
+        reg[0] = uint64_t(instr_stack_height);
+        return 0u;
+    } else {
+        // 22..26: sol_log_*, completed in VRAM only when no log collector is listening
+        if ((lane_flags & LANE_FLAG_LOG_ENABLED) != 0u) return 1u;
+        if (sys_id == 22u) {
+            uint64_t msz = reg[2];
+            cost = max(msz, 100ul);
+            if (cu < cost || msz > 0x1ffffffful) return 1u;
+            usz = uint(msz);
+            if (usz > 0u) { q_mask = 2u; q_va1 = reg[1]; q_sz1 = usz; }
+        } else if (sys_id == 26u) {
+            uint64_t scnt = reg[2];
+            if (cu < 100ul || scnt > 4096ul || !check_vaddr_aligned(reg[1], 8u)) return 1u;
+            cost = 100ul + 100ul * scnt;
+            if (cost > cu) return 1u;
+            if (scnt > 0ul) { q_mask = 2u; q_va1 = reg[1]; q_sz1 = uint(scnt) * 16u; }
+        } else {
+            // 23: sol_log_64_  24: sol_log_pubkey  25: sol_log_compute_units_
+            cost = 100ul;
+            if (cu < cost) return 1u;
+            if (sys_id == 24u) { q_mask = 2u; q_va1 = reg[1]; q_sz1 = 32u; }
+        }
+    }
+
+    // ---- Phase B: the one fixed-argument translation site ---------------
+    uint r_k0 = 0u, r_k1 = 0u, r_k2 = 0u, r_k3 = 0u;
+    uint r_ab0 = 0u, r_ab1 = 0u, r_ab2 = 0u, r_ab3 = 0u;
+    [[dont_unroll]] for (uint q = 0u; q < 4u; q++) {
+        if ((q_mask & (1u << q)) == 0u) continue;
+        uint64_t va = (q == 0u) ? q_va0 : ((q == 1u) ? q_va1 : ((q == 2u) ? q_va2 : q_va3));
+        uint     sz = (q == 0u) ? q_sz0 : ((q == 1u) ? q_sz1 : ((q == 2u) ? q_sz2 : q_sz3));
+        uint ab = 0u;
+        uint k  = translate_vm_slice(va, sz, (q_wr & (1u << q)) != 0u, ab);
+        if (k == 0u) return 1u;
+        if      (q == 0u) { r_k0 = k; r_ab0 = ab; }
+        else if (q == 1u) { r_k1 = k; r_ab1 = ab; }
+        else if (q == 2u) { r_k2 = k; r_ab2 = ab; }
+        else              { r_k3 = k; r_ab3 = ab; }
+    }
+
+    // ---- Phase C: semantics over resolved memory ------------------------
+    if (sys_id == 3u || sys_id == 4u) {
+        if (sys_id == 3u && r_k0 == r_k1) {
+            bool p_ov = (r_ab0 < r_ab1) ? (usz > r_ab1 - r_ab0) : (usz > r_ab0 - r_ab1);
+            if (p_ov) return 1u;
+        }
+        if (r_k0 == 4u) mark_dirty_input_range(r_ab0, usz);
+        bool fwd = !(r_k0 == r_k1 && r_ab0 > r_ab1 && (r_ab0 - r_ab1) < usz);
+        uint nw  = (fwd && ((r_ab0 | r_ab1) & 3u) == 0u) ? (usz >> 2) : 0u;
+        for (uint w = 0u; w < nw; w++) {
+            st_word(r_k0, r_ab0 + w * 4u, ld_word(r_k1, r_ab1 + w * 4u));
+        }
+        for (uint k = nw * 4u; k < usz; k++) {
+            uint i = fwd ? k : (usz - 1u - k);
+            st_byte(r_k0, r_ab0 + i, ld_byte(r_k1, r_ab1 + i));
+        }
+        cu    -= cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    if (sys_id == 5u) {
+        if (r_k0 == 4u) mark_dirty_input_range(r_ab0, usz);
+        uint bv = uint(reg[2]) & 0xffu;
+        uint wv = bv * 0x01010101u;
+        uint i  = 0u;
+        while (i < usz) {
+            if (((r_ab0 + i) & 3u) == 0u && i + 4u <= usz) {
+                st_word(r_k0, r_ab0 + i, wv);
+                i += 4u;
+            } else {
+                st_byte(r_k0, r_ab0 + i, bv);
+                i++;
+            }
+        }
+        cu    -= cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    if (sys_id == 6u) {
+        if ((r_k0 == 4u) && ((r_ab0 & 3u) != 0u) && ((lane_flags & LANE_FLAG_CHECK_ALIGN) != 0u)) return 1u;
+        int diff = 0;
+        for (uint i = 0u; i < usz; i++) {
+            int c0 = int(ld_byte(r_k1, r_ab1 + i));
+            int c1 = int(ld_byte(r_k2, r_ab2 + i));
+            if (c0 != c1) { diff = c0 - c1; break; }
+        }
+        scratch_words[cbase] = uint(diff);
+        co_n = 1u; co_kind0 = r_k0; co_ab0 = r_ab0; co_src0 = cbase * 4u; co_len0 = 4u;
+        cu    -= cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    if (sys_id >= 13u && sys_id <= 17u) {
+        uint sv_woff = (sys_id == 13u) ? 16u :
+                       (sys_id == 14u) ? 26u :
+                       (sys_id == 15u) ? 32u :
+                       (sys_id == 16u) ? 42u : 66u;
+        co_n = 1u; co_kind0 = r_k0; co_ab0 = r_ab0; co_src0 = 0x80000000u | (sv_woff * 4u); co_len0 = usz;
+        cu    -= cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    if (sys_id == 18u) {
+        // Identify which of the 7 sysvar ids stored at LaneTable[72 .. 72 + 7*8) is requested
+        for (uint j = 0u; j < 8u; j++) {
+            uint w = 0u;
+            for (uint b = 0u; b < 4u; b++) w |= ld_byte(r_k2, r_ab2 + j * 4u + b) << (b * 8u);
+            scratch_words[cbase + j] = w;
+        }
+        int match_idx = -1;
+        for (uint k = 0u; k < 7u; k++) {
+            bool eq = true;
+            for (uint j = 0u; j < 8u; j++) {
+                if (lane_words[72u + k * 8u + j] != scratch_words[cbase + j]) { eq = false; break; }
+            }
+            if (eq) { match_idx = int(k); break; }
+        }
+        cu -= cost;
+        if (match_idx < 0 || (lane_words[0] & (1u << uint(match_idx))) == 0u) {
+            reg[0] = 2ul;
+            return 0u;
+        }
+        uint raw_len  = lane_words[1u + uint(match_idx)];
+        uint raw_woff = lane_words[8u + uint(match_idx)];
+        if (reg[3] + reg[4] > uint64_t(raw_len)) {
+            reg[0] = 1ul;
+            return 0u;
+        }
+        if (usz > 0u) {
+            co_n = 1u; co_kind0 = r_k0; co_ab0 = r_ab0;
+            co_src0 = 0x80000000u | (raw_woff * 4u + uint(reg[3])); co_len0 = usz;
+        }
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    if (sys_id == 19u) {
+        uint rd_base = scratch_base + SCRATCH_RETDAT_WOFF;
+        uint lane_w  = SYSVAR_AREA_WORDS + lane_id * LANE_WORDS;
+        for (uint i = 0u; i < 8u; i++) {
+            scratch_words[rd_base + i] = lane_words[lane_w + 54u + i];
+        }
+        for (uint i = 0u; i < usz; i++) {
+            store_byte_to_scratch(rd_base + 8u, i, ld_byte(r_k1, r_ab1 + i));
+        }
+        ret_data_len   = usz;
+        ret_data_dirty = 1u;
+        cu            -= cost;
+        reg[0]         = 0ul;
+        return 0u;
+    }
+
+    if (sys_id == 20u) {
+        if (usz > 0u) {
+            uint rd_base = scratch_base + SCRATCH_RETDAT_WOFF;
+            co_n = 2u;
+            co_kind0 = r_k0; co_ab0 = r_ab0; co_src0 = (rd_base + 8u) * 4u; co_len0 = usz;
+            co_kind1 = r_k2; co_ab1 = r_ab2; co_src1 = rd_base * 4u;        co_len1 = 32u;
+        }
+        cu    -= cost;
+        reg[0] = uint64_t(ret_data_len);
+        return 0u;
+    }
+
+    if (sys_id >= 22u && sys_id != 26u) {
+        if (sys_id == 22u && usz > 0u && !check_utf8_slice(r_k1, r_ab1, usz)) return 1u;
+        cu    -= cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    // ---- Slice-vector syscalls: 9, 10, 11, 12, 26 ------------------------
+    // One walker reads every (addr, len) descriptor and holds the one
+    // per-slice translation site.  The hash modes append a synthetic padding
+    // pseudo-slice so absorbing and finalising share one compression site.
+    bool is_sha  = (sys_id == 9u);
+    bool is_hash = (sys_id == 9u || sys_id == 10u);
+    uint n_vec   = uint(reg[2]);
+    if (sys_id != 26u && n_vec > 0u && (r_k1 == 4u) && ((r_ab1 & 7u) != 0u) &&
+        ((lane_flags & LANE_FLAG_CHECK_ALIGN) != 0u)) return 1u;
+
+    uint64_t tot_cost    = is_hash ? 85ul : cost; // sol_log_data starts from 100 + 100 * n
+    uint64_t total_bytes = 0ul;
+    uint     fill        = 0u;                    // sha: bytes in block; keccak: rate position; pda: packed seed bytes
+#ifndef FD_GPU_OMIT_CRYPTO
+    uint h[8] = uint[](
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    );
+    uint n_zero = is_sha ? 16u : (is_hash ? 50u : ((sys_id == 26u) ? 0u : 128u));
+    [[dont_unroll]] for (uint i = 0u; i < n_zero; i++) scratch_words[cbase + i] = 0u;
+#endif
+
+    uint n_iter = n_vec + (is_hash ? 1u : 0u);
+    [[dont_unroll]] for (uint s = 0u; s < n_iter; s++) {
+        bool is_pad  = (s == n_vec);
+        uint n_bytes = 0u;
+        uint sk = 0u, sab = 0u;
+        if (!is_pad) {
+            uint64_t s_addr = 0ul, s_len = 0ul;
+            ld_slice_desc(r_k1, r_ab1 + s * 16u, s_addr, s_len);
+            if (is_hash) {
+                if (s_len > 0x1ffffffful) return 1u;
+                tot_cost += max(10ul, s_len >> 1);
+                if (tot_cost > cu) return 1u;
+            } else if (sys_id == 26u) {
+                tot_cost += s_len;
+                if (tot_cost > cu || s_len > 0x1ffffffful) return 1u;
+            } else {
+                if (s_len > 32ul) return 1u;
+            }
+            if (s_len == 0ul) continue;
+            sk = translate_vm_slice(s_addr, uint(s_len), false, sab);
+            if (sk == 0u) return 1u;
+            if (sys_id == 26u) continue;
+            n_bytes = uint(s_len);
+        } else {
+            n_bytes = is_sha ? (((55u - fill) & 63u) + 9u) : (136u - fill);
+        }
+#ifndef FD_GPU_OMIT_CRYPTO
+        [[dont_unroll]] for (uint i = 0u; i < n_bytes; i++) {
+            uint bv;
+            if (!is_pad) {
+                bv = ld_byte(sk, sab + i);
+                total_bytes++;
+            } else if (is_sha) {
+                uint64_t bit_len = total_bytes * 8ul;
+                bv = (i == 0u) ? 0x80u
+                   : ((i + 8u >= n_bytes) ? (uint(bit_len >> ((n_bytes - 1u - i) * 8u)) & 0xffu) : 0u);
+            } else {
+                bv = ((i == 0u) ? 0x01u : 0u) | ((i + 1u == n_bytes) ? 0x80u : 0u);
+            }
+            if (is_sha) {
+                scratch_words[cbase + (fill >> 2)] |= bv << ((3u - (fill & 3u)) * 8u);
+                fill++;
+                if (fill == 64u) {
+                    sha256_compress(h, cbase);
+                    [[dont_unroll]] for (uint j = 0u; j < 16u; j++) scratch_words[cbase + j] = 0u;
+                    fill = 0u;
+                }
+            } else if (is_hash) {
+                scratch_words[cbase + (fill >> 2)] ^= bv << ((fill & 3u) * 8u);
+                fill++;
+                if (fill == 136u) {
+                    keccak_f1600_scratch(cbase);
+                    fill = 0u;
+                }
+            } else {
+                scratch_words[cbase + (fill >> 2)] |= bv << ((fill & 3u) * 8u);
+                fill++;
+            }
+        }
+#endif
+    }
+
+    if (sys_id == 26u) {
+        cu    -= tot_cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+#ifdef FD_GPU_OMIT_CRYPTO
+    return 1u;
+#else
+    if (is_hash) {
+        if (is_sha) {
+            [[dont_unroll]] for (uint i = 0u; i < 8u; i++) scratch_words[cbase + i] = bswap32_u(h[i]);
+        }
+        co_n = 1u; co_kind0 = r_k0; co_ab0 = r_ab0; co_src0 = cbase * 4u; co_len0 = 32u;
+        cu    -= tot_cost;
+        reg[0] = 0ul;
+        return 0u;
+    }
+
+    // 11 / 12: program derived addresses.
+    // Layout inside per-lane ScratchArena[SCRATCH_CRYPTO_WOFF .. +248):
+    //   +0   .. +128: packed seed bytes (up to 512 bytes = 128 words)
+    //   +128 .. +136: program_id (8 words)
+    //   +136 .. +152: sha256 block buffer (16 words)
+    //   +152 .. +160: derived digest (8 words)
+    //   +160 .. +230: GF(2^255-19) field scratch (70 words)
+    //   +240        : bump seed staged for copy-out
+    bool find_bump = (sys_id == 12u);
+    uint seed_woff = cbase +   0u;
+    uint pid_woff  = cbase + 128u;
+    uint blk_woff  = cbase + 136u;
+    uint out_woff  = cbase + 152u;
+    uint fe_woff   = cbase + 160u;
+
+    [[dont_unroll]] for (uint j = 0u; j < 8u; j++) {
+        uint w = 0u;
+        for (uint b = 0u; b < 4u; b++) w |= ld_byte(r_k2, r_ab2 + j * 4u + b) << (b * 8u);
+        scratch_words[pid_woff + j] = w;
+    }
+
+    uint max_tries = find_bump ? 255u : 1u;
+    [[dont_unroll]] for (uint iter = 0u; iter < max_tries; iter++) {
+        uint bump = 255u - iter;
+        pda_sha256_eval_s(seed_woff, fill, find_bump, bump, pid_woff, blk_woff, out_woff);
+        if (!pda_is_on_curve_s(out_woff, fe_woff)) {
+            uint64_t need_cu = uint64_t(iter + 1u) * 1500ul;
+            if (cu < need_cu) return 1u;
+            cu -= need_cu;
+            co_n = 1u; co_kind0 = r_k0; co_ab0 = r_ab0; co_src0 = out_woff * 4u; co_len0 = 32u;
+            if (find_bump) {
+                scratch_words[cbase + 240u] = bump;
+                co_n = 2u; co_kind1 = r_k3; co_ab1 = r_ab3; co_src1 = (cbase + 240u) * 4u; co_len1 = 1u;
+            }
+            reg[0] = 0ul;
+            return 0u;
+        }
+    }
+    uint64_t fail_cu = find_bump ? (256ul * 1500ul) : 1500ul;
+    if (cu < fail_cu) return 1u;
+    cu    -= fail_cu;
+    reg[0] = 1ul;
+    return 0u;
+#endif
+}
+
+// Runs a syscall in VRAM when the fast path applies; otherwise records the
+// yield (the only place a syscall yield is raised) and returns false with pc
+// left on the call instruction.
+bool exec_vram_syscall(uint sys_id, uint sys_hash) {
+    co_n = 0u;
+    uint r = vram_syscall(sys_id);
+    if (r != 0u) {
+        yield_sys_imm = sys_hash;
+        status        = (r == 2u) ? STATUS_YIELD_CPI : STATUS_YIELD_SYSCALL;
+        return false;
+    }
+    [[dont_unroll]] for (uint c = 0u; c < co_n; c++) {
+        uint dk  = (c == 0u) ? co_kind0 : co_kind1;
+        uint dab = (c == 0u) ? co_ab0   : co_ab1;
+        uint src = (c == 0u) ? co_src0  : co_src1;
+        uint len = (c == 0u) ? co_len0  : co_len1;
+        bool from_lane = (src & 0x80000000u) != 0u;
+        uint sb        = src & 0x7fffffffu;
+        if (dk == 4u) mark_dirty_input_range(dab, len);
+        uint i = 0u;
+        while (i < len) {
+            uint w = from_lane ? lane_words[(sb + i) >> 2] : scratch_words[(sb + i) >> 2];
+            if ((((dab + i) | (sb + i)) & 3u) == 0u && i + 4u <= len) {
+                st_word(dk, dab + i, w);
+                i += 4u;
+            } else {
+                st_byte(dk, dab + i, (w >> (((sb + i) & 3u) * 8u)) & 0xffu);
+                i++;
+            }
+        }
+    }
+    return true;
+}
+
+// Execute one canonical pre-decoded sBPF v0..v3 instruction at `pc`
+void exec_tier0_insn(uvec4 insn) {
+    uint     w0   = insn.x;
+    uint     op   = w0 & 0xffu;
+    uint     dst  = (w0 >> 8) & 15u;
+    uint     src  = (w0 >> 12) & 15u;
+    int      off  = int(w0) >> 16; // arithmetic sign-extend 16-bit offset
+    uint     imm  = insn.y;
+    uint     imh  = insn.z;
+    uint     tgt  = insn.w;
+    uint64_t simm = uint64_t(int64_t(int(imm)));
+
+    if (cu == 0ul) {
+        ic += 1ul;
+        status = STATUS_ERR_OUT_OF_CU;
+        return;
+    }
+    cu -= 1ul;
+    ic += 1ul;
+
+    uint64_t dval = reg[dst];
+    uint64_t sval = reg[src];
+
+    switch (op) {
+        case  2u: reg[dst] = uint64_t(int64_t(int(uint(dval) + imm))); pc++; break; // ADD32_IMM_DEPR
+        case  3u: reg[dst] = uint64_t(uint(dval) + imm);               pc++; break; // ADD32_IMM_SEXT (V2)
+        case  4u: reg[dst] = uint64_t(int64_t(int(uint(dval) + uint(sval)))); pc++; break; // ADD32_REG_DEPR
+        case  5u: reg[dst] = uint64_t(uint(dval) + uint(sval));        pc++; break; // ADD32_REG_SEXT (V2)
+        case  6u: reg[dst] = uint64_t(int64_t(int(uint(dval) - imm))); pc++; break; // SUB32_IMM_DEPR
+        case  7u: reg[dst] = uint64_t(imm - uint(dval));               pc++; break; // SUB32_IMM_SWAP (V2)
+        case  8u: reg[dst] = uint64_t(int64_t(int(uint(dval) - uint(sval)))); pc++; break; // SUB32_REG_DEPR
+        case  9u: reg[dst] = uint64_t(uint(dval) - uint(sval));        pc++; break; // SUB32_REG_ZEXT (V2)
+        case 10u: reg[dst] = uint64_t(int64_t(int(uint(dval) * imm))); pc++; break; // MUL32_IMM
+        case 11u: reg[dst] = uint64_t(int64_t(int(uint(dval) * uint(sval)))); pc++; break; // MUL32_REG
+        case 12u:
+            if (imm == 0u) { status = STATUS_ERR_DIV_ZERO; return; }
+            reg[dst] = uint64_t(uint(dval) / imm); pc++; break;
+        case 13u:
+            if (uint(sval) == 0u) { status = STATUS_ERR_DIV_ZERO; return; }
+            reg[dst] = uint64_t(uint(dval) / uint(sval)); pc++; break;
+        case 14u: reg[dst] = uint64_t(uint(dval) | imm);               pc++; break;
+        case 15u: reg[dst] = uint64_t(uint(dval) | uint(sval));        pc++; break;
+        case 16u: reg[dst] = uint64_t(uint(dval) & imm);               pc++; break;
+        case 17u: reg[dst] = uint64_t(uint(dval) & uint(sval));        pc++; break;
+        case 18u: reg[dst] = uint64_t(uint(dval) << (imm & 31u));      pc++; break;
+        case 19u: reg[dst] = uint64_t(uint(dval) << (uint(sval) & 31u)); pc++; break;
+        case 20u: reg[dst] = uint64_t(uint(dval) >> (imm & 31u));      pc++; break;
+        case 21u: reg[dst] = uint64_t(uint(dval) >> (uint(sval) & 31u)); pc++; break;
+        case 22u: reg[dst] = uint64_t(0u - uint(dval));                pc++; break;
+        case 23u:
+            if (imm == 0u) { status = STATUS_ERR_DIV_ZERO; return; }
+            reg[dst] = uint64_t(uint(dval) % imm); pc++; break;
+        case 24u:
+            if (uint(sval) == 0u) { status = STATUS_ERR_DIV_ZERO; return; }
+            reg[dst] = uint64_t(uint(dval) % uint(sval)); pc++; break;
+        case 25u: reg[dst] = uint64_t(uint(dval) ^ imm);               pc++; break;
+        case 26u: reg[dst] = uint64_t(uint(dval) ^ uint(sval));        pc++; break;
+        case 27u: reg[dst] = uint64_t(imm);                            pc++; break;
+        case 28u: reg[dst] = uint64_t(uint(sval));                     pc++; break; // MOV32_REG_ZEXT
+        case 29u: reg[dst] = uint64_t(int64_t(int(uint(sval))));       pc++; break; // MOV32_REG_SEXT (V2)
+        case 30u: reg[dst] = uint64_t(uint(int(uint(dval)) >> (imm & 31u))); pc++; break;
+        case 31u: reg[dst] = uint64_t(uint(int(uint(dval)) >> (uint(sval) & 31u))); pc++; break;
+        case 32u: // END_LE
+            if      (imm == 16u) { reg[dst] = dval & 0xfffful; pc++; }
+            else if (imm == 32u) { reg[dst] = uint64_t(uint(dval)); pc++; }
+            else if (imm == 64u) { pc++; }
+            else                 { status = STATUS_ERR_INVALID_INSN; }
+            break;
+        case 33u: // END_BE
+            if      (imm == 16u) { uint x = uint(dval); reg[dst] = uint64_t(((x & 0xffu) << 8) | ((x >> 8) & 0xffu)); pc++; }
+            else if (imm == 32u) { reg[dst] = uint64_t(bswap32_u(uint(dval))); pc++; }
+            else if (imm == 64u) { reg[dst] = u64_pair(bswap32_u(uint(dval >> 32)), bswap32_u(uint(dval))); pc++; }
+            else                 { status = STATUS_ERR_INVALID_INSN; }
+            break;
+
+        // 64-bit ALU
+        case 34u: reg[dst] = dval + simm; pc++; break;
+        case 35u: reg[dst] = dval + sval; pc++; break;
+        case 36u: reg[dst] = dval - simm; pc++; break;
+        case 37u: reg[dst] = simm - dval; pc++; break; // SUB64_IMM_SWAP (V2)
+        case 38u: reg[dst] = dval - sval; pc++; break;
+        case 39u: reg[dst] = dval * simm; pc++; break;
+        case 40u: reg[dst] = dval * sval; pc++; break;
+        case 41u: case 42u: case 52u: case 53u:
+        case 71u: case 72u: case 75u: case 76u: {
+            // DIV64 / MOD64 / SDIV64 / SREM64 (imm and reg forms) through one divider
+            bool is_imm    = (op == 41u || op == 52u || op == 71u || op == 75u);
+            bool is_signed = (op >= 71u);
+            bool is_rem    = (op == 52u || op == 53u || op == 75u || op == 76u);
+            uint64_t rhs   = is_imm ? (is_signed ? simm : u64_pair(imm, imh)) : sval;
+            if (rhs == 0ul) { status = STATUS_ERR_DIV_ZERO; return; }
+            if (is_signed && dval == 0x8000000000000000ul && rhs == 0xfffffffffffffffful) {
+                status = STATUS_ERR_DIV_OVERFLOW; return;
+            }
+            bool nega = is_signed && (int64_t(dval) < 0l);
+            bool negb = is_signed && (int64_t(rhs)  < 0l);
+            uint64_t q, r;
+            udivmod64(nega ? (0ul - dval) : dval, negb ? (0ul - rhs) : rhs, q, r);
+            reg[dst] = is_rem ? (nega ? (0ul - r) : r) : ((nega != negb) ? (0ul - q) : q);
+            pc++; break;
+        }
+        case 43u: reg[dst] = dval | simm; pc++; break;
+        case 44u: reg[dst] = dval | sval; pc++; break;
+        case 45u: reg[dst] = dval & simm; pc++; break;
+        case 46u: reg[dst] = dval & sval; pc++; break;
+        case 47u: reg[dst] = dval << (imm & 63u); pc++; break;
+        case 48u: reg[dst] = dval << (uint(sval) & 63u); pc++; break;
+        case 49u: reg[dst] = dval >> (imm & 63u); pc++; break;
+        case 50u: reg[dst] = dval >> (uint(sval) & 63u); pc++; break;
+        case 51u: reg[dst] = 0ul - dval; pc++; break;
+        case 54u: reg[dst] = dval ^ simm; pc++; break;
+        case 55u: reg[dst] = dval ^ sval; pc++; break;
+        case 56u: reg[dst] = simm; pc++; break;
+        case 57u: reg[dst] = sval; pc++; break;
+        case 58u: reg[dst] = uint64_t(int64_t(dval) >> (imm & 63u)); pc++; break;
+        case 59u: reg[dst] = uint64_t(int64_t(dval) >> (uint(sval) & 63u)); pc++; break;
+        case 60u: reg[dst] = u64_pair(imm, imh); pc += 2u; break; // LDDW (2 words, 1 CU!)
+        case 62u: reg[dst] = dval | (uint64_t(imm) << 32); pc++; break; // HOR64
+
+        // SBPF V2 PQR
+        case 63u: reg[dst] = uint64_t(uint(dval) * imm); pc++; break;
+        case 64u: reg[dst] = uint64_t(uint(dval) * uint(sval)); pc++; break;
+        case 65u: case 66u: case 67u: case 68u: {
+            // UHMUL64_IMM zero-extends imm; SHMUL64_IMM sign-extends it
+            uint64_t rhs = (op == 65u) ? uint64_t(imm) : ((op == 67u) ? simm : sval);
+            reg[dst] = mul64_hi(dval, rhs, op >= 67u); pc++; break;
+        }
+        case 69u: case 70u: case 73u: case 74u: {
+            // SDIV32 / SREM32.  Computed on magnitudes: GLSL leaves '/' and '%'
+            // on negative operands undefined ('%' lowers to OpSMod, whose sign
+            // follows the divisor instead of the dividend).
+            int a = int(uint(dval));
+            int b = ((op & 1u) == 1u) ? int(imm) : int(uint(sval));
+            if (b == 0) { status = STATUS_ERR_DIV_ZERO; return; }
+            if (a == (-2147483647 - 1) && b == -1) { status = STATUS_ERR_DIV_OVERFLOW; return; }
+            uint ua = (a < 0) ? (0u - uint(a)) : uint(a);
+            uint ub = (b < 0) ? (0u - uint(b)) : uint(b);
+            uint uq = ua / ub;
+            uint ur = ua % ub;
+            uint res = (op >= 73u) ? ((a < 0) ? (0u - ur) : ur)
+                                   : (((a < 0) != (b < 0)) ? (0u - uq) : uq);
+            reg[dst] = uint64_t(res); pc++; break;
+        }
+
+        // Memory loads & stores: queued for the shared exec_mem_uop() site
+        case 77u: case 78u: case 79u: case 80u:
+            mop = 1u; msz = 1u << (op - 77u); mreg = dst;
+            mva = sval + uint64_t(int64_t(off)); mnext = pc + 1u; break;
+        case 81u: case 82u: case 83u: case 84u:
+            mop = 2u; msz = 1u << (op - 81u); mval = simm;
+            mva = dval + uint64_t(int64_t(off)); mnext = pc + 1u; break;
+        case 85u: case 86u: case 87u: case 88u:
+            mop = 2u; msz = 1u << (op - 85u); mval = sval;
+            mva = dval + uint64_t(int64_t(off)); mnext = pc + 1u; break;
+
+        // 64-bit Branches
+        case  89u: pc = tgt; break;
+        case  90u: pc = (dval == simm)                  ? tgt : (pc + 1u); break;
+        case  91u: pc = (dval == sval)                  ? tgt : (pc + 1u); break;
+        case  92u: pc = (dval >  simm)                  ? tgt : (pc + 1u); break;
+        case  93u: pc = (dval >  sval)                  ? tgt : (pc + 1u); break;
+        case  94u: pc = (dval >= simm)                  ? tgt : (pc + 1u); break;
+        case  95u: pc = (dval >= sval)                  ? tgt : (pc + 1u); break;
+        case  96u: pc = ((dval & simm) != 0ul)          ? tgt : (pc + 1u); break;
+        case  97u: pc = ((dval & sval) != 0ul)          ? tgt : (pc + 1u); break;
+        case  98u: pc = (dval != simm)                  ? tgt : (pc + 1u); break;
+        case  99u: pc = (dval != sval)                  ? tgt : (pc + 1u); break;
+        case 100u: pc = (int64_t(dval) >  int64_t(simm))? tgt : (pc + 1u); break;
+        case 101u: pc = (int64_t(dval) >  int64_t(sval))? tgt : (pc + 1u); break;
+        case 102u: pc = (int64_t(dval) >= int64_t(simm))? tgt : (pc + 1u); break;
+        case 103u: pc = (int64_t(dval) >= int64_t(sval))? tgt : (pc + 1u); break;
+        case 104u: pc = (dval <  simm)                  ? tgt : (pc + 1u); break;
+        case 105u: pc = (dval <  sval)                  ? tgt : (pc + 1u); break;
+        case 106u: pc = (dval <= simm)                  ? tgt : (pc + 1u); break;
+        case 107u: pc = (dval <= sval)                  ? tgt : (pc + 1u); break;
+        case 108u: pc = (int64_t(dval) <  int64_t(simm))? tgt : (pc + 1u); break;
+        case 109u: pc = (int64_t(dval) <  int64_t(sval))? tgt : (pc + 1u); break;
+        case 110u: pc = (int64_t(dval) <= int64_t(simm))? tgt : (pc + 1u); break;
+        case 111u: pc = (int64_t(dval) <= int64_t(sval))? tgt : (pc + 1u); break;
+
+        // 32-bit Branches (SIMD-0377 JMP32)
+        case 112u: pc = (uint(dval) == imm)                  ? tgt : (pc + 1u); break;
+        case 113u: pc = (uint(dval) == uint(sval))           ? tgt : (pc + 1u); break;
+        case 114u: pc = (uint(dval) >  imm)                  ? tgt : (pc + 1u); break;
+        case 115u: pc = (uint(dval) >  uint(sval))           ? tgt : (pc + 1u); break;
+        case 116u: pc = (uint(dval) >= imm)                  ? tgt : (pc + 1u); break;
+        case 117u: pc = (uint(dval) >= uint(sval))           ? tgt : (pc + 1u); break;
+        case 118u: pc = ((uint(dval) & imm) != 0u)           ? tgt : (pc + 1u); break;
+        case 119u: pc = ((uint(dval) & uint(sval)) != 0u)    ? tgt : (pc + 1u); break;
+        case 120u: pc = (uint(dval) != imm)                  ? tgt : (pc + 1u); break;
+        case 121u: pc = (uint(dval) != uint(sval))           ? tgt : (pc + 1u); break;
+        case 122u: pc = (int(uint(dval)) >  int(imm))        ? tgt : (pc + 1u); break;
+        case 123u: pc = (int(uint(dval)) >  int(uint(sval))) ? tgt : (pc + 1u); break;
+        case 124u: pc = (int(uint(dval)) >= int(imm))        ? tgt : (pc + 1u); break;
+        case 125u: pc = (int(uint(dval)) >= int(uint(sval))) ? tgt : (pc + 1u); break;
+        case 126u: pc = (uint(dval) <  imm)                  ? tgt : (pc + 1u); break;
+        case 127u: pc = (uint(dval) <  uint(sval))           ? tgt : (pc + 1u); break;
+        case 128u: pc = (uint(dval) <= imm)                  ? tgt : (pc + 1u); break;
+        case 129u: pc = (uint(dval) <= uint(sval))           ? tgt : (pc + 1u); break;
+        case 130u: pc = (int(uint(dval)) <  int(imm))        ? tgt : (pc + 1u); break;
+        case 131u: pc = (int(uint(dval)) <  int(uint(sval))) ? tgt : (pc + 1u); break;
+        case 132u: pc = (int(uint(dval)) <= int(imm))        ? tgt : (pc + 1u); break;
+        case 133u: pc = (int(uint(dval)) <= int(uint(sval))) ? tgt : (pc + 1u); break;
+
+        // Local Call, Syscall, Indirect Callx, Exit
+        case 134u: { // CALL_LOCAL
+            if (push_shadow_frame(pc + 1u)) pc = tgt;
+            break;
+        }
+        case 135u: { // CALL_SYSCALL
+            if (exec_vram_syscall(tgt, imm)) pc++;
+            break;
+        }
+        case 136u:
+        case 137u:
+        case 138u: { // CALLX (V0/V1: reg[imm&15], V2: reg[src], V3: reg[dst])
+            uint r_idx = (op == 137u) ? src : ((op == 138u) ? dst : (imm & 15u));
+            if (r_idx >= 11u) { status = STATUS_ERR_CALLX_TARGET; break; }
+            uint64_t target_va = reg[r_idx]; // read BEFORE push_shadow_frame bumps r10!
+            if (!push_shadow_frame(pc + 1u)) break;
+            uint64_t region = target_va >> 32;
+            uint64_t sub    = (target_va & 0xfffffffful) - uint64_t(prog_text_off);
+            uint64_t tpc    = sub >> 3;
+            if (region != 1ul || tpc >= uint64_t(prog_text_cnt)) {
+                status = STATUS_ERR_CALLX_TARGET;
+                break;
+            }
+            pc = uint(tpc);
+            break;
+        }
+        case 139u: { // EXIT
+            uint ret_pc = 0u;
+            if (!pop_shadow_frame(ret_pc)) {
+                status = STATUS_OK;
+            } else {
+                pc = ret_pc;
+            }
+            break;
+        }
+        case 1u: // SIGILL_BR (invalid CALL_IMM target: no extra fault debit, already debited 1 CU)
+        case 0u:
+        default:
+            status = STATUS_ERR_ABORT; // mapped to UNSUPPORTED_INSTRUCTION on host
+            break;
+    }
+}
+
+void load_lane_state(uint lid) {
+    lane_id      = lid;
+    scratch_base = lid * SCRATCH_LANE_WORDS;
+    uint base    = SYSVAR_AREA_WORDS + lid * LANE_WORDS;
+
+    for (uint i = 0u; i < 11u; i++) {
+        reg[i] = u64_pair(lane_words[base + i * 2u], lane_words[base + i * 2u + 1u]);
+    }
+    pc                 = lane_words[base + 22u];
+    status             = lane_words[base + 23u];
+    ic                 = u64_pair(lane_words[base + 24u], lane_words[base + 25u]);
+    cu                 = u64_pair(lane_words[base + 26u], lane_words[base + 27u]);
+    frame_cnt          = lane_words[base + 28u];
+    frame_max          = lane_words[base + 29u];
+    stack_frame_sz     = lane_words[base + 30u];
+    heap_sz            = lane_words[base + 31u];
+    heap_max           = lane_words[base + 32u];
+    prog_insn_base     = lane_words[base + 33u];
+    prog_text_cnt      = lane_words[base + 34u];
+    prog_text_off      = lane_words[base + 35u];
+    prog_entry_pc      = lane_words[base + 36u];
+    prog_ro_woff       = lane_words[base + 37u];
+    prog_ro_len        = lane_words[base + 38u];
+    sbpf_ver           = lane_words[base + 39u];
+    lane_flags         = lane_words[base + 40u];
+    seg_base           = lane_words[base + 41u];
+    seg_cnt            = lane_words[base + 42u];
+    instr_stack_height = lane_words[base + 43u];
+    rem_resize_growth  = u64_pair(lane_words[base + 44u], lane_words[base + 45u]);
+    resize_delta_added = u64_pair(lane_words[base + 46u], lane_words[base + 47u]);
+    ret_data_len       = lane_words[base + 48u];
+    yield_sys_imm      = lane_words[base + 49u];
+    segv_vaddr         = u64_pair(lane_words[base + 50u], lane_words[base + 51u]);
+    segv_access_len    = lane_words[base + 52u];
+    segv_access_type   = lane_words[base + 53u];
+    ret_data_dirty     = lane_words[base + 62u];
+
+    mru_idx  = 0xffffffffu;
+    mop      = 0u;
+    co_n     = 0u;
+    grow_idx = 0xffffffffu;
+}
+
+void save_lane_state() {
+    uint base = SYSVAR_AREA_WORDS + lane_id * LANE_WORDS;
+    for (uint i = 0u; i < 11u; i++) {
+        lane_words[base + i * 2u]      = uint(reg[i]);
+        lane_words[base + i * 2u + 1u] = uint(reg[i] >> 32);
+    }
+    lane_words[base + 22u] = pc;
+    lane_words[base + 23u] = status;
+    lane_words[base + 24u] = uint(ic);
+    lane_words[base + 25u] = uint(ic >> 32);
+    lane_words[base + 26u] = uint(cu);
+    lane_words[base + 27u] = uint(cu >> 32);
+    lane_words[base + 28u] = frame_cnt;
+    lane_words[base + 31u] = heap_sz;
+    lane_words[base + 44u] = uint(rem_resize_growth);
+    lane_words[base + 45u] = uint(rem_resize_growth >> 32);
+    lane_words[base + 46u] = uint(resize_delta_added);
+    lane_words[base + 47u] = uint(resize_delta_added >> 32);
+    lane_words[base + 48u] = ret_data_len;
+    lane_words[base + 49u] = yield_sys_imm;
+    lane_words[base + 50u] = uint(segv_vaddr);
+    lane_words[base + 51u] = uint(segv_vaddr >> 32);
+    lane_words[base + 52u] = segv_access_len;
+    lane_words[base + 53u] = segv_access_type;
+    lane_words[base + 62u] = ret_data_dirty;
+}
+
+#ifndef FD_GPU_TIER1_HOT_MAIN
+void main() {
+    uint gid = push_cfg.lane_first + gl_GlobalInvocationID.x;
+    if (gid >= push_cfg.lane_cnt) return;
+
+    load_lane_state(gid);
+    if (status != STATUS_RUNNING) return;
+
+    uint max_iters = (push_cfg.max_steps > 0u) ? push_cfg.max_steps : 50000000u;
+    [[dont_unroll]] for (uint step = 0u; step < max_iters; step++) {
+        if (status != STATUS_RUNNING) break;
+        if (pc >= prog_text_cnt) {
+            if (cu == 0ul) { ic += 1ul; status = STATUS_ERR_OUT_OF_CU; }
+            else           { cu -= 1ul; ic += 1ul; status = STATUS_ERR_CALLX_TARGET + 100u; } // overrun
+            break;
+        }
+
+        exec_tier0_insn(prog_insns[prog_insn_base + pc]);
+        if (mop != 0u) exec_mem_uop();
+    }
+
+    save_lane_state();
+}
+#endif // FD_GPU_TIER1_HOT_MAIN

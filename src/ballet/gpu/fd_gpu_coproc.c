@@ -94,6 +94,8 @@ struct fd_gpu_coproc {
   fd_vk_buf_t                ed_flags_readback; /* HOST_CACHED */
 
   fd_gpu_coproc_stats_t      last_stats;
+
+  ulong                      inject_failures; /* fd_gpu_coproc_inject_failures */
 };
 
 static double
@@ -700,6 +702,15 @@ fd_gpu_coproc_msg_arena_map( fd_gpu_coproc_t * gpu,
 }
 
 void
+fd_gpu_coproc_inject_failures( fd_gpu_coproc_t * gpu,
+                               ulong             n ) {
+  if( !gpu ) return;
+  pthread_mutex_lock( &gpu->submit_mu );
+  gpu->inject_failures = n;
+  pthread_mutex_unlock( &gpu->submit_mu );
+}
+
+void
 fd_gpu_coproc_bind_acct_arena( fd_gpu_coproc_t * gpu,
                                uchar const *     arena,
                                ulong             arena_sz ) {
@@ -735,6 +746,12 @@ fd_gpu_lthash_accumulate_deltas( fd_gpu_coproc_t *           gpu,
   }
 
   pthread_mutex_lock( &gpu->submit_mu );
+
+  if( FD_UNLIKELY( gpu->inject_failures ) ) {
+    gpu->inject_failures--;
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
 
   if( FD_UNLIKELY( n_items > gpu->max_acct_items ||
                    gpu->bound_acct_arena_sz > gpu->max_acct_arena_sz ) ) {
@@ -881,6 +898,12 @@ fd_gpu_ed25519_verify_batch_ex( fd_gpu_coproc_t *             gpu,
 
   pthread_mutex_lock( &gpu->submit_mu );
 
+  if( FD_UNLIKELY( gpu->inject_failures ) ) {
+    gpu->inject_failures--;
+    pthread_mutex_unlock( &gpu->submit_mu );
+    return FD_GPU_COPROC_ERR_VULKAN;
+  }
+
   if( FD_UNLIKELY( n_items > gpu->max_ed25519_items || msg_arena_sz > gpu->max_msg_arena_sz ) ) {
     pthread_mutex_unlock( &gpu->submit_mu );
     return FD_GPU_COPROC_ERR_OVERFLOW;
@@ -1016,6 +1039,7 @@ fd_gpu_ed25519_verify_batch( fd_gpu_coproc_t *             gpu,
 
 struct fd_gpu_coproc { int unused; };
 
+void fd_gpu_coproc_inject_failures( fd_gpu_coproc_t * gpu, ulong n ) { (void)gpu; (void)n; }
 fd_gpu_coproc_t * fd_gpu_coproc_init( fd_gpu_coproc_cfg_t const * cfg ) { (void)cfg; return NULL; }
 void fd_gpu_coproc_destroy( fd_gpu_coproc_t * gpu ) { (void)gpu; }
 char const * fd_gpu_coproc_device_name( fd_gpu_coproc_t const * gpu ) { (void)gpu; return ""; }

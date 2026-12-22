@@ -134,6 +134,13 @@ uchar *
 fd_gpu_coproc_msg_arena_map( fd_gpu_coproc_t * gpu,
                              ulong *           out_max_bytes );
 
+/* Testing hook: makes the next n LtHash / Ed25519 dispatches return
+   FD_GPU_COPROC_ERR_VULKAN without touching the device, so callers' CPU
+   fallback paths can be exercised on a healthy GPU. */
+void
+fd_gpu_coproc_inject_failures( fd_gpu_coproc_t * gpu,
+                               ulong             n );
+
 /* Bind the flat account byte arena referenced by fd_gpu_acct_delta_t.{post,prev}_data_off.
    If arena points to fd_gpu_coproc_acct_arena_map(gpu), zero bytes are copied on dispatch. */
 void
