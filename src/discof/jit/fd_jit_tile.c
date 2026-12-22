@@ -87,7 +87,10 @@ prevent_park( fd_jit_tile_ctx_t * ctx FD_PARAM_UNUSED ) {
    the tile continues in a forked child, which inherits the started
    runtime but not the thread (compiling does not involve it) and closes
    the runtime's descriptors.  The original process only waits, so that
-   whoever started it sees it live and die with the tile. */
+   whoever started it sees it live and die with the tile.  The other way
+   around, the PID namespace a sandboxed tile is started in ends the
+   child with the original process.  The death signal only does so
+   without a sandbox: the kernel clears it when the user changes. */
 static void
 continue_in_child( void ) {
   pid_t parent = getpid();
@@ -106,6 +109,15 @@ continue_in_child( void ) {
   _exit( WIFEXITED( status ) ? WEXITSTATUS( status ) : 128+WTERMSIG( status ) );
 }
 
+/* One compile at a time on this tile's core.  io_uring would give the
+   library's runtime a way around the system call filter.  Entering the
+   sandbox clears the environment, and the library may look at it again
+   for every program, so this is needed on both sides. */
+static void
+compiler_env( void ) {
+  if( FD_UNLIKELY( setenv( "TRJITT_THREADS", "1", 1 ) || setenv( "UV_USE_IO_URING", "0", 1 ) ) ) FD_LOG_ERR(( "setenv() failed" ));
+}
+
 static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
@@ -115,9 +127,7 @@ privileged_init( fd_topo_t const *      topo,
   char const * lib = fd_pod_query_cstr( topo->props, "jit.lib", NULL );
   if( FD_UNLIKELY( !lib || !lib[ 0 ] ) ) FD_LOG_ERR(( "[development.emberdancer.trjitt_lib] is not set" ));
 
-  /* One compile at a time on this tile's core.  io_uring would give the
-     library's runtime a way around the system call filter. */
-  if( FD_UNLIKELY( setenv( "TRJITT_THREADS", "1", 1 ) || setenv( "UV_USE_IO_URING", "0", 1 ) ) ) FD_LOG_ERR(( "setenv() failed" ));
+  compiler_env();
 
   uchar was_open[ FD_SCAN_MAX ];
   for( int i=0; i<FD_SCAN_MAX; i++ ) was_open[ i ] = -1!=fcntl( i, F_GETFD );
@@ -151,6 +161,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong ctl_obj_id       = fd_pod_query_ulong( topo->props, "jitctl",    ULONG_MAX ); FD_TEST( ctl_obj_id      !=ULONG_MAX );
   ulong progcache_obj_id = fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX ); FD_TEST( progcache_obj_id!=ULONG_MAX );
   FD_TEST( fd_progcache_shmem_join( ctx->progcache, fd_topo_obj_laddr( topo, progcache_obj_id ) ) );
+  compiler_env();
   FD_TEST( fd_vm_jitcode_svc_init( ctx->svc, fd_topo_obj_laddr( topo, code_obj_id ), fd_topo_obj_laddr( topo, ctl_obj_id ),
                                    ctx->progcache, ctx->compiler, ctx->store ) );
 }
