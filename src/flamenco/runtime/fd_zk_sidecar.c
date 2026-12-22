@@ -135,7 +135,6 @@ typedef struct __attribute__((packed)) {
 } fd_zk_wit_hdr_t;
 
 typedef struct {
-  pthread_once_t        once;
   int                   enabled;
   char                  out_dir[ 1024 ];
 
@@ -164,7 +163,6 @@ typedef struct {
 } fd_zk_sidecar_state_t;
 
 static fd_zk_sidecar_state_t g_zk = {
-  .once           = PTHREAD_ONCE_INIT,
   .produce_mu     = PTHREAD_MUTEX_INITIALIZER,
   .ring_mu        = PTHREAD_MUTEX_INITIALIZER,
   .ring_not_empty = PTHREAD_COND_INITIALIZER,
@@ -525,15 +523,24 @@ zk_sidecar_init_once( void ) {
   g_zk.enabled = 1;
 }
 
+/* The runtime gets here in the validator's tiles too, after they entered
+   their sandbox.  pthread_once always makes a system call when it is
+   done, which their policies forbid.  FD_ONCE makes none. */
+
+static void
+zk_sidecar_ensure_init( void ) {
+  FD_ONCE_BEGIN { zk_sidecar_init_once(); } FD_ONCE_END;
+}
+
 int
 fd_zk_sidecar_is_enabled( void ) {
-  pthread_once( &g_zk.once, zk_sidecar_init_once );
+  zk_sidecar_ensure_init();
   return g_zk.enabled;
 }
 
 void
 fd_zk_sidecar_journal_attach( fd_fork_journal_region_t * region ) {
-  pthread_once( &g_zk.once, zk_sidecar_init_once );
+  zk_sidecar_ensure_init();
   if( g_zk.journal && !g_zk.journal_attached ) fd_fork_journal_delete_anon( g_zk.journal );
   g_zk.journal          = region;
   g_zk.journal_attached = !!region;

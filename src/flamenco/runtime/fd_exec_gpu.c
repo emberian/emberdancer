@@ -55,7 +55,6 @@ typedef struct {
 } fd_gpu_la_done_t;
 
 typedef struct {
-  pthread_once_t        once;
   int                   enabled;
   fd_gpu_coproc_t *     coproc;
 
@@ -100,7 +99,6 @@ typedef struct {
 } fd_exec_gpu_state_t;
 
 static fd_exec_gpu_state_t g_exec_gpu = {
-  .once       = PTHREAD_ONCE_INIT,
   .lt_bar_mu  = PTHREAD_MUTEX_INITIALIZER,
   .lthash_gpu_min_accts = FD_EXEC_GPU_LTHASH_GPU_MIN_ACCTS_DEFAULT,
   .sig_mu     = PTHREAD_MUTEX_INITIALIZER,
@@ -568,9 +566,18 @@ fd_exec_gpu_init_once( void ) {
   g_exec_gpu.enabled = 1;
 }
 
+/* The runtime gets here in the validator's tiles too, after they entered
+   their sandbox.  pthread_once always makes a system call when it is
+   done, which their policies forbid.  FD_ONCE makes none. */
+
+static void
+fd_exec_gpu_ensure_init( void ) {
+  FD_ONCE_BEGIN { fd_exec_gpu_init_once(); } FD_ONCE_END;
+}
+
 int
 fd_exec_gpu_is_enabled( void ) {
-  pthread_once( &g_exec_gpu.once, fd_exec_gpu_init_once );
+  fd_exec_gpu_ensure_init();
   return g_exec_gpu.enabled;
 }
 
@@ -578,7 +585,7 @@ void
 fd_exec_gpu_set_enabled( int enabled ) {
   if( enabled ) {
     setenv( "EMBERDANCER_GPU", "1", 1 );
-    pthread_once( &g_exec_gpu.once, fd_exec_gpu_init_once );
+    fd_exec_gpu_ensure_init();
     if( g_exec_gpu.coproc ) g_exec_gpu.enabled = 1;
   } else {
     g_exec_gpu.enabled = 0;
@@ -587,7 +594,7 @@ fd_exec_gpu_set_enabled( int enabled ) {
 
 fd_gpu_coproc_t *
 fd_exec_gpu_coproc( void ) {
-  pthread_once( &g_exec_gpu.once, fd_exec_gpu_init_once );
+  fd_exec_gpu_ensure_init();
   return g_exec_gpu.coproc;
 }
 
@@ -597,7 +604,7 @@ fd_exec_gpu_coproc( void ) {
 
 void
 fd_exec_gpu_journal_attach( fd_fork_journal_region_t * region ) {
-  pthread_once( &g_exec_gpu.once, fd_exec_gpu_init_once );
+  fd_exec_gpu_ensure_init();
   if( g_exec_gpu.journal && !g_exec_gpu.journal_attached ) fd_fork_journal_delete_anon( g_exec_gpu.journal );
   g_exec_gpu.journal          = region;
   g_exec_gpu.journal_attached = !!region;
