@@ -776,8 +776,9 @@ populate_allowed_fds( fd_topo_t const *      topo FD_PARAM_UNUSED,
   return out_cnt;
 }
 
-/* A chain is answered with a message for each transaction */
-#define STEM_BURST FD_EXEC_FISSION_CHAIN_MAX
+/* A chain is answered with a message for each transaction.  Replay sends
+   none in a capture, whose link is not that deep. */
+#define STEM_BURST ( ctx->fission && !ctx->capture_ctx ? FD_EXEC_FISSION_CHAIN_MAX : 1UL )
 
 /* replay_execrp credits are returned per frag, so housekeeping only
    needs to keep up with the execrp_replay out link. */

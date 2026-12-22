@@ -681,6 +681,44 @@ childs_check( void ) {
   }
 }
 
+/* The longest that an execution tile has waited for its CPU because
+   something else ran there, in ns.  Tiles never share a CPU with each
+   other, so whatever this is, it is not the validator's. */
+static ulong
+childs_run_delay( void ) {
+  ulong max = 0UL;
+  DIR * proc = opendir( "/proc" );
+  if( !proc ) return 0UL;
+  for( struct dirent * e; (e=readdir( proc )); ) {
+    if( e->d_name[ 0 ]<'0' || e->d_name[ 0 ]>'9' ) continue;
+    /* /proc numbers processes as seen from outside of the namespace that
+       the tiles are in; the last number of NSpid is theirs in it */
+    char path[ 300 ];
+    char line[ 256 ];
+    int  name = 0;
+    long pid  = 0L;
+    snprintf( path, sizeof(path), "/proc/%s/status", e->d_name );
+    FILE * f = fopen( path, "r" );
+    if( !f ) continue;
+    while( fgets( line, sizeof(line), f ) ) {
+      if( !strncmp( line, "Name:\texecrp:", 13UL ) ) name = 1;
+      if( !strncmp( line, "NSpid:", 6UL ) ) pid = strtol( strrchr( line, '\t' )+1, NULL, 10 );
+    }
+    fclose( f );
+    int ours = 0;
+    for( ulong i=0UL; i<child_cnt; i++ ) ours |= childs[ i ].pid>0 && (long)childs[ i ].pid==pid;
+    if( !name || !ours ) continue;
+    snprintf( path, sizeof(path), "/proc/%s/schedstat", e->d_name );
+    f = fopen( path, "r" );
+    if( !f ) continue; /* a kernel without it */
+    ulong ran, waited;
+    if( 2==fscanf( f, "%lu %lu", &ran, &waited ) ) max = fd_ulong_max( max, waited );
+    fclose( f );
+  }
+  closedir( proc );
+  return max;
+}
+
 static pid_t owner; /* the process that runs the cleanup */
 
 static void
@@ -1351,6 +1389,7 @@ main( int     argc,
   ulong const   good_cnt = dup ? slot_cnt-1UL : slot_cnt;
   ulong         sent     = 0UL;
   long          t0       = 0L;
+  ulong         delay0   = childs_run_delay();
   long          t1       = 0L;
   ulong         txn_cnt  = 0UL;
   fd_sha256_t   sha[ 1 ];
@@ -1414,6 +1453,9 @@ main( int     argc,
                   slot_cnt, EXEC_MS( TXN_REGIME_DURATION_NANOS_LOAD ), EXEC_MS( TXN_REGIME_DURATION_NANOS_EXECUTE ), EXEC_MS( TXN_REGIME_DURATION_NANOS_COMMIT ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP ), EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT ), EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP_CPI ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT_CPI ), EXEC_MS( VM_REGIME_DURATION_NANOS_INTERPRETER ) ));
+  double delay_ms = (double)( childs_run_delay()-delay0 )/1e6;
+  if( FD_UNLIKELY( delay_ms>0.02*wall ) ) FD_LOG_WARNING(( "an execution tile waited %.0f ms for its CPU: other processes run there, and these times are not to be used", delay_ms ));
+  else                                    FD_LOG_NOTICE (( "execution tiles waited at most %.1f ms for their CPUs", delay_ms ));
   play_txns( pl );
   if( pl->txn_file ) FD_TEST( !fclose( pl->txn_file ) );
   if( pl->stage.cnt ) {

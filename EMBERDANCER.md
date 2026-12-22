@@ -2,9 +2,10 @@
 
 Emberdancer is a set of execution-layer additions on top of Firedancer.
 
-Three of them are wired into the validator's own tiles: the memo of
-program-derived addresses (on), native execution of sBPF programs and
-direct SPL Token and Token-2022 instructions (both off until configured, see
+Four of them are wired into the validator's own tiles: the memo of
+program-derived addresses (on), native execution of sBPF programs,
+direct SPL Token and Token-2022 instructions, and chains of dependent
+transactions on kept paths (all three off until configured, see
 `[development.emberdancer]` in `default.toml`). Everything else runs
 only in the block harness (`libfd_exec_sol_compat.so`) and in unit
 tests. Nothing here has run in a validator on a live network.
@@ -362,12 +363,70 @@ slower now and then.
   the block harness.
 - **Reading accounts from disk first** adds 5 us per transaction with
   four tiles and little to the total: 4.4 s.
-- **With eight tiles a run is sometimes slower, unexplained.** In about
-  a quarter of the runs execution takes twice as long per transaction,
-  mostly in those that create token accounts, on all tiles and from the
-  first block to the last. Such a run looks up, derives and compiles
-  exactly what a fast one does, all programs have native code and none
-  was spilled from the program cache. It was not seen with one or four.
+- **Runs that execute at half speed from start to end** shared their CPUs
+  with another job. An earlier version of this section called them
+  unexplained. The two slowest warm runs of the table, 5.1 and 10.4 s,
+  ran while a test with eight workers was on the same cores. Eight busy
+  loops pinned to the execution tiles' CPUs bring the effect back: 9.9 s
+  in total, and 465 us for the median transaction that creates a token
+  account, where it was 470. Alone, 16 runs in a row took 3.7 to 4.0 s.
+  For three slow runs of that day no other job could be named. The test
+  now reports how long an execution tile waited for its CPU and warns if
+  the times are not to be used.
+
+### Chains on kept paths in the tiles
+
+`[development.emberdancer.kept_paths]` brings
+[chains](#chains-in-mainnet-blocks) into the tiles. Replay's dispatcher
+finds transactions that wait for nothing but each other and sends up to
+128 of them to one execution tile. That tile executes them on its own
+copy of the accounts and commits once.
+
+    replay --- chain ---> execrp --- transactions without a path ---> jit
+                            ^                                          |
+                            +---- paths and their code, in memory -----+
+                                  that these tiles share
+
+- **Recording and executing are apart.** The first `jit` tile records
+  paths and writes their code, and never runs it. Execution tiles run it,
+  and have the same system call policy as without. A new path is used
+  only after an execution tile has tried it on the transaction it was
+  recorded from and got what the runtime did.
+- **The memory is at the same address in all of them**, the library is
+  not. So the code calls it through a table that each process has for
+  itself.
+- **Which kinds go into chains** is learned as blocks go by. A kind that a
+  block has eight of is tried once per block for as long as more of them
+  find paths. It takes some 50 slots after a start until most of the
+  market maker's transactions run on paths.
+- **What no path holds for** is executed by the runtime on the same tile,
+  in its place.
+
+Seconds for the 200 slots, warm, same conditions as above but with the
+library of `trjitt` `bbbbc94`. Other projects were compiling on the
+machine most of the time:
+
+| Execution tiles | Without | With | p50 per slot |
+|---:|---:|---:|---:|
+| 8, little or nothing else running | 3.7 - 4.0 (16 runs, older library) | **2.7 - 2.8** (2 runs) | 20 -> 12 ms |
+| 8, some other load | 3.9 - 4.0 (2) | 3.0 - 3.1 (2) | 21 -> 13 ms |
+| 4, some other load | 4.4 (1) | 3.8 (2) | 21 -> 17 ms |
+
+For one of the two runs at the top, 2.74 s, the other load was not
+measured; the other, 2.85 s, had 8% of one core. With eight cores' worth
+of other work both kinds of run took over 18 s, and still got every hash
+right.
+
+The market maker's transactions took 18 ms of tile time per slot and now
+take 4 (slots 70 to 120). They no longer set the pace, so
+**copying less at a commit is not worth much any more**: those of them
+that still commit on their own spend 0.2 ms per slot on it.
+
+With `kept_paths_verify` the runtime executes every transaction on a path
+as well: 41,946 in two runs with four and eight tiles, without a
+difference. All runs, also with one tile, reproduced the 200 signed bank
+hashes, and the test with a copied transaction rejects it with chains
+too.
 
 With `--dup` the test appends to a block a copy of a transaction that
 was processed earlier in the same block or in its parent, with valid
