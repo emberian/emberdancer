@@ -5,6 +5,7 @@
 #include <ctype.h> /* For isalnum */
 #include <errno.h>
 #include <unistd.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include "fd_shmem_private.h"
 
@@ -41,6 +42,15 @@ main( int     argc,
   ulong max_page_sz = fd_cstr_to_shmem_page_sz( fd_env_strip_cmdline_cstr( &argc, &argv, "--page-sz", NULL, "gigantic" ) );
 
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
+
+  /* Random addresses stay out of the range for fixed ones, of which
+     they would hit some 50 times here */
+  for( ulong i=0UL; i<2048UL; i++ ) {
+    void * mem;
+    FD_TEST( !fd_shmem_private_map_rand( FD_SHMEM_HUGE_PAGE_SZ, FD_SHMEM_HUGE_PAGE_SZ, FD_SHMEM_JOIN_MODE_READ_ONLY, &mem ) );
+    FD_TEST( (ulong)mem+FD_SHMEM_HUGE_PAGE_SZ<=FD_SHMEM_FIXED_ADDR0 || (ulong)mem>=FD_SHMEM_FIXED_ADDR1 );
+    FD_TEST( !munmap( mem, FD_SHMEM_HUGE_PAGE_SZ ) );
+  }
 
   ulong numa_cnt = fd_shmem_numa_cnt(); FD_TEST( (1UL<=numa_cnt) & (numa_cnt<=FD_SHMEM_NUMA_MAX) );
   ulong cpu_cnt  = fd_shmem_cpu_cnt (); FD_TEST( (1UL<=cpu_cnt ) & (cpu_cnt <=FD_SHMEM_CPU_MAX ) );

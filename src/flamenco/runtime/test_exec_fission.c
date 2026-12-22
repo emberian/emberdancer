@@ -629,6 +629,40 @@ test_chains( fd_svm_mini_t * mini,
   fd_rng_delete( fd_rng_leave( rng ) );
 }
 
+/* A kind of transactions is tried in every block for as long as nobody
+   has said what came of it: here there is neither a recorder nor a tile
+   that could.  Blocks can go by much faster than a program is loaded. */
+static void
+test_admit_without_news( fd_sha512_t * sha ) {
+  ulong  shm_sz = fd_ulong_align_up( fd_exec_fission_shm_footprint( 1UL ), fd_exec_fission_shm_align() );
+  void * shm    = aligned_alloc( fd_exec_fission_shm_align(), shm_sz );
+  void * mem    = aligned_alloc( fd_exec_fission_admit_align(), fd_ulong_align_up( fd_exec_fission_admit_footprint(), fd_exec_fission_admit_align() ) );
+  FD_TEST( shm && mem && fd_exec_fission_shm_new( shm, 1UL ) );
+  fd_exec_fission_admit_t * admit = fd_exec_fission_admit_new( mem, fd_exec_fission_shm_join( shm ) );
+
+  test_kp_t   kp[ 1 ]; make_kp( kp, "admit", 0U, sha );
+  fd_pubkey_t keys[ 3 ] = { kp->pub, {{0}}, {{0}} };
+  memset( keys[ 1 ].uc, 0x51, 32UL );
+  memset( keys[ 2 ].uc, 0x52, 32UL );
+  uchar       aidx[ 1 ] = { 1U };
+  fd_hash_t   bh[ 1 ] = {0};
+  static fd_txn_p_t txn[ 1 ];
+  build_signed_legacy_txn( txn, kp, 1U, 3U, keys, bh, 2U, 1U, aidx, aidx, 1U, sha );
+
+  for( ulong slot=100UL; slot<300UL; slot++ ) {
+    ulong class = 0UL;
+    for( ulong i=0UL; i<8UL; i++ ) {
+      FD_TEST( !class ); /* a block must have eight of them */
+      class = fd_exec_fission_admit( admit, txn, slot );
+    }
+    FD_TEST( class>1UL );
+    fd_exec_fission_admitted( admit, class, slot );
+    FD_TEST( !fd_exec_fission_admit( admit, txn, slot ) ); /* one chain per block */
+  }
+  free( mem );
+  free( shm );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -644,6 +678,10 @@ main( int     argc,
   limits->max_txn_per_slot = 1024UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
+  fd_sha512_t _sha[ 1 ];
+  fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
+  test_admit_without_news( sha );
+
   char const * sim_lib = getenv( "EMBERDANCER_SIM_LIB" );
   if( FD_UNLIKELY( fd_vm_trjitt_init_from_env() || ( !fd_vm_trjitt_lib_handle() && !( sim_lib && *sim_lib ) ) ) ) {
     FD_LOG_WARNING(( "skip: no JIT library (EMBERDANCER_TRJITT_LIB)" ));
@@ -652,8 +690,6 @@ main( int     argc,
   }
   fd_exec_fission_set_tuning( 1, 1 );
 
-  fd_sha512_t _sha[ 1 ];
-  fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
   ulong seed = 0UL;
   for( ulong r=0UL; r<2UL; r++ ) for( uint workers=1U; workers<=4U; workers+=3U ) {
     ulong chain_seed = 10UL*r+workers;

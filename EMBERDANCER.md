@@ -140,7 +140,8 @@ splits it.
 
 - Only kinds of transactions that are nearly always on kept paths go into
   chains. An unknown kind is tried one chain per block, and ever more
-  rarely if that leads nowhere.
+  rarely if that leads nowhere. A try counts only once there is an answer:
+  not while a program is loading or the recorder has yet to get to it.
 - Recording takes 2 to 5 ms and happens on a thread of its own. The path
   is used only once it has reproduced what the runtime did with the same
   transaction, byte for byte. One in 1,024 transactions on a path is
@@ -423,17 +424,26 @@ measured; the other, 2.85 s, had 8% of one core. With eight cores' worth
 of other work both kinds of run took over 18 s, and still got every hash
 right.
 
-**Paths do not always engage.** The two runs at the top are not what a
-quiet machine gives every time. Of 15 later runs with 8 tiles and nothing
-else running, 10 took 2.66 to 3.15 s. In the other 5 next to no
-transaction ran on a path, and they took 3.84 to 4.04 s, as without
-paths (3.83 to 3.99). With 4 tiles it was 2 runs of 5, with one tile none
-of 5. In some of the slow runs the market maker's program was ready to be
-recorded late, 1.3 to 1.7 s after the start instead of 0.4 to 0.8. The
-dispatcher (`fd_exec_fission_admit`) tries a kind once per block and
-backs off after eight tries that led nowhere, which at 70 blocks per
-second is soon. One slow run had the program in time, so this may not be
-all of it. The hashes were right in every run.
+**Paths engage in every run**: in 15 of 15 quiet runs with 8 tiles (2.68
+to 3.01 s, median 2.75), 5 of 5 with 4 (3.70 to 3.88 s) and 5 of 5 with
+one. Before, 5 of 15 runs with 8 tiles got next to nothing from them, for
+two reasons that come to the same:
+
+- The market maker's program was loaded late, behind others.
+- It was loaded in time, but then the recorder was busy for 600 ms with
+  another program, and nothing was recorded meanwhile.
+
+The dispatcher (`fd_exec_fission_admit`) counted each try as it sent it,
+so eight blocks, a tenth of a second at this speed, were enough to make it
+back off. Now the tiles count for each kind what was found and what was in
+vain, and only the second counts as a try. The recorder takes programs and
+transactions in turns. The tables of kinds have sets of four places: the
+200 slots have 4,600 kinds, which took the single places of a table of
+4,096 from each other 3,600 times.
+
+Loading a program usually takes under 120 ms, but now and then 300 to 600. That is the
+kernel, which moves memory around to find a huge page for the compiler's
+heap. It only delays the start of recording.
 
 The market maker's transactions took 18 ms of tile time per slot and now
 take 4 (slots 70 to 120). They no longer set the pace, so

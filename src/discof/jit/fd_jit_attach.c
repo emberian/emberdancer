@@ -34,8 +34,8 @@ fd_jit_attach( fd_topo_t const * topo ) {
 }
 
 /* Where kept paths are mapped, in all tiles */
-#define FISSION_ADDR       (0x00002a0000000000UL)
-#define FISSION_CODE_ADDR  (0x00002b0000000000UL)
+#define FISSION_ADDR       (FD_SHMEM_FIXED_ADDR0)
+#define FISSION_CODE_ADDR  (FD_SHMEM_FIXED_ADDR0+(1UL<<40))
 
 /* Maps the workspace of object obj_id a second time, at addr.  Returns
    where the object is. */

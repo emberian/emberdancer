@@ -2078,19 +2078,66 @@ struct chain_acct {
 };
 typedef struct chain_acct chain_acct_t;
 
+/* What is known of the attempts to find paths for a kind.  Whoever
+   decides about the next one compares the two counters below with what
+   they were at the last one.  An attempt that led to nothing counts only
+   if that says something about the kind.  It does not while a program is
+   being loaded, or while the recorder has yet to come to a transaction:
+   that can take longer than all the blocks of a few seconds of replay. */
+struct chain_trial {
+  uint  good;       /* the counters as of the last attempt */
+  uint  vain;
+  uint  tries;      /* attempts in a row that were in vain */
+  ulong last_block; /* of the last attempt */
+  ulong next_block; /* none before, unless something was found since */
+};
+typedef struct chain_trial chain_trial_t;
+
+static inline int
+chain_trial_due( chain_trial_t const * r,
+                 uint                  good,
+                 ulong                 block ) {
+  return block>=r->next_block || ( good!=r->good && block>r->last_block );
+}
+
+/* Books another attempt in this block */
+static inline void
+chain_trial_start( chain_trial_t * r,
+                   uint            good,
+                   uint            vain,
+                   ulong           block ) {
+  if(      good!=r->good ) r->tries = 0U; /* as long as something is found, there is more */
+  else if( vain!=r->vain ) r->tries++;
+  r->good       = good;
+  r->vain       = vain;
+  r->last_block = block;
+  r->next_block = block+( r->tries<8U ? 1UL : 1UL<<fd_uint_min( r->tries-7U, 10U ) );
+}
+
 /* Transactions with the same instructions on the same programs, whatever
    the accounts */
 struct chain_kind {
   ulong key;
   ulong seen_block;
   ulong seen;       /* in that block */
-  ulong next_block; /* not to be tried before */
   uint  held;       /* on a kept path, lately */
   uint  full;       /* executed by the runtime in a chain, lately */
-  uint  tries;      /* blocks it was tried in without success */
+  uint  good;       /* counts transactions on kept paths, and new paths */
+  uint  vain;       /* counts paths that could not be recorded, and chains that nothing can come of */
   uint  trial;      /* the chain of this block it is tried in */
+  chain_trial_t tried;
 };
 typedef struct chain_kind chain_kind_t;
+
+/* Tables of kinds are sets of a few places each: mainnet has more kinds
+   within a minute than a table has places, and a kind that chains depend
+   on must not go because another one happens to have its place. */
+#define CHAIN_KIND_WAYS (4UL)
+
+FD_FN_CONST static inline ulong
+chain_kind_set( ulong key ) {
+  return ( (key>>1) & (CHAIN_KIND_CNT/CHAIN_KIND_WAYS-1UL) )*CHAIN_KIND_WAYS;
+}
 
 /* A path to be recorded: a transaction, its accounts before and after,
    and what the runtime said */
@@ -2102,6 +2149,7 @@ typedef struct chain_kind chain_kind_t;
 struct chain_job {
   int               state;
   uint              path;       /* once recorded */
+  ulong             kind;
   ulong             structure;  /* digest of its kind and the forms of its accounts */
   ulong             block;
   sim_tx_t          tx;
@@ -2169,6 +2217,7 @@ struct fission_chains {
   sim_clock_t       clock;
   fission_run_t     run;
   ulong             recheck;
+  int               pending;   /* something that is not there yet may put more of it on paths */
 
   /* The thread that records.  In a tile it is another process, and
      outcome, vain and job are in shared memory. */
@@ -2273,11 +2322,19 @@ chain_try( fission_t *   f,
   return 1;
 }
 
+static void
+chain_kind_news( fission_t * f,
+                 ulong       key,
+                 ulong       block,
+                 int         good );
+
 /* Notes whether something came of a job */
 static void
-chain_note( fission_chains_t *  c,
+chain_note( fission_t *         f,
             chain_job_t const * j,
             int                 ok ) {
+  fission_chains_t * c = f->chains;
+  chain_kind_news( f, j->kind, j->block, ok );
   chain_vain_t * v = &c->vain[ j->structure & (CHAIN_KIND_CNT-1UL) ];
   if( !ok ) {
     if( v->structure!=j->structure ) { v->structure = j->structure; v->cnt = 0U; }
@@ -2305,7 +2362,7 @@ chain_recorder_main( void * _f ) {
     int  ok = id>=0L && chain_try( f, j, id );
     for( ulong i=0UL; i<j->tx.static_accounts_len; i++ ) f->lib.program_release( j->acct[ i ].program );
     pthread_mutex_lock( &c->job_lock );
-    chain_note( c, j, ok );
+    chain_note( f, j, ok );
     if( id==-PATH_BAIL_FULL ) c->renew = 1;
     j->state = CHAIN_JOB_FREE;
     pthread_cond_broadcast( &c->job_cv );
@@ -2345,6 +2402,15 @@ chain_instr_key( ulong               seed,
   return h | 1UL;
 }
 
+/* The same without the accounts from lookup tables: programs are never
+   among them. */
+static ulong
+chain_static_key( ulong              seed,
+                  fd_txn_p_t const * tp ) {
+  fd_txn_t const * txn = TXN( tp );
+  return chain_instr_key( seed, tp, (fd_pubkey_t const *)( tp->payload+txn->acct_addr_off ), (ulong)txn->acct_addr_cnt+(ulong)txn->addr_table_adtl_cnt );
+}
+
 static ulong
 chain_kind_key( fission_t const *          f,
                 fd_txn_p_t const *         tp,
@@ -2371,6 +2437,25 @@ fission_shm_is_warm( uint held,
 static inline int
 chain_kind_is_warm( chain_kind_t const * k ) {
   return chain_is_warm( k->held, k->full );
+}
+
+/* The place of a kind that was seen in this block.  A new one gets that
+   of the one not seen for longest.  NULL if all of them were seen in this
+   block. */
+static chain_kind_t *
+chain_kind_get( fission_chains_t * c,
+                ulong              key,
+                ulong              block ) {
+  chain_kind_t * set = &c->kind[ chain_kind_set( key ) ];
+  chain_kind_t * old = NULL;
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) {
+    if( FD_LIKELY( set[ i ].key==key ) ) return &set[ i ];
+    if( ( !set[ i ].key || set[ i ].seen_block!=block ) && ( !old || set[ i ].seen_block<old->seen_block ) ) old = &set[ i ];
+  }
+  if( FD_UNLIKELY( !old ) ) return NULL;
+  memset( old, 0, sizeof(chain_kind_t) );
+  old->key = key;
+  return old;
 }
 
 /* What paths take for granted: rent, the epoch schedule, the sysvars that
@@ -2449,22 +2534,17 @@ fd_exec_fission_plan_chains( fd_exec_wave_pool_t *      pool,
     ulong key = chain_kind_key( f, &txns[ i ], &txn_meta[ i ] );
     c->kind_of[ i ] = 0U;
     if( !key ) continue;
-    ulong          s = (key>>1) & (CHAIN_KIND_CNT-1UL);
-    chain_kind_t * k = &c->kind[ s ];
-    if( FD_UNLIKELY( k->key!=key ) ) {
-      if( k->key && k->seen_block==f->block ) continue; /* taken by another one of this block */
-      memset( k, 0, sizeof(chain_kind_t) );
-      k->key = key;
-    }
+    chain_kind_t * k = chain_kind_get( c, key, f->block );
+    if( FD_UNLIKELY( !k ) ) continue;
     if( k->seen_block!=f->block ) { k->seen_block = f->block; k->seen = 0UL; k->trial = UINT_MAX; }
     k->seen++;
-    c->kind_of[ i ] = (uint)s+1U;
+    c->kind_of[ i ] = (uint)( k-c->kind )+1U;
   }
   ulong usable = 0UL;
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     if( !c->kind_of[ i ] ) continue;
     chain_kind_t const * k = &c->kind[ c->kind_of[ i ]-1U ];
-    if( chain_kind_is_warm( k ) || ( k->seen>=g_fission_chain_min && f->block>=k->next_block ) ) usable++;
+    if( chain_kind_is_warm( k ) || ( k->seen>=g_fission_chain_min && chain_trial_due( &k->tried, __atomic_load_n( &k->good, __ATOMIC_RELAXED ), f->block ) ) ) usable++;
     else c->kind_of[ i ] = 0U;
   }
   if( usable<g_fission_chain_min ) return 0UL;
@@ -2522,10 +2602,8 @@ fd_exec_fission_plan_chains( fd_exec_wave_pool_t *      pool,
     uint r = chain_root( up, i );
     if( size[ r ]<g_fission_chain_min ) { c->kind_of[ i ] = 0U; continue; }
     chain_kind_t * k = &c->kind[ c->kind_of[ i ]-1U ];
-    if( !chain_kind_is_warm( k ) && f->block>=k->next_block ) {
-      k->tries++;
-      k->next_block = f->block+( k->tries<8U ? 1UL : 1UL<<fd_uint_min( k->tries-7U, 10U ) );
-    }
+    if( !chain_kind_is_warm( k ) && k->tried.last_block!=f->block )
+      chain_trial_start( &k->tried, __atomic_load_n( &k->good, __ATOMIC_RELAXED ), __atomic_load_n( &k->vain, __ATOMIC_RELAXED ), f->block );
     node_of[ i ] = r;
     if( last[ r ]!=UINT_MAX ) { node_next[ last[ r ] ] = i; in_degree[ r ] += in_degree[ i ]; in_degree[ i ] = 0U; }
     else c->chain_cnt++;
@@ -2728,7 +2806,8 @@ chain_job_alloc( chain_job_t * j,
 
 /* Sets up a job with transaction t and the accounts it names as they are
    now.  Returns NULL if its path is not to be recorded, at least not
-   now. */
+   now: then c->pending is set if that is only because the recorder is
+   busy. */
 static chain_job_t *
 chain_job_open( fission_t *            f,
                 ulong                  t,
@@ -2736,7 +2815,8 @@ chain_job_open( fission_t *            f,
                 chain_acct_t * const * rec ) {
   fission_chains_t * c   = f->chains;
   ulong const        cnt = s->static_accounts_len;
-  ulong h  = c->kind[ c->kind_of[ t ]-1U ].key;
+  ulong const kind = c->kind[ c->kind_of[ t ]-1U ].key;
+  ulong h  = kind;
   ulong sz = 8192UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     h   = fd_hash( h^rec[ i ]->a.data_len, rec[ i ]->owner, 32UL );
@@ -2744,14 +2824,15 @@ chain_job_open( fission_t *            f,
   }
   chain_job_t * j = NULL;
   chain_jobs_lock( f );
-  int skip = c->renew || ( c->vain[ h & (CHAIN_KIND_CNT-1UL) ].structure==h && f->block<c->vain[ h & (CHAIN_KIND_CNT-1UL) ].next_block );
+  int vain = c->vain[ h & (CHAIN_KIND_CNT-1UL) ].structure==h && f->block<c->vain[ h & (CHAIN_KIND_CNT-1UL) ].next_block;
+  int skip = c->renew || vain;
   for( ulong i=0UL; i<CHAIN_JOB_CNT && !skip; i++ ) {
     if(      c->job[ i ].state==CHAIN_JOB_FREE ) j    = &c->job[ i ];
     else if( c->job[ i ].structure==h          ) skip = 1; /* most likely this is the path being recorded */
   }
-  if( j && !skip ) { j->state = CHAIN_JOB_FILLING; j->structure = h; }
+  if( j && !skip ) { j->state = CHAIN_JOB_FILLING; j->structure = h; j->kind = kind; }
   chain_jobs_unlock( f );
-  if( skip || !j ) return NULL;
+  if( skip || !j ) { c->pending |= !vain; return NULL; }
 
   if( FD_UNLIKELY( sz>j->mem_sz ) ) {
     if( FD_UNLIKELY( f->shm ) ) {
@@ -2830,6 +2911,7 @@ chain_job_submit( fission_t *            f,
   j->err     = run->err;
   j->units   = run->units_consumed;
   j->fee     = run->fee_lamports;
+  c->pending = 1;
   if( f->shm ) { /* programs are the recorder's, which keeps them as long as it keeps the job */
     __atomic_store_n( &j->state, CHAIN_JOB_FILLED, __ATOMIC_RELEASE );
     return;
@@ -2883,7 +2965,8 @@ chain_lap( fission_chains_t * c,
 static void
 fission_shm_note_kind( fd_exec_fission_shm_t * shm,
                        ulong                   key,
-                       int                     held );
+                       int                     held,
+                       ulong                   block );
 
 static int
 chain_txn( fission_t *        f,
@@ -2915,7 +2998,12 @@ chain_txn( fission_t *        f,
         while( r->prog->state==FISSION_PROG_QUEUED ) pthread_cond_wait( &f->cv, &f->lock );
         pthread_mutex_unlock( &f->lock );
       }
-      if( FD_UNLIKELY( __atomic_load_n( &r->prog->state, __ATOMIC_ACQUIRE )!=FISSION_PROG_READY ) ) return CHAIN_TXN_STOP;
+      int state = __atomic_load_n( &r->prog->state, __ATOMIC_ACQUIRE );
+      if( FD_UNLIKELY( state==FISSION_PROG_QUEUED ) ) {
+        c->pending = 1;
+        if( !*_held ) c->quit[ c->node_of[ t ] ] = 1; /* the others most likely need it too */
+      }
+      if( FD_UNLIKELY( state!=FISSION_PROG_READY ) ) return CHAIN_TXN_STOP;
       prog = r->prog->prog;
     }
     acct[ j ] = (path_acct_t){ .mem = chain_acct_mem( r ), .owner = r->owner, .data_len = r->a.data_len, .program = prog, .executable = r->a.executable };
@@ -2987,8 +3075,8 @@ chain_txn( fission_t *        f,
   chain_kind_t * kind = &c->kind[ c->kind_of[ t ]-1U ];
   if( held ) kind->held++; else kind->full++;
   if( FD_UNLIKELY( kind->held+kind->full>=1024U ) ) { kind->held /= 2U; kind->full /= 2U; }
-  if( chain_kind_is_warm( kind ) ) kind->tries = 0U;
-  if( f->shm ) fission_shm_note_kind( f->shm, kind->key, held );
+  if( f->shm ) fission_shm_note_kind( f->shm, kind->key, held, f->block );
+  if( held ) chain_kind_news( f, kind->key, f->block, 1 );
   if( f->tile_result ) { f->tile_result[ t ].tick_start = tick0; f->tile_result[ t ].tick_end = fd_tickcount(); }
   chain_lap( c, &lap, CHAIN_STAGE_SETTLE );
   return CHAIN_TXN_DONE;
@@ -3014,6 +3102,7 @@ chain_run( fission_t * f,
   k->tip_delta  = 0L;
   memset( c->tab, 0, sizeof(c->tab) );
   c->acct_cnt = 0UL;
+  c->pending  = 0;
 
   fd_runtime_sysvar_cache_refresh( rt, bank );
   fd_sol_sysvar_clock_t clock[ 1 ];
@@ -3032,6 +3121,8 @@ chain_run( fission_t * f,
       }
     }
   }
+
+  if( !held && !c->pending ) chain_kind_news( f, c->kind[ c->kind_of[ first ]-1U ].key, f->block, 0 );
 
   /* All of it, or nothing */
   ulong lap = fission_now_ns();
@@ -3116,7 +3207,7 @@ fd_exec_fission_end_block( fd_exec_wave_pool_t * pool ) {
 /* The code of paths calls the library through a table that is at this
    address in every process, but not the same in any two: they have the
    library at different places. */
-#define FISSION_CALLS_ADDR   (0x00002c0000000000UL)
+#define FISSION_CALLS_ADDR   (FD_SHMEM_FIXED_ADDR0+(2UL<<40))
 
 static int
 fission_calls_new( void ) {
@@ -3127,6 +3218,17 @@ fission_calls_new( void ) {
   FD_LOG_WARNING(( "mmap(%#lx) failed (%i-%s)", FISSION_CALLS_ADDR, errno, fd_io_strerror( errno ) ));
   return 0;
 }
+
+/* The counters are as in chain_kind_t */
+struct fission_shm_kind {
+  ulong key;
+  ulong block; /* the last one there is news from */
+  uint  held;
+  uint  full;
+  uint  good;
+  uint  vain;
+};
+typedef struct fission_shm_kind fission_shm_kind_t;
 
 /* Everything below that a tile may change while others look at it is
    accessed with atomics, or belongs to whoever holds the lock or has
@@ -3157,9 +3259,10 @@ struct __attribute__((aligned(4096))) fd_exec_fission_shm {
   chain_vain_t    vain   [ CHAIN_KIND_CNT ];
   fission_outcome_t outcome[ CHAIN_PATH_MAX ];
 
-  /* How transactions of a kind fared.  A hint: two kinds in one place
-     take it from each other. */
-  struct { ulong key; uint held; uint full; } kind[ CHAIN_KIND_CNT ];
+  /* How transactions of a kind fared, in sets as chain_kind_set says.
+     Only of kinds that were in chains.  A hint: tiles that need a place
+     at the same time may take it from each other. */
+  fission_shm_kind_t kind[ CHAIN_KIND_CNT ];
 
   fd_exec_fission_shm_stats_t stats;
 
@@ -3250,21 +3353,63 @@ fission_shm_ask_renew( fd_exec_fission_shm_t * shm,
   __atomic_store_n( &shm->renew,     1,   __ATOMIC_RELEASE );
 }
 
+/* Returns NULL if nothing is known of that kind */
+static fission_shm_kind_t *
+fission_shm_kind_query( fd_exec_fission_shm_t * shm,
+                        ulong                   key ) {
+  fission_shm_kind_t * set = &shm->kind[ chain_kind_set( key ) ];
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( __atomic_load_n( &set[ i ].key, __ATOMIC_ACQUIRE )==key ) return &set[ i ];
+  return NULL;
+}
+
+static fission_shm_kind_t *
+fission_shm_kind_get( fd_exec_fission_shm_t * shm,
+                      ulong                   key,
+                      ulong                   block ) {
+  fission_shm_kind_t * k = fission_shm_kind_query( shm, key );
+  if( FD_LIKELY( k ) ) {
+    if( FD_UNLIKELY( __atomic_load_n( &k->block, __ATOMIC_RELAXED )<block ) ) __atomic_store_n( &k->block, block, __ATOMIC_RELAXED );
+    return k;
+  }
+  fission_shm_kind_t * set = &shm->kind[ chain_kind_set( key ) ];
+  k = set;
+  for( ulong i=1UL; i<CHAIN_KIND_WAYS; i++ ) if( __atomic_load_n( &set[ i ].block, __ATOMIC_RELAXED )<__atomic_load_n( &k->block, __ATOMIC_RELAXED ) ) k = &set[ i ];
+  __atomic_store_n( &k->held, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->full, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->good, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->vain, 0U,  __ATOMIC_RELAXED );
+  __atomic_store_n( &k->block, block, __ATOMIC_RELAXED );
+  __atomic_store_n( &k->key,   key,   __ATOMIC_RELEASE );
+  return k;
+}
+
 static void
 fission_shm_note_kind( fd_exec_fission_shm_t * shm,
                        ulong                   key,
-                       int                     held ) {
-  ulong s = (key>>1) & (CHAIN_KIND_CNT-1UL);
-  if( FD_UNLIKELY( __atomic_load_n( &shm->kind[ s ].key, __ATOMIC_RELAXED )!=key ) ) {
-    __atomic_store_n( &shm->kind[ s ].held, 0U,  __ATOMIC_RELAXED );
-    __atomic_store_n( &shm->kind[ s ].full, 0U,  __ATOMIC_RELAXED );
-    __atomic_store_n( &shm->kind[ s ].key,  key, __ATOMIC_RELAXED );
-  }
-  uint n = __atomic_add_fetch( held ? &shm->kind[ s ].held : &shm->kind[ s ].full, 1U, __ATOMIC_RELAXED );
+                       int                     held,
+                       ulong                   block ) {
+  fission_shm_kind_t * k = fission_shm_kind_get( shm, key, block );
+  uint n = __atomic_add_fetch( held ? &k->held : &k->full, 1U, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( n>=64U ) ) { /* what was long ago counts less */
-    __atomic_store_n( &shm->kind[ s ].held, __atomic_load_n( &shm->kind[ s ].held, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
-    __atomic_store_n( &shm->kind[ s ].full, __atomic_load_n( &shm->kind[ s ].full, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
+    __atomic_store_n( &k->held, __atomic_load_n( &k->held, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
+    __atomic_store_n( &k->full, __atomic_load_n( &k->full, __ATOMIC_RELAXED )/2U, __ATOMIC_RELAXED );
   }
+}
+
+/* Says that something was found for a kind, or that something was tried
+   in vain. */
+static void
+chain_kind_news( fission_t * f,
+                 ulong       key,
+                 ulong       block,
+                 int         good ) {
+  if( f->shm ) {
+    fission_shm_kind_t * k = fission_shm_kind_get( f->shm, key, block );
+    __atomic_fetch_add( good ? &k->good : &k->vain, 1U, __ATOMIC_RELAXED );
+    return;
+  }
+  chain_kind_t * set = &f->chains->kind[ chain_kind_set( key ) ];
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( set[ i ].key==key ) __atomic_fetch_add( good ? &set[ i ].good : &set[ i ].vain, 1U, __ATOMIC_RELAXED );
 }
 
 /* As fission_prog_query, with a table that all tiles share.  The caller
@@ -3299,7 +3444,7 @@ fission_shm_prog_query( fission_t *         f,
       __atomic_store_n( &shm->prog_cnt, n+1UL, __ATOMIC_RELEASE );
     } else if( n==cnt ) fission_shm_ask_renew( shm, shm->env );
     fission_spin_unlock( &shm->lock );
-    if( FD_UNLIKELY( !p ) ) return NULL; /* another tile was faster, or no room */
+    if( FD_UNLIKELY( !p ) ) { f->chains->pending = 1; return NULL; } /* another tile was faster, or no room */
   }
   f->tile_prog[ s ].key      = *key;
   f->tile_prog[ s ].bank_seq = f->bank->bank_seq;
@@ -3310,24 +3455,25 @@ fission_shm_prog_query( fission_t *         f,
 
 /* ---- dispatcher ---- */
 
+struct fission_admit_kind {
+  ulong         key;
+  ulong         slot; /* of the block it was seen in last */
+  uint          seen; /* in that block */
+  chain_trial_t tried;
+};
+typedef struct fission_admit_kind fission_admit_kind_t;
+
 struct fd_exec_fission_admit {
-  fd_exec_fission_shm_t const * shm;
-  struct {
-    ulong key;
-    ulong slot;      /* of the block it was seen in last */
-    ulong next_slot; /* not to be tried before */
-    uint  seen;      /* in that block */
-    uint  tries;     /* without success */
-    uint  held;      /* as of the last try */
-  } kind[ CHAIN_KIND_CNT ];
+  fd_exec_fission_shm_t * shm;
+  fission_admit_kind_t    kind[ CHAIN_KIND_CNT ]; /* in sets as chain_kind_set says */
 };
 
 FD_FN_CONST ulong fd_exec_fission_admit_align    ( void ) { return alignof(fd_exec_fission_admit_t); }
 FD_FN_CONST ulong fd_exec_fission_admit_footprint( void ) { return sizeof(fd_exec_fission_admit_t);  }
 
 fd_exec_fission_admit_t *
-fd_exec_fission_admit_new( void *                        mem,
-                           fd_exec_fission_shm_t const * shm ) {
+fd_exec_fission_admit_new( void *                  mem,
+                           fd_exec_fission_shm_t * shm ) {
   fd_exec_fission_admit_t * a = mem;
   memset( a, 0, sizeof(fd_exec_fission_admit_t) );
   a->shm = shm;
@@ -3349,23 +3495,30 @@ fd_exec_fission_admit( fd_exec_fission_admit_t * a,
     sbpf |= !fd_exec_wave_is_non_sbpf_program( &keys[ p ] );
   }
   if( !sbpf ) return 0UL;
-  ulong key = chain_instr_key( a->shm->seed, tp, keys, acct_cnt ); /* programs are never in lookup tables */
+  ulong key = chain_static_key( a->shm->seed, tp );
   if( FD_UNLIKELY( !key ) ) return 0UL;
 
-  ulong s = (key>>1) & (CHAIN_KIND_CNT-1UL);
-  if( FD_UNLIKELY( a->kind[ s ].key!=key ) ) {
-    if( a->kind[ s ].key && a->kind[ s ].slot==slot && a->kind[ s ].seen>=8U ) return 0UL; /* taken by another one of this block */
-    memset( &a->kind[ s ], 0, sizeof(a->kind[ s ]) );
-    a->kind[ s ].key = key;
+  fission_admit_kind_t * set = &a->kind[ chain_kind_set( key ) ];
+  fission_admit_kind_t * k   = NULL;
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS && !k; i++ ) if( set[ i ].key==key ) k = &set[ i ];
+  if( FD_UNLIKELY( !k ) ) {
+    for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) {
+      if( set[ i ].slot==slot && set[ i ].seen>=8U ) continue; /* this block needs it */
+      if( !k || set[ i ].slot<k->slot ) k = &set[ i ];
+    }
+    if( FD_UNLIKELY( !k ) ) return 0UL;
+    memset( k, 0, sizeof(fission_admit_kind_t) );
+    k->key = key;
   }
-  if( a->kind[ s ].slot!=slot ) { a->kind[ s ].slot = slot; a->kind[ s ].seen = 0U; }
-  a->kind[ s ].seen++;
-  if( FD_LIKELY( __atomic_load_n( &a->shm->kind[ s ].key, __ATOMIC_RELAXED )==key &&
-                 fission_shm_is_warm( __atomic_load_n( &a->shm->kind[ s ].held, __ATOMIC_RELAXED ), __atomic_load_n( &a->shm->kind[ s ].full, __ATOMIC_RELAXED ) ) ) ) {
-    a->kind[ s ].tries = 0U;
-    return 1UL;
+  if( k->slot!=slot ) { k->slot = slot; k->seen = 0U; }
+  k->seen++;
+  fission_shm_kind_t const * now  = fission_shm_kind_query( a->shm, key );
+  uint                       good = 0U;
+  if( now ) {
+    if( FD_LIKELY( fission_shm_is_warm( __atomic_load_n( &now->held, __ATOMIC_RELAXED ), __atomic_load_n( &now->full, __ATOMIC_RELAXED ) ) ) ) return 1UL;
+    good = __atomic_load_n( &now->good, __ATOMIC_RELAXED );
   }
-  return a->kind[ s ].seen>=8U && slot>=a->kind[ s ].next_slot ? key : 0UL;
+  return k->seen>=8U && chain_trial_due( &k->tried, good, slot ) ? key : 0UL;
 }
 
 void
@@ -3373,15 +3526,12 @@ fd_exec_fission_admitted( fd_exec_fission_admit_t * a,
                           ulong                     class,
                           ulong                     slot ) {
   if( FD_LIKELY( class<=1UL ) ) return;
-  ulong s = (class>>1) & (CHAIN_KIND_CNT-1UL);
-  if( FD_UNLIKELY( a->kind[ s ].key!=class ) ) return;
-  /* One chain per block is enough to find out.  As long as more and more
-     of them are on paths, there is some to be found out. */
-  uint held = __atomic_load_n( &a->shm->kind[ s ].held, __ATOMIC_RELAXED );
-  if( held>a->kind[ s ].held && __atomic_load_n( &a->shm->kind[ s ].key, __ATOMIC_RELAXED )==class ) a->kind[ s ].tries = 0U;
-  a->kind[ s ].held = held;
-  a->kind[ s ].tries++;
-  a->kind[ s ].next_slot = slot+( a->kind[ s ].tries<8U ? 1UL : 1UL<<fd_uint_min( a->kind[ s ].tries-7U, 10U ) );
+  /* One chain per block is enough to find out. */
+  fission_shm_kind_t const * now  = fission_shm_kind_query( a->shm, class );
+  uint                       good = now ? __atomic_load_n( &now->good, __ATOMIC_RELAXED ) : 0U;
+  uint                       vain = now ? __atomic_load_n( &now->vain, __ATOMIC_RELAXED ) : 0U;
+  fission_admit_kind_t * set = &a->kind[ chain_kind_set( class ) ];
+  for( ulong i=0UL; i<CHAIN_KIND_WAYS; i++ ) if( set[ i ].key==class ) chain_trial_start( &set[ i ].tried, good, vain, slot );
 }
 
 /* ---- executor ---- */
@@ -3496,10 +3646,10 @@ fission_tile_resolve( fission_t *          f,
   for( ushort j=0; j<m->acct_cnt; j++ ) m->is_writable[ j ] = (uchar)fd_runtime_account_is_writable_idx_flat( j, &m->keys[ j ], txn, bpf_upg );
   ulong key = chain_kind_key( f, tp, m );
   if( FD_UNLIKELY( !key ) ) return 0;
-  ulong          s = (key>>1) & (CHAIN_KIND_CNT-1UL);
-  chain_kind_t * k = &f->chains->kind[ s ];
-  if( FD_UNLIKELY( k->key!=key ) ) { memset( k, 0, sizeof(chain_kind_t) ); k->key = key; }
-  f->chains->kind_of[ i ] = (uint)s+1U;
+  chain_kind_t * k = chain_kind_get( f->chains, key, f->block );
+  if( FD_UNLIKELY( !k ) ) return 0;
+  k->seen_block = f->block;
+  f->chains->kind_of[ i ] = (uint)( k-f->chains->kind )+1U;
   return 1;
 }
 
@@ -3547,6 +3697,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
       tile->node_next[ i ] = i+1UL<chain->cnt ? (uint)i+1U : UINT_MAX;
       if( FD_UNLIKELY( !fission_tile_resolve( f, &chain->txn[ i ], &tile->meta[ i ], i ) ) ) f->ruled_out = 1;
     }
+    if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &chain->txn[ 0 ] ), f->block, 0 );
   }
   f->outcome_cnt = 0UL;
   c->block_held  = c->block_full = 0UL;
@@ -3582,7 +3733,7 @@ fd_exec_fission_tile_poll( fd_exec_fission_tile_t * tile ) {
       int ok = chain_try( f, j, (long)j->path );
       if( ok ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.published, 1UL );
       fission_spin_lock( &shm->lock );
-      chain_note( f->chains, j, ok );
+      chain_note( f, j, ok );
       __atomic_store_n( &j->state, CHAIN_JOB_FREE, __ATOMIC_RELEASE );
       fission_spin_unlock( &shm->lock );
       did = 1;
@@ -3597,6 +3748,7 @@ fd_exec_fission_tile_poll( fd_exec_fission_tile_t * tile ) {
 struct fd_exec_fission_recorder {
   fission_t f[ 1 ];
   void *    code;
+  int       turn;
 };
 
 /* Has the library load a small program, for which it gets some memory
@@ -3681,16 +3833,10 @@ fission_recorder_renew( fission_t * f,
   __atomic_store_n( &shm->paths, c->paths, __ATOMIC_SEQ_CST );
 }
 
-int
-fd_exec_fission_recorder_poll( fd_exec_fission_recorder_t * r ) {
-  fission_t *             f   = r->f;
+/* Loads a program that is waiting.  Returns 0 if there is none. */
+static int
+fission_recorder_load( fission_t * f ) {
   fd_exec_fission_shm_t * shm = f->shm;
-  if( FD_UNLIKELY( __atomic_load_n( &shm->renew, __ATOMIC_ACQUIRE ) ) ) {
-    fission_recorder_renew( f, r->code );
-    return 1;
-  }
-  if( FD_UNLIKELY( !f->chains->paths ) ) return 0;
-
   ulong cnt = __atomic_load_n( &shm->prog_cnt, __ATOMIC_ACQUIRE );
   for( ulong i=0UL; i<cnt; i++ ) {
     fission_prog_t * p = &shm->prog[ i ];
@@ -3704,7 +3850,13 @@ fd_exec_fission_recorder_poll( fd_exec_fission_recorder_t * r ) {
     __atomic_store_n( &p->state, rc ? FISSION_PROG_BAD : FISSION_PROG_READY, __ATOMIC_RELEASE );
     return 1;
   }
+  return 0;
+}
 
+/* Records a path that is waiting.  Returns 0 if there is none. */
+static int
+fission_recorder_record( fission_t * f ) {
+  fd_exec_fission_shm_t * shm = f->shm;
   for( ulong i=0UL; i<CHAIN_JOB_CNT; i++ ) {
     chain_job_t * j = &shm->job[ i ];
     if( FD_LIKELY( __atomic_load_n( &j->state, __ATOMIC_ACQUIRE )!=CHAIN_JOB_FILLED ) ) continue;
@@ -3721,11 +3873,28 @@ fd_exec_fission_recorder_poll( fd_exec_fission_recorder_t * r ) {
       FD_LOG_INFO(( "slot %lu: no path recorded for a transaction of structure %016lx (reason %ld)", j->slot, j->structure, -id ));
       if( id==-PATH_BAIL_FULL ) fission_shm_ask_renew( shm, shm->env );
       fission_spin_lock( &shm->lock );
-      chain_note( f->chains, j, 0 );
+      chain_note( f, j, 0 );
       __atomic_store_n( &j->state, CHAIN_JOB_FREE, __ATOMIC_RELEASE );
       fission_spin_unlock( &shm->lock );
     }
     return 1;
   }
   return 0;
+}
+
+int
+fd_exec_fission_recorder_poll( fd_exec_fission_recorder_t * r ) {
+  fission_t *             f   = r->f;
+  fd_exec_fission_shm_t * shm = f->shm;
+  if( FD_UNLIKELY( __atomic_load_n( &shm->renew, __ATOMIC_ACQUIRE ) ) ) {
+    fission_recorder_renew( f, r->code );
+    return 1;
+  }
+  if( FD_UNLIKELY( !f->chains->paths ) ) return 0;
+
+  /* In turns: loading takes some 100 ms for a large program, and after a
+     start many are waiting. */
+  r->turn = !r->turn;
+  return r->turn ? fission_recorder_record( f ) || fission_recorder_load  ( f )
+                 : fission_recorder_load  ( f ) || fission_recorder_record( f );
 }

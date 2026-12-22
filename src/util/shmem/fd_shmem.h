@@ -23,6 +23,13 @@
 #define FD_SHMEM_JOIN_MODE_READ_ONLY   (0)
 #define FD_SHMEM_JOIN_MODE_READ_WRITE  (1)
 
+/* fd_shmem_join picks random addresses, but none in
+   [FD_SHMEM_FIXED_ADDR0,FD_SHMEM_FIXED_ADDR1).  These are for mappings
+   that have to be at the same address in several processes. */
+
+#define FD_SHMEM_FIXED_ADDR0 (0x00002a0000000000UL)
+#define FD_SHMEM_FIXED_ADDR1 (0x00002d0000000000UL)
+
 /* FD_SHMEM_{NUMA,CPU}_MAX give the maximum number of numa nodes and
    logical cpus supported by fd_shmem.
    FD_SHMEM_CPU_MAX>=FD_SHMEM_NUMA_MAX>0. */

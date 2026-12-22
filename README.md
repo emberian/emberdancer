@@ -18,13 +18,11 @@
 
 | Workload | Upstream `dc59571` | emberdancer | Speedup | Throughput / Notes |
 |---|---:|---:|---:|---|
-| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.88 s`<br>*(`67 ms` p50/slot)* | **`2.86 s`** ¹<br>*(`12 ms` p50/slot)* | **`3.8×`** *(same 8 tiles)*<br>**`9.9×`** *(vs. 1 upstream tile)* | **`48,000 tx/s` · `2.4 GCU/s`** *(upstream: `12,600` · `0.63`)*<br>**`28×` live chain speed** *(all sigs + BLS + PoH on clock)* |
-| **200 Mainnet Slots — 4 Execution Tiles** | `11.22 s`<br>*(`67 ms` p50/slot)* | **`3.89 s`** ¹<br>*(`18 ms` p50/slot)* | **`2.9×`** *(same 4 tiles)* | **`35,200 tx/s` · `1.8 GCU/s`** *(upstream: `12,200` · `0.61`)* |
-| **200 Mainnet Slots — 1 Execution Tile** | `28.31 s`<br>*(`140 ms` p50/slot)* | **`12.14 s`**<br>*(`56 ms` p50/slot)* | **`2.3×`** *(same 1 tile)* | **`11,300 tx/s` · `0.56 GCU/s`** *(upstream: `4,800` · `0.24`)* |
+| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.88 s`<br>*(`67 ms` p50/slot)* | **`2.75 s`**<br>*(`12 ms` p50/slot)* | **`4.0×`** *(same 8 tiles)*<br>**`10.3×`** *(vs. 1 upstream tile)* | **`49,900 tx/s` · `2.5 GCU/s`** *(upstream: `12,600` · `0.63`)*<br>**`29×` live chain speed** *(all sigs + BLS + PoH on clock)* |
+| **200 Mainnet Slots — 4 Execution Tiles** | `11.22 s`<br>*(`67 ms` p50/slot)* | **`3.81 s`**<br>*(`17 ms` p50/slot)* | **`2.9×`** *(same 4 tiles)* | **`35,900 tx/s` · `1.8 GCU/s`** *(upstream: `12,200` · `0.61`)* |
+| **200 Mainnet Slots — 1 Execution Tile** | `28.31 s`<br>*(`140 ms` p50/slot)* | **`11.98 s`**<br>*(`55 ms` p50/slot)* | **`2.4×`** *(same 1 tile)* | **`11,400 tx/s` · `0.57 GCU/s`** *(upstream: `4,800` · `0.24`)* |
 | **1 Contested AMM Pool — 16,384 Swaps**<br>*(7-CPI PumpSwap, block harness, execution only)* | `4,870 swaps/s`<br>*(stuck on 1 core)* | **`23,400 swaps/s`** *(1 core, in order)*<br>**`282,000 swaps/s`** *(8 cores, fission)* | **`4.8×`** *(native code)*<br>**`58×`** *(pool fission)* | Only `0.13 µs/swap` has to stay in order |
 | **sBPF Programs Alone, 5 DeFi Venues**<br>*(2,407 mainnet invocations, 1 core)* | `97.1 ms`<br>*(`0.22 GCU/s`)* | **`39.3 ms`**<br>*(`0.55 GCU/s`)* | **`2.5×`** | `2.3×` to `3.0×` by venue, see 2A |
-
-¹ *Medians that include runs in which kept paths did not take effect. At 8 tiles that was 5 of 15 runs: those take `3.95 s` (`2.8×`), the other 10 take `2.72 s` (`4.0×`). Without kept paths it is `3.88 s` every time. See [below](#kept-paths-do-not-always-engage).*
 
 ---
 
@@ -32,17 +30,17 @@
 
 **Workload**: 200 consecutive mainnet Alpenglow slots (`482,658,242 .. 482,658,441` — `136,961` transactions, `6.83 B` CUs, `80.0 s` of real chain time) replayed through the real `replay`, `execrp`, `accdb`, and `jit` validator tiles, each a sandboxed process of its own.
 
-**Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row (15 for 8 tiles with everything on), configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. **All 80 runs, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
+**Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row (15 for 8 tiles with everything on), configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. The kept-path column is from a later series on the same server, with a fix to when paths are recorded; warm runs taken in turn with it gave `3.92 s` `[3.79 – 4.01]`, against `3.88 s` in the table. **Every run, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
 
 | Execution tiles | Upstream `dc59571` | emberdancer, first boot<br>*(nothing compiled)* | emberdancer, warm<br>*(stored native code)* | + kept paths |
 |---:|---:|---:|---:|---:|
-| 1 | `28.31 s` `[28.02 – 28.40]` | `15.33 s` `[14.87 – 15.43]` · **`1.8×`** | `13.96 s` `[13.73 – 14.73]` · **`2.0×`** | `12.14 s` `[12.02 – 12.18]` · **`2.3×`** |
-| 4 | `11.22 s` `[11.14 – 11.23]` | `5.52 s` `[5.49 – 5.60]` · **`2.0×`** | `4.37 s` `[4.35 – 4.45]` · **`2.6×`** | `3.89 s` `[3.80 – 4.49]` · **`2.9×`** |
-| 8 | `10.88 s` `[10.75 – 10.97]` | `5.10 s` `[4.81 – 5.33]` · **`2.1×`** | `3.88 s` `[3.83 – 3.99]` · **`2.8×`** | `2.86 s` `[2.66 – 4.04]` · **`3.8×`** |
+| 1 | `28.31 s` `[28.02 – 28.40]` | `15.33 s` `[14.87 – 15.43]` · **`1.8×`** | `13.96 s` `[13.73 – 14.73]` · **`2.0×`** | `11.98 s` `[11.89 – 12.09]` · **`2.4×`** |
+| 4 | `11.22 s` `[11.14 – 11.23]` | `5.52 s` `[5.49 – 5.60]` · **`2.0×`** | `4.37 s` `[4.35 – 4.45]` · **`2.6×`** | `3.81 s` `[3.70 – 3.88]` · **`2.9×`** |
+| 8 | `10.88 s` `[10.75 – 10.97]` | `5.10 s` `[4.81 – 5.33]` · **`2.1×`** | `3.88 s` `[3.83 – 3.99]` · **`2.8×`** | `2.75 s` `[2.68 – 3.01]` · **`4.0×`** |
 
 emberdancer's columns also use three `jit` tiles, on cores of their own. On a warm start they compile nothing, and one of them records paths.
 
-### Step-by-Step Ablation: Where the `28.3 s → 2.86 s` (`9.9×`) Speedup Comes From
+### Step-by-Step Ablation: Where the `28.3 s → 2.75 s` (`10.3×`) Speedup Comes From
 
 Steps 3 to 7 each add one thing to the step before, at 8 tiles.
 
@@ -55,23 +53,21 @@ Steps 3 to 7 each add one thing to the step before, at 8 tiles.
 | 4 | **+ C Token / Token-2022** | `10.24 s` | `62 ms` | `13,400 tx/s` | `2.76×` | `1.06×` | **Nothing measurable** while programs are interpreted |
 | 5 | **+ `trjitt`, first boot** | `5.10 s` | `22 ms` | `26,900 tx/s` | `5.55×` | **`2.13×`** | Compiles ~700 mainnet programs while they are being replayed |
 | 6 | **+ Stored native code (warm)** | `3.88 s` | `21 ms` | `35,300 tx/s` | `7.30×` | **`2.80×`** | Loads `1.03 GiB` of native code before slot 1 |
-| 7 | **+ Kept-Path Subchain Fission** | **`2.86 s`** | **`12 ms`** | **`48,000 tx/s`** | **`9.90×`** | **`3.80×`** | Runs dependent chains as one unit (`2.72 s` when it engages) |
+| 7 | **+ Kept-Path Subchain Fission** | **`2.75 s`** | **`12 ms`** | **`49,900 tx/s`** | **`10.3×`** | **`3.96×`** | Runs dependent chains as one unit |
 
 ### Where Every Millisecond Goes
 
 Time of all 8 execution tiles together, per slot. Each column adds up to 8 × its wall time per slot.
 
-| 8 Execution Tiles, ms of Tile Time per Slot | Upstream | emberdancer, warm | + kept paths ² | Notes |
+| 8 Execution Tiles, ms of Tile Time per Slot | Upstream | emberdancer, warm | + kept paths | Notes |
 |---|---:|---:|---:|---|
-| **sBPF programs and their system calls** | `97.2` | **`29.6`** (`3.3×` less) | **`22.4`** (`4.3×` less) | The part `trjitt` replaces |
-| **Runtime around programs** | `8.3` | `6.8` | `8.2` | Instruction and CPI setup; running kept paths is in here |
-| **Account load + commit (`accdb`)** | `18.2` | `15.8` | `12.5` | A chain on kept paths commits once |
-| **Pre-checks (age, duplicates, fee payer)** | `1.7` | `1.7` | `1.5` | |
-| **Signatures, PoH, BLS certificates, `LtHash`, vote rewards** | `21.7` | `21.6` | `22.5` | Same code in both |
-| **Waiting for a transaction that may run** | `287.9` | `80.0` | `42.1` | Dependency chains, and tasks in flight to and from `replay` |
-| **Wall time per slot** | **`54.4`** | **`19.4`** | **`13.6`** | |
-
-² *Median of the 10 runs in which kept paths engaged.*
+| **sBPF programs and their system calls** | `97.2` | **`29.6`** (`3.3×` less) | **`21.8`** (`4.5×` less) | The part `trjitt` replaces |
+| **Runtime around programs** | `8.3` | `6.8` | `8.3` | Instruction and CPI setup; running kept paths is in here |
+| **Account load + commit (`accdb`)** | `18.2` | `15.8` | `13.1` | A chain on kept paths commits once |
+| **Pre-checks (age, duplicates, fee payer)** | `1.7` | `1.7` | `1.4` | |
+| **Signatures, PoH, BLS certificates, `LtHash`, vote rewards** | `21.7` | `21.6` | `22.4` | Same code in both |
+| **Waiting for a transaction that may run** | `287.9` | `80.0` | `43.1` | Dependency chains, and tasks in flight to and from `replay` |
+| **Wall time per slot** | **`54.4`** | **`19.4`** | **`13.7`** | |
 
 **Why `3.3×` faster programs make replay `2.8×` faster**: programs are only two thirds of the work upstream's tiles do. Signatures, proofs, hashing and account copies cost the same as before and are now more than half of it. Upstream's 8 tiles also spend two thirds of their time waiting for the longest chain, so what counts is how fast that chain runs.
 
@@ -85,11 +81,11 @@ Mean per transaction, in µs, upstream → emberdancer (warm, no kept paths):
 | **Commit** | `5.1` → `5.2` | `5.8` → `6.0` | `6.1` → `6.3` |
 | **Between `replay` and the tile, both ways** | `1.9` → `2.0` | `3.7` → `4.7` | `7.5` → `9.6` |
 
-### Kept Paths Do Not Always Engage
+### When Kept Paths Engage
 
-In 5 of 15 runs with 8 tiles, and 2 of 5 with 4, almost no transaction ran on a kept path, and the run was as fast as without them. The results were right in every run. With 1 tile they engaged in all 5.
+They engaged in all 15 runs with 8 tiles, all 5 with 4 and all 5 with 1: 21,100 to 25,100 transactions ran on paths each time. Nearly all of the gain is one market maker's transactions, and it takes 0.6 to 1.3 s of replay until its program is loaded and can be recorded.
 
-What is lost is the paths of one market maker, which are nearly all of the gain. In two of the three slow runs with a detailed log, its program was ready to be recorded late: 1.3 and 1.7 s after the start, against 0.4 to 0.8 s in the full-speed runs with 4 and 8 tiles. The dispatcher tries a kind of transaction once per block and more and more rarely while nothing comes of it, so at 70 blocks per second a slow start may use up its tries. The third slow run does not fit that, so the cause is not settled. Whether it happens at 2.5 blocks per second, on a live network, was not measured.
+Before the fix, 5 of 15 runs with 8 tiles and 2 of 5 with 4 got next to no gain. The dispatcher tries a new kind of transaction once per block and backs off when nothing comes of it, and it also counted tries that nobody could have answered yet: the program was still loading, or the recorder was busy. At 70 blocks per second one slow load used them all up. Now only a real answer counts. With the recorder held up for 600 ms on purpose, the old code missed in 5 of 5 runs and the new one engaged in 4 of 4.
 
 ### What Is On the Clock in `test_replay_multitile`
 

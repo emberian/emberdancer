@@ -289,8 +289,8 @@ typedef struct fd_exec_fission_admit fd_exec_fission_admit_t;
 FD_FN_CONST ulong fd_exec_fission_admit_align    ( void );
 FD_FN_CONST ulong fd_exec_fission_admit_footprint( void );
 fd_exec_fission_admit_t *
-fd_exec_fission_admit_new( void *                        mem,
-                           fd_exec_fission_shm_t const * shm );
+fd_exec_fission_admit_new( void *                  mem,
+                           fd_exec_fission_shm_t * shm );
 
 ulong
 fd_exec_fission_admit( fd_exec_fission_admit_t * admit,

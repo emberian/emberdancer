@@ -136,6 +136,7 @@ fd_shmem_private_map_rand( ulong  size,
     /* Assume 47-bit virtual addressing */
     ret_addr &= 0x00007FFFFFFFFFFFUL;
     ret_addr  = fd_ulong_align_up( ret_addr, align );
+    if( FD_UNLIKELY( ret_addr<FD_SHMEM_FIXED_ADDR1 && ret_addr+size>FD_SHMEM_FIXED_ADDR0 ) ) continue;
 
     int err = fd_shmem_private_grab_region( ret_addr, size, prot );
     if( FD_LIKELY( !err ) ) {
