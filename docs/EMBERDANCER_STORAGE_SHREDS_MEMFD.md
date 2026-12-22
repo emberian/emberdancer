@@ -67,17 +67,15 @@ Firedancer's `fd_reedsol` encodes and recovers Solana Turbine FEC sets over $\ma
 ## 3. DDR5 RAM-Resident Hot Arena + Cryptographic Sequential Slot Delta-WAL (`EMBWAL01`)
 
 ### Architecture (`fd_accdb_wal`)
-- **Hugepage DDR5 Hot Working-Set Arena**: Stores hot account payloads in an `MADV_HUGEPAGE` flat arena indexed by a power-of-2 open-addressed hash table of 128-byte cache-line-aligned records (`fd_accdb_wal_rec_t`).
-- **Wait-Free Optimistic Seqlock Reads & `O(1)` Intra-Slot Dirty Deduplication**: Readers query hot accounts via per-record even/odd sequence locks (`ver_seq`) without mutexes. Writers mutate hot accounts in place in DDR5 (`0` random 4 KiB SSD writes during execution) and tag `rec->dirty_epoch = cur_dirty_epoch` so hot DeFi pools or vote accounts mutated thousands of times in a single slot emit **one** final record in the slot's delta frame. Resetting dirty state at slot freeze is `O(1)` (`cur_dirty_epoch++`).
-- **Page-Aligned Chained-`BLAKE3` Frame Format (`EMBWAL01`)**:
-  - `fd_accdb_wal_frame_hdr_t` (`128 B`): `"EMBWAL01"` magic, version, `DELTA` / `CHECKPOINT` flags, monotonic `frame_seq`, `slot`, `parent_slot`, `dirty_count`, `payload_bytes`, 4096B-aligned `total_frame_bytes`, `bank_hash[32]`, and `lthash_delta_tag[32]`.
-  - Packed 8-byte-aligned dirty account records (`88 B` `fd_accdb_wal_entry_hdr_t` + `data[data_len]`).
-  - `32 B` Domain-Separated Chained `BLAKE3-256` Frame MAC:
-    $$\text{MAC}_n = \text{BLAKE3}_{256}\bigl(\texttt{"EMBWAL01-FRAME-MAC-v0001"} \parallel \text{MAC}_{n-1} \parallel \text{hdr}_n \parallel \text{payload}_n\bigr).$$
-  - Zero-padded to `4096 B` page alignment and streamed sequentially via `writev` on an `O_APPEND` descriptor.
-- **Crash Replay (`fd_accdb_wal_recover`) & Compaction (`fd_accdb_wal_compact`)**:
-  - Cleanly detects and `ftruncate`s power-loss torn-tail frames at EOF while deterministically rejecting any single-bit flip in headers, account payloads, padding, or frame chain MACs with `FD_ACCDB_WAL_ERR_CORRUPT`.
-  - Background checkpoint compaction writes a single self-contained `FD_ACCDB_WAL_FRAME_CHECKPOINT` frame of all live (`lamports > 0`) accounts and atomically rotates the WAL via `fsync` + `rename`.
+
+`fd_accdb_wal.h` documents the interface and the format. Not wired into the validator.
+
+- **Fork-versioned accounts in memory.** Each block is a fork on top of its parent. A lookup on a fork sees the newest version written by it or an ancestor, down to the rooted state. Repeated writes to an account within a block keep one version and log one record. One writer; lookups from other threads are lock free (sequence number per hash bucket). Superseded versions and blocks on losing forks are freed as blocks are rooted.
+- **Log format (version 2).** A superblock with a random log id, then frames padded to 4096 bytes. `DELTA` holds one block's accounts and names its parent block's frame, `ROOT` records that a block was rooted, `CHECKPOINT` is the whole rooted state and only ever comes first. Every frame has a self-checking header and a `BLAKE3` MAC chained over the previous frame's. The MAC has no key: it detects damage, not tampering.
+- **Crash or corruption.** A damaged frame is dropped and the log truncated only if no later frame of the same log follows it. Otherwise recovery returns `FD_ACCDB_WAL_ERR_CORRUPT` and leaves the file alone. Later frames are recognized by the log id, so account data that imitates a frame cannot make recovery refuse a log. Damage to the very last frame cannot be told from a crash while writing it: it is dropped and reported in `fd_accdb_wal_recover_info_t`.
+- **Failed appends.** The partial frame is removed and the block can be committed again. After a failed sync the log refuses appends until it is recovered.
+- **Recovery.** `fd_accdb_wal_recover` loads the rooted state and the blocks above it. `fd_accdb_wal_replay_fork(tip_slot)` loads only the ancestors of one block. Blocks on forks that lost to a rooted block are verified and skipped.
+- **Compaction.** `fd_accdb_wal_compact` writes a checkpoint plus the blocks that are not rooted to a new file, syncs it, renames it into place and syncs the directory.
 
 ---
 
@@ -126,14 +124,14 @@ Measured on `AMD Radeon RX 6750 XT` (`RDNA 2`, `12 GB`, Mesa RADV, Vulkan 1.3, R
 Differential parity: **30 / 30 suites (`Wave32`, `HOST_CACHED` staging DMA, and hardware `Wave64`) 100.000% bit-for-bit identical** to `fd_reedsol` across `32:32`, `64:64`, variable `1:1 .. 67:67`, non-aligned `67 B` & `1,203 B` shred tails, `FD_REEDSOL_ERR_PARTIAL`, and 1-bit tail-corrupted parity `FD_REEDSOL_ERR_CORRUPT`.
 
 ### 5.3. DDR5 RAM-Resident Hot Arena + Sequential `EMBWAL01` Delta-WAL (`test_accdb_wal`)
-Measured on physical Linux NVMe storage (`32,768` account mutations over `16,384` hot `165 B` SPL Token accounts with `fdatasync` durability enforced at slot commit):
+Measured with version 1 of the format, which had no forks, on physical Linux NVMe storage (`32,768` account mutations over `16,384` hot `165 B` SPL Token accounts with `fdatasync` durability enforced at slot commit):
 
 | Storage Engine (`32,768` updates, `fdatasync` enabled) | Total Slot Latency | Throughput (`updates/s`) | Physical Disk Bytes Written | Physical Bandwidth & Breakdown |
 |---|---:|---:|---:|---|
 | **Baseline: Random 4 KiB `pwrite` + `fdatasync`** | `283.69 ms` | `115,507 updates/s` | `128.00 MiB` (`32,768 x 4 KiB`) | `451.2 MB/s` (4K write-amplified) |
 | **`fd_accdb_wal`: DDR5 Arena + Sequential `EMBWAL01` `writev` + `fdatasync`** | **`37.00 ms`** (`7.67x` faster) | **`885,559 updates/s`** (`4.38M/s` in-slot DDR5) | **`3.46 MiB`** (**`37.0x` less NAND wear**) | `117.1 MB/s` sequential WAL (`7.48 ms` DDR5 exec + `29.53 ms` WAL + `BLAKE3` MAC + `fdatasync`) |
 
-Fault-injection verification: `500x` intra-slot hot-pool deduplication, power-loss torn-tail EOF truncation back to last committed slot boundary, `3 / 3` single-bit corruptions (payload byte, `bank_hash`, and `BLAKE3-256` frame MAC) deterministically rejected with `FD_ACCDB_WAL_ERR_CORRUPT`, and atomic `FD_ACCDB_WAL_FRAME_CHECKPOINT` compaction verified.
+`test_accdb_wal` covers: random operations compared with a model that keeps a full copy of the state per fork; a three-way fork tree; the log cut at any length; missing sectors in the last frame; bit flips before the last frame; imitation frames in account data; failed appends; `SIGKILL` at random times; and lookups concurrent with writes, rooting and compaction.
 
 ### 5.4. Cross-Vendor & Multi-Subgroup Hardware Qualification Matrix
 
@@ -152,7 +150,7 @@ TRJITT_LIB=/path/to/libleansvm_jit.so ./build/gpu-coproc/unit-test/test_vm_memfd
 
 # 2. Build & run DDR5 Hot Arena + EMBWAL01 Sequential Delta-WAL acid test & NVMe benchmark
 make -j8 BUILDDIR=gpu-coproc build/gpu-coproc/unit-test/test_accdb_wal
-EMBERDANCER_WAL_BENCH_DIR=/path/to/nvme/dir ./build/gpu-coproc/unit-test/test_accdb_wal
+./build/gpu-coproc/unit-test/test_accdb_wal --dir /path/to/nvme/dir
 
 # 3. Build & run Vulkan GPU LtHash, Ed25519, and Reed-Solomon Turbine FEC suites (Wave32 / Warp32 / Wave64)
 BUILDDIR=gpu-coproc ./src/ballet/gpu/build_and_bench.sh --reps=11

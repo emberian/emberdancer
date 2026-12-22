@@ -7,24 +7,31 @@ validator replay path.
 
 ## Architecture
 
-1. **Zero overhead when disabled**: When `EMBERDANCER_ZK_SIDECAR_DIR` is unset, `fd_zk_sidecar_active`
-   short-circuits on a single static flag.
-2. **O(1) First-Touch Pre-Image Telescoping**: When `EMBERDANCER_ZK_SIDECAR_DIR=<dir>` is set,
-   `fd_zk_sidecar_record_pre` snapshots only the initial pre-slot state `prev_0` of each touched
-   account across transactions, sysvar freezes, epoch rewards, and Alpenglow footer vote updates.
-   Multiple intra-slot mutations of hot DeFi accounts telescope to one `(prev_0, post_final)` pair,
-   and `A -> B -> A` net-zero writes are elided at slot finalization.
-3. **Asynchronous SPSC Ring & Atomic Publication**: `fd_zk_sidecar_slot_finalize` packages the
-   finalized slot header, account deltas, and `SVMWIRE1` signed transactions into a pre-allocated
-   8-slot ring buffer and wakes a detached background writer thread. The background thread sorts
-   account deltas by 32-byte address (`BankOpen` order), verifies both `SBNK` v2 `SHA-256` /
-   `LtHash` equations, and atomically publishes (`tmp -> rename`):
-   - `block-<slot>.bank`: `SBNK` v2 binary bank change table consumed directly by
-     `solana-consensus-emit <out> replay block-<slot>.bank`,
-   - `block-<slot>.wire`: `SVMWIRE1` raw signed block transactions,
-   - `block-<slot>.zkwit`: 208-byte `EMBDZK01` ready manifest recording hashes, `SPL Token` and
-     `Token-2022` delta counts, and consensus handoff time `handoff_ns` (published last as the
-     atomic completion marker).
+1. **Recording.** When `EMBERDANCER_ZK_SIDECAR_DIR=<dir>` is set, the state of each account before its
+   first write in a slot is recorded in a journal in shared memory (`src/flamenco/runtime/fd_fork_journal.h`).
+   Recording is lock free, works from any number of threads and processes, and keeps competing blocks
+   apart, including two blocks for the same slot. Processes that are not forked from the one with the
+   variable set join with `fd_zk_sidecar_journal_attach`; the validator's topology does not do this yet.
+2. **Packaging.** `fd_zk_sidecar_slot_finalize` pairs the recorded states with the final ones, drops
+   accounts that ended up unchanged, and queues the result for a writer thread. A block whose prior
+   states did not all fit is dropped and counted, never exported incomplete.
+3. **Export.** The writer thread sorts by address (`BankOpen` order), checks the packet, and publishes
+   (`tmp -> rename`):
+   - `<name>.bank`: `SBNK` v2 change table, consumed by `solana-consensus-emit <out> replay <name>.bank`,
+   - `<name>.wire`: `SVMWIRE1` raw signed block transactions,
+   - `<name>.zkwit`: 208-byte `EMBDZK01` manifest, published last as the completion marker.
+
+`<name>` is `block-<slot>`. If the directory already has a different block for that slot, it is
+`block-<slot>-<first 8 bytes of the bank hash>`.
+
+Bits of `flags` in the manifest:
+
+| Bit | Meaning |
+|---:|---|
+| 0 | `parent_inner_hash` is known |
+| 1 | both bank hash equations hold |
+| 2 | a `.wire` file was written |
+| 3 | the changes add up to the difference of the two LtHashes, so no write is missing |
 
 ## Usage
 

@@ -1,47 +1,46 @@
 #ifndef HEADER_fd_src_flamenco_runtime_fd_zk_sidecar_h
 #define HEADER_fd_src_flamenco_runtime_fd_zk_sidecar_h
 
-/* fd_zk_sidecar: Zero-stall lock-free SPSC witness exporter bridging live
-   Emberdancer slot execution into the warm `panzk-zkvm` `slot-receipt stream`
-   prover & Partial-Execution ZK (`SPL Token` / `Token-2022`) conservation
-   engine.
+/* fd_zk_sidecar exports, for every block executed, the packet that the
+   `panzk-zkvm` `slot-receipt stream` prover consumes: the block's bank hash
+   preimage, its transactions, and a table of every account it changed with
+   the state before and after.
 
-   Activated solely when `EMBERDANCER_ZK_SIDECAR_DIR=<dir>` is set in the
-   environment (zero runtime cost — a single predicted-not-taken load — when
-   unset).
+   Active in a process that has EMBERDANCER_ZK_SIDECAR_DIR=<dir> in its
+   environment.
 
-   On the consensus replay thread:
-     1. `fd_zk_sidecar_slot_begin` snapshots the parent bank hash, parent
-        2048-byte Accounts Lattice Hash (`LtHash`), and chained parent inner
-        SHA-256 digest (`SHA-256(parent_prev_bank_hash || LE64(parent_sigs) ||
-        parent_poh)`).
-     2. `fd_zk_sidecar_record_pre` performs an O(1) first-touch snapshot of
-        each modified account's pre-slot image `prev_0` (telescoping `k`
-        intra-slot writes of hot accounts into one `(prev_0, post_final)`
-        delta).
-     3. `fd_zk_sidecar_slot_finalize` gathers `(prev_0, post_final)` deltas
-        (eliding `A -> B -> A` net-zero writes) plus raw signed transactions
-        into the next pre-allocated SPSC ring slot and wakes the detached
-        background writer thread without performing any disk I/O or sorting on
-        the consensus path.
+     - fd_zk_sidecar_slot_begin opens a journal for the block (see
+       fd_fork_journal.h).
+     - fd_zk_sidecar_record_pre records the prior state of an account the
+       first time the block modifies it.  Any number of competing blocks
+       can be in progress, executed by any number of threads and processes.
+     - fd_zk_sidecar_slot_finalize pairs the prior states with the final
+       ones, drops accounts that ended up unchanged, and hands the result
+       to a writer thread.  It does no disk I/O.
+     - The writer thread sorts the changes by address, checks that both
+       bank hash equations hold and that the changes add up to the
+       difference of the two LtHashes (a write that nobody recorded fails
+       this), and writes, each atomically and .zkwit last:
 
-   On the detached background writer thread:
-     - Lexicographically sorts changed accounts by 32-byte address (`BankOpen`
-       order),
-     - Verifies the `SBNK` v2 `LtHash` and `bank_hash` equations,
-     - Atomically publishes (`tmp -> rename`):
-         * `block-<slot>.bank`  (`SBNK` v2, consumed by `solana-consensus-emit`),
-         * `block-<slot>.wire`  (`SVMWIRE1` signed transactions),
-         * `block-<slot>.zkwit` (`EMBDZK01` compact witness & token census). */
+         <name>.bank   SBNK v2, consumed by `solana-consensus-emit`
+         <name>.wire   SVMWIRE1 signed transactions
+         <name>.zkwit  EMBDZK01 manifest
+
+       <name> is block-<slot>.  If <dir> already has a different block for
+       the slot it is block-<slot>-<first 8 bytes of bank hash>. */
 
 #include "../fd_flamenco_base.h"
 #include "../accdb/fd_accdb_base.h"
 #include "../../disco/fd_txn_p.h"
+#include "fd_fork_journal.h"
 
 struct fd_zk_sidecar_stats {
   ulong slots_captured;
   ulong slots_written;
-  ulong slots_dropped_ring_full;
+  ulong slots_changes_ok;         /* of slots_written, those whose changes add up to the LtHash difference */
+  ulong slots_dropped_ring_full;  /* writer thread was behind */
+  ulong slots_dropped_no_journal; /* too many blocks in progress */
+  ulong slots_dropped_incomplete; /* prior states did not fit in memory */
   ulong total_handoff_ns;
   ulong max_handoff_ns;
   ulong total_bg_write_ns;
@@ -57,19 +56,27 @@ FD_PROTOTYPES_BEGIN
 int
 fd_zk_sidecar_is_enabled( void );
 
-/* Fast inline-able check: returns 1 iff `bank` currently has an active
-   per-slot pre-image capture journal. */
+/* Uses the journals in region from now on.  Needed in every process that
+   executes transactions unless they are forked from one that has the
+   sidecar enabled.  Processes that only execute need nothing else, in
+   particular not the environment variable.  Same rules as
+   fd_exec_gpu_journal_attach, and must be a different region. */
+void
+fd_zk_sidecar_journal_attach( fd_fork_journal_region_t * region );
+
+/* Returns 1 iff a journal is open for bank. */
 int
 fd_zk_sidecar_active( fd_bank_t const * bank );
 
-/* Begins per-slot witness capture for `bank` (prior to transaction and footer
-   execution, when `bank->f.lthash` and `bank->f.prev_bank_hash` still hold the
-   exact parent slot state). */
+/* Opens a journal for bank.  Called before anything is written on the
+   block's behalf, while bank->f.lthash and bank->f.prev_bank_hash are
+   still the parent's. */
 void
 fd_zk_sidecar_slot_begin( fd_bank_t * bank );
 
-/* Records an account's pre-slot image on its first modification in `bank`'s
-   slot.  Thread-safe across multi-worker wave execution. */
+/* Records an account's state as it was before a write.  Only the first
+   call for an account in a slot has an effect.  Lock free, callable from
+   any thread of any process that shares the journals. */
 void
 fd_zk_sidecar_record_pre( fd_bank_t *   bank,
                           uchar const   pubkey[ static 32 ],
@@ -79,18 +86,17 @@ fd_zk_sidecar_record_pre( fd_bank_t *   bank,
                           uchar const * prev_data,
                           ulong         prev_data_len );
 
-/* Packages the finalized slot witness (`bank->f.bank_hash`, `bank->f.lthash`,
-   `bank->f.poh`, `bank->f.signature_count`, changed account pre/post pairs,
-   and optional `txns[0..txn_cnt)` wire transactions) into the SPSC ring for
-   asynchronous disk/shm export. */
+/* Queues the finalized block for export and closes its journal.  Called
+   by one process once the bank hash is known.  Never exports an
+   incomplete change table: if something did not fit the block is dropped
+   and counted. */
 void
 fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
                              fd_accdb_t *       accdb,
                              fd_txn_p_t const * txns,
                              ulong              txn_cnt );
 
-/* Blocks until all queued SPSC ring slots have been written by the background
-   exporter thread (for clean harness shutdown / benchmark barriers). */
+/* Blocks until all blocks queued by this process have been written. */
 void
 fd_zk_sidecar_flush( void );
 

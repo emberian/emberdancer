@@ -61,6 +61,7 @@ def parse_zkwit(raw: bytes) -> dict:
         "has_parent_inner": bool(flags & 1),
         "sbnk_verified": bool(flags & 2),
         "has_wire": bool(flags & 4),
+        "changes_complete": bool(flags & 8),
         "signature_count": sig_cnt,
         "txn_count": txn_cnt,
         "changed_account_count": acct_cnt,
@@ -144,7 +145,7 @@ def main() -> int:
             raise RuntimeError(f"slot {slot} execution failed rc={rc}")
         exec_ms_by_slot[slot] = dt_ms
 
-    # Flushes all queued SPSC ring slots before returning
+    # Flushes all queued blocks before returning
     lib.sol_compat_fini()
     span_wall_ms = (time.perf_counter() - t_span0) * 1e3
 
@@ -163,6 +164,8 @@ def main() -> int:
             )
         if not meta["sbnk_verified"]:
             raise RuntimeError(f"slot {slot} SBNK v2 self-check failed")
+        if not meta["changes_complete"]:
+            raise RuntimeError(f"slot {slot} change table does not add up to the LtHash difference")
         if idx >= 1 and not meta["has_parent_inner"]:
             raise RuntimeError(f"chained slot {slot} missing parent_inner_hash")
         records.append(meta)

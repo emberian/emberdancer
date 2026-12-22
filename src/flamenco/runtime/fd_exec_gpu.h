@@ -24,6 +24,7 @@
 #include "../fd_flamenco_base.h"
 #include "../accdb/fd_accdb_base.h"
 #include "../../ballet/gpu/fd_gpu_coproc.h"
+#include "fd_fork_journal.h"
 #include "../../disco/fd_txn_p.h"
 
 struct fd_exec_gpu_stats {
@@ -64,27 +65,45 @@ fd_gpu_coproc_t *
 fd_exec_gpu_coproc( void );
 
 /* -----------------------------------------------------------------------
-   Subsystem 1: Live Runtime Telescoping GPU Account LtHash
+   Subsystem 1: slot-end account LtHash
+
+   While a block executes, the prior state of every account it modifies is
+   recorded in a journal (see fd_fork_journal.h) instead of being hashed.
+   At the end of the slot each account's net change is hashed once.  Any
+   number of competing blocks can be in progress, each with a journal of
+   its own, and any number of threads and processes can execute them.
    ----------------------------------------------------------------------- */
 
-/* Begins per-slot telescoping LtHash capture for bank when
-   fd_exec_gpu_is_enabled() is non-zero.  Switches bank->lthash_mode to
-   FD_BANK_LTHASH_MODE_OOB_SKIP so in-band CPU hashing is suppressed while
-   fd_exec_gpu_lthash_record_pre captures each modified account's initial
-   pre-slot state prev_0 on first touch.  Idempotent within the same slot. */
+/* Uses the journals in region from now on, and records and folds LtHash
+   even in a process without a GPU (the fold then runs on the CPU).  For
+   blocks to be executed by several processes that are not forked from one
+   that called fd_exec_gpu_is_enabled, each must attach the same region
+   before any block starts: a process that did not would leave its writes
+   out of the bank hash.  All banks used with the region must be of one
+   fd_banks_t.  NULL detaches.  Must not be called while a block is in
+   progress.
+
+   Without this call a process that has the GPU enabled uses a region of
+   its own, which it shares with children it forks. */
+void
+fd_exec_gpu_journal_attach( fd_fork_journal_region_t * region );
+
+/* Opens a journal for bank and sets bank->lthash_mode to
+   FD_BANK_LTHASH_MODE_OOB_SKIP, which stops in-band hashing.  Called by
+   the process that prepares the block, before anything is written.  No-op
+   if already begun, if neither a GPU nor a region is available, or if the
+   bank is hashed out of band by other means.  If all journals are in use
+   the bank stays in-band. */
 void
 fd_exec_gpu_lthash_slot_begin( fd_bank_t * bank );
 
-/* Fast inline-able predicate: returns 1 iff GPU telescoping LtHash capture
-   is currently active for bank. */
+/* Returns 1 iff a journal is open for bank. */
 int
 fd_exec_gpu_lthash_active( fd_bank_t const * bank );
 
-/* Thread-safe O(1) first-touch pre-image recorder.  If pubkey has not yet
-   been modified during bank's active slot, records its initial pre-slot
-   state prev_0 (0 bytes copied when prev_lamports == 0).  Subsequent
-   mutations to pubkey within the same slot return immediately without
-   copying or hashing. */
+/* Records an account's state as it was before a write.  Only the first
+   call for an account in a slot has an effect.  Lock free, callable from
+   any thread of any process that shares the journals. */
 void
 fd_exec_gpu_lthash_record_pre( fd_bank_t *   bank,
                                uchar const   pubkey[ static 32 ],
@@ -94,11 +113,11 @@ fd_exec_gpu_lthash_record_pre( fd_bank_t *   bank,
                                uchar const * prev_data,
                                ulong         prev_data_len );
 
-/* Finalizes the slot's telescoping LtHash right before computing bank_hash:
-   reads each recorded pubkey's final committed post-slot state from accdb,
-   elides cancelled A -> B -> A accounts (final_post == prev_0), dispatches
-   Wave32 BLAKE3-2048B XOF + u16x1024 homomorphic delta reduction on the GPU
-   into bank's LtHash, and restores bank->lthash_mode.  Returns 0 on success. */
+/* Folds the net change of every account recorded for bank into its
+   LtHash, reading the final states from accdb at bank->accdb_fork_id,
+   closes the journal and puts the bank back in FD_BANK_LTHASH_MODE_INBAND.
+   Called by one process, after all of the block's writes and before the
+   bank hash is computed.  Returns 0. */
 int
 fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
                                   fd_accdb_t * accdb );

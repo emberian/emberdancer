@@ -2,6 +2,7 @@
 #include "fd_zk_sidecar.h"
 #include "fd_bank.h"
 #include "fd_hashes.h"
+#include "fd_fork_journal.h"
 #include "../accdb/fd_accdb.h"
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/txn/fd_txn.h"
@@ -17,10 +18,20 @@
 #include <unistd.h>
 
 #define FD_ZK_SIDECAR_RING_CAP      (8UL)
-#define FD_ZK_SIDECAR_INIT_BUCKETS  (65536UL)
 #define FD_ZK_SIDECAR_INIT_ENTRIES  (16384UL)
 #define FD_ZK_SIDECAR_INIT_ARENA    (32UL << 20)
 #define FD_ZK_SIDECAR_INIT_WIRE     ( 2UL << 20)
+
+/* Default journal region (see fd_exec_gpu.c for the entry count) */
+#define FD_ZK_SIDECAR_JOURNAL_CNT   (16UL)
+#define FD_ZK_SIDECAR_JOURNAL_ENTRY (1UL << 19)
+#define FD_ZK_SIDECAR_JOURNAL_ARENA (1UL << 30)
+
+/* Flags of fd_zk_wit_hdr_t */
+#define FD_ZK_WIT_PARENT_INNER  (1U) /* parent_inner_hash is known */
+#define FD_ZK_WIT_HASHES_OK     (2U) /* bank hashes follow from the packet's contents */
+#define FD_ZK_WIT_HAS_WIRE      (4U)
+#define FD_ZK_WIT_CHANGES_OK    (8U) /* the change table accounts for all of child_lthash - parent_lthash */
 
 /* Mainnet SPL Token & Token-2022 program IDs for fast sidecar token census */
 static uchar const SPL_TOKEN_ID[32] = {
@@ -32,14 +43,33 @@ static uchar const TOKEN_2022_ID[32] = {
   0xb6,0x1a,0xfc,0x4d,0x83,0xb9,0x0d,0x27,0xfe,0xbd,0xf9,0x28,0xd8,0xa1,0x8b,0xfc
 };
 
+/* What a journal keeps about its block in fd_fork_journal_t user */
 typedef struct {
-  uchar pubkey[32];
-  uchar prev_owner[32];
-  ulong prev_lamports;
-  ulong prev_data_off;
-  ulong prev_data_len;
-  uchar prev_executable;
-} fd_zk_pre_entry_t;
+  ulong parent_slot;
+  uchar parent_bank_hash[32];
+  uchar parent_lthash[2048];
+} fd_zk_block_t;
+
+FD_STATIC_ASSERT( sizeof(fd_zk_block_t)<=FD_FORK_JOURNAL_USER_SZ, fd_zk_block_sz );
+
+/* Inner hashes of the most recently finalized blocks, by bank hash, in
+   fd_fork_journal_region_t user.  A block's packet needs that of its
+   parent, which can be on any fork and may have been finalized by
+   another process. */
+#define FD_ZK_INNER_CNT (64UL)
+
+typedef struct {
+  ulong seq; /* odd while being written */
+  uchar bank_hash[32];
+  uchar inner_hash[32];
+} fd_zk_inner_t;
+
+typedef struct {
+  ulong         cnt;
+  fd_zk_inner_t ele[ FD_ZK_INNER_CNT ];
+} fd_zk_inner_tab_t;
+
+FD_STATIC_ASSERT( sizeof(fd_zk_inner_tab_t)<=FD_FORK_JOURNAL_REGION_USER_SZ, fd_zk_inner_tab_sz );
 
 typedef struct {
   uchar pubkey[32];
@@ -89,7 +119,7 @@ typedef struct {
 typedef struct __attribute__((packed)) {
   char  magic[8];              /* "EMBDZK01" */
   uint  version;               /* 1 */
-  uint  flags;                 /* bit 0: has_parent_inner, bit 1: sbnk_verified, bit 2: has_wire */
+  uint  flags;                 /* FD_ZK_WIT_* */
   ulong slot;
   ulong parent_slot;
   ulong signature_count;
@@ -109,34 +139,17 @@ typedef struct {
   int                   enabled;
   char                  out_dir[ 1024 ];
 
-  /* Active slot pre-image journal */
-  pthread_mutex_t       j_mu;
-  int                   j_active;
-  fd_bank_t const *     j_bank;
-  ulong                 j_slot;
-  ulong                 j_parent_slot;
-  uchar                 j_parent_bank_hash[32];
-  uchar                 j_parent_lthash[2048];
-  uint                  j_gen;
-  ulong                 j_bucket_cnt;
-  uint *                j_bucket_gen;
-  uint *                j_bucket_idx;
-  fd_zk_pre_entry_t *   j_entries;
-  ulong                 j_entry_cnt;
-  ulong                 j_entry_cap;
-  uchar *               j_arena;
-  ulong                 j_arena_used;
-  ulong                 j_arena_cap;
+  /* Prior states of the accounts of every block in progress.  In shared
+     memory; the rest of this struct is private to the process. */
+  fd_fork_journal_region_t * journal;
+  int                        journal_attached; /* provided by fd_zk_sidecar_journal_attach */
 
-  /* Chained parent inner hash cache: slot -> SHA256(prev_bank_hash || sigs || poh) */
-  int                   have_last_inner;
-  ulong                 last_inner_slot;
-  uchar                 last_inner_bank_hash[32];
-  uchar                 last_inner_hash[32];
   int                   have_env_parent_inner;
   uchar                 env_parent_inner[32];
 
-  /* SPSC ring & detached background writer thread */
+  /* Export ring, filled by slot_finalize and emptied by a detached writer
+     thread.  Exists in each process that finalizes blocks. */
+  pthread_mutex_t       produce_mu; /* one slot_finalize at a time */
   pthread_t             bg_thread;
   int                   bg_started;
   pthread_mutex_t       ring_mu;
@@ -152,7 +165,7 @@ typedef struct {
 
 static fd_zk_sidecar_state_t g_zk = {
   .once           = PTHREAD_ONCE_INIT,
-  .j_mu           = PTHREAD_MUTEX_INITIALIZER,
+  .produce_mu     = PTHREAD_MUTEX_INITIALIZER,
   .ring_mu        = PTHREAD_MUTEX_INITIALIZER,
   .ring_not_empty = PTHREAD_COND_INITIALIZER,
   .ring_drained   = PTHREAD_COND_INITIALIZER,
@@ -163,20 +176,6 @@ zk_now_ns( void ) {
   struct timespec ts;
   clock_gettime( CLOCK_MONOTONIC, &ts );
   return (ulong)ts.tv_sec * 1000000000UL + (ulong)ts.tv_nsec;
-}
-
-static inline ulong
-zk_pubkey_hash64( uchar const pk[32] ) {
-  ulong a, b, c, d;
-  memcpy( &a, pk +  0, 8UL );
-  memcpy( &b, pk +  8, 8UL );
-  memcpy( &c, pk + 16, 8UL );
-  memcpy( &d, pk + 24, 8UL );
-  ulong h = a ^ (b * 0x9e3779b97f4a7c15UL) ^ (c * 0xbf58476d1ce4e5b9UL) ^ (d * 0x94d049bb133111ebUL);
-  h ^= h >> 30;
-  h *= 0xbf58476d1ce4e5b9UL;
-  h ^= h >> 27;
-  return h;
 }
 
 static int
@@ -234,6 +233,53 @@ compute_inner_hash( uchar const prev_bank_hash[32],
   fd_sha256_fini( &sha, out );
 }
 
+/* changes_ok returns 1 if the change table explains the whole difference
+   between the two LtHashes.  0 means that a write was not recorded. */
+
+static int
+changes_ok( fd_zk_ring_item_t const * it ) {
+  fd_lthash_value_t sum[1], want[1], h[2];
+  fd_lthash_zero( sum );
+  for( ulong i=0UL; i<it->change_cnt; i++ ) {
+    fd_zk_change_rec_t const * c = &it->changes[i];
+    uchar const *       pk [2] = { c->pubkey,                         c->pubkey                         };
+    uchar const *       ow [2] = { c->prev_owner,                     c->post_owner                     };
+    ulong               la [2] = { c->prev_lamports,                  c->post_lamports                  };
+    int                 ex [2] = { c->prev_executable,                c->post_executable                };
+    uchar const *       da [2] = { it->data_arena + c->prev_data_off, it->data_arena + c->post_data_off };
+    ulong               dl [2] = { c->prev_data_len,                  c->post_data_len                  };
+    fd_lthash_value_t * out[2] = { h,                                 h+1                               };
+    fd_hashes_account_lthash_xn( 2UL, pk, ow, la, ex, da, dl, out );
+    fd_lthash_sub( sum, h   );
+    fd_lthash_add( sum, h+1 );
+  }
+  memcpy( want->bytes, it->parent_lthash, 2048UL );
+  fd_lthash_add( want, sum );
+  return !memcmp( want->bytes, it->child_lthash, 2048UL );
+}
+
+/* block_name writes the common part of the names of a block's files.
+   The first block exported for a slot gets block-<slot>.  A competing
+   block for the same slot gets the start of its bank hash appended, so
+   that neither overwrites the other. */
+
+static void
+block_name( fd_zk_ring_item_t const * it,
+            char                      out[ static 64 ] ) {
+  snprintf( out, 64UL, "block-%lu", it->slot );
+  char path[ 1280 ];
+  snprintf( path, sizeof(path), "%s/%s.zkwit", g_zk.out_dir, out );
+  int fd = open( path, O_RDONLY );
+  if( fd < 0 ) return;
+  fd_zk_wit_hdr_t wh;
+  int competing = read( fd, &wh, sizeof(wh) ) == (ssize_t)sizeof(wh) && memcmp( wh.bank_hash, it->bank_hash, 32UL );
+  close( fd );
+  if( competing ) {
+    uchar const * h = it->bank_hash;
+    snprintf( out, 64UL, "block-%lu-%02x%02x%02x%02x%02x%02x%02x%02x", it->slot, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7] );
+  }
+}
+
 static void
 zk_export_item( fd_zk_ring_item_t * it ) {
   ulong const t0 = zk_now_ns();
@@ -273,10 +319,18 @@ zk_export_item( fd_zk_ring_item_t * it ) {
     if( memcmp( check_bank, it->bank_hash, 32UL ) != 0 ) sbnk_ok = 0;
   }
 
+  int const complete = changes_ok( it );
+  if( FD_UNLIKELY( !complete ) ) {
+    FD_LOG_WARNING(( "fd_zk_sidecar: the change table of slot %lu does not account for the change of its LtHash", it->slot ));
+  }
+
+  char name[ 64 ];
+  block_name( it, name );
+
   /* 1. Write `SBNK` v2 `block-<slot>.bank` atomically */
   char tmp_path[ 1280 ], dst_path[ 1280 ];
-  snprintf( tmp_path, sizeof(tmp_path), "%s/.block-%lu.bank.tmp.%d", g_zk.out_dir, it->slot, (int)getpid() );
-  snprintf( dst_path, sizeof(dst_path), "%s/block-%lu.bank",         g_zk.out_dir, it->slot );
+  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.bank.tmp.%d", g_zk.out_dir, name, (int)getpid() );
+  snprintf( dst_path, sizeof(dst_path), "%s/%s.bank", g_zk.out_dir, name );
 
   int fd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
   if( fd >= 0 ) {
@@ -337,8 +391,8 @@ zk_export_item( fd_zk_ring_item_t * it ) {
   /* 2. Write `SVMWIRE1` `block-<slot>.wire` atomically when present */
   int wrote_wire = 0;
   if( it->wire_used >= 8UL ) {
-    snprintf( tmp_path, sizeof(tmp_path), "%s/.block-%lu.wire.tmp.%d", g_zk.out_dir, it->slot, (int)getpid() );
-    snprintf( dst_path, sizeof(dst_path), "%s/block-%lu.wire",         g_zk.out_dir, it->slot );
+    snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.wire.tmp.%d", g_zk.out_dir, name, (int)getpid() );
+    snprintf( dst_path, sizeof(dst_path), "%s/%s.wire", g_zk.out_dir, name );
     int wfd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
     if( wfd >= 0 ) {
       int ok = (write_all_fd( wfd, it->wire_buf, it->wire_used ) == 0);
@@ -353,7 +407,8 @@ zk_export_item( fd_zk_ring_item_t * it ) {
   memset( &wh, 0, sizeof(wh) );
   memcpy( wh.magic, "EMBDZK01", 8UL );
   wh.version               = 1U;
-  wh.flags                 = (it->has_parent_inner ? 1U : 0U) | (sbnk_ok ? 2U : 0U) | (wrote_wire ? 4U : 0U);
+  wh.flags                 = (it->has_parent_inner ? FD_ZK_WIT_PARENT_INNER : 0U) | (sbnk_ok    ? FD_ZK_WIT_HASHES_OK  : 0U) |
+                             (wrote_wire           ? FD_ZK_WIT_HAS_WIRE     : 0U) | (complete   ? FD_ZK_WIT_CHANGES_OK : 0U);
   wh.slot                  = it->slot;
   wh.parent_slot           = it->parent_slot;
   wh.signature_count       = it->signature_count;
@@ -367,8 +422,8 @@ zk_export_item( fd_zk_ring_item_t * it ) {
   memcpy( wh.last_blockhash,    it->last_blockhash,    32UL );
   memcpy( wh.bank_hash,         it->bank_hash,         32UL );
 
-  snprintf( tmp_path, sizeof(tmp_path), "%s/.block-%lu.zkwit.tmp.%d", g_zk.out_dir, it->slot, (int)getpid() );
-  snprintf( dst_path, sizeof(dst_path), "%s/block-%lu.zkwit",         g_zk.out_dir, it->slot );
+  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.zkwit.tmp.%d", g_zk.out_dir, name, (int)getpid() );
+  snprintf( dst_path, sizeof(dst_path), "%s/%s.zkwit", g_zk.out_dir, name );
   int zfd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
   if( zfd >= 0 ) {
     int ok = (write_all_fd( zfd, &wh, sizeof(wh) ) == 0);
@@ -379,6 +434,7 @@ zk_export_item( fd_zk_ring_item_t * it ) {
 
   ulong const dt = zk_now_ns() - t0;
   __atomic_fetch_add( &g_zk.stats.slots_written,       1UL,            __ATOMIC_RELAXED );
+  __atomic_fetch_add( &g_zk.stats.slots_changes_ok,    (ulong)complete, __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_zk.stats.total_bg_write_ns,   dt,             __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_zk.stats.total_changed_accts, it->change_cnt, __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_zk.stats.total_spl_deltas,    spl_deltas,     __ATOMIC_RELAXED );
@@ -411,6 +467,21 @@ zk_sidecar_bg_main( void * arg ) {
   return NULL;
 }
 
+/* A forked child records into the parent's journals but has no writer
+   thread.  It starts its own if it finalizes a block. */
+
+static void
+zk_sidecar_atfork_child( void ) {
+  g_zk.bg_started = 0;
+  g_zk.bg_writing = 0;
+  g_zk.ring_head  = 0UL;
+  g_zk.ring_tail  = 0UL;
+  pthread_mutex_init( &g_zk.produce_mu,     NULL );
+  pthread_mutex_init( &g_zk.ring_mu,        NULL );
+  pthread_cond_init ( &g_zk.ring_not_empty, NULL );
+  pthread_cond_init ( &g_zk.ring_drained,   NULL );
+}
+
 static void
 zk_sidecar_init_once( void ) {
   char const * dir = getenv( "EMBERDANCER_ZK_SIDECAR_DIR" );
@@ -431,17 +502,9 @@ zk_sidecar_init_once( void ) {
     g_zk.have_env_parent_inner = 1;
   }
 
-  g_zk.j_bucket_cnt = FD_ZK_SIDECAR_INIT_BUCKETS;
-  g_zk.j_bucket_gen = (uint *)calloc( g_zk.j_bucket_cnt, sizeof(uint) );
-  g_zk.j_bucket_idx = (uint *)calloc( g_zk.j_bucket_cnt, sizeof(uint) );
-  g_zk.j_entry_cap  = FD_ZK_SIDECAR_INIT_ENTRIES;
-  g_zk.j_entries    = (fd_zk_pre_entry_t *)malloc( g_zk.j_entry_cap * sizeof(fd_zk_pre_entry_t) );
-  g_zk.j_arena_cap  = FD_ZK_SIDECAR_INIT_ARENA;
-  g_zk.j_arena      = (uchar *)malloc( g_zk.j_arena_cap );
-
-  if( !g_zk.j_bucket_gen || !g_zk.j_bucket_idx || !g_zk.j_entries || !g_zk.j_arena ) {
-    g_zk.enabled = 0;
-    return;
+  if( !g_zk.journal ) {
+    g_zk.journal = fd_fork_journal_new_anon( FD_ZK_SIDECAR_JOURNAL_CNT, FD_ZK_SIDECAR_JOURNAL_ENTRY, FD_ZK_SIDECAR_JOURNAL_ARENA );
+    if( !g_zk.journal ) return;
   }
 
   for( ulong i = 0UL; i < FD_ZK_SIDECAR_RING_CAP; i++ ) {
@@ -458,11 +521,8 @@ zk_sidecar_init_once( void ) {
     }
   }
 
-  if( pthread_create( &g_zk.bg_thread, NULL, zk_sidecar_bg_main, NULL ) == 0 ) {
-    pthread_detach( g_zk.bg_thread );
-    g_zk.bg_started = 1;
-    g_zk.enabled    = 1;
-  }
+  pthread_atfork( NULL, NULL, zk_sidecar_atfork_child );
+  g_zk.enabled = 1;
 }
 
 int
@@ -471,60 +531,63 @@ fd_zk_sidecar_is_enabled( void ) {
   return g_zk.enabled;
 }
 
+void
+fd_zk_sidecar_journal_attach( fd_fork_journal_region_t * region ) {
+  pthread_once( &g_zk.once, zk_sidecar_init_once );
+  if( g_zk.journal && !g_zk.journal_attached ) fd_fork_journal_delete_anon( g_zk.journal );
+  g_zk.journal          = region;
+  g_zk.journal_attached = !!region;
+}
+
+/* See bank_key in fd_exec_gpu.c */
+
+static inline fd_fork_journal_key_t
+zk_bank_key( fd_bank_t const * bank ) {
+  fd_fork_journal_key_t key = {
+    .site = { g_zk.journal_attached ? 0UL : (ulong)bank, bank->idx },
+    .seq  = bank->bank_seq,
+    .slot = bank->f.slot
+  };
+  return key;
+}
+
+static inline fd_fork_journal_t *
+zk_find_journal( fd_bank_t const * bank ) {
+  if( FD_LIKELY( !g_zk.journal || !bank ) ) return NULL;
+  if( FD_LIKELY( !__atomic_load_n( &g_zk.journal->active, __ATOMIC_ACQUIRE ) ) ) return NULL;
+  fd_fork_journal_key_t key = zk_bank_key( bank );
+  return fd_fork_journal_query( g_zk.journal, &key );
+}
+
 int
 fd_zk_sidecar_active( fd_bank_t const * bank ) {
-  if( FD_LIKELY( !g_zk.enabled ) ) return 0;
-  return __atomic_load_n( &g_zk.j_active, __ATOMIC_ACQUIRE ) && g_zk.j_bank == bank;
+  return zk_find_journal( bank ) != NULL;
 }
 
 void
 fd_zk_sidecar_slot_begin( fd_bank_t * bank ) {
-  if( FD_LIKELY( !fd_zk_sidecar_is_enabled() ) || !bank || bank->f.slot == 0UL ) return;
+  if( FD_LIKELY( !fd_zk_sidecar_is_enabled() ) || !g_zk.journal || !bank || bank->f.slot == 0UL ) return;
 
-  pthread_mutex_lock( &g_zk.j_mu );
-  if( g_zk.j_active && g_zk.j_bank == bank && g_zk.j_slot == bank->f.slot ) {
-    pthread_mutex_unlock( &g_zk.j_mu );
+  /* The block harness and fd_runtime_block_execute_prepare both call this.
+     An open journal with entries is this block's; one without has nothing
+     to lose by being opened again (it may be left over from a bank that
+     was reset). */
+  fd_fork_journal_t * j = zk_find_journal( bank );
+  if( j && __atomic_load_n( &j->entry_cnt, __ATOMIC_RELAXED ) &&
+      !memcmp( ((fd_zk_block_t const *)j->user)->parent_bank_hash, bank->f.prev_bank_hash.hash, 32UL ) ) return;
+
+  fd_fork_journal_key_t key = zk_bank_key( bank );
+  j = fd_fork_journal_open( g_zk.journal, &key );
+  if( FD_UNLIKELY( !j ) ) {
+    FD_LOG_WARNING(( "fd_zk_sidecar: all %lu journals busy; not capturing slot %lu", g_zk.journal->journal_cnt, bank->f.slot ));
+    __atomic_fetch_add( &g_zk.stats.slots_dropped_no_journal, 1UL, __ATOMIC_RELAXED );
     return;
   }
-
-  g_zk.j_gen++;
-  if( FD_UNLIKELY( g_zk.j_gen == 0U ) ) {
-    memset( g_zk.j_bucket_gen, 0, g_zk.j_bucket_cnt * sizeof(uint) );
-    g_zk.j_gen = 1U;
-  }
-  g_zk.j_bank        = bank;
-  g_zk.j_slot        = bank->f.slot;
-  g_zk.j_parent_slot = bank->f.parent_slot;
-  g_zk.j_entry_cnt   = 0UL;
-  g_zk.j_arena_used  = 0UL;
-  memcpy( g_zk.j_parent_bank_hash, bank->f.prev_bank_hash.hash, 32UL );
-  memcpy( g_zk.j_parent_lthash,    bank->f.lthash.bytes,        2048UL );
-  __atomic_store_n( &g_zk.j_active, 1, __ATOMIC_RELEASE );
-  pthread_mutex_unlock( &g_zk.j_mu );
-}
-
-static void
-zk_rehash_locked( void ) {
-  ulong ncnt = g_zk.j_bucket_cnt * 2UL;
-  uint * ngen = (uint *)calloc( ncnt, sizeof(uint) );
-  uint * nidx = (uint *)calloc( ncnt, sizeof(uint) );
-  if( !ngen || !nidx ) {
-    free( ngen );
-    free( nidx );
-    return;
-  }
-  ulong const nmask = ncnt - 1UL;
-  for( ulong i = 0UL; i < g_zk.j_entry_cnt; i++ ) {
-    ulong b = zk_pubkey_hash64( g_zk.j_entries[i].pubkey ) & nmask;
-    while( ngen[b] == g_zk.j_gen ) b = (b + 1UL) & nmask;
-    ngen[b] = g_zk.j_gen;
-    nidx[b] = (uint)i;
-  }
-  free( g_zk.j_bucket_gen );
-  free( g_zk.j_bucket_idx );
-  g_zk.j_bucket_gen = ngen;
-  g_zk.j_bucket_idx = nidx;
-  g_zk.j_bucket_cnt = ncnt;
+  fd_zk_block_t * block = (fd_zk_block_t *)j->user;
+  block->parent_slot = bank->f.parent_slot;
+  memcpy( block->parent_bank_hash, bank->f.prev_bank_hash.hash, 32UL );
+  memcpy( block->parent_lthash,    bank->f.lthash.bytes,        2048UL );
+  fd_fork_journal_activate( g_zk.journal, j );
 }
 
 void
@@ -535,89 +598,40 @@ fd_zk_sidecar_record_pre( fd_bank_t *   bank,
                           int           prev_executable,
                           uchar const * prev_data,
                           ulong         prev_data_len ) {
-  if( FD_LIKELY( !fd_zk_sidecar_active( bank ) ) ) return;
+  fd_fork_journal_t * j = zk_find_journal( bank );
+  if( FD_LIKELY( !j ) ) return;
+  int rc = fd_fork_journal_record( g_zk.journal, j, pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len );
+  /* The packet needs the bytes themselves, so there is no way around a
+     full arena.  slot_finalize drops the block. */
+  if( FD_UNLIKELY( rc==FD_FORK_JOURNAL_NO_DATA ) ) __atomic_store_n( &j->incomplete, 1UL, __ATOMIC_RELAXED );
+}
 
-  pthread_mutex_lock( &g_zk.j_mu );
-  if( FD_UNLIKELY( !g_zk.j_active || g_zk.j_bank != bank ) ) {
-    pthread_mutex_unlock( &g_zk.j_mu );
-    return;
+static void
+inner_insert( uchar const bank_hash[ static 32 ],
+              uchar const inner_hash[ static 32 ] ) {
+  fd_zk_inner_tab_t * tab = (fd_zk_inner_tab_t *)g_zk.journal->user;
+  fd_zk_inner_t *     ele = &tab->ele[ __atomic_fetch_add( &tab->cnt, 1UL, __ATOMIC_RELAXED ) % FD_ZK_INNER_CNT ];
+  __atomic_fetch_add( &ele->seq, 1UL, __ATOMIC_ACQ_REL );
+  __atomic_thread_fence( __ATOMIC_SEQ_CST );
+  memcpy( ele->bank_hash,  bank_hash,  32UL );
+  memcpy( ele->inner_hash, inner_hash, 32UL );
+  __atomic_fetch_add( &ele->seq, 1UL, __ATOMIC_RELEASE );
+}
+
+static int
+inner_query( uchar const bank_hash[ static 32 ],
+             uchar       out_inner_hash[ static 32 ] ) {
+  fd_zk_inner_tab_t const * tab = (fd_zk_inner_tab_t const *)g_zk.journal->user;
+  for( ulong i=0UL; i<FD_ZK_INNER_CNT; i++ ) {
+    fd_zk_inner_t const * ele = &tab->ele[ i ];
+    ulong seq = __atomic_load_n( &ele->seq, __ATOMIC_ACQUIRE );
+    if( !seq || (seq & 1UL) ) continue;
+    int match = !memcmp( ele->bank_hash, bank_hash, 32UL );
+    if( match ) memcpy( out_inner_hash, ele->inner_hash, 32UL );
+    __atomic_thread_fence( __ATOMIC_ACQUIRE );
+    if( match && __atomic_load_n( &ele->seq, __ATOMIC_RELAXED ) == seq ) return 1;
   }
-
-  uint const  gen  = g_zk.j_gen;
-  ulong const mask = g_zk.j_bucket_cnt - 1UL;
-  ulong       b    = zk_pubkey_hash64( pubkey ) & mask;
-
-  for( ulong step = 0UL; step < g_zk.j_bucket_cnt; step++ ) {
-    if( g_zk.j_bucket_gen[b] == gen ) {
-      uint idx = g_zk.j_bucket_idx[b];
-      if( FD_LIKELY( !memcmp( g_zk.j_entries[idx].pubkey, pubkey, 32UL ) ) ) {
-        pthread_mutex_unlock( &g_zk.j_mu );
-        return; /* Already recorded pre-slot image on first touch! */
-      }
-      b = (b + 1UL) & mask;
-      continue;
-    }
-
-    if( FD_UNLIKELY( (g_zk.j_entry_cnt + 1UL) * 4UL >= g_zk.j_bucket_cnt * 3UL ) ) {
-      zk_rehash_locked();
-      ulong const nmask = g_zk.j_bucket_cnt - 1UL;
-      b = zk_pubkey_hash64( pubkey ) & nmask;
-      while( g_zk.j_bucket_gen[b] == g_zk.j_gen ) b = (b + 1UL) & nmask;
-    }
-
-    if( FD_UNLIKELY( g_zk.j_entry_cnt >= g_zk.j_entry_cap ) ) {
-      ulong ncap = g_zk.j_entry_cap * 2UL;
-      fd_zk_pre_entry_t * ne = (fd_zk_pre_entry_t *)realloc( g_zk.j_entries, ncap * sizeof(fd_zk_pre_entry_t) );
-      if( !ne ) {
-        pthread_mutex_unlock( &g_zk.j_mu );
-        return;
-      }
-      g_zk.j_entries   = ne;
-      g_zk.j_entry_cap = ncap;
-    }
-
-    ulong copy_len = (prev_lamports != 0UL && prev_data != NULL) ? prev_data_len : 0UL;
-    ulong data_off = 0UL;
-    if( copy_len > 0UL ) {
-      ulong aligned = (g_zk.j_arena_used + 7UL) & ~7UL;
-      if( FD_UNLIKELY( aligned + copy_len > g_zk.j_arena_cap ) ) {
-        ulong ncap = g_zk.j_arena_cap * 2UL;
-        while( ncap < aligned + copy_len ) ncap *= 2UL;
-        uchar * na = (uchar *)realloc( g_zk.j_arena, ncap );
-        if( !na ) {
-          pthread_mutex_unlock( &g_zk.j_mu );
-          return;
-        }
-        g_zk.j_arena     = na;
-        g_zk.j_arena_cap = ncap;
-      }
-      data_off = aligned;
-      memcpy( g_zk.j_arena + data_off, prev_data, copy_len );
-      g_zk.j_arena_used = data_off + copy_len;
-    }
-
-    uint const eidx = (uint)g_zk.j_entry_cnt++;
-    fd_zk_pre_entry_t * e = &g_zk.j_entries[ eidx ];
-    memcpy( e->pubkey, pubkey, 32UL );
-    if( prev_lamports != 0UL ) {
-      memcpy( e->prev_owner, prev_owner, 32UL );
-      e->prev_lamports   = prev_lamports;
-      e->prev_data_off   = data_off;
-      e->prev_data_len   = copy_len;
-      e->prev_executable = (uchar)(!!prev_executable);
-    } else {
-      memset( e->prev_owner, 0, 32UL );
-      e->prev_lamports   = 0UL;
-      e->prev_data_off   = 0UL;
-      e->prev_data_len   = 0UL;
-      e->prev_executable = 0U;
-    }
-    g_zk.j_bucket_idx[b] = eidx;
-    g_zk.j_bucket_gen[b] = g_zk.j_gen;
-    pthread_mutex_unlock( &g_zk.j_mu );
-    return;
-  }
-  pthread_mutex_unlock( &g_zk.j_mu );
+  return 0;
 }
 
 void
@@ -625,26 +639,51 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
                              fd_accdb_t *       accdb,
                              fd_txn_p_t const * txns,
                              ulong              txn_cnt ) {
-  if( FD_LIKELY( !fd_zk_sidecar_active( bank ) ) || !accdb ) return;
+  if( FD_LIKELY( !zk_find_journal( bank ) ) || !accdb || !fd_zk_sidecar_is_enabled() ) return;
 
   ulong const t0 = zk_now_ns();
-  pthread_mutex_lock( &g_zk.j_mu );
-  if( !g_zk.j_active || g_zk.j_bank != bank ) {
-    pthread_mutex_unlock( &g_zk.j_mu );
+  fd_fork_journal_region_t * region = g_zk.journal;
+  fd_fork_journal_key_t      key    = zk_bank_key( bank );
+  ulong                      entry_cnt;
+  fd_fork_journal_t *        j      = fd_fork_journal_claim( region, &key, &entry_cnt );
+  if( FD_UNLIKELY( !j ) ) return;
+  fd_zk_block_t const *           block   = (fd_zk_block_t const *)j->user;
+  fd_fork_journal_entry_t const * entries = fd_fork_journal_entries( region, j );
+  uchar const *                   arena   = fd_fork_journal_arena  ( region, j );
+
+  /* The children of this block need its inner hash even if the block
+     itself ends up not being exported. */
+  uchar inner_hash[32];
+  compute_inner_hash( block->parent_bank_hash, bank->f.signature_count, bank->f.poh.hash, inner_hash );
+  inner_insert( bank->f.bank_hash.hash, inner_hash );
+
+  if( FD_UNLIKELY( __atomic_load_n( &j->incomplete, __ATOMIC_ACQUIRE ) ) ) {
+    FD_LOG_WARNING(( "fd_zk_sidecar: slot %lu modified more account data than a journal holds; not exporting it", bank->f.slot ));
+    __atomic_fetch_add( &g_zk.stats.slots_dropped_incomplete, 1UL, __ATOMIC_RELAXED );
+    fd_fork_journal_release( region, j );
     return;
   }
-  __atomic_store_n( &g_zk.j_active, 0, __ATOMIC_RELEASE );
 
-  /* Acquire next SPSC ring slot without blocking consensus if full (unless
-     EMBERDANCER_ZK_LOSSLESS=1 requests backpressure for deterministic batch export). */
+  pthread_mutex_lock( &g_zk.produce_mu );
+  if( FD_UNLIKELY( !g_zk.bg_started ) ) {
+    if( FD_UNLIKELY( pthread_create( &g_zk.bg_thread, NULL, zk_sidecar_bg_main, NULL ) ) ) {
+      FD_LOG_WARNING(( "fd_zk_sidecar: could not start the writer thread; not exporting slot %lu", bank->f.slot ));
+      goto drop;
+    }
+    pthread_detach( g_zk.bg_thread );
+    g_zk.bg_started = 1;
+  }
+
+  /* Acquire the next ring slot.  If the writer is behind the block is
+     dropped, or with EMBERDANCER_ZK_LOSSLESS this waits (for batch
+     export). */
   int const lossless = (getenv( "EMBERDANCER_ZK_LOSSLESS" ) != NULL);
   pthread_mutex_lock( &g_zk.ring_mu );
   while( g_zk.ring_head - g_zk.ring_tail >= FD_ZK_SIDECAR_RING_CAP ) {
     if( !lossless ) {
       pthread_mutex_unlock( &g_zk.ring_mu );
       __atomic_fetch_add( &g_zk.stats.slots_dropped_ring_full, 1UL, __ATOMIC_RELAXED );
-      pthread_mutex_unlock( &g_zk.j_mu );
-      return;
+      goto drop;
     }
     pthread_cond_wait( &g_zk.ring_drained, &g_zk.ring_mu );
   }
@@ -653,21 +692,20 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
 
   fd_zk_ring_item_t * it = &g_zk.ring[ r_idx ];
   it->slot            = bank->f.slot;
-  it->parent_slot     = g_zk.j_parent_slot;
+  it->parent_slot     = block->parent_slot;
   it->signature_count = bank->f.signature_count;
   it->txn_count       = txn_cnt;
-  memcpy( it->parent_bank_hash, g_zk.j_parent_bank_hash, 32UL );
+  memcpy( it->parent_bank_hash, block->parent_bank_hash, 32UL );
   memcpy( it->last_blockhash,   bank->f.poh.hash,        32UL );
   memcpy( it->bank_hash,        bank->f.bank_hash.hash,  32UL );
-  memcpy( it->parent_lthash,    g_zk.j_parent_lthash,    2048UL );
+  memcpy( it->parent_lthash,    block->parent_lthash,    2048UL );
   memcpy( it->child_lthash,     bank->f.lthash.bytes,    2048UL );
 
-  /* Resolve chained `parent_inner_hash` automatically across consecutive slots */
+  /* The parent's inner hash, from when it was finalized or, for the first
+     block, from the environment. */
   it->has_parent_inner = 0;
   memset( it->parent_inner_hash, 0, 32UL );
-  if( g_zk.have_last_inner &&
-      !memcmp( g_zk.last_inner_bank_hash, it->parent_bank_hash, 32UL ) ) {
-    memcpy( it->parent_inner_hash, g_zk.last_inner_hash, 32UL );
+  if( inner_query( it->parent_bank_hash, it->parent_inner_hash ) ) {
     it->has_parent_inner = 1;
   } else if( g_zk.have_env_parent_inner ) {
     uchar chk[32];
@@ -682,28 +720,26 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
     }
   }
 
-  /* Record this slot's inner hash to chain directly into child slot s+1 */
-  compute_inner_hash( it->parent_bank_hash, it->signature_count, it->last_blockhash, g_zk.last_inner_hash );
-  memcpy( g_zk.last_inner_bank_hash, it->bank_hash, 32UL );
-  g_zk.last_inner_slot = it->slot;
-  g_zk.have_last_inner = 1;
-
   /* Package changed accounts (eliding A -> B -> A net-zero writes) */
-  if( g_zk.j_entry_cnt > it->change_cap ) {
+  if( entry_cnt > it->change_cap ) {
     ulong ncap = it->change_cap * 2UL;
-    while( ncap < g_zk.j_entry_cnt ) ncap *= 2UL;
+    while( ncap < entry_cnt ) ncap *= 2UL;
     fd_zk_change_rec_t * nc = (fd_zk_change_rec_t *)realloc( it->changes, ncap * sizeof(fd_zk_change_rec_t) );
-    if( nc ) { it->changes = nc; it->change_cap = ncap; }
+    if( FD_UNLIKELY( !nc ) ) goto drop_incomplete;
+    it->changes    = nc;
+    it->change_cap = ncap;
   }
 
   it->change_cnt = 0UL;
   it->data_used  = 0UL;
 
-  for( ulong i = 0UL; i < g_zk.j_entry_cnt && it->change_cnt < it->change_cap; i++ ) {
-    fd_zk_pre_entry_t const * pre = &g_zk.j_entries[i];
+  for( ulong i = 0UL; i < entry_cnt; i++ ) {
+    fd_fork_journal_entry_t const * pre = &entries[i];
+    if( FD_UNLIKELY( pre->dropped ) ) continue;
+    uchar const * pre_data = arena + pre->data_off;
     fd_acc_t post = fd_accdb_read_one( accdb, bank->accdb_fork_id, pre->pubkey );
 
-    int const pre_live  = (pre->prev_lamports != 0UL);
+    int const pre_live  = (pre->lamports != 0UL);
     int const post_live = (post.lamports != 0UL);
 
     if( !pre_live && !post_live ) {
@@ -711,24 +747,24 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
       continue;
     }
     if( pre_live && post_live &&
-        pre->prev_lamports == post.lamports &&
-        pre->prev_data_len == post.data_len &&
-        pre->prev_executable == (uchar)(!!post.executable) &&
-        !memcmp( pre->prev_owner, post.owner, 32UL ) &&
-        (pre->prev_data_len == 0UL ||
-         !memcmp( g_zk.j_arena + pre->prev_data_off, post.data, pre->prev_data_len )) ) {
+        pre->lamports == post.lamports &&
+        pre->data_len == post.data_len &&
+        pre->executable == (uchar)(!!post.executable) &&
+        !memcmp( pre->owner, post.owner, 32UL ) &&
+        (pre->data_len == 0UL ||
+         !memcmp( pre_data, post.data, pre->data_len )) ) {
       fd_accdb_unread_one( accdb, &post );
       continue; /* Net-zero intra-slot cancellation! */
     }
 
-    ulong const need = (pre_live ? pre->prev_data_len : 0UL) + (post_live ? post.data_len : 0UL) + 16UL;
+    ulong const need = (pre_live ? pre->data_len : 0UL) + (post_live ? post.data_len : 0UL) + 16UL;
     if( FD_UNLIKELY( it->data_used + need > it->data_cap ) ) {
       ulong ncap = it->data_cap * 2UL;
       while( ncap < it->data_used + need ) ncap *= 2UL;
       uchar * na = (uchar *)realloc( it->data_arena, ncap );
       if( !na ) {
         fd_accdb_unread_one( accdb, &post );
-        break;
+        goto drop_incomplete;
       }
       it->data_arena = na;
       it->data_cap   = ncap;
@@ -737,16 +773,16 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
     fd_zk_change_rec_t * c = &it->changes[ it->change_cnt++ ];
     memcpy( c->pubkey, pre->pubkey, 32UL );
     c->prev_present    = (uchar)pre_live;
-    c->prev_executable = pre_live ? pre->prev_executable : 0U;
-    c->prev_lamports   = pre_live ? pre->prev_lamports   : 0UL;
-    c->prev_data_len   = pre_live ? pre->prev_data_len   : 0UL;
+    c->prev_executable = pre_live ? pre->executable : 0U;
+    c->prev_lamports   = pre_live ? pre->lamports   : 0UL;
+    c->prev_data_len   = pre_live ? pre->data_len   : 0UL;
     c->prev_data_off   = 0UL;
     if( pre_live ) {
-      memcpy( c->prev_owner, pre->prev_owner, 32UL );
-      if( pre->prev_data_len ) {
+      memcpy( c->prev_owner, pre->owner, 32UL );
+      if( pre->data_len ) {
         c->prev_data_off = it->data_used;
-        memcpy( it->data_arena + c->prev_data_off, g_zk.j_arena + pre->prev_data_off, pre->prev_data_len );
-        it->data_used += pre->prev_data_len;
+        memcpy( it->data_arena + c->prev_data_off, pre_data, pre->data_len );
+        it->data_used += pre->data_len;
       }
     } else {
       memset( c->prev_owner, 0, 32UL );
@@ -806,8 +842,16 @@ fd_zk_sidecar_slot_finalize( fd_bank_t *        bank,
   g_zk.ring_head++;
   pthread_cond_signal( &g_zk.ring_not_empty );
   pthread_mutex_unlock( &g_zk.ring_mu );
+  pthread_mutex_unlock( &g_zk.produce_mu );
+  fd_fork_journal_release( region, j );
+  return;
 
-  pthread_mutex_unlock( &g_zk.j_mu );
+drop_incomplete:
+  FD_LOG_WARNING(( "fd_zk_sidecar: out of memory; not exporting slot %lu", bank->f.slot ));
+  __atomic_fetch_add( &g_zk.stats.slots_dropped_incomplete, 1UL, __ATOMIC_RELAXED );
+drop:
+  pthread_mutex_unlock( &g_zk.produce_mu );
+  fd_fork_journal_release( region, j );
 }
 
 void

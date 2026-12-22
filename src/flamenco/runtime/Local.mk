@@ -87,9 +87,15 @@ $(call make-unit-test,test_txncache,test_txncache,fd_flamenco fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_txncache_fork_graph,fuzz_txncache_fork_graph,fd_flamenco fd_ballet fd_util)
 endif
 
-$(call add-hdrs,fd_runtime.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_conveyor.h fd_exec_opt_vault.h fd_zk_sidecar.h)
-$(call add-objs,fd_runtime fd_exec_gpu fd_exec_wave fd_exec_conveyor fd_exec_opt_vault fd_zk_sidecar,fd_flamenco)
+$(call add-hdrs,fd_runtime.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_conveyor.h fd_exec_opt_vault.h fd_fork_journal.h fd_zk_sidecar.h)
+$(call add-objs,fd_runtime fd_exec_gpu fd_exec_wave fd_exec_conveyor fd_exec_opt_vault fd_fork_journal fd_zk_sidecar,fd_flamenco)
 ifdef FD_HAS_HOSTED
+$(call make-unit-test,test_fork_journal,test_fork_journal,fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_fork_journal)
+$(call make-unit-test,test_exec_gpu_fork,test_exec_gpu_fork,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_exec_gpu_fork)
+$(call make-unit-test,test_zk_sidecar_mp,test_zk_sidecar_mp,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_zk_sidecar_mp)
 $(call make-unit-test,test_exec_conveyor,test_exec_conveyor,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_conveyor)
 $(call make-unit-test,test_opt_vault,test_opt_vault,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)

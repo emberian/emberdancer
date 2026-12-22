@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "fd_exec_gpu.h"
 #include "fd_bank.h"
+#include "fd_fork_journal.h"
 #include "fd_hashes.h"
 #include "fd_system_ids.h"
 #include "../accdb/fd_accdb.h"
@@ -17,13 +18,16 @@
 #include <time.h>
 
 /* -----------------------------------------------------------------------
-   Singleton Configuration & Multi-Fork Isolated Bank LtHash Journals
+   Singleton state of this process
    ----------------------------------------------------------------------- */
 
-#define FD_EXEC_GPU_MAX_CONCURRENT_BANKS (16U)
-#define FD_EXEC_GPU_INIT_BUCKETS         (65536UL)  /* Auto-grows (rehashes) if > 49k unique dirty accts on one fork */
-#define FD_EXEC_GPU_INIT_ENTRIES         (16384UL)
-#define FD_EXEC_GPU_INIT_ARENA_CAP       (32UL << 20)
+/* Default journal region.  It is only used up to what blocks touch.
+   The entry count covers the most accounts a block can modify
+   (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT, rewards and sysvars). */
+#define FD_EXEC_GPU_JOURNAL_CNT   (16UL)
+#define FD_EXEC_GPU_JOURNAL_ENTRY (1UL<<19)
+#define FD_EXEC_GPU_JOURNAL_ARENA (1UL<<30)
+
 #define FD_EXEC_GPU_SIGCACHE_BUCKETS     (131072UL)
 
 /* Fewest modified accounts in a slot for which the slot-end LtHash fold is
@@ -51,58 +55,16 @@ typedef struct {
 } fd_gpu_la_done_t;
 
 typedef struct {
-  uchar pubkey[32];
-  uchar prev_owner[32];
-  ulong prev_lamports;
-  ulong prev_data_off;
-  ulong prev_data_len;
-  uchar prev_executable;
-} fd_gpu_pre_entry_t;
-
-/* Per-fork isolated telescoping LtHash journal so up to 16 competing
-   unfinalized forks replay concurrently without cross-fork interference. */
-typedef struct {
-  int                  active;
-  int                  allocated;
-  fd_bank_t *          bank;
-  ulong                slot;
-  ulong                bank_seq;
-  uchar                saved_mode;
-  int                  finalizing; /* detached from the active mask, entries still being folded */
-  uint                 gen;
-
-  pthread_mutex_t      arena_mu;
-  ulong                bucket_cnt; /* power of 2 */
-  uint *               bucket_gen;
-  uint *               bucket_idx;
-
-  fd_gpu_pre_entry_t * entries;
-  ulong                entry_cnt;
-  ulong                entry_cap;
-
-  uchar *              prev_arena;
-  ulong                prev_arena_used;
-  ulong                prev_arena_cap;
-
-  /* Pre-states that could not be copied into prev_arena (allocation
-     failure) are hashed on the CPU at record time and summed here; their
-     entries are kept with an empty pre-state so the final state is still
-     folded in. */
-  ulong                oom_pre_cnt;
-  fd_lthash_value_t    oom_pre_sum;
-} fd_gpu_bank_journal_t;
-
-typedef struct {
   pthread_once_t        once;
   int                   enabled;
   fd_gpu_coproc_t *     coproc;
 
-  /* Subsystem 1: 16-slot concurrent fork journal table */
-  pthread_mutex_t       lt_mu;
-  pthread_mutex_t       lt_bar_mu;      /* owner of the co-processor's account staging buffers */
-  ulong                 lthash_gpu_min_accts;
-  uint                  lt_active_mask; /* atomic bitmask of active journals [0..15] */
-  fd_gpu_bank_journal_t journals[ FD_EXEC_GPU_MAX_CONCURRENT_BANKS ];
+  /* Subsystem 1: slot-end LtHash.  The journals are in shared memory, the
+     rest is private to this process. */
+  fd_fork_journal_region_t * journal;
+  int                        journal_attached; /* provided by fd_exec_gpu_journal_attach */
+  pthread_mutex_t            lt_bar_mu;        /* owner of the co-processor's account staging buffers */
+  ulong                      lthash_gpu_min_accts;
 
   /* Subsystem 2: Block-Entry + Async Lookahead Batch Ed25519 Cache */
   pthread_mutex_t       sig_mu;         /* serialises publishers */
@@ -139,7 +101,6 @@ typedef struct {
 
 static fd_exec_gpu_state_t g_exec_gpu = {
   .once       = PTHREAD_ONCE_INIT,
-  .lt_mu      = PTHREAD_MUTEX_INITIALIZER,
   .lt_bar_mu  = PTHREAD_MUTEX_INITIALIZER,
   .lthash_gpu_min_accts = FD_EXEC_GPU_LTHASH_GPU_MIN_ACCTS_DEFAULT,
   .sig_mu     = PTHREAD_MUTEX_INITIALIZER,
@@ -153,20 +114,6 @@ now_ns_mono( void ) {
   struct timespec ts;
   clock_gettime( CLOCK_MONOTONIC, &ts );
   return (ulong)ts.tv_sec * 1000000000UL + (ulong)ts.tv_nsec;
-}
-
-static inline ulong
-pubkey_hash64( uchar const pk[32] ) {
-  ulong a, b, c, d;
-  memcpy( &a, pk +  0, 8UL );
-  memcpy( &b, pk +  8, 8UL );
-  memcpy( &c, pk + 16, 8UL );
-  memcpy( &d, pk + 24, 8UL );
-  ulong h = a ^ (b * 0x9e3779b97f4a7c15UL) ^ (c * 0xbf58476d1ce4e5b9UL) ^ (d * 0x94d049bb133111ebUL);
-  h ^= h >> 30;
-  h *= 0xbf58476d1ce4e5b9UL;
-  h ^= h >> 27;
-  return h;
 }
 
 /* -----------------------------------------------------------------------
@@ -551,6 +498,23 @@ lookahead_worker_main( void * arg ) {
   return NULL;
 }
 
+/* The Vulkan device and the lookahead thread do not exist in a forked
+   child.  The journals do: the child records into the same ones. */
+
+static void
+fd_exec_gpu_atfork_child( void ) {
+  g_exec_gpu.enabled           = 0;
+  g_exec_gpu.coproc            = NULL;
+  g_exec_gpu.la_thread_started = 0;
+  g_exec_gpu.la_pending        = 0;
+  g_exec_gpu.la_busy           = 0;
+  pthread_mutex_init( &g_exec_gpu.lt_bar_mu,  NULL );
+  pthread_mutex_init( &g_exec_gpu.sig_mu,     NULL );
+  pthread_mutex_init( &g_exec_gpu.la_mu,      NULL );
+  pthread_cond_init ( &g_exec_gpu.la_cv,      NULL );
+  pthread_cond_init ( &g_exec_gpu.la_done_cv, NULL );
+}
+
 static void
 fd_exec_gpu_init_once( void ) {
   char const * env = getenv( "EMBERDANCER_GPU" );
@@ -587,9 +551,11 @@ fd_exec_gpu_init_once( void ) {
     return;
   }
 
-  for( uint i = 0U; i < FD_EXEC_GPU_MAX_CONCURRENT_BANKS; i++ ) {
-    pthread_mutex_init( &g_exec_gpu.journals[i].arena_mu, NULL );
+  if( !g_exec_gpu.journal ) {
+    g_exec_gpu.journal = fd_fork_journal_new_anon( FD_EXEC_GPU_JOURNAL_CNT, FD_EXEC_GPU_JOURNAL_ENTRY, FD_EXEC_GPU_JOURNAL_ARENA );
+    if( !g_exec_gpu.journal ) FD_LOG_WARNING(( "fd_exec_gpu: no memory for LtHash journals; hashing accounts in-band" ));
   }
+  pthread_atfork( NULL, NULL, fd_exec_gpu_atfork_child );
 
   char const * env_min = getenv( "EMBERDANCER_GPU_LTHASH_MIN_ACCTS" );
   if( env_min && env_min[0] ) {
@@ -626,145 +592,61 @@ fd_exec_gpu_coproc( void ) {
 }
 
 /* -----------------------------------------------------------------------
-   Subsystem 1: Multi-Fork Isolated Telescoping GPU Account LtHash
+   Subsystem 1: slot-end LtHash
    ----------------------------------------------------------------------- */
 
-static int
-ensure_journal_allocated( fd_gpu_bank_journal_t * j ) {
-  if( j->allocated ) return 0;
-  j->bucket_cnt = FD_EXEC_GPU_INIT_BUCKETS;
-  j->bucket_gen = (uint *)calloc( j->bucket_cnt, sizeof(uint) );
-  j->bucket_idx = (uint *)calloc( j->bucket_cnt, sizeof(uint) );
-  j->entry_cap  = FD_EXEC_GPU_INIT_ENTRIES;
-  j->entries    = (fd_gpu_pre_entry_t *)malloc( j->entry_cap * sizeof(fd_gpu_pre_entry_t) );
-  j->prev_arena_cap = FD_EXEC_GPU_INIT_ARENA_CAP;
-  j->prev_arena     = (uchar *)malloc( j->prev_arena_cap );
-  if( !j->bucket_gen || !j->bucket_idx || !j->entries || !j->prev_arena ) {
-    free( j->bucket_gen ); j->bucket_gen = NULL;
-    free( j->bucket_idx ); j->bucket_idx = NULL;
-    free( j->entries    ); j->entries    = NULL;
-    free( j->prev_arena ); j->prev_arena = NULL;
-    return -1;
-  }
-  j->gen       = 1U;
-  j->allocated = 1;
-  return 0;
+void
+fd_exec_gpu_journal_attach( fd_fork_journal_region_t * region ) {
+  pthread_once( &g_exec_gpu.once, fd_exec_gpu_init_once );
+  if( g_exec_gpu.journal && !g_exec_gpu.journal_attached ) fd_fork_journal_delete_anon( g_exec_gpu.journal );
+  g_exec_gpu.journal          = region;
+  g_exec_gpu.journal_attached = !!region;
 }
 
-static int
-rehash_journal_locked( fd_gpu_bank_journal_t * j ) {
-  ulong new_cnt = j->bucket_cnt * 2UL;
-  uint * ng = (uint *)calloc( new_cnt, sizeof(uint) );
-  uint * ni = (uint *)calloc( new_cnt, sizeof(uint) );
-  if( !ng || !ni ) {
-    free( ng );
-    free( ni );
-    return -1;
-  }
-  uint const  gen  = 1U;
-  ulong const mask = new_cnt - 1UL;
-  for( ulong idx = 0UL; idx < j->entry_cnt; idx++ ) {
-    ulong b = pubkey_hash64( j->entries[idx].pubkey ) & mask;
-    while( ng[b] == gen ) b = (b + 1UL) & mask;
-    ni[b] = (uint)idx;
-    ng[b] = gen;
-  }
-  free( j->bucket_gen );
-  free( j->bucket_idx );
-  j->bucket_gen = ng;
-  j->bucket_idx = ni;
-  j->bucket_cnt = new_cnt;
-  j->gen        = gen;
-  return 0;
-}
+/* Banks are identified by where they are in shared memory.  Processes
+   map a wksp at different addresses, so in a region that was attached a
+   bank goes by its index: all banks there belong to one fd_banks_t.  The
+   default region is only shared with forked children, in which addresses
+   agree, but serves any number of fd_banks_t (e.g. in tests). */
 
-static inline fd_gpu_bank_journal_t *
-find_active_journal( fd_bank_t const * bank ) {
-  uint mask = __atomic_load_n( &g_exec_gpu.lt_active_mask, __ATOMIC_ACQUIRE );
-  if( FD_LIKELY( !mask || !bank ) ) return NULL;
-  while( mask ) {
-    uint idx = (uint)__builtin_ctz( mask );
-    mask &= (mask - 1U);
-    fd_gpu_bank_journal_t * j = &g_exec_gpu.journals[idx];
-    if( j->active && j->bank == bank && j->slot == bank->f.slot && j->bank_seq == bank->bank_seq ) {
-      return j;
-    }
-  }
-  return NULL;
+static inline fd_fork_journal_key_t
+bank_key( fd_bank_t const * bank ) {
+  fd_fork_journal_key_t key = {
+    .site = { g_exec_gpu.journal_attached ? 0UL : (ulong)bank, bank->idx },
+    .seq  = bank->bank_seq,
+    .slot = bank->f.slot
+  };
+  return key;
 }
 
 void
 fd_exec_gpu_lthash_slot_begin( fd_bank_t * bank ) {
   if( FD_UNLIKELY( !bank || bank->f.slot == 0UL ) ) return;
-  if( !fd_exec_gpu_is_enabled() ) return;
+  int enabled = fd_exec_gpu_is_enabled();
+  if( !g_exec_gpu.journal || !( enabled || g_exec_gpu.journal_attached ) ) return;
 
-  pthread_mutex_lock( &g_exec_gpu.lt_mu );
-  /* 1. Idempotent check if already active for (bank, slot, bank_seq) */
-  for( uint i = 0U; i < FD_EXEC_GPU_MAX_CONCURRENT_BANKS; i++ ) {
-    fd_gpu_bank_journal_t * j = &g_exec_gpu.journals[i];
-    if( j->active && j->bank == bank && j->slot == bank->f.slot && j->bank_seq == bank->bank_seq ) {
-      pthread_mutex_unlock( &g_exec_gpu.lt_mu );
-      return;
-    }
-  }
+  /* Already begun, or someone else (the replay tile) hashes out of band */
+  if( bank->lthash_mode != FD_BANK_LTHASH_MODE_INBAND || bank->lthash_rec != NULL ) return;
 
-  /* Never interfere with explicit multi-tile OOB_RECORD tests when lthash_rec is set */
-  if( bank->lthash_mode != FD_BANK_LTHASH_MODE_INBAND || bank->lthash_rec != NULL ) {
-    pthread_mutex_unlock( &g_exec_gpu.lt_mu );
+  fd_fork_journal_key_t key = bank_key( bank );
+  fd_fork_journal_t *   j   = fd_fork_journal_open( g_exec_gpu.journal, &key );
+  if( FD_UNLIKELY( !j ) ) {
+    FD_LOG_WARNING(( "fd_exec_gpu_lthash_slot_begin: all %lu journals busy at slot %lu; hashing accounts in-band",
+                     g_exec_gpu.journal->journal_cnt, bank->f.slot ));
     return;
   }
+  /* No other process works on the bank yet.  They learn of both changes
+     when they are handed the bank's first transaction. */
+  bank->lthash_mode = FD_BANK_LTHASH_MODE_OOB_SKIP;
+  fd_fork_journal_activate( g_exec_gpu.journal, j );
+}
 
-  /* 2. Reclaim any stale journal previously attached to the same bank pointer
-        (e.g. an abandoned/reset fork), else pick any free slot [0..15]. */
-  int pick = -1;
-  for( uint i = 0U; i < FD_EXEC_GPU_MAX_CONCURRENT_BANKS; i++ ) {
-    if( g_exec_gpu.journals[i].active && g_exec_gpu.journals[i].bank == bank ) {
-      g_exec_gpu.journals[i].active = 0;
-      __atomic_and_fetch( &g_exec_gpu.lt_active_mask, ~(1U << i), __ATOMIC_RELEASE );
-      pick = (int)i;
-      break;
-    }
-  }
-  if( pick < 0 ) {
-    for( uint i = 0U; i < FD_EXEC_GPU_MAX_CONCURRENT_BANKS; i++ ) {
-      if( !g_exec_gpu.journals[i].active && !g_exec_gpu.journals[i].finalizing ) { pick = (int)i; break; }
-    }
-  }
-  if( FD_UNLIKELY( pick < 0 ) ) {
-    /* All 16 concurrent fork journals occupied: gracefully leave bank in CPU INBAND mode! */
-    FD_LOG_WARNING(( "fd_exec_gpu_lthash_slot_begin: all %u fork journals busy at slot %lu; keeping CPU INBAND LtHash",
-                     FD_EXEC_GPU_MAX_CONCURRENT_BANKS, bank->f.slot ));
-    pthread_mutex_unlock( &g_exec_gpu.lt_mu );
-    return;
-  }
-
-  fd_gpu_bank_journal_t * j = &g_exec_gpu.journals[pick];
-  if( FD_UNLIKELY( ensure_journal_allocated( j ) != 0 ) ) {
-    FD_LOG_WARNING(( "fd_exec_gpu_lthash_slot_begin: journal alloc failed at slot %lu; keeping CPU INBAND LtHash",
-                     bank->f.slot ));
-    pthread_mutex_unlock( &g_exec_gpu.lt_mu );
-    return;
-  }
-
-  j->gen++;
-  if( FD_UNLIKELY( j->gen == 0U ) ) {
-    memset( j->bucket_gen, 0, j->bucket_cnt * sizeof(uint) );
-    j->gen = 1U;
-  }
-
-  j->entry_cnt       = 0UL;
-  j->prev_arena_used = 0UL;
-  j->oom_pre_cnt     = 0UL;
-  fd_lthash_zero( &j->oom_pre_sum );
-  j->saved_mode      = bank->lthash_mode;
-  j->bank            = bank;
-  j->slot            = bank->f.slot;
-  j->bank_seq        = bank->bank_seq;
-  j->active          = 1;
-  bank->lthash_mode  = FD_BANK_LTHASH_MODE_OOB_SKIP;
-
-  __atomic_or_fetch( &g_exec_gpu.lt_active_mask, (1U << (uint)pick), __ATOMIC_RELEASE );
-  pthread_mutex_unlock( &g_exec_gpu.lt_mu );
+static inline fd_fork_journal_t *
+find_active_journal( fd_bank_t const * bank ) {
+  if( FD_LIKELY( !g_exec_gpu.journal || !bank || bank->lthash_mode != FD_BANK_LTHASH_MODE_OOB_SKIP ) ) return NULL;
+  if( FD_LIKELY( !__atomic_load_n( &g_exec_gpu.journal->active, __ATOMIC_ACQUIRE ) ) ) return NULL;
+  fd_fork_journal_key_t key = bank_key( bank );
+  return fd_fork_journal_query( g_exec_gpu.journal, &key );
 }
 
 int
@@ -780,113 +662,22 @@ fd_exec_gpu_lthash_record_pre( fd_bank_t *   bank,
                                int           prev_executable,
                                uchar const * prev_data,
                                ulong         prev_data_len ) {
-  fd_gpu_bank_journal_t * j = find_active_journal( bank );
+  fd_fork_journal_t * j = find_active_journal( bank );
   if( FD_UNLIKELY( !j ) ) return;
 
-  __atomic_fetch_add( &g_exec_gpu.stats.lthash_write_touches, 1UL, __ATOMIC_RELAXED );
-
-  pthread_mutex_lock( &j->arena_mu );
-  if( FD_UNLIKELY( !j->active || j->bank != bank ) ) {
-    /* Finalized between the lookup and the lock.  No write may race the
-       slot-end fold, so there is nothing to record. */
-    pthread_mutex_unlock( &j->arena_mu );
-    return;
+  int rc = fd_fork_journal_record( g_exec_gpu.journal, j, pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len );
+  if( FD_UNLIKELY( rc==FD_FORK_JOURNAL_NO_DATA ) ) {
+    /* Take the prior state out of the bank's LtHash right here.  The
+       slot-end fold then only adds the final state. */
+    fd_lthash_value_t h[1];
+    fd_hashes_account_lthash_simple( pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len, h );
+    fd_lthash_sub( fd_bank_lthash_locking_modify( bank ), h );
+    fd_bank_lthash_end_locking_modify( bank );
+  } else if( FD_UNLIKELY( rc==FD_FORK_JOURNAL_FULL ) ) {
+    /* The final state of the account would never be folded in and the
+       bank hash would be wrong. */
+    FD_LOG_CRIT(( "slot %lu modifies more than %lu accounts", bank->f.slot, g_exec_gpu.journal->entry_max ));
   }
-  uint const  gen  = j->gen;
-  ulong const mask = j->bucket_cnt - 1UL;
-  ulong       b    = pubkey_hash64( pubkey ) & mask;
-
-  for( ulong step = 0UL; step < j->bucket_cnt; step++ ) {
-    if( j->bucket_gen[b] == gen ) {
-      uint idx = j->bucket_idx[b];
-      if( FD_LIKELY( !memcmp( j->entries[idx].pubkey, pubkey, 32UL ) ) ) {
-        pthread_mutex_unlock( &j->arena_mu );
-        return; /* Telescoped on this fork! */
-      }
-      b = (b + 1UL) & mask;
-      continue;
-    }
-
-    /* Grow hash table before load factor exceeds 0.75 */
-    if( FD_UNLIKELY( (j->entry_cnt + 1UL) * 4UL >= j->bucket_cnt * 3UL ) ) {
-      if( rehash_journal_locked( j ) == 0 ) {
-        /* Recompute bucket position in resized table */
-        ulong const nmask = j->bucket_cnt - 1UL;
-        b = pubkey_hash64( pubkey ) & nmask;
-        while( j->bucket_gen[b] == j->gen ) b = (b + 1UL) & nmask;
-      }
-    }
-
-    if( FD_UNLIKELY( j->entry_cnt >= j->entry_cap ) ) {
-      ulong ncap = j->entry_cap * 2UL;
-      fd_gpu_pre_entry_t * ne = (fd_gpu_pre_entry_t *)realloc( j->entries, ncap * sizeof(fd_gpu_pre_entry_t) );
-      if( FD_UNLIKELY( !ne ) ) {
-        /* Without an entry the account's final state would never be folded
-           in and the bank hash would be silently wrong.  Host memory
-           exhaustion is not a condition the fold can be completed under. */
-        FD_LOG_CRIT(( "fd_exec_gpu_lthash_record_pre: out of memory growing the slot %lu LtHash journal to %lu entries",
-                      bank->f.slot, ncap ));
-      }
-      j->entries   = ne;
-      j->entry_cap = ncap;
-    }
-
-    ulong copy_len = (prev_lamports != 0UL && prev_data != NULL) ? prev_data_len : 0UL;
-    ulong data_off = 0UL;
-    int   pre_hashed_cpu = 0;
-    if( copy_len > 0UL ) {
-      ulong aligned_used = (j->prev_arena_used + 7UL) & ~7UL;
-      if( FD_UNLIKELY( aligned_used + copy_len > j->prev_arena_cap ) ) {
-        ulong ncap = j->prev_arena_cap * 2UL;
-        while( ncap < aligned_used + copy_len ) ncap *= 2UL;
-        uchar * na = (uchar *)realloc( j->prev_arena, ncap );
-        if( !na ) {
-          FD_LOG_WARNING(( "fd_exec_gpu_lthash_record_pre: OOM growing prev_arena (%lu B) at slot %lu; pre-hashing prev_0 on CPU",
-                           ncap, bank->f.slot ));
-          fd_lthash_value_t hpre[1];
-          fd_hashes_account_lthash_simple( pubkey, prev_owner, prev_lamports, prev_executable, prev_data, prev_data_len, hpre );
-          fd_lthash_add( &j->oom_pre_sum, hpre );
-          j->oom_pre_cnt++;
-          pre_hashed_cpu = 1;
-          copy_len       = 0UL;
-        } else {
-          j->prev_arena     = na;
-          j->prev_arena_cap = ncap;
-        }
-      }
-      if( !pre_hashed_cpu ) {
-        data_off = aligned_used;
-        memcpy( j->prev_arena + data_off, prev_data, copy_len );
-        j->prev_arena_used = data_off + copy_len;
-      }
-    }
-
-    uint const eidx = (uint)j->entry_cnt++;
-    fd_gpu_pre_entry_t * e = &j->entries[eidx];
-    memcpy( e->pubkey, pubkey, 32UL );
-    if( prev_lamports != 0UL && !pre_hashed_cpu ) {
-      memcpy( e->prev_owner, prev_owner, 32UL );
-      e->prev_lamports   = prev_lamports;
-      e->prev_data_off   = data_off;
-      e->prev_data_len   = copy_len;
-      e->prev_executable = (uchar)(!!prev_executable);
-    } else {
-      memset( e->prev_owner, 0, 32UL );
-      e->prev_lamports   = 0UL;
-      e->prev_data_off   = 0UL;
-      e->prev_data_len   = 0UL;
-      e->prev_executable = 0U;
-    }
-
-    j->bucket_idx[b] = eidx;
-    j->bucket_gen[b] = j->gen;
-    pthread_mutex_unlock( &j->arena_mu );
-    return;
-  }
-
-  /* Every bucket is occupied: the index could not be grown either. */
-  FD_LOG_CRIT(( "fd_exec_gpu_lthash_record_pre: slot %lu LtHash journal index is full (%lu buckets) and could not grow",
-                bank->f.slot, j->bucket_cnt ));
 }
 
 /* CPU reference for one chunk of staged deltas (used when a GPU dispatch fails). */
@@ -914,18 +705,19 @@ cpu_fallback_lthash_chunk( fd_gpu_acct_delta_t const * items,
   }
 }
 
-/* 1 iff the account's final state equals its recorded pre-slot state. */
+/* 1 iff the account's final state equals its recorded pre-slot state.  An
+   entry without data only matches an account that no longer exists, for
+   which there is nothing left to fold in. */
 static inline int
-journal_entry_cancelled( fd_gpu_bank_journal_t const * j,
-                         fd_gpu_pre_entry_t const *    pre,
-                         fd_acc_t const *              post ) {
-  ulong const post_lamports = post->lamports;
-  if( !post_lamports ) return !pre->prev_lamports;
-  return post_lamports           == pre->prev_lamports   &&
-         post->data_len          == pre->prev_data_len   &&
-         (uchar)!!post->executable == pre->prev_executable &&
-         !memcmp( post->owner, pre->prev_owner, 32UL )   &&
-         ( !post->data_len || !memcmp( post->data, j->prev_arena + pre->prev_data_off, post->data_len ) );
+journal_entry_cancelled( fd_fork_journal_entry_t const * pre,
+                         uchar const *                   pre_data,
+                         fd_acc_t const *                post ) {
+  if( !post->lamports ) return !pre->lamports;
+  return post->lamports            == pre->lamports   &&
+         post->data_len            == pre->data_len   &&
+         (uchar)!!post->executable == pre->executable &&
+         !memcmp( post->owner, pre->owner, 32UL )     &&
+         ( !post->data_len || !memcmp( post->data, pre_data, post->data_len ) );
 }
 
 void
@@ -941,50 +733,24 @@ fd_exec_gpu_get_lthash_gpu_min_accts( void ) {
 int
 fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
                                   fd_accdb_t * accdb ) {
-  if( FD_LIKELY( !__atomic_load_n( &g_exec_gpu.lt_active_mask, __ATOMIC_ACQUIRE ) || !bank ) ) return 0;
+  if( FD_LIKELY( !find_active_journal( bank ) ) ) return 0;
 
-  pthread_mutex_lock( &g_exec_gpu.lt_mu );
-  fd_gpu_bank_journal_t * j = NULL;
-  uint j_idx = 0U;
-  for( uint i = 0U; i < FD_EXEC_GPU_MAX_CONCURRENT_BANKS; i++ ) {
-    fd_gpu_bank_journal_t * cand = &g_exec_gpu.journals[i];
-    if( cand->active && cand->bank == bank && cand->slot == bank->f.slot && cand->bank_seq == bank->bank_seq ) {
-      j     = cand;
-      j_idx = i;
-      break;
-    }
-  }
-  if( !j ) {
-    pthread_mutex_unlock( &g_exec_gpu.lt_mu );
-    return 0;
-  }
+  fd_fork_journal_region_t * region = g_exec_gpu.journal;
+  fd_fork_journal_key_t      key    = bank_key( bank );
+  ulong                      entry_cnt;
+  fd_fork_journal_t *        j      = fd_fork_journal_claim( region, &key, &entry_cnt );
+  if( FD_UNLIKELY( !j ) ) return 0;
+  bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND; /* slot_begin only takes banks in this mode */
 
-  /* Detach the journal from the active mask.  It stays reserved (finalizing)
-     until the fold below is done, so a slot_begin on another bank cannot
-     reuse and reset it while its entries are still being read. */
-  pthread_mutex_lock( &j->arena_mu );
-  j->active     = 0;
-  j->finalizing = 1;
-  __atomic_and_fetch( &g_exec_gpu.lt_active_mask, ~(1U << j_idx), __ATOMIC_RELEASE );
-  bank->lthash_mode = j->saved_mode;
-
-  ulong const unique_cnt = j->entry_cnt;
-  __atomic_fetch_add( &g_exec_gpu.stats.lthash_slots,        1UL,        __ATOMIC_RELAXED );
-  __atomic_fetch_add( &g_exec_gpu.stats.lthash_unique_accts, unique_cnt, __ATOMIC_RELAXED );
-  pthread_mutex_unlock( &g_exec_gpu.lt_mu );
-
-  if( unique_cnt == 0UL ) {
-    j->finalizing = 0;
-    pthread_mutex_unlock( &j->arena_mu );
-    return 0;
-  }
+  fd_fork_journal_entry_t const * entries = fd_fork_journal_entries( region, j );
+  uchar const *                   arena   = fd_fork_journal_arena  ( region, j );
 
   ulong const t_fin0 = now_ns_mono();
 
   fd_lthash_value_t slot_delta[1];
   fd_lthash_zero( slot_delta );
-  fd_lthash_sub( slot_delta, &j->oom_pre_sum );
 
+  ulong unique_cnt = 0UL;
   ulong cancelled  = 0UL;
   ulong gpu_items  = 0UL;
   ulong cpu_items  = 0UL;
@@ -997,7 +763,7 @@ fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
   ulong max_items = 0UL, max_arena = 0UL;
   fd_gpu_acct_delta_t * bar_items = NULL;
   uchar *               bar_arena = NULL;
-  int use_gpu = gpu && unique_cnt >= fd_exec_gpu_get_lthash_gpu_min_accts();
+  int use_gpu = gpu && entry_cnt >= fd_exec_gpu_get_lthash_gpu_min_accts();
   if( use_gpu ) {
     /* The staging buffers are one device-wide resource: one fork at a time. */
     pthread_mutex_lock( &g_exec_gpu.lt_bar_mu );
@@ -1014,26 +780,27 @@ fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
   ulong chunk_items = 0UL;
   ulong arena_used  = 0UL;
 
-  for( ulong i = 0UL; i < unique_cnt; i++ ) {
-    fd_gpu_pre_entry_t const * pre = &j->entries[i];
+  for( ulong i = 0UL; i < entry_cnt; i++ ) {
+    fd_fork_journal_entry_t const * pre = &entries[i];
+    if( FD_UNLIKELY( pre->dropped ) ) continue;
+    unique_cnt++;
+    uchar const * pre_data = arena + pre->data_off;
 
     fd_acc_t post_acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, pre->pubkey );
     ulong const   post_lamports   = post_acc.lamports;
     ulong const   post_data_len   = post_lamports ? post_acc.data_len : 0UL;
     uchar const * post_data       = post_lamports ? post_acc.data     : NULL;
-    uchar const * post_owner      = post_lamports ? post_acc.owner    : pre->prev_owner;
+    uchar const * post_owner      = post_lamports ? post_acc.owner    : pre->owner;
     uchar const   post_executable = post_lamports ? (uchar)(!!post_acc.executable) : (uchar)0;
 
-    /* Telescoping cancellation: A -> ... -> A contributes nothing.  (An
-       entry whose pre-state went to oom_pre_sum is stored as non-existent,
-       so it only cancels if the account ends the slot non-existent.) */
-    if( journal_entry_cancelled( j, pre, &post_acc ) ) {
+    /* Telescoping cancellation: A -> ... -> A contributes nothing. */
+    if( journal_entry_cancelled( pre, pre_data, &post_acc ) ) {
       fd_accdb_unread_one( accdb, &post_acc );
       cancelled++;
       continue;
     }
 
-    ulong const need_prev = pre->prev_lamports ? pre->prev_data_len : 0UL;
+    ulong const need_prev = pre->data_len;
     ulong const need_post = post_data_len;
     ulong const need_tot  = ((need_prev + 3UL) & ~3UL) + ((need_post + 3UL) & ~3UL) + 16UL;
 
@@ -1041,10 +808,10 @@ fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
       /* CPU: both hashes of the pair through the interleaved BLAKE3 path. */
       fd_lthash_value_t h_prev[1], h_post[1];
       uchar const *       pk [2] = { pre->pubkey,                          pre->pubkey           };
-      uchar const *       ow [2] = { pre->prev_owner,                      post_owner            };
-      ulong               la [2] = { pre->prev_lamports,                   post_lamports         };
-      int                 ex [2] = { (int)pre->prev_executable,            (int)post_executable  };
-      uchar const *       da [2] = { j->prev_arena + pre->prev_data_off,   post_data             };
+      uchar const *       ow [2] = { pre->owner,                           post_owner            };
+      ulong               la [2] = { pre->lamports,                        post_lamports         };
+      int                 ex [2] = { (int)pre->executable,                 (int)post_executable  };
+      uchar const *       da [2] = { pre_data,                             post_data             };
       ulong               dl [2] = { need_prev,                            need_post             };
       fd_lthash_value_t * out[2] = { h_prev,                               h_post                };
       fd_hashes_account_lthash_xn( 2UL, pk, ow, la, ex, da, dl, out );
@@ -1091,17 +858,17 @@ fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
         arena_used += post_data_len;
       }
     }
-    if( pre->prev_lamports != 0UL ) {
+    if( pre->lamports != 0UL ) {
       flags |= FD_GPU_ACCT_DELTA_PREV;
-      memcpy( d->prev_owner, pre->prev_owner, 32UL );
-      d->prev_lamports   = pre->prev_lamports;
-      d->prev_executable = pre->prev_executable;
-      d->prev_data_len   = (uint)pre->prev_data_len;
+      memcpy( d->prev_owner, pre->owner, 32UL );
+      d->prev_lamports   = pre->lamports;
+      d->prev_executable = pre->executable;
+      d->prev_data_len   = (uint)pre->data_len;
       arena_used         = (arena_used + 3UL) & ~3UL;
       d->prev_data_off   = (uint)arena_used;
-      if( pre->prev_data_len > 0UL ) {
-        memcpy( bar_arena + arena_used, j->prev_arena + pre->prev_data_off, pre->prev_data_len );
-        arena_used += pre->prev_data_len;
+      if( pre->data_len > 0UL ) {
+        memcpy( bar_arena + arena_used, pre_data, pre->data_len );
+        arena_used += pre->data_len;
       }
     }
     d->flags = flags;
@@ -1124,20 +891,22 @@ fd_exec_gpu_lthash_slot_finalize( fd_bank_t *  bank,
   }
   if( use_gpu ) pthread_mutex_unlock( &g_exec_gpu.lt_bar_mu );
 
-  if( gpu_items || cpu_items || j->oom_pre_cnt ) {
+  if( gpu_items || cpu_items ) {
     fd_lthash_value_t * bank_lt = fd_bank_lthash_locking_modify( bank );
     fd_lthash_add( bank_lt, slot_delta );
     fd_bank_lthash_end_locking_modify( bank );
   }
 
+  __atomic_fetch_add( &g_exec_gpu.stats.lthash_slots,           1UL,                       __ATOMIC_RELAXED );
+  __atomic_fetch_add( &g_exec_gpu.stats.lthash_write_touches,   fd_fork_journal_touch_cnt( j ), __ATOMIC_RELAXED );
+  __atomic_fetch_add( &g_exec_gpu.stats.lthash_unique_accts,    unique_cnt,                __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_exec_gpu.stats.lthash_cancelled_accts, cancelled,                 __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_exec_gpu.stats.lthash_gpu_items,       gpu_items,                 __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_exec_gpu.stats.lthash_cpu_items,       cpu_items,                 __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_exec_gpu.stats.lthash_gpu_ns,          gpu_ns_acc,                __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_exec_gpu.stats.lthash_finalize_ns,     now_ns_mono() - t_fin0,    __ATOMIC_RELAXED );
 
-  j->finalizing = 0;
-  pthread_mutex_unlock( &j->arena_mu );
+  fd_fork_journal_release( region, j );
   return 0;
 }
 
@@ -1290,7 +1059,8 @@ fd_exec_gpu_prefetch_next_slot_sigs( fd_txn_p_t const * next_txns,
     }
   }
 
-  while( g_exec_gpu.la_busy ) {
+  /* A batch the worker has not picked up yet must not be overwritten */
+  while( g_exec_gpu.la_pending || g_exec_gpu.la_busy ) {
     pthread_cond_wait( &g_exec_gpu.la_done_cv, &g_exec_gpu.la_mu );
   }
 
