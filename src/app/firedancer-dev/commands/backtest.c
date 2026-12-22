@@ -157,6 +157,9 @@ backtest_topo( config_t * config ) {
   fd_topob_wksp( topo, "lthash_memo" );
   setup_topo_lthash_memo( topo, "lthash_memo" );
 
+  fd_topob_wksp( topo, "lthash_trees" );
+  setup_topo_lthash_trees( topo, "lthash_trees" );
+
   fd_topob_wksp( topo, "signer_cache" );
   setup_topo_signer_cache( topo, "signer_cache" );
 

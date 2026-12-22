@@ -16,6 +16,7 @@
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
 #include "../../ballet/lthash/fd_lthash_adder.h"
+#include "../../ballet/lthash/fd_lthash_tree_cache.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
 #include "../../flamenco/vm/syscall/fd_vm_syscall.h"
@@ -53,10 +54,11 @@ struct fd_execrp_tile {
   link_ctx_t            replay_in[ 1 ];
   link_ctx_t            execrp_replay_out[ 1 ];
 
-  fd_ed25519_verifier_t * verifier;
-  fd_footer_cache_t *     footer_cache;
-  fd_lthash_memo_t *      lthash_memo; /* NULL if the topology has none */
-  fd_lthash_adder_t       lthash_adder[1]; /* empty between tasks */
+  fd_ed25519_verifier_t *  verifier;
+  fd_footer_cache_t *      footer_cache;
+  fd_lthash_memo_t *       lthash_memo;  /* NULL if the topology has none */
+  fd_lthash_tree_cache_t * lthash_trees; /* same */
+  fd_lthash_adder_t        lthash_adder[1]; /* empty between tasks */
 
   /* Capture context for debugging runtime execution. */
   fd_capture_ctx_t *    capture_ctx;
@@ -413,7 +415,8 @@ lthash_todo( fd_execrp_tile_t *     ctx,
    adder.  A larger one is hashed unless its version was before: the
    hash that a block's delta adds for an account is the one that a later
    block subtracts.  To copy a hash from another tile costs as much as
-   hashing a small account. */
+   hashing a small account.  Of a large one only what differs from the
+   version hashed last is hashed, if its tree is there. */
 
 static void
 lthash_batch( fd_execrp_tile_t *     ctx,
@@ -449,6 +452,14 @@ lthash_batch( fd_execrp_tile_t *     ctx,
     if( ctx->lthash_memo && fd_lthash_memo_query( ctx->lthash_memo, ctx->accdb, a, &hash[ todo_cnt ] ) ) {
       fd_lthash_add( sum, &hash[ todo_cnt ] );
       ctx->metrics.lthash_remembered_cnt++;
+      continue;
+    }
+    ulong chunk_cnt;
+    if( ctx->lthash_trees && fd_lthash_tree_cache_hash( ctx->lthash_trees, a->pubkey, a->owner, a->lamports, a->executable, a->data, a->data_len, &hash[ todo_cnt ], &chunk_cnt ) ) {
+      fd_lthash_add( sum, &hash[ todo_cnt ] );
+      if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, a, &hash[ todo_cnt ] );
+      ctx->metrics.lthash_hashed_cnt++;
+      ctx->metrics.lthash_hashed_bytes += chunk_cnt<<10;
       continue;
     }
     todo      [ todo_cnt ] = a;
@@ -712,6 +723,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->lthash_memo = NULL;
   FD_TEST( fd_lthash_adder_new( ctx->lthash_adder ) );
   if( FD_LIKELY( lthash_memo_obj_id!=ULONG_MAX ) ) FD_TEST( (ctx->lthash_memo = fd_lthash_memo_join( fd_topo_obj_laddr( topo, lthash_memo_obj_id ) )) );
+
+  ulong lthash_trees_obj_id = fd_pod_query_ulong( topo->props, "lthash_trees", ULONG_MAX );
+  ctx->lthash_trees = NULL;
+  if( FD_LIKELY( lthash_trees_obj_id!=ULONG_MAX ) ) FD_TEST( (ctx->lthash_trees = fd_lthash_tree_cache_join( fd_topo_obj_laddr( topo, lthash_trees_obj_id ) )) );
 
   ulong pda_cache_obj_id = fd_pod_query_ulong( topo->props, "pda_cache", ULONG_MAX );
   if( FD_LIKELY( pda_cache_obj_id!=ULONG_MAX ) ) FD_TEST( !fd_vm_pda_shared_attach( fd_topo_obj_laddr( topo, pda_cache_obj_id ) ) );

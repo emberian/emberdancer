@@ -1247,6 +1247,7 @@ main( int     argc,
   int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
   int          paths    = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
   int          lt_memo  = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
+  int          lt_trees = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
   int          signers  = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
   int          cached   = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
@@ -1285,9 +1286,10 @@ main( int     argc,
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
+  if( !lt_trees ) FD_TEST( !fd_pod_remove( topo->props, "lthash_trees" ) );
   if( !signers ) FD_TEST( !fd_pod_remove( topo->props, "signer_cache" ) );
 #else
-  (void)lt_memo; (void)signers;
+  (void)lt_memo; (void)lt_trees; (void)signers;
 #endif
   identity_write();
   initialize_accdb_fd            ( config );

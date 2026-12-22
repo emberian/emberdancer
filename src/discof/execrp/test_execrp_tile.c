@@ -930,7 +930,7 @@ FD_UNIT_TEST( execrp_cert_verify ) {
   test_env_destroy( env );
 }
 
-#define TEST_LTHASH_ACCT_CNT (9UL)
+#define TEST_LTHASH_ACCT_CNT (11UL)
 
 FD_UNIT_TEST( execrp_lthash ) {
   test_env_t * env  = test_env_create();
@@ -941,7 +941,8 @@ FD_UNIT_TEST( execrp_lthash ) {
   fd_pubkey_t owner0 = { .ul = { 0xD4D4UL } };
   fd_pubkey_t owner1 = { .ul = { 0xE5E5UL } };
 
-  /* Nine accounts in batch order.  A version missing from the child
+  /* Eleven accounts in batch order, the last two large enough for a
+     tree.  A version missing from the child
      fork is inherited from the parent.  Data lengths span blake3
      inputs of one and of several chunks, so a group of four mixes
      tree shapes. */
@@ -960,6 +961,8 @@ FD_UNIT_TEST( execrp_lthash ) {
     { 1,   13UL, &owner1, 0,  300UL,  4UL },
     { 1,   15UL, &owner0, 0, 1500UL,  5UL },
     { 1,   17UL, &owner1, 1, 3000UL,  6UL }, /* closed in the block, alone in the last group of a batch of nine */
+    { 1,   19UL, &owner0, 0, 99999UL, 11UL }, /* new balance, same data */
+    { 1,   21UL, &owner0, 0, 40000UL, 12UL }, /* shrinks */
   };
   test_acct_version_t const child[ TEST_LTHASH_ACCT_CNT ] = {
     { 1, 3000UL, &owner1, 1,    5UL,  7UL },
@@ -971,11 +974,13 @@ FD_UNIT_TEST( execrp_lthash ) {
     { 1,   14UL, &owner1, 0,  300UL,  9UL },
     { 1,   16UL, &owner0, 0, 1500UL, 10UL },
     { 1,    0UL, &owner1, 0,    0UL,  0UL },
+    { 1,   20UL, &owner0, 0, 99999UL, 11UL },
+    { 1,   21UL, &owner0, 0, 39999UL, 12UL },
   };
 
   /* Parent versions go in first.  Accdb chains are newest first, so a
      parent version written after the child's would shadow it. */
-  static uchar data[ 3000 ];
+  static uchar data[ 99999 ];
   for( ulong i=0UL; i<TEST_LTHASH_ACCT_CNT; i++ ) {
     if( !parent[ i ].present ) continue;
     test_version_fill( parent+i, data );
@@ -1003,12 +1008,18 @@ FD_UNIT_TEST( execrp_lthash ) {
   *lthash_before   = bank->f.lthash;
   ulong cap_before = bank->f.capitalization;
 
-  /* Without a table of hashes, then with one: first empty, then full */
+  /* Without a table of hashes, then with one: first empty, then full.
+     Then without it but with trees. */
+  void * tree_mem = aligned_alloc( fd_lthash_tree_cache_align(), fd_lthash_tree_cache_footprint() );
+  FD_TEST( tree_mem );
+  ulong hashed[ 4 ];
   void * memo_mem = aligned_alloc( fd_lthash_memo_align(), fd_lthash_memo_footprint( 64UL ) );
   FD_TEST( memo_mem );
-  for( ulong pass=0UL; pass<3UL; pass++ ) {
-    env->execrp->lthash_memo = pass ? env->execrp->lthash_memo : NULL;
+  for( ulong pass=0UL; pass<4UL; pass++ ) {
+    if( pass==0UL || pass==3UL ) env->execrp->lthash_memo = NULL;
     if( pass==1UL ) FD_TEST( (env->execrp->lthash_memo = fd_lthash_memo_join( fd_lthash_memo_new( memo_mem, 64UL ) )) );
+    env->execrp->lthash_trees = pass==3UL ? fd_lthash_tree_cache_join( fd_lthash_tree_cache_new( tree_mem ) ) : NULL;
+    hashed[ pass ] = env->execrp->metrics.lthash_hashed_bytes;
     ulong remembered = env->execrp->metrics.lthash_remembered_cnt;
     fd_pubkey_t many[ FD_EXECRP_LTHASH_BATCH_MAX ];
 
@@ -1021,13 +1032,13 @@ FD_UNIT_TEST( execrp_lthash ) {
       FD_TEST( fd_lthash_eq( sum, add_expected+i ) );
     }
 
-    /* Batches of 1, 2, 5 and 9 return the sum of their accounts' hashes.
+    /* Batches of 1, 2, 5, 9 and 11 return the sum of their accounts' hashes.
        Five and nine take a full group of four and a remainder, two a
        partial group, and the zero-lamport and missing accounts sit
        inside the larger batches.  The largest repeat accounts and are
        held in several brackets. */
-    ulong const batch_cnt[ 6 ] = { 1UL, 2UL, 5UL, TEST_LTHASH_ACCT_CNT, 31UL, FD_EXECRP_LTHASH_BATCH_MAX };
-    for( ulong b=0UL; b<6UL; b++ ) {
+    ulong const batch_cnt[ 7 ] = { 1UL, 2UL, 5UL, 9UL, TEST_LTHASH_ACCT_CNT, 31UL, FD_EXECRP_LTHASH_BATCH_MAX };
+    for( ulong b=0UL; b<7UL; b++ ) {
       ulong cnt = batch_cnt[ b ];
       fd_lthash_value_t sub_sum[1]; fd_lthash_zero( sub_sum );
       fd_lthash_value_t add_sum[1]; fd_lthash_zero( add_sum );
@@ -1041,9 +1052,13 @@ FD_UNIT_TEST( execrp_lthash ) {
       test_lthash_run( env, FD_EXECRP_TT_LTHASH_ADD, many, cnt );
       FD_TEST( fd_lthash_eq( sum, add_sum ) );
     }
-    FD_TEST( ( env->execrp->metrics.lthash_remembered_cnt>remembered )==!!pass );
+    FD_TEST( ( env->execrp->metrics.lthash_remembered_cnt>remembered )==( pass==1UL || pass==2UL ) );
+    hashed[ pass ] = env->execrp->metrics.lthash_hashed_bytes-hashed[ pass ];
   }
-  env->execrp->lthash_memo = NULL;
+  /* What is left is the account that has two sizes in turn */
+  FD_TEST( hashed[ 3 ]<hashed[ 0 ]/2UL );
+  env->execrp->lthash_trees = NULL;
+  free( tree_mem );
   free( memo_mem );
 
   /* The exec tile only hashes.  Folding the values in is replay's job. */

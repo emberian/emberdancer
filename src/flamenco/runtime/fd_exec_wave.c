@@ -18,6 +18,7 @@
 #include "../log_collector/fd_log_collector.h"
 #include "../vm/fd_vm_gpu.h"
 #include "../../ballet/base58/fd_base58.h"
+#include "../../ballet/ed25519/fd_ed25519_lane_cache.h"
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
 #include "../../ballet/lthash/fd_lthash.h"
 #include "../../ballet/lthash/fd_lthash_adder.h"
@@ -343,6 +344,7 @@ struct fd_exec_wave_pool {
   uint                        spawned_workers;
   int                         cpu_pins[ FD_WAVE_MAX_WORKERS ];
   fd_wave_worker_t            workers[ FD_WAVE_MAX_WORKERS ];
+  void *                      signer_tables; /* fd_ed25519_lane_cache of all verifiers, NULL if they have no use for it */
 #ifdef __linux__
   cpu_set_t                   orig_cpuset;
   int                         has_orig_cpuset;
@@ -1109,39 +1111,61 @@ wave_aligned_zalloc( ulong align,
 #define FD_WAVE_VERIFIER_CACHE ( FD_ED25519_VERIFIER_GROUP>1UL ? FD_ED25519_VERIFIER_CACHE_OFF : FD_ED25519_VERIFIER_CACHE_DEFAULT )
 
 static fd_ed25519_verifier_t *
-wave_verifier_new( void ) {
+wave_verifier_new( fd_exec_wave_pool_t * pool ) {
   void * mem = wave_aligned_zalloc( fd_ed25519_verifier_align(), fd_ed25519_verifier_footprint( FD_WAVE_VERIFIER_CACHE ) );
-  return mem ? fd_ed25519_verifier_join( fd_ed25519_verifier_new( mem, FD_WAVE_VERIFIER_CACHE, (ulong)fd_tickcount() ) ) : NULL;
+  if( FD_UNLIKELY( !mem ) ) return NULL;
+  fd_ed25519_verifier_t * verifier = fd_ed25519_verifier_join( fd_ed25519_verifier_new( mem, FD_WAVE_VERIFIER_CACHE, (ulong)fd_tickcount() ) );
+  if( pool->signer_tables ) FD_TEST( fd_ed25519_verifier_attach_lanes( verifier, pool->signer_tables ) );
+  return verifier;
 }
 
 /* Signatures collected for one call of the verifier, which checks a full
-   set at once where the CPU has the instructions for it.  The set
+   group at once where the CPU has the instructions for it.  The group
    points into the transactions. */
+struct fd_wave_sig_group {
+  ulong         cnt;
+  uchar const * msgs       [ FD_ED25519_VERIFIER_BATCH ];
+  ulong         msg_szs    [ FD_ED25519_VERIFIER_BATCH ];
+  uchar const * sigs       [ FD_ED25519_VERIFIER_BATCH ];
+  uchar const * public_keys[ FD_ED25519_VERIFIER_BATCH ];
+};
+typedef struct fd_wave_sig_group fd_wave_sig_group_t;
+
 struct fd_wave_sig_set {
   fd_ed25519_verifier_t * verifier;
-  ulong                   cnt;
-  uchar const *           msgs       [ FD_ED25519_VERIFIER_BATCH ];
-  ulong                   msg_szs    [ FD_ED25519_VERIFIER_BATCH ];
-  uchar const *           sigs       [ FD_ED25519_VERIFIER_BATCH ];
-  uchar const *           public_keys[ FD_ED25519_VERIFIER_BATCH ];
+  fd_wave_sig_group_t     group[ 2 ]; /* [1]: signers with tables */
 };
 typedef struct fd_wave_sig_set fd_wave_sig_set_t;
 
-/* Verifies what the set holds and empties it.  Returns 1 if every
+static inline void
+wave_sig_set_init( fd_wave_sig_set_t *     set,
+                   fd_ed25519_verifier_t * verifier ) {
+  set->verifier       = verifier;
+  set->group[ 0 ].cnt = 0UL;
+  set->group[ 1 ].cnt = 0UL;
+}
+
+/* Verifies what the group holds and empties it.  Returns 1 if every
    signature is valid. */
 static int
-wave_sig_set_flush( fd_wave_sig_set_t * set ) {
+wave_sig_group_flush( fd_ed25519_verifier_t * verifier,
+                      fd_wave_sig_group_t *   g ) {
   int results[ FD_ED25519_VERIFIER_BATCH ];
-  ulong cnt = set->cnt;
+  ulong cnt = g->cnt;
   if( FD_UNLIKELY( !cnt ) ) return 1;
-  set->cnt = 0UL;
-  fd_ed25519_verifier_verify_sigs( set->verifier, set->msgs, set->msg_szs, set->sigs, set->public_keys, results, cnt );
+  g->cnt = 0UL;
+  fd_ed25519_verifier_verify_sigs( verifier, g->msgs, g->msg_szs, g->sigs, g->public_keys, results, cnt );
   int ok = 1;
   for( ulong j = 0UL; j < cnt; j++ ) ok &= (results[ j ] == FD_ED25519_SUCCESS);
   return ok;
 }
 
-/* Adds the signatures of a transaction, verifying each time the set is
+static int
+wave_sig_set_flush( fd_wave_sig_set_t * set ) {
+  return wave_sig_group_flush( set->verifier, &set->group[ 0 ] ) && wave_sig_group_flush( set->verifier, &set->group[ 1 ] );
+}
+
+/* Adds the signatures of a transaction, verifying each time a group is
    full.  Returns 0 if one of those verified was invalid. */
 static inline int
 wave_sig_set_add_txn( fd_wave_sig_set_t * set,
@@ -1150,12 +1174,14 @@ wave_sig_set_add_txn( fd_wave_sig_set_t * set,
   uchar const *    msg    = txn_p->payload + txn->message_off;
   ulong            msg_sz = fd_txn_msg_sz( txn, txn_p->payload_sz );
   for( ulong s = 0UL; s < txn->signature_cnt; s++ ) {
-    ulong j = set->cnt++;
-    set->msgs       [ j ] = msg;
-    set->msg_szs    [ j ] = msg_sz;
-    set->sigs       [ j ] = txn_p->payload + txn->signature_off + 64UL * s;
-    set->public_keys[ j ] = txn_p->payload + txn->acct_addr_off + 32UL * s;
-    if( set->cnt == FD_ED25519_VERIFIER_BATCH && FD_UNLIKELY( !wave_sig_set_flush( set ) ) ) return 0;
+    uchar const *         public_key = txn_p->payload + txn->acct_addr_off + 32UL * s;
+    fd_wave_sig_group_t * g          = &set->group[ fd_ed25519_verifier_has_lanes( set->verifier, public_key ) ];
+    ulong                 j          = g->cnt++;
+    g->msgs       [ j ] = msg;
+    g->msg_szs    [ j ] = msg_sz;
+    g->sigs       [ j ] = txn_p->payload + txn->signature_off + 64UL * s;
+    g->public_keys[ j ] = public_key;
+    if( g->cnt == FD_ED25519_VERIFIER_BATCH && FD_UNLIKELY( !wave_sig_group_flush( set->verifier, g ) ) ) return 0;
   }
   return 1;
 }
@@ -1165,8 +1191,7 @@ wave_worker_run_sigverify( fd_wave_worker_t * w ) {
   fd_exec_wave_pool_t * pool = w->pool;
   ulong const           n    = pool->sig_txn_cnt;
   fd_wave_sig_set_t     set;
-  set.verifier = w->verifier;
-  set.cnt      = 0UL;
+  wave_sig_set_init( &set, w->verifier );
   int ok = 1;
   while( ok && !__atomic_load_n( &pool->sig_any_invalid, __ATOMIC_RELAXED ) ) {
     ulong base = __atomic_fetch_add( &pool->sig_cursor, 16UL, __ATOMIC_RELAXED );
@@ -1894,8 +1919,7 @@ wave_prefetch_process( fd_wave_sig_prefetch_ent_t * e,
   }
 
   fd_wave_sig_set_t set;
-  set.verifier = verifier;
-  set.cnt      = 0UL;
+  wave_sig_set_init( &set, verifier );
   for( ulong i = 0UL; i < txn_cnt; i++ ) {
     if( FD_UNLIKELY( !wave_sig_set_add_txn( &set, &e->parsed[i] ) ) ) return;
   }
@@ -1954,7 +1978,7 @@ fd_exec_wave_prefetch_wire_file( fd_exec_wave_pool_t * pool,
   fd_wave_sig_prefetch_t * pf = &pool->prefetch;
   pthread_mutex_lock( &pf->lock );
   if( !pf->thread_started ) {
-    if( !pf->verifier ) pf->verifier = wave_verifier_new();
+    if( !pf->verifier ) pf->verifier = wave_verifier_new( pool );
     if( !pf->verifier || pthread_create( &pf->thread, NULL, wave_prefetch_thread_main, pool ) != 0 ) {
       pthread_mutex_unlock( &pf->lock );
       free( wire );
@@ -2172,6 +2196,15 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
 
   wave_parse_cpu_pins( pool->cpu_pins, n_workers );
 
+  if( FD_ED25519_VERIFIER_GROUP>1UL ) {
+    pool->signer_tables = wave_aligned_zalloc( FD_ED25519_LANE_CACHE_ALIGN, fd_ed25519_lane_cache_footprint( FD_ED25519_LANE_CACHE_ENT_CNT_DEFAULT ) );
+    if( FD_UNLIKELY( !pool->signer_tables ||
+                     !fd_ed25519_lane_cache_new( pool->signer_tables, FD_ED25519_LANE_CACHE_ENT_CNT_DEFAULT, (ulong)fd_tickcount() ) ) ) {
+      fd_exec_wave_pool_destroy( pool );
+      return NULL;
+    }
+  }
+
   /* Worker 0 is the calling thread: it reuses the caller's accdb and
      runtime joins and gets its own txn_out. */
   fd_wave_worker_t * w0 = &pool->workers[ 0 ];
@@ -2183,7 +2216,7 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   w0->txncache  = main_runtime->status_cache;
   w0->txn_out   = (fd_txn_out_t *)wave_aligned_zalloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
   w0->log       = (fd_log_collector_t *)wave_aligned_zalloc( alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
-  w0->verifier  = wave_verifier_new();
+  w0->verifier  = wave_verifier_new( pool );
   if( !w0->txn_out || !w0->log || !w0->verifier ) {
     fd_exec_wave_pool_destroy( pool );
     return NULL;
@@ -2222,7 +2255,7 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
     w->runtime        = (fd_runtime_t *)wave_aligned_zalloc( alignof(fd_runtime_t), sizeof(fd_runtime_t) );
     w->txn_out        = (fd_txn_out_t *)wave_aligned_zalloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
     w->log            = (fd_log_collector_t *)wave_aligned_zalloc( alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
-    w->verifier       = wave_verifier_new();
+    w->verifier       = wave_verifier_new( pool );
 
     if( !w->accdb_join_mem || !w->pcache_scratch || !w->bpf_join_mem ||
         !w->runtime || !w->txn_out || !w->log || !w->verifier ) {
@@ -2320,6 +2353,7 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
     free( w->log );
     free( w->verifier );
   }
+  free( pool->signer_tables );
   for( uint i = 0U; i <= FD_WAVE_MAX_WORKERS; i++ ) wave_dirty_tab_free( &pool->dirty_tabs[ i ] );
   wave_dirty_tab_free( &pool->merge_tab );
   free( pool->dirty_refs );

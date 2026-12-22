@@ -137,6 +137,18 @@ fd_ed25519_verifier_attach_lanes( fd_ed25519_verifier_t * verifier,
 }
 
 int
+fd_ed25519_verifier_has_lanes( fd_ed25519_verifier_t * verifier,
+                               uchar const             public_key[ 32 ] ) {
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
+  fd_ed25519_lane_ref_t ref[1];
+  return verifier->lanes->cache && fd_ed25519_lane_cache_query( verifier->lanes, public_key, ref );
+#else
+  (void)verifier; (void)public_key;
+  return 0;
+#endif
+}
+
+int
 fd_ed25519_verifier_verify( fd_ed25519_verifier_t * verifier,
                             uchar const             msg[],
                             ulong                   msg_sz,

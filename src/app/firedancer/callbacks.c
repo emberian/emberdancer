@@ -11,6 +11,7 @@
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
 #include "../../flamenco/runtime/fd_lthash_memo.h"
+#include "../../ballet/lthash/fd_lthash_tree_cache.h"
 #include "../../ballet/ed25519/fd_ed25519_lane_cache.h"
 #include "../../disco/shred/fd_rnonce_ss.h"
 #include "../../discof/backup/fd_backup_shmem.h"
@@ -217,6 +218,31 @@ fd_topo_obj_callbacks_t fd_obj_cb_lthash_memo = {
   .footprint = lthash_memo_footprint,
   .align     = lthash_memo_align,
   .new       = lthash_memo_new,
+};
+
+static ulong
+lthash_trees_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                    fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_lthash_tree_cache_align();
+}
+
+static ulong
+lthash_trees_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                        fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_lthash_tree_cache_footprint();
+}
+
+static void
+lthash_trees_new( fd_topo_t const *     topo,
+                  fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_lthash_tree_cache_new( fd_topo_obj_laddr( topo, obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_lthash_trees = {
+  .name      = "lthash_trees",
+  .footprint = lthash_trees_footprint,
+  .align     = lthash_trees_align,
+  .new       = lthash_trees_new,
 };
 
 static ulong

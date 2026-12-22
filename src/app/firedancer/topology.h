@@ -37,6 +37,12 @@ fd_topo_obj_t *
 setup_topo_lthash_memo( fd_topo_t *  topo,
                         char const * wksp_name );
 
+/* setup_topo_lthash_trees adds the hash trees of large accounts, which
+   the execrp tiles share.  They must exist already. */
+fd_topo_obj_t *
+setup_topo_lthash_trees( fd_topo_t *  topo,
+                         char const * wksp_name );
+
 /* setup_topo_signer_cache adds the tables of keys that sign often, which
    the execrp tiles share.  They must exist already. */
 fd_topo_obj_t *

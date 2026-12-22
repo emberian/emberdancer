@@ -12,7 +12,7 @@
 #  - the backtest topology says that execrp tiles use the program cache,
 #    which only matters when tiles are processes and not threads
 #  - fd_shmem_user.c maps large workspaces aligned to 2 MiB, so that the
-#    test's tmpfs gives both trees huge pages
+#    test's tmpfs gives both trees huge pages (with the header it needs)
 #
 # upstream_block_harness.patch is for single stress blocks: it gives the
 # block harness in src/flamenco/runtime/tests room for them, no block
@@ -24,7 +24,7 @@ repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 mkdir "$dir"
 dir=$(realpath "$dir")
 git -C "$repo" archive "$rev" | tar -x -C "$dir"
-git -C "$repo" diff "$rev" HEAD -- src/app/firedancer-dev/Local.mk src/util/shmem/fd_shmem_user.c | git -C "$dir" apply --unsafe-paths --directory="$dir"
+git -C "$repo" diff "$rev" HEAD -- src/app/firedancer-dev/Local.mk src/util/shmem/fd_shmem.h src/util/shmem/fd_shmem_user.c | git -C "$dir" apply --unsafe-paths --directory="$dir"
 topo="$dir/src/app/firedancer-dev/commands/backtest.c"
 line='  FOR(execrp_tile_cnt) fd_topob_tile( topo, "execrp", "execrp", "metric_in", NEXT_CPU, 0, 0, 0 );'
 use='  FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], &topo->objs[ progcache_obj_id ], FD_SHMEM_JOIN_MODE_READ_WRITE );'

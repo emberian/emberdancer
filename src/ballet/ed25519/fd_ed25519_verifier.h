@@ -98,6 +98,14 @@ fd_ed25519_verifier_t *
 fd_ed25519_verifier_attach_lanes( fd_ed25519_verifier_t * verifier,
                                   void *                  shcache );
 
+/* fd_ed25519_verifier_has_lanes returns 1 if public_key has tables in
+   the attached cache now, else 0.  A group of signatures is fastest if
+   all or none of its signers do. */
+
+int
+fd_ed25519_verifier_has_lanes( fd_ed25519_verifier_t * verifier,
+                               uchar const             public_key[ 32 ] );
+
 /* fd_ed25519_verifier_verify returns what fd_ed25519_verify returns
    for msg, sig and public_key. */
 
