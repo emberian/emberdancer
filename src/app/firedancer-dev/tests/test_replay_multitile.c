@@ -1,0 +1,1316 @@
+#define _GNU_SOURCE
+#include "../main.h"
+#undef CHECK /* also a macro of the runtime headers */
+
+/* test_replay_multitile replays captured mainnet blocks through the
+   validator's own replay pipeline:
+
+     this process --- FEC sets ---> replay <--- tasks ---> N execrp
+         ^                            |                      |
+         +---- slot completed --------+        accdb   jit --+
+
+   The topology is the one the backtest command builds from a TOML
+   configuration, and replay, execrp, accdb and jit are the real tiles,
+   each in a process of its own started by fd_topo_run_tile with its
+   sandbox on.  So everything from parsing the block bytes to the bank
+   hash is what a validator does: PoH and signature checks, the
+   dispatcher, execution with the status cache, out-of-band LtHash,
+   footer certificates and vote rewards.
+
+   This process stands in for the tiles that a capture cannot feed.  It
+   loads the accounts the blocks use into the accounts database, builds
+   a snapshot manifest and boots replay with it the way snapin does, and
+   then publishes the blocks' shreds as repair would.
+
+   Every block has to complete.  Replay compares each bank hash with the
+   one in the signed footer of the block and marks the block dead if
+   they differ; the test looks the reported hash up in the block as
+   well.
+
+   With --dup the last block gets one more transaction, a copy of one
+   that was already processed ("block": earlier in the same block,
+   "slot": in the parent block).  PoH and signatures of the changed block
+   are valid, so the status cache is what has to reject it.  The
+   original block must still go through afterwards.
+
+   The capture is not in the repository.  Without --pack DIR (written by
+   contrib/emberdancer-bench/pack_capture.py) the test does nothing.
+   Workspaces use normal pages below --shmem-path, which should be on a
+   tmpfs, and other files go below --work-dir.  Needs root for the
+   sandbox.  --threads runs the tiles as threads, without one. */
+
+#include "../../firedancer/topology.h"
+#include "../../firedancer/config.h"
+#include "../../shared/commands/run/run.h"
+#include "../../../ballet/bmtree/fd_bmtree.h"
+#include "../../../ballet/pb/fd_pb_gen.h"
+#include "../../../disco/metrics/fd_metrics.h"
+#include "../../../disco/store/fd_store.h"
+#include "../../../disco/topo/fd_topob.h"
+#include "../../../disco/repair/fd_repair_tile.h"
+#include "../../../discof/genesis/fd_genesi_tile.h"
+#include "../../../discof/genesis/genesis_hash.h"
+#include "../../../discof/replay/fd_replay_tile.h"
+#include "../../../discof/restore/utils/fd_ssload.h"
+#include "../../../discof/restore/utils/fd_ssmsg.h"
+#include "../../../flamenco/accdb/fd_accdb.h"
+#include "../../../flamenco/alpenglow/fd_block_marker_serde.h"
+#include "../../../flamenco/features/fd_features.h"
+#include "../../../flamenco/genesis/fd_genesis_create.h"
+#include "../../../flamenco/runtime/fd_bank.h"
+#include "../../../flamenco/runtime/fd_exec_conveyor.h"
+#include "../../../flamenco/runtime/fd_runtime.h"
+#include "../../../flamenco/runtime/fd_runtime_stack_tmpl.h"
+#include "../../../flamenco/runtime/fd_system_ids.h"
+#include "../../../flamenco/runtime/fd_txncache.h"
+#include "../../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
+#include "../../../flamenco/runtime/tests/generated/block.pb.h"
+#include "../../../flamenco/stakes/fd_stake_types.h"
+#include "../../../flamenco/vm/fd_vm_jitcode.h"
+#include "../../../util/pod/fd_pod_format.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define MAINNET_GENESIS_HASH "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+
+#define SLOT_MAX  (512UL)
+#define FEC_MAX   (2048UL) /* per block */
+#define CHILD_MAX (64UL)
+#define BLS_REC_SZ (121UL) /* vote key at 0, compressed BLS key at 72 */
+
+struct pack_row { /* index.bin */
+  ulong     slot;
+  ulong     accts_end;
+  ulong     txn_cnt;
+  fd_hash_t block_id;
+  fd_hash_t parent_block_id;
+  ulong     parent_slot;
+};
+typedef struct pack_row pack_row_t;
+FD_STATIC_ASSERT( sizeof(pack_row_t)==96UL, pack_row );
+
+struct fec {
+  uchar const * data;
+  uint          sz;
+  int           data_complete;
+  ushort        shred_sz[ FD_FEC_SHRED_CNT ];
+};
+typedef struct fec fec_t;
+
+struct block {
+  ulong   slot;
+  ulong   parent_slot;
+  uchar * mem;    /* payload of all FEC sets, in order */
+  ulong   sz;
+  ulong   fec_cnt;
+  ushort  shred_version;
+  fec_t   fec[ FEC_MAX ];
+};
+typedef struct block block_t;
+
+struct child {
+  pid_t        pid;
+  char const * name;
+  ulong        kind_id;
+};
+
+static config_t     config[ 1 ];
+static pack_row_t * rows;
+static struct child childs[ CHILD_MAX ];
+static ulong        child_cnt;
+static int          cpus[ CHILD_MAX ];
+static ulong        cpu_cnt;
+
+/* Capture files ******************************************************/
+
+static void *
+map_file( char const * dir,
+          char const * name,
+          ulong *      out_sz ) {
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/%s", dir, name ) );
+  int fd = open( path, O_RDONLY );
+  if( FD_UNLIKELY( fd<0 ) ) FD_LOG_ERR(( "open(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  struct stat st;
+  FD_TEST( !fstat( fd, &st ) );
+  void * mem = mmap( NULL, (ulong)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0 );
+  FD_TEST( mem!=MAP_FAILED );
+  FD_TEST( !close( fd ) );
+  *out_sz = (ulong)st.st_size;
+  return mem;
+}
+
+/* Reads the data shreds of a block and splits them into FEC sets. */
+static void
+block_load( block_t *    b,
+            char const * dir,
+            ulong        slot ) {
+  char name[ 64 ];
+  FD_TEST( fd_cstr_printf_check( name, sizeof(name), NULL, "shreds-%lu.bin", slot ) );
+  ulong         sz;
+  uchar const * raw = map_file( dir, name, &sz );
+  memset( b, 0, sizeof(*b) );
+  b->slot = slot;
+  b->mem  = malloc( sz );
+  FD_TEST( b->mem );
+  ulong idx = 0UL;
+  for( ulong off=0UL; off<sz; ) {
+    ulong shred_sz = FD_LOAD( ushort, raw+off );
+    fd_shred_t const * shred = fd_shred_parse( raw+off+2UL, shred_sz, FD_SHRED_BLK_MAX );
+    FD_TEST( shred && shred->slot==slot && shred->idx==idx );
+    FD_TEST( shred->fec_set_idx==idx/FD_FEC_SHRED_CNT*FD_FEC_SHRED_CNT );
+    ulong f = idx/FD_FEC_SHRED_CNT;
+    FD_TEST( f<FEC_MAX );
+    if( idx%FD_FEC_SHRED_CNT==0UL ) b->fec[ f ].data = b->mem+b->sz;
+    ulong payload_sz = fd_shred_payload_sz( shred );
+    fd_memcpy( b->mem+b->sz, fd_shred_data_payload( shred ), payload_sz );
+    b->sz          += payload_sz;
+    b->fec[ f ].sz += (uint)payload_sz;
+    b->fec[ f ].shred_sz[ idx%FD_FEC_SHRED_CNT ] = (ushort)payload_sz;
+    b->fec[ f ].data_complete = !!( shred->data.flags & FD_SHRED_DATA_FLAG_DATA_COMPLETE );
+    b->fec_cnt       = f+1UL;
+    b->parent_slot   = slot-shred->data.parent_off;
+    b->shred_version = shred->version;
+    idx++;
+    off += 2UL+shred_sz;
+  }
+  FD_TEST( idx%FD_FEC_SHRED_CNT==0UL );
+  munmap( (void *)raw, sz );
+}
+
+/* A block with one more transaction **********************************/
+
+/* A block is a sequence of entry batches, each of which starts and ends
+   on a FEC set boundary.  A batch is an entry count and that many
+   entries, or if the count is zero a block marker.  An entry is a hash
+   count (1), a hash and a list of transactions.  Its hash extends the
+   previous entry's: sha256( previous ) without transactions, otherwise
+   sha256( previous || root of the signature tree ). */
+
+struct entry_ref {
+  ulong hash_off;
+  ulong txn_cnt;
+  ulong txn0_off; /* first transaction */
+  ulong txn0_sz;
+};
+typedef struct entry_ref entry_ref_t;
+
+static ulong
+block_entries( block_t const * b,
+               entry_ref_t *   out,
+               ulong           max,
+               ulong *         out_footer_fec ) {
+  ulong cnt   = 0UL;
+  ulong off   = 0UL;
+  *out_footer_fec = ULONG_MAX;
+  for( ulong f=0UL; f<b->fec_cnt; ) {
+    ulong end = off;
+    ulong f1  = f;
+    do end += b->fec[ f1 ].sz; while( !b->fec[ f1++ ].data_complete );
+    ulong n = FD_LOAD( ulong, b->mem+off );
+    ulong p = off+8UL;
+    if( !n ) {
+      fd_block_marker_t marker[ 1 ];
+      if( !fd_block_marker_de( marker, b->mem+off, end-off ) && marker->kind==FD_BLOCK_MARKER_KIND_FOOTER ) *out_footer_fec = f;
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      FD_TEST( cnt<max && p+48UL<=end );
+      FD_TEST( FD_LOAD( ulong, b->mem+p )==1UL );
+      entry_ref_t * e = &out[ cnt++ ];
+      e->hash_off = p+8UL;
+      e->txn_cnt  = FD_LOAD( ulong, b->mem+p+40UL );
+      p += 48UL;
+      for( ulong t=0UL; t<e->txn_cnt; t++ ) {
+        uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+        ulong txn_sz = 0UL;
+        FD_TEST( fd_txn_parse_core( b->mem+p, fd_ulong_min( FD_TXN_MTU, end-p ), txn_mem, NULL, &txn_sz ) );
+        if( !t ) { e->txn0_off = p; e->txn0_sz = txn_sz; }
+        p += txn_sz;
+      }
+    }
+    FD_TEST( p<=end );
+    off = end;
+    f   = f1;
+  }
+  FD_TEST( *out_footer_fec!=ULONG_MAX );
+  return cnt;
+}
+
+static void
+entry_hash( uchar         out[ 32 ],
+            uchar const * prev,
+            uchar const * txn,
+            ulong         txn_sz ) {
+  uchar buf[ 64 ];
+  memcpy( buf, prev, 32UL );
+  if( !txn ) { fd_sha256_hash( buf, 32UL, out ); return; }
+  uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+  FD_TEST( fd_txn_parse( txn, txn_sz, txn_mem, NULL ) );
+  fd_txn_t const * t = (fd_txn_t const *)txn_mem;
+  static uchar tree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( 0 ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+  fd_bmtree_commit_t * tree = fd_bmtree_commit_init( tree_mem, 32UL, 1UL, 0UL );
+  for( ulong i=0UL; i<t->signature_cnt; i++ ) {
+    fd_bmtree_node_t leaf[ 1 ];
+    fd_bmtree_hash_leaf( leaf, txn+t->signature_off+64UL*i, 64UL, 1UL );
+    fd_bmtree_commit_append( tree, leaf, 1UL );
+  }
+  memcpy( buf+32, fd_bmtree_commit_fini( tree ), 32UL );
+  fd_sha256_hash( buf, 64UL, out );
+}
+
+/* Copies src to dst with an entry batch in front of the footer that
+   holds one transaction, the first one of block from. */
+static void
+block_add_copy( block_t *       dst,
+                block_t const * src,
+                block_t const * from ) {
+  static entry_ref_t e[ FD_MAX_TXN_PER_SLOT+64UL ];
+  ulong const e_max = sizeof(e)/sizeof(e[ 0 ]);
+
+  ulong footer_fec;
+  ulong e_cnt = block_entries( from, e, e_max, &footer_fec );
+  ulong pick  = 0UL;
+  while( pick<e_cnt && !e[ pick ].txn_cnt ) pick++;
+  FD_TEST( pick<e_cnt );
+  uchar txn[ FD_TXN_MTU ];
+  ulong txn_sz = e[ pick ].txn0_sz;
+  memcpy( txn, from->mem+e[ pick ].txn0_off, txn_sz );
+
+  e_cnt = block_entries( src, e, e_max, &footer_fec );
+  FD_TEST( e_cnt>=2UL && !e[ e_cnt-1UL ].txn_cnt );
+  uchar const * last = src->mem+e[ e_cnt-2UL ].hash_off;
+  uchar         tick[ 32 ];
+  entry_hash( tick, last, NULL, 0UL );
+  FD_TEST( !memcmp( tick, src->mem+e[ e_cnt-1UL ].hash_off, 32UL ) ); /* entry_hash is right about the original block */
+
+  ulong batch_sz = 8UL+48UL+txn_sz;
+  *dst     = *src;
+  dst->mem = malloc( src->sz+batch_sz );
+  FD_TEST( dst->mem );
+  FD_TEST( src->fec_cnt<FEC_MAX );
+  ulong at = (ulong)( src->fec[ footer_fec ].data-src->mem );
+  FD_TEST( e[ e_cnt-2UL ].hash_off<at && at<e[ e_cnt-1UL ].hash_off );
+
+  memcpy( dst->mem, src->mem, at );
+  uchar * p   = dst->mem+at;
+  ulong   one = 1UL;
+  memcpy( p,      &one, 8UL );
+  memcpy( p+ 8UL, &one, 8UL );
+  entry_hash( p+16UL, last, txn, txn_sz );
+  memcpy( p+48UL, &one, 8UL );
+  memcpy( p+56UL, txn, txn_sz );
+  memcpy( p+batch_sz, src->mem+at, src->sz-at );
+  entry_hash( dst->mem+batch_sz+e[ e_cnt-1UL ].hash_off, p+16UL, NULL, 0UL );
+  dst->sz      = src->sz+batch_sz;
+  dst->fec_cnt = src->fec_cnt+1UL;
+
+  memmove( &dst->fec[ footer_fec+1UL ], &src->fec[ footer_fec ], ( src->fec_cnt-footer_fec )*sizeof(fec_t) );
+  memset( &dst->fec[ footer_fec ], 0, sizeof(fec_t) );
+  dst->fec[ footer_fec ].sz            = (uint)batch_sz;
+  dst->fec[ footer_fec ].data_complete = 1;
+  for( ulong left=batch_sz, i=0UL; left; i++ ) {
+    ulong n = fd_ulong_min( left, 900UL );
+    dst->fec[ footer_fec ].shred_sz[ i ] = (ushort)n;
+    left -= n;
+  }
+  ulong off = 0UL;
+  for( ulong f=0UL; f<dst->fec_cnt; f++ ) { dst->fec[ f ].data = dst->mem+off; off += dst->fec[ f ].sz; }
+  FD_TEST( off==dst->sz );
+}
+
+/* Snapshot loader ****************************************************/
+
+static void
+accts_load( fd_accdb_t *             accdb,
+            fd_accdb_fork_id_t       root,
+            fd_stake_delegations_t * delegations,
+            char const *             dir,
+            ulong                    end ) {
+  ulong         sz;
+  uchar const * p0 = map_file( dir, "accts.bin", &sz );
+  FD_TEST( end<=sz );
+  ulong cnt = 0UL;
+  for( uchar const * p=p0; p<p0+end; cnt++ ) {
+    ulong lamports   = FD_LOAD( ulong, p+64UL );
+    ulong executable = FD_LOAD( ulong, p+72UL );
+    ulong data_len   = FD_LOAD( ulong, p+80UL );
+    uchar const * data = p+88UL;
+    if( FD_LIKELY( lamports ) ) {
+      fd_acc_t acc = fd_accdb_write_one( accdb, root, p );
+      memcpy( acc.owner, p+32UL, 32UL );
+      fd_memcpy( acc.data, data, data_len );
+      acc.lamports   = lamports;
+      acc.executable = !!executable;
+      acc.data_len   = data_len;
+      acc.commit     = 1;
+      fd_accdb_unwrite_one( accdb, &acc );
+
+      if( FD_UNLIKELY( !memcmp( p+32UL, fd_solana_stake_program_id.uc, 32UL ) ) ) {
+        fd_stake_state_t const * s = fd_stake_state_view( data, data_len );
+        if( s && s->stake_type==FD_STAKE_STATE_STAKE ) {
+          fd_delegation_t const * d = &s->stake.stake.delegation;
+          fd_stake_delegations_root_update( delegations, fd_type_pun_const( p ), &d->voter_pubkey, d->stake, d->activation_epoch,
+                                            d->deactivation_epoch, s->stake.stake.credits_observed, lamports, (uint)data_len );
+        }
+      }
+    }
+    int busy = 0;
+    if( FD_UNLIKELY( !( cnt&63UL ) ) ) fd_accdb_background( accdb, &busy );
+    p = data+data_len;
+  }
+  munmap( (void *)p0, sz );
+  FD_LOG_NOTICE(( "loaded %lu accounts, %lu MiB", cnt, end>>20 ));
+}
+
+static void
+epoch_schedule_read( fd_accdb_t *          accdb,
+                     fd_accdb_fork_id_t    root,
+                     fd_epoch_schedule_t * out ) {
+  fd_acc_t acc = fd_accdb_read_one( accdb, root, fd_sysvar_epoch_schedule_id.uc );
+  FD_TEST( acc.lamports && acc.data_len>=sizeof(fd_epoch_schedule_t) );
+  memcpy( out, acc.data, sizeof(fd_epoch_schedule_t) );
+  fd_accdb_unread_one( accdb, &acc );
+}
+
+/* The capture lists active features without their activation slots. */
+static void
+features_load( fd_accdb_t *                       accdb,
+               fd_accdb_fork_id_t                 root,
+               fd_exec_test_feature_set_t const * set ) {
+  for( ulong i=0UL; i<set->features_count; i++ ) {
+    fd_feature_id_t const * id = fd_feature_id_query( set->features[ i ] );
+    if( !id || fd_accdb_exists( accdb, root, id->id.uc ) ) continue;
+    fd_feature_t feature = { .is_active = 1, .activation_slot = 0UL };
+    fd_acc_t     acc     = fd_accdb_write_one( accdb, root, id->id.uc );
+    memcpy( acc.data, &feature, sizeof(feature) );
+    memcpy( acc.owner, fd_solana_feature_program_id.uc, 32UL );
+    acc.data_len   = sizeof(feature);
+    acc.lamports   = 100000000UL;
+    acc.executable = 0;
+    acc.commit     = 1;
+    fd_accdb_unwrite_one( accdb, &acc );
+  }
+}
+
+/* One fork per recent blockhash, the root last.  What the status cache
+   of the real snapshot says about earlier blocks is not known. */
+static fd_txncache_fork_id_t
+txncache_load( fd_txncache_t *                              txncache,
+               fd_exec_test_blockhash_queue_entry_t const * hash,
+               ulong                                        hash_cnt ) {
+  fd_txncache_reset( txncache );
+  fd_txncache_fork_id_t fork = { .val = USHORT_MAX };
+  for( ulong i=hash_cnt-fd_ulong_min( hash_cnt, 151UL ); i<hash_cnt; i++ ) {
+    int first = fork.val==USHORT_MAX;
+    fork = fd_txncache_attach_child( txncache, fork );
+    fd_txncache_finalize_fork( txncache, fork, 0UL, hash[ i ].blockhash );
+    if( !first ) fd_txncache_advance_root( txncache, fork );
+  }
+  return fork;
+}
+
+static void
+vote_stakes_fill( fd_snapshot_manifest_epoch_stakes_t *    out,
+                  ulong                                    epoch,
+                  fd_exec_test_prev_vote_account_t const * va,
+                  ulong                                    cnt,
+                  uchar const *                            bls ) {
+  out->epoch           = epoch;
+  out->vote_stakes_len = cnt;
+  FD_TEST( cnt<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_snapshot_manifest_vote_stakes_t * v = &out->vote_stakes[ i ];
+    FD_TEST( va[ i ].version==FD_EXEC_TEST_VOTE_ACCOUNT_VERSION_V4 );
+    memcpy( v->vote,                 va[ i ].address,     32UL );
+    memcpy( v->identity,             va[ i ].node_pubkey, 32UL );
+    memcpy( v->commission_inflation, va[ i ].inflation_rewards_collector.size==32U ? va[ i ].inflation_rewards_collector.bytes : va[ i ].address,     32UL );
+    memcpy( v->commission_block,     va[ i ].block_revenue_collector.size    ==32U ? va[ i ].block_revenue_collector.bytes     : va[ i ].node_pubkey, 32UL );
+    if( bls ) {
+      FD_TEST( !memcmp( bls+BLS_REC_SZ*i, va[ i ].address, 32UL ) );
+      v->has_identity_bls = 1;
+      memcpy( v->identity_bls, bls+BLS_REC_SZ*i+72UL, 48UL );
+    }
+    v->stake                     = va[ i ].stake;
+    v->commission                = (ushort)va[ i ].commission_bps;
+    v->commission_block_bps      = (ushort)va[ i ].block_revenue_commission_bps;
+    v->pending_delegator_rewards = va[ i ].pending_delegator_rewards;
+    FD_TEST( va[ i ].epoch_credits_count<=FD_EPOCH_CREDITS_MAX );
+    v->epoch_credits_history_len = va[ i ].epoch_credits_count;
+    for( ulong j=0UL; j<va[ i ].epoch_credits_count; j++ ) {
+      v->epoch_credits[ j ] = (epoch_credits_t){ .epoch        = va[ i ].epoch_credits[ j ].epoch,
+                                                 .credits      = va[ i ].epoch_credits[ j ].credits,
+                                                 .prev_credits = va[ i ].epoch_credits[ j ].prev_credits };
+    }
+    out->total_stake += va[ i ].stake;
+  }
+}
+
+/* Fills the manifest of the snapshot at the parent of the capture's
+   first block.  bb describes that block's bank before execution. */
+static void
+manifest_fill( fd_snapshot_manifest_t *          m,
+               fd_exec_test_block_bank_t const * bb,
+               uchar const *                     bls,
+               ulong                             bls_cnt,
+               fd_accdb_t *                      accdb,
+               fd_accdb_fork_id_t                accdb_root,
+               fd_txncache_fork_id_t             txncache_root,
+               ushort                            shred_version ) {
+  memset( m, 0, sizeof(*m) );
+  m->slot                  = bb->parent_slot;
+  m->parent_slot           = bb->parent_slot-1UL;
+  m->block_height          = bb->block_height-1UL;
+  m->creation_time_seconds = FD_RUNTIME_GENESIS_CREATION_TIME_MAINNET;
+  m->capitalization        = bb->capitalization;
+  m->signature_count       = bb->parent_signature_count;
+  m->lamports_per_signature = bb->rbh_lamports_per_signature;
+  memcpy( m->bank_hash, bb->parent_bank_hash, 32UL );
+  m->has_accounts_lthash = 1;
+  memcpy( m->accounts_lthash, bb->parent_lt_hash, 2048UL );
+  m->has_block_id = 1;
+  memcpy( m->block_id, rows[ 0 ].parent_block_id.uc, 32UL );
+  m->accdb_fork_id    = accdb_root.val;
+  m->txncache_fork_id = txncache_root.val;
+
+  m->inflation_params = (fd_snapshot_manifest_inflation_params_t){
+    .initial = bb->inflation.initial, .terminal = bb->inflation.terminal, .taper = bb->inflation.taper,
+    .foundation = bb->inflation.foundation, .foundation_term = bb->inflation.foundation_term };
+
+  fd_epoch_schedule_t es[ 1 ];
+  epoch_schedule_read( accdb, accdb_root, es );
+  m->epoch_schedule_params = (fd_snapshot_manifest_epoch_schedule_params_t){
+    .slots_per_epoch = es->slots_per_epoch, .leader_schedule_slot_offset = es->leader_schedule_slot_offset, .warmup = es->warmup,
+    .first_normal_epoch = es->first_normal_epoch, .first_normal_slot = es->first_normal_slot };
+
+  m->fee_rate_governor = (fd_snapshot_manifest_fee_rate_governor_t){
+    .target_lamports_per_signature = bb->fee_rate_governor.target_lamports_per_signature,
+    .target_signatures_per_slot    = bb->fee_rate_governor.target_signatures_per_slot,
+    .min_lamports_per_signature    = bb->fee_rate_governor.min_lamports_per_signature,
+    .max_lamports_per_signature    = bb->fee_rate_governor.max_lamports_per_signature,
+    .burn_percent                  = (uchar)bb->fee_rate_governor.burn_percent };
+
+  m->blockhashes_len = bb->blockhash_queue_count;
+  FD_TEST( m->blockhashes_len<=FD_BLOCKHASHES_MAX );
+  for( ulong i=0UL; i<m->blockhashes_len; i++ ) {
+    memcpy( m->blockhashes[ i ].hash, bb->blockhash_queue[ i ].blockhash, 32UL );
+    m->blockhashes[ i ].lamports_per_signature = bb->blockhash_queue[ i ].lamports_per_signature;
+    m->blockhashes[ i ].hash_index             = i;
+  }
+
+  /* Slot times follow from the features unless none of them applies */
+  fd_features_t features[ 1 ];
+  fd_features_disable_all( features );
+  fd_features_restore( features, accdb, accdb_root, m->slot, es );
+  fd_slot_params_t dflt = FD_SLOT_PARAMS_400MS;
+  dflt.ns_per_slot    = FD_LOAD( ulong, bb->ns_per_slot );
+  dflt.slots_per_year = (double)SECONDS_PER_YEAR*1e9/(double)dflt.ns_per_slot;
+  fd_slot_params_t sp = fd_slot_params_lookup( &dflt, features, es, m->slot );
+  FD_TEST( sp.ns_per_slot==FD_LOAD( ulong, bb->ns_per_slot ) );
+  m->ns_per_slot         = sp.ns_per_slot;
+  m->slots_per_year      = sp.slots_per_year;
+  m->has_hashes_per_tick = 1;
+  m->hashes_per_tick     = sp.hashes_per_tick;
+  m->ticks_per_slot      = 64UL;
+  m->tick_height         = m->max_tick_height = ( m->slot+1UL )*64UL;
+
+  /* The capture does not have the list of hard forks.  What depends on
+     it are the last one's slot, which programs can ask for, and the
+     shred version it hashes to, which footer certificates sign. */
+  fd_acc_t restart = fd_accdb_read_one( accdb, accdb_root, fd_sysvar_last_restart_slot_id.uc );
+  FD_TEST( restart.lamports && restart.data_len>=8UL );
+  m->hard_forks[ 0 ].slot = FD_LOAD( ulong, restart.data );
+  fd_accdb_unread_one( accdb, &restart );
+  fd_hash_t genesis_hash;
+  FD_TEST( fd_base58_decode_32( MAINNET_GENESIS_HASH, genesis_hash.uc ) );
+  m->hard_fork_cnt = 1UL;
+  while( compute_shred_version( genesis_hash.uc, m->hard_forks, 1UL )!=shred_version ) m->hard_forks[ 0 ].cnt++;
+
+  for( ulong i=0UL; i<FD_RUNTIME_MANIFEST_EPOCH_STAKES_LEN; i++ ) m->epoch_stakes[ i ].epoch = ULONG_MAX;
+  ulong epoch = fd_slot_to_epoch( es, m->slot, NULL );
+  FD_TEST( epoch>3UL && fd_slot_to_epoch( es, bb->slot+SLOT_MAX, NULL )==epoch );
+  FD_TEST( fd_slot_to_leader_schedule_epoch( es, m->slot )==epoch+1UL );
+  FD_TEST( bls_cnt==bb->vote_accounts_t_2_count );
+  vote_stakes_fill( &m->epoch_stakes[ 3 ], epoch,     bb->vote_accounts_t_2, bb->vote_accounts_t_2_count, bls  );
+  vote_stakes_fill( &m->epoch_stakes[ 4 ], epoch+1UL, bb->vote_accounts_t_1, bb->vote_accounts_t_1_count, NULL );
+}
+
+/* Links **************************************************************/
+
+struct out_link {
+  fd_topo_link_t * link;
+  fd_wksp_t *      mem;
+  ulong            chunk0;
+  ulong            wmark;
+  ulong            chunk;
+  ulong            seq;
+};
+typedef struct out_link out_link_t;
+
+static out_link_t
+out_link( char const * name ) {
+  fd_topo_t * topo = &config->topo;
+  ulong idx = fd_topo_find_link( topo, name, 0UL );
+  FD_TEST( idx!=ULONG_MAX );
+  fd_topo_link_t * link = &topo->links[ idx ];
+  out_link_t out = { .link = link, .mem = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp };
+  out.chunk0 = out.chunk = fd_dcache_compact_chunk0( out.mem, link->dcache );
+  out.wmark  = fd_dcache_compact_wmark( out.mem, link->dcache, link->mtu );
+  return out;
+}
+
+static inline void *
+out_buf( out_link_t * out ) {
+  return fd_chunk_to_laddr( out->mem, out->chunk );
+}
+
+static void
+out_publish( out_link_t * out,
+             ulong        sig,
+             ulong        sz,
+             ulong        meta_sz ) {
+  ulong depth = fd_mcache_depth( out->link->mcache );
+  fd_mcache_publish( out->link->mcache, depth, out->seq, sig, out->chunk, meta_sz, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  out->seq   = fd_seq_inc( out->seq, 1UL );
+  fd_mcache_seq_update( fd_mcache_seq_laddr( out->link->mcache ), out->seq );
+  out->chunk = fd_dcache_compact_next( out->chunk, sz, out->chunk0, out->wmark );
+}
+
+/* Children ***********************************************************/
+
+static void
+childs_check( void ) {
+  for( ulong i=0UL; i<child_cnt; i++ ) {
+    int status;
+    if( childs[ i ].pid<=0 ) continue; /* a thread */
+    if( FD_UNLIKELY( waitpid( childs[ i ].pid, &status, WNOHANG )==childs[ i ].pid ) ) {
+      childs[ i ].pid = -1;
+      FD_LOG_ERR(( "tile %s:%lu ended (%s %d)", childs[ i ].name, childs[ i ].kind_id,
+                   WIFSIGNALED( status ) ? "signal" : "exit code", WIFSIGNALED( status ) ? WTERMSIG( status ) : WEXITSTATUS( status ) ));
+    }
+  }
+}
+
+static pid_t owner; /* the process that runs the cleanup */
+
+static void
+childs_stop( void ) {
+  if( getpid()!=owner ) return;
+  for( ulong i=0UL; i<child_cnt; i++ ) if( childs[ i ].pid>0 ) (void)kill( childs[ i ].pid, SIGKILL );
+  for( ulong i=0UL; i<child_cnt; i++ ) if( childs[ i ].pid>0 ) (void)waitpid( childs[ i ].pid, NULL, 0 );
+  child_cnt = 0UL;
+}
+
+/* Continues in a child that is the first process of a PID namespace, so
+   that no tile outlives the test however it ends.  Tiles cannot see to
+   that themselves: the kernel forgets PR_SET_PDEATHSIG when a process
+   changes its user, which entering the sandbox does. */
+static void
+continue_in_namespace( void ) {
+  if( FD_UNLIKELY( unshare( CLONE_NEWPID ) ) ) FD_LOG_ERR(( "unshare(CLONE_NEWPID) failed (%i-%s), run as root", errno, fd_io_strerror( errno ) ));
+  int alive[ 2 ];
+  FD_TEST( !pipe( alive ) );
+  pid_t child = fork();
+  FD_TEST( child>=0 );
+  if( !child ) {
+    FD_TEST( !prctl( PR_SET_PDEATHSIG, SIGKILL ) );
+    /* The parent is in another namespace, getppid does not tell whether
+       it died before the line above.  The pipe does. */
+    FD_TEST( !close( alive[ 1 ] ) );
+    struct pollfd p = { .fd = alive[ 0 ], .events = POLLIN };
+    if( poll( &p, 1UL, 0 ) ) _exit( 1 );
+    FD_TEST( !close( alive[ 0 ] ) );
+    return;
+  }
+  int status;
+  while( child!=waitpid( child, &status, 0 ) ) FD_TEST( errno==EINTR );
+  _exit( WIFEXITED( status ) ? WEXITSTATUS( status ) : 128+WTERMSIG( status ) );
+}
+
+static void
+pin( ulong i ) {
+  if( !cpu_cnt ) return;
+  cpu_set_t set[ 1 ];
+  CPU_ZERO( set );
+  CPU_SET( (ulong)cpus[ i%cpu_cnt ], set );
+  if( FD_UNLIKELY( sched_setaffinity( 0, sizeof(set), set ) ) ) FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", cpus[ i%cpu_cnt ], errno, fd_io_strerror( errno ) ));
+}
+
+static fd_topo_run_tile_t
+tile_run_of( char const * name ) {
+  for( ulong i=0UL; TILES[ i ]; i++ ) if( !strcmp( TILES[ i ]->name, name ) ) return *TILES[ i ];
+  FD_LOG_ERR(( "no tile %s", name ));
+}
+
+static int
+tile_wanted( fd_topo_tile_t const * tile ) {
+  return !strcmp( tile->name, "accdb" ) || !strcmp( tile->name, "replay" ) || !strcmp( tile->name, "execrp" ) || !strcmp( tile->name, "jit" );
+}
+
+/* Leaves the tile the descriptors that the validator's launcher gives it. */
+static void
+fds_trim( char const * name ) {
+  int is_replay = !strcmp( name, "replay" );
+  int is_execrp = !strcmp( name, "execrp" );
+  int is_accdb  = !strcmp( name, "accdb"  );
+  DIR * dir = opendir( "/proc/self/fd" );
+  FD_TEST( dir );
+  int   drop[ 64 ];
+  ulong drop_cnt = 0UL;
+  for( struct dirent const * e; (e=readdir( dir )); ) {
+    if( e->d_name[ 0 ]=='.' ) continue;
+    int fd   = atoi( e->d_name );
+    int keep = fd==2 || fd==fd_log_private_logfile_fd() || fd==dirfd( dir ) ||
+               ( fd==FD_ACCDB_FD_RW          && ( is_replay || is_execrp || is_accdb ) ) ||
+               ( fd==FD_STAKE_DELEGATIONS_FD && ( is_replay || is_execrp ) ) ||
+               ( fd==FD_VOTE_STAKES_FD       && ( is_replay || is_execrp ) ) ||
+               ( fd==FD_TXNCACHE_FD          && ( is_replay || is_execrp ) ) ||
+               ( fd==FD_EPOCH_CREDITS_FD     && is_replay ) ||
+               ( fd==FD_COST_TRACKER_FD      && is_replay ) ||
+               ( fd==FD_STORE_FD_RO          && is_replay );
+    if( keep ) continue;
+    FD_TEST( drop_cnt<64UL );
+    drop[ drop_cnt++ ] = fd;
+  }
+  FD_TEST( !closedir( dir ) );
+  for( ulong i=0UL; i<drop_cnt; i++ ) FD_TEST( !close( drop[ i ] ) );
+}
+
+/* With threads set the tiles are threads of this process and not
+   sandboxed, as in the backtest command. */
+struct thread_arg { fd_topo_tile_t * tile; ulong idx; int sandbox; };
+
+static int
+tile_process( void * _arg ) {
+  struct thread_arg * arg  = _arg;
+  fd_topo_t *         topo = &config->topo;
+  FD_TEST( !prctl( PR_SET_PDEATHSIG, SIGKILL ) );
+  if( getppid()!=owner ) _exit( 1 );
+  pin( arg->idx );
+  /* The tile maps what it uses itself, read-only where it should */
+  fd_topo_leave_workspaces( topo );
+  fds_trim( arg->tile->name );
+  fd_topo_run_tile( topo, arg->tile, arg->sandbox, 0, FD_TOPO_CORE_DUMP_LEVEL_DISABLED, config->uid, config->gid, -1,
+                    (fd_topo_run_tile_t[ 1 ]){ tile_run_of( arg->tile->name ) } );
+  _exit( 1 );
+}
+
+static void *
+tile_thread( void * _arg ) {
+  struct thread_arg * arg  = _arg;
+  fd_topo_tile_t *    tile = arg->tile;
+  fd_topo_run_tile_t  run  = tile_run_of( tile->name );
+  pin( arg->idx );
+  fd_log_thread_set( tile->name );
+  fd_metrics_register( tile->metrics );
+  if( run.privileged_init   ) run.privileged_init  ( &config->topo, tile );
+  if( run.unprivileged_init ) run.unprivileged_init( &config->topo, tile );
+  run.run( &config->topo, tile );
+  FD_LOG_ERR(( "tile %s:%lu returned", tile->name, tile->kind_id ));
+}
+
+static void
+tiles_start( int threads,
+             int sandbox ) {
+  fd_topo_t * topo = &config->topo;
+  static struct thread_arg args[ CHILD_MAX ];
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t * tile = &topo->tiles[ i ];
+    if( !tile_wanted( tile ) ) continue;
+    FD_TEST( child_cnt<CHILD_MAX );
+    ulong k = child_cnt++;
+    childs[ k ] = (struct child){ .pid = -1, .name = tile->name, .kind_id = tile->kind_id };
+    if( threads ) {
+      args[ k ] = (struct thread_arg){ .tile = tile, .idx = k+1UL };
+      pthread_t thread;
+      FD_TEST( !pthread_create( &thread, NULL, tile_thread, &args[ k ] ) );
+      continue;
+    }
+    /* A stack of its own: the sandbox does not let one grow */
+    uchar * stack = mmap( NULL, FD_TILE_PRIVATE_STACK_SZ, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK|MAP_POPULATE, -1, 0 );
+    FD_TEST( stack!=MAP_FAILED );
+    args[ k ] = (struct thread_arg){ .tile = tile, .idx = k+1UL, .sandbox = sandbox };
+    childs[ k ].pid = clone( tile_process, stack+FD_TILE_PRIVATE_STACK_SZ, SIGCHLD, &args[ k ] );
+    FD_TEST( childs[ k ].pid>0 );
+    FD_TEST( !munmap( stack, FD_TILE_PRIVATE_STACK_SZ ) ); /* the child has a copy */
+  }
+}
+
+/* Setup **************************************************************/
+
+static void
+config_build( char const * work_dir,
+              ulong        execrp_cnt,
+              char const * vm_mode,
+              char const * jit_lib,
+              ulong        jit_cnt,
+              int          token_fastpath ) {
+  struct passwd const * pw = getpwuid( getuid() );
+  char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
+  static char toml[ 8192 ];
+  ulong len;
+  FD_TEST( fd_cstr_printf_check( toml, sizeof(toml), &len,
+    "name = \"mtreplay\"\n"
+    "user = \"%s\"\n"
+    "telemetry = false\n"
+    "[paths]\n    base = \"%s\"\n    identity_key = \"%s/identity.json\"\n"
+    "[gossip]\n    entrypoints = [ \"127.0.0.1:8001\" ]\n" /* boot from a snapshot, not from genesis */
+    "[layout]\n    affinity = \"f63\"\n    execrp_tile_count = %lu\n"
+    "[accounts]\n    max_accounts = 1000000\n    cache_size_gib = 4\n"
+    "[runtime]\n    max_live_slots = 32\n    program_cache_size_mib = 1024\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = 128\n"
+    "[tiles]\n    [tiles.gui]\n        enabled = false\n    [tiles.rpc]\n        enabled = false\n    [tiles.shred]\n        shred_cache_size_mib = 256\n"
+    "[development]\n"
+    "    [development.genesis]\n        max_file_size_mib = 1\n"
+    "    [development.accdb]\n        partition_size_gib = 1\n"
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 512\n        token_cpi_fastpath = %s\n",
+    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false" ) );
+  fd_config_file_t dflt = fd_config_file_default();
+  fd_config_load( 0, (char const *)dflt.data, dflt.data_sz, NULL, NULL, 0UL, toml, len, "test_replay_multitile", config, 1 );
+  fd_action_backtest.topo( config );
+}
+
+/* fd_shmem_join locks what it maps.  That is right for a validator, but
+   here it would allocate all workspaces in full.  From here on mlock
+   does nothing and reports success, in the tiles as well. */
+static void
+no_mlock( void ) {
+  struct sock_filter f[] = {
+    BPF_STMT( BPF_LD|BPF_W|BPF_ABS, offsetof( struct seccomp_data, nr ) ),
+    BPF_JUMP( BPF_JMP|BPF_JEQ|BPF_K, SYS_mlock, 0, 1 ),
+    BPF_STMT( BPF_RET|BPF_K, SECCOMP_RET_ERRNO ),
+    BPF_STMT( BPF_RET|BPF_K, SECCOMP_RET_ALLOW ),
+  };
+  struct sock_fprog prog = { .len = sizeof(f)/sizeof(f[ 0 ]), .filter = f };
+  FD_TEST( !prctl( PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0 ) );
+  FD_TEST( !prctl( PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog ) );
+}
+
+/* Like fd_topo_create_workspace, but leaves it to the kernel to allocate
+   pages when they are first used.  Most of the 10 GiB never are. */
+static void
+workspace_create( char const *     shmem_path,
+                  fd_topo_t *      topo,
+                  fd_topo_wksp_t * wksp ) {
+  char name[ PATH_MAX ];
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( name, PATH_MAX, NULL, "%s_%s.wksp", topo->app_name, wksp->name ) );
+  FD_TEST( fd_cstr_printf_check( path, PATH_MAX, NULL, "%s/.normal/%s", shmem_path, name ) );
+  int fd = open( path, O_RDWR|O_CREAT|O_EXCL, S_IRUSR|S_IWUSR );
+  if( FD_UNLIKELY( fd<0 ) ) FD_LOG_ERR(( "open(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+  FD_TEST( !ftruncate( fd, (long)( wksp->page_cnt*wksp->page_sz ) ) && !close( fd ) );
+  void * shmem = fd_shmem_join( name, FD_SHMEM_JOIN_MODE_READ_WRITE, 0, NULL, NULL, NULL );
+  FD_TEST( shmem );
+  fd_wksp_t * join = fd_wksp_join( fd_wksp_new( shmem, name, 0U, wksp->part_max, wksp->total_footprint ) );
+  FD_TEST( join );
+  if( wksp->known_footprint ) FD_TEST( fd_wksp_alloc( join, fd_topo_workspace_align(), wksp->known_footprint, 1UL ) );
+  fd_wksp_leave( join );
+  FD_TEST( !fd_shmem_leave( shmem, NULL, NULL ) );
+}
+
+static void
+workspaces_create( char const * shmem_path ) {
+  fd_topo_t * topo = &config->topo;
+  int need[ FD_TOPO_MAX_WKSPS ] = {0};
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t const * tile = &topo->tiles[ i ];
+    if( !tile_wanted( tile ) ) continue;
+    for( ulong j=0UL; j<tile->uses_obj_cnt; j++ ) need[ topo->objs[ tile->uses_obj_id[ j ] ].wksp_id ] = 1;
+  }
+  ulong tot = 0UL;
+  for( ulong i=0UL; i<topo->wksp_cnt; i++ ) {
+    fd_topo_wksp_t * wksp = &topo->workspaces[ i ];
+    if( !need[ i ] ) continue;
+    wksp->page_cnt = wksp->page_cnt*wksp->page_sz/FD_SHMEM_NORMAL_PAGE_SZ;
+    wksp->page_sz  = FD_SHMEM_NORMAL_PAGE_SZ;
+    tot += wksp->page_cnt*wksp->page_sz;
+    FD_LOG_INFO(( "workspace %s: %lu MiB", wksp->name, wksp->page_cnt*wksp->page_sz>>20 ));
+  }
+  FD_LOG_NOTICE(( "creating workspaces of %lu MiB", tot>>20 ));
+  for( ulong i=0UL; i<topo->wksp_cnt; i++ ) {
+    fd_topo_wksp_t * wksp = &topo->workspaces[ i ];
+    if( !need[ i ] ) continue;
+    workspace_create( shmem_path, topo, wksp );
+    fd_topo_join_workspace( topo, wksp, FD_SHMEM_JOIN_MODE_READ_WRITE, 0 );
+    fd_topo_wksp_new( topo, wksp, CALLBACKS );
+    fd_topo_workspace_fill( topo, wksp );
+  }
+}
+
+static void
+workspaces_unlink( void ) {
+  if( getpid()!=owner ) return;
+  fd_topo_t * topo = &config->topo;
+  for( ulong i=0UL; i<topo->wksp_cnt; i++ ) {
+    fd_topo_wksp_t * wksp = &topo->workspaces[ i ];
+    if( wksp->page_sz!=FD_SHMEM_NORMAL_PAGE_SZ || !wksp->wksp ) continue;
+    char name[ PATH_MAX ];
+    FD_TEST( fd_cstr_printf_check( name, PATH_MAX, NULL, "%s_%s.wksp", topo->app_name, wksp->name ) );
+    (void)fd_shmem_unlink( name, wksp->page_sz );
+  }
+}
+
+static void
+identity_write( void ) {
+  uchar key[ 64 ];
+  FD_TEST( fd_rng_secure( key, 32UL ) );
+  fd_sha512_t sha[ 1 ];
+  FD_TEST( fd_ed25519_public_from_private( key+32, key, fd_sha512_join( fd_sha512_new( sha ) ) ) );
+  int fd = open( config->paths.identity_key, O_CREAT|O_TRUNC|O_WRONLY, 0600 );
+  FD_TEST( fd>=0 );
+  FD_TEST( dprintf( fd, "[" )==1 );
+  for( ulong i=0UL; i<64UL; i++ ) FD_TEST( dprintf( fd, i ? ",%u" : "%u", (uint)key[ i ] )>0 );
+  FD_TEST( dprintf( fd, "]" )==1 && !close( fd ) );
+}
+
+static ulong
+tile_metric( char const * name,
+             ulong        off ) {
+  fd_topo_t * topo = &config->topo;
+  ulong       sum  = 0UL;
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    if( !strcmp( topo->tiles[ i ].name, name ) ) sum += FD_VOLATILE_CONST( fd_metrics_tile( topo->tiles[ i ].metrics )[ off ] );
+  }
+  return sum;
+}
+
+/* Replay *************************************************************/
+
+struct player {
+  out_link_t      repair[ 1 ];
+  fd_store_t *    store;
+  fd_store_map_t  store_map[ 1 ];
+
+  /* What replay publishes about transactions.  This process reads along
+     without holding replay back. */
+  fd_frag_meta_t const * txn_mcache;
+  fd_wksp_t *            txn_mem;
+  ulong                  txn_seq;
+  ulong                  txn_lost;
+  FILE *                 txn_file;
+  struct {
+    ulong cnt;
+    long  wait;     /* parsed until handed to a tile */
+    long  handover; /* handed out until started, and done until known to replay */
+    long  load;
+    long  check;
+    long  exec;
+    long  commit;
+  } stage;
+
+  fd_frag_meta_t const * slot_mcache;
+  fd_wksp_t *            slot_mem;
+  ulong                  slot_seq;
+  ulong *                slot_fseq;
+};
+typedef struct player player_t;
+
+/* Publishes a block as repair does.  variant tells apart two versions
+   of a slot. */
+static void
+play_block( player_t *         pl,
+            block_t const *    b,
+            fd_hash_t const *  block_id,
+            fd_hash_t const *  parent_block_id,
+            int                is_known,
+            ulong              variant ) {
+  for( ulong f=0UL; f<b->fec_cnt; f++ ) {
+    fec_t const * fec = &b->fec[ f ];
+    fd_hash_t     mr  = { .ul = { b->slot, f, variant, 0x6d74UL } };
+
+    uint    data_idx;
+    uchar * data = fd_store_fec_data_reserve( pl->store, FD_STORE_FD_RW, &data_idx, NULL );
+    FD_TEST( data && fec->sz<=pl->store->fec_data_max );
+    fd_memcpy( data, fec->data, fec->sz );
+    fd_store_fec_t * ele;
+    FD_TEST( !fd_store_insert( pl->store, pl->store_map, &mr, b->slot, 0UL, data_idx, fec->sz, fec->shred_sz, &ele ) && ele );
+
+    fd_repair_out_fec_t * msg = out_buf( pl->repair );
+    memset( msg, 0, sizeof(*msg) );
+    msg->slot            = b->slot;
+    msg->fec_set_idx     = (uint)( f*FD_FEC_SHRED_CNT );
+    msg->mr              = mr;
+    msg->parent_slot     = b->parent_slot;
+    msg->parent_block_id = *parent_block_id;
+    msg->is_known        = !!is_known;
+    msg->data_complete   = !!fec->data_complete;
+    msg->slot_complete   = f+1UL==b->fec_cnt;
+    if( is_known || msg->slot_complete ) msg->block_id = *block_id;
+    msg->highest_fec_complete_slot = b->slot;
+    out_publish( pl->repair, REPAIR_SIG_FEC, sizeof(*msg), sizeof(*msg) );
+  }
+}
+
+static void
+play_txns( player_t * pl ) {
+  ulong depth = fd_mcache_depth( pl->txn_mcache );
+  for(;;) {
+    fd_frag_meta_t const * m = pl->txn_mcache+fd_mcache_line_idx( pl->txn_seq, depth );
+    ulong seq = fd_frag_meta_seq_query( m );
+    if( FD_LIKELY( seq!=pl->txn_seq ) ) {
+      if( FD_LIKELY( fd_seq_lt( seq, pl->txn_seq ) ) ) return;
+      pl->txn_lost += fd_seq_diff( seq, pl->txn_seq )>0L ? (ulong)fd_seq_diff( seq, pl->txn_seq ) : 0UL;
+      pl->txn_seq   = seq;
+      continue;
+    }
+    FD_COMPILER_MFENCE();
+    ulong sig = m->sig;
+    static fd_replay_txn_executed_t t[ 1 ];
+    if( FD_LIKELY( sig==REPLAY_SIG_TXN_EXECUTED ) ) memcpy( t, fd_chunk_to_laddr_const( pl->txn_mem, m->chunk ), sizeof(*t) );
+    FD_COMPILER_MFENCE();
+    if( FD_UNLIKELY( fd_frag_meta_seq_query( m )!=pl->txn_seq ) ) continue;
+    pl->txn_seq = fd_seq_inc( pl->txn_seq, 1UL );
+    if( FD_UNLIKELY( sig!=REPLAY_SIG_TXN_EXECUTED ) ) continue;
+    int timed = t->tick_commit_end!=LONG_MAX && t->tick_exec_start!=LONG_MAX;
+    if( pl->txn_file ) {
+      fprintf( pl->txn_file, "%lu %lu %d %d %lu %ld %ld %ld %ld\n", t->slot, t->index_in_slot, t->txn_err, t->is_committable, t->exec_tile_idx,
+               timed ? t->tick_load_start : 0L,                    timed ? t->tick_exec_start-t->tick_load_start : 0L,
+               timed ? t->tick_commit_start-t->tick_exec_start : 0L, timed ? t->tick_commit_end-t->tick_commit_start : 0L );
+    }
+    if( FD_UNLIKELY( !timed ) ) continue;
+    pl->stage.cnt++;
+    pl->stage.wait     += t->tick_exec_disp-t->tick_parsed;
+    pl->stage.handover += ( t->tick_load_start-t->tick_exec_disp )+( t->tick_exec_done-t->tick_commit_end );
+    pl->stage.load     += t->tick_check_start-t->tick_load_start;
+    pl->stage.check    += t->tick_exec_start-t->tick_check_start;
+    pl->stage.exec     += t->tick_commit_start-t->tick_exec_start;
+    pl->stage.commit   += t->tick_commit_end-t->tick_commit_start;
+  }
+}
+
+/* Returns the next message about a slot that completed or died. */
+static void const *
+play_wait( player_t * pl,
+           ulong *    out_sig,
+           long       timeout_ns ) {
+  ulong depth    = fd_mcache_depth( pl->slot_mcache );
+  long  deadline = fd_log_wallclock()+timeout_ns;
+  for( ulong i=0UL;; i++ ) {
+    play_txns( pl );
+    fd_frag_meta_t const * m = pl->slot_mcache+fd_mcache_line_idx( pl->slot_seq, depth );
+    ulong seq = fd_frag_meta_seq_query( m );
+    if( FD_LIKELY( seq==pl->slot_seq ) ) {
+      FD_COMPILER_MFENCE();
+      *out_sig = m->sig;
+      void const * msg = fd_chunk_to_laddr_const( pl->slot_mem, m->chunk );
+      pl->slot_seq = fd_seq_inc( pl->slot_seq, 1UL );
+      fd_fseq_update( pl->slot_fseq, pl->slot_seq );
+      if( *out_sig==REPLAY_SIG_SLOT_COMPLETED || *out_sig==REPLAY_SIG_SLOT_DEAD ) return msg;
+      continue;
+    }
+    if( FD_UNLIKELY( !( i&0xfffffUL ) ) ) {
+      childs_check();
+      if( FD_UNLIKELY( fd_log_wallclock()>deadline ) ) FD_LOG_ERR(( "no progress for %ld s", timeout_ns/(long)1e9 ));
+    }
+    FD_SPIN_PAUSE();
+  }
+}
+
+static fd_replay_slot_completed_t const *
+play_wait_completed( player_t *      pl,
+                     block_t const * b ) {
+  ulong sig;
+  void const * msg = play_wait( pl, &sig, (long)60e9 );
+  if( FD_UNLIKELY( sig==REPLAY_SIG_SLOT_DEAD ) ) {
+    usleep( 50000 );
+    play_txns( pl );
+    if( pl->txn_file ) fclose( pl->txn_file );
+    FD_LOG_ERR(( "slot %lu is dead; transactions so far: %lu succeeded, %lu failed in an instruction, %lu had no valid fee payer, %lu were processed already",
+                 ((fd_replay_slot_dead_t const *)msg)->slot,
+                 tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_SUCCESS_OFF ),
+                 tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_INSTRUCTION_ERROR_OFF ),
+                 tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_INVALID_ACCOUNT_FOR_FEE_OFF ),
+                 tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_ALREADY_PROCESSED_OFF ) ));
+  }
+  FD_TEST( sig==REPLAY_SIG_SLOT_COMPLETED );
+  fd_replay_slot_completed_t const * done = msg;
+  if( FD_UNLIKELY( b && done->slot!=b->slot ) ) FD_LOG_ERR(( "slot %lu completed instead of %lu", done->slot, b->slot ));
+  if( b ) FD_TEST( memmem( b->mem, b->sz, done->bank_hash.uc, 32UL ) );
+  return done;
+}
+
+static int
+cmp_double( void const * a,
+            void const * b ) {
+  double x = *(double const *)a, y = *(double const *)b;
+  return ( x>y )-( x<y );
+}
+
+int
+main( int     argc,
+      char ** argv ) {
+  char const * shmem_path = "/mnt/.fd"; /* fd_boot takes this one too */
+  for( int i=1; i+1<argc; i++ ) if( !strcmp( argv[ i ], "--shmem-path" ) ) shmem_path = argv[ i+1 ];
+  char const * pack     = fd_env_strip_cmdline_cstr ( &argc, &argv, "--pack",           NULL, NULL     );
+  char const * work_dir = fd_env_strip_cmdline_cstr ( &argc, &argv, "--work-dir",       NULL, "/tmp"   );
+  ulong        slot_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--slots",          NULL, 32UL     );
+  ulong        warm_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--warm",           NULL, 0UL      ); /* leave these out of the statistics */
+  ulong        exec_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--execrp",         NULL, 4UL      );
+  ulong        ahead    = fd_env_strip_cmdline_ulong( &argc, &argv, "--ahead",          NULL, 8UL      ); /* blocks published ahead of replay */
+  char const * vm_mode  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--vm-mode",        NULL, "interp" );
+  char const * jit_lib  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--jit-lib",        NULL, ""       );
+  ulong        jit_cnt  = fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-tiles",      NULL, 1UL      );
+  int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
+  int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
+  int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
+  char const * dup      = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
+  char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile and in ticks start, load, execute, commit of every transaction */
+  char const * cpu_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* this process, then accdb, replay, execrp..., jit */
+  fd_boot( &argc, &argv );
+
+  if( FD_UNLIKELY( !pack ) ) {
+    FD_LOG_NOTICE(( "skip: needs --pack, see contrib/emberdancer-bench/pack_capture.py" ));
+    fd_halt();
+    return 0;
+  }
+  if( !threads ) continue_in_namespace();
+  if( cpu_list ) {
+    char buf[ 1024 ];
+    fd_cstr_ncpy( buf, cpu_list, sizeof(buf) );
+    char * tok[ CHILD_MAX ];
+    cpu_cnt = fd_cstr_tokenize( tok, CHILD_MAX, buf, ',' );
+    FD_TEST( cpu_cnt && cpu_cnt<=CHILD_MAX );
+    for( ulong i=0UL; i<cpu_cnt; i++ ) cpus[ i ] = fd_cstr_to_int( tok[ i ] );
+  }
+
+  ulong sz;
+  rows = map_file( pack, "index.bin", &sz );
+  FD_TEST( slot_cnt && slot_cnt<=SLOT_MAX && slot_cnt*sizeof(pack_row_t)<=sz && warm_cnt<slot_cnt );
+
+  static block_t blocks[ SLOT_MAX ];
+  for( ulong i=0UL; i<slot_cnt; i++ ) {
+    block_load( &blocks[ i ], pack, rows[ i ].slot );
+    FD_TEST( blocks[ i ].parent_slot==rows[ i ].parent_slot );
+  }
+
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token );
+  fd_topo_t * topo = &config->topo;
+  identity_write();
+  initialize_accdb_fd            ( config );
+  initialize_epoch_credits_fd    ( config );
+  initialize_cost_tracker_fd     ( config );
+  initialize_vote_stakes_fd      ( config );
+  initialize_stake_delegations_fd( config );
+  initialize_txncache_fd         ( config );
+  initialize_store_fds           ( config );
+  FD_TEST( !ftruncate( FD_ACCDB_FD_RW, 0L ) );
+  no_mlock();
+  workspaces_create( shmem_path );
+  owner = getpid();
+  if( FD_UNLIKELY( atexit( workspaces_unlink ) || atexit( childs_stop ) ) ) FD_LOG_ERR(( "atexit failed" ));
+
+  /* Snapshot */
+
+  void *  spad_mem = aligned_alloc( FD_SPAD_ALIGN, fd_ulong_align_up( fd_spad_footprint( 64UL<<20 ), FD_SPAD_ALIGN ) );
+  fd_spad_t * spad = fd_spad_join( fd_spad_new( spad_mem, 64UL<<20 ) );
+  FD_TEST( spad );
+  fd_spad_push( spad );
+  uchar const * bank_pb = map_file( pack, "bank.pb", &sz );
+  static fd_exec_test_block_bank_t bb[ 1 ];
+  FD_TEST( fd_pb_decode( &fd_exec_test_block_bank_desc, bb, bank_pb, sz, spad ) );
+  FD_TEST( bb->slot==rows[ 0 ].slot && bb->parent_slot==rows[ 0 ].parent_slot );
+  uchar const * bls = map_file( pack, "bls.bin", &sz );
+  ulong         bls_cnt = sz/BLS_REC_SZ;
+
+  fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "accdb", ULONG_MAX ) ) );
+  void *             accdb_mem   = aligned_alloc( fd_accdb_align(), fd_ulong_align_up( fd_accdb_footprint( config->firedancer.runtime.max_live_slots, 1 ), fd_accdb_align() ) );
+  fd_accdb_t *       accdb       = fd_accdb_join( fd_accdb_new( accdb_mem, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( accdb );
+  fd_accdb_fork_id_t accdb_root = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+
+  fd_banks_t * banks = fd_banks_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "banks", ULONG_MAX ) ) );
+  FD_TEST( banks );
+  fd_bank_t * bank = fd_banks_init_bank( banks );
+  FD_TEST( bank && bank->idx==0UL );
+  fd_stake_delegations_t * delegations = fd_banks_stake_delegations_root_query( banks );
+  fd_stake_delegations_reset( delegations );
+  accts_load   ( accdb, accdb_root, delegations, pack, rows[ slot_cnt-1UL ].accts_end );
+  features_load( accdb, accdb_root, &bb->features );
+  epoch_schedule_read( accdb, accdb_root, &bank->f.epoch_schedule );
+  fd_features_disable_all( &bank->f.features );
+  fd_features_restore( &bank->f.features, accdb, accdb_root, bb->parent_slot, &bank->f.epoch_schedule );
+  for( fd_feature_id_t const * id=fd_feature_iter_init(); !fd_feature_iter_done( id ); id=fd_feature_iter_next( id ) ) {
+    int captured = 0;
+    for( ulong i=0UL; i<bb->features.features_count; i++ ) captured |= fd_feature_id_query( bb->features.features[ i ] )==id;
+    int restored = bank->f.features.f[ id->index ]<=bb->parent_slot;
+    if( FD_UNLIKELY( captured!=restored ) ) FD_LOG_WARNING(( "feature %s: %s in the capture, %s in the restored bank", id->name, captured ? "active" : "inactive", restored ? "active" : "inactive" ));
+  }
+
+  fd_txncache_shmem_t * txncache_shmem = fd_txncache_shmem_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "txncache", ULONG_MAX ) ) );
+  void *                txncache_mem   = aligned_alloc( fd_txncache_align(), fd_ulong_align_up( fd_txncache_footprint( config->firedancer.runtime.max_live_slots ), fd_txncache_align() ) );
+  fd_txncache_t *       txncache       = fd_txncache_join( fd_txncache_new( txncache_mem, txncache_shmem, FD_TXNCACHE_FD ) );
+  FD_TEST( txncache );
+  fd_txncache_fork_id_t txncache_root = txncache_load( txncache, bb->blockhash_queue, bb->blockhash_queue_count );
+
+  out_link_t manif[ 1 ] = { out_link( "snapin_manif" ) };
+  fd_snapshot_manifest_t * manifest = out_buf( manif );
+  manifest_fill( manifest, bb, bls, bls_cnt, accdb, accdb_root, txncache_root, blocks[ 0 ].shred_version );
+
+  /* A manifest names the leader of its slot, the capture does not */
+  FD_TEST( !fd_ssload_recover( manifest, banks, bank ) );
+  void * stack_mem = aligned_alloc( fd_runtime_stack_align(), fd_ulong_align_up( fd_runtime_stack_footprint( 2048UL, 2048UL, 2048UL ), fd_runtime_stack_align() ) );
+  fd_runtime_stack_t * stack = fd_runtime_stack_join( fd_runtime_stack_new( stack_mem, 2048UL, 2048UL, 2048UL, 1UL ) );
+  FD_TEST( stack );
+  fd_runtime_update_leaders( bank, stack );
+  fd_pubkey_t const * leader = fd_epoch_leaders_get( fd_bank_epoch_leaders_query( bank, bank->f.epoch ), bank->f.slot );
+  FD_TEST( leader );
+  memcpy( manifest->leader_id, leader->uc, 32UL );
+
+  /* Start the tiles and boot replay */
+
+  ulong backt = fd_topo_find_tile( topo, "backt", 0UL );
+  player_t pl[ 1 ] = {{ .repair = { out_link( "repair_out" ) } }};
+  pl->store = fd_store_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "store", ULONG_MAX ) ) );
+  FD_TEST( pl->store && fd_store_map_ljoin( pl->store, pl->store_map ) );
+  ulong slot_in = fd_topo_find_tile_in_link( topo, &topo->tiles[ backt ], "replay_slot", 0UL );
+  fd_topo_link_t const * slot_link = &topo->links[ topo->tiles[ backt ].in_link_id[ slot_in ] ];
+  pl->slot_mcache = slot_link->mcache;
+  pl->slot_mem    = topo->workspaces[ topo->objs[ slot_link->dcache_obj_id ].wksp_id ].wksp;
+  pl->slot_fseq   = topo->tiles[ backt ].in_link_fseq[ slot_in ];
+  fd_fseq_update( pl->slot_fseq, 0UL );
+
+  fd_topo_link_t const * txn_link = &topo->links[ fd_topo_find_link( topo, "replay_out", 0UL ) ];
+  pl->txn_mcache = txn_link->mcache;
+  pl->txn_mem    = topo->workspaces[ topo->objs[ txn_link->dcache_obj_id ].wksp_id ].wksp;
+  if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
+
+  pin( 0UL );
+  tiles_start( threads, sandbox );
+
+  out_link_t genesi[ 1 ] = { out_link( "genesi_out" ) };
+  fd_genesis_meta_t * meta = out_buf( genesi );
+  memset( meta, 0, sizeof(*meta) );
+  FD_TEST( fd_base58_decode_32( MAINNET_GENESIS_HASH, meta->genesis_hash.uc ) );
+  meta->creation_time_seconds = FD_RUNTIME_GENESIS_CREATION_TIME_MAINNET;
+  static uchar smem[ 1UL<<24 ] __attribute__((aligned(FD_SCRATCH_SMEM_ALIGN)));
+  static ulong fmem[ 8 ];
+  fd_scratch_attach( smem, fmem, sizeof(smem), 8UL );
+  fd_genesis_options_t options = { .creation_time = meta->creation_time_seconds, .ticks_per_slot = 64UL, .target_tick_duration_micros = 6250UL,
+                                   .faucet_balance = 1000000000UL, .vote_account_stake = 1000000000UL };
+  options.identity_pubkey.uc[ 0 ] = 1; options.faucet_pubkey.uc[ 0 ] = 2; options.stake_pubkey.uc[ 0 ] = 3; options.vote_pubkey.uc[ 0 ] = 4;
+  fd_scratch_push();
+  meta->blob_sz = fd_genesis_create( meta+1, (1UL<<20), &options );
+  FD_TEST( meta->blob_sz );
+  fd_scratch_pop();
+  out_publish( genesi, 0UL, sizeof(*meta)+meta->blob_sz, 0UL );
+  out_publish( manif, fd_ssmsg_sig( FD_SSMSG_MANIFEST_FULL ), sizeof(fd_snapshot_manifest_t), 0UL );
+  out_publish( manif, fd_ssmsg_sig( FD_SSMSG_DONE ), 0UL, 0UL );
+
+  fd_replay_slot_completed_t const * boot = play_wait_completed( pl, NULL );
+  FD_TEST( boot->slot==bb->parent_slot && !memcmp( boot->bank_hash.uc, bb->parent_bank_hash, 32UL ) );
+  FD_LOG_NOTICE(( "booted at slot %lu", boot->slot ));
+
+  /* Replay */
+
+  static double ms[ SLOT_MAX ];
+  ulong const   good_cnt = dup ? slot_cnt-1UL : slot_cnt;
+  ulong         sent     = 0UL;
+  long          t0       = 0L;
+  long          t1       = 0L;
+  ulong         txn_cnt  = 0UL;
+  fd_sha256_t   sha[ 1 ];
+  fd_sha256_init( fd_sha256_join( fd_sha256_new( sha ) ) );
+  for( ulong done=0UL; done<good_cnt; done++ ) {
+    if( done==warm_cnt ) t0 = fd_log_wallclock();
+    while( sent<good_cnt && sent<done+ahead && ( done>=warm_cnt || sent<warm_cnt ) ) {
+      play_block( pl, &blocks[ sent ], &rows[ sent ].block_id, &rows[ sent ].parent_block_id, 0, 0UL );
+      sent++;
+    }
+    fd_replay_slot_completed_t const * msg = play_wait_completed( pl, &blocks[ done ] );
+    ulong msg_txn_cnt = msg->vote_success+msg->vote_failed+msg->nonvote_success+msg->nonvote_failed;
+    if( FD_UNLIKELY( msg_txn_cnt!=rows[ done ].txn_cnt ) ) FD_LOG_ERR(( "slot %lu: %lu transactions, expected %lu", msg->slot, msg_txn_cnt, rows[ done ].txn_cnt ));
+    fd_sha256_append( sha, msg->bank_hash.uc, 32UL );
+    ms[ done ] = (double)( msg->completion_time_nanos-msg->preparation_begin_nanos )/1e6;
+    if( done>=warm_cnt ) txn_cnt += rows[ done ].txn_cnt;
+    t1 = fd_log_wallclock();
+  }
+  fd_hash_t all;
+  fd_sha256_fini( sha, all.uc );
+  FD_TEST( !tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_ALREADY_PROCESSED_OFF ) );
+
+  if( dup ) {
+    /* A copy */
+    static block_t bad[ 1 ];
+    int in_block = !strcmp( dup, "block" );
+    FD_TEST( in_block || !strcmp( dup, "slot" ) );
+    FD_TEST( slot_cnt>=2UL );
+    block_t const * orig = &blocks[ slot_cnt-1UL ];
+    block_add_copy( bad, orig, in_block ? orig : &blocks[ slot_cnt-2UL ] );
+    fd_hash_t bad_id = { .ul = { orig->slot, 0xbadUL } };
+    play_block( pl, bad, &bad_id, &rows[ slot_cnt-1UL ].parent_block_id, 0, 1UL );
+    ulong sig;
+    void const * msg = play_wait( pl, &sig, (long)60e9 );
+    if( FD_UNLIKELY( sig!=REPLAY_SIG_SLOT_DEAD ) ) FD_LOG_ERR(( "a block with a transaction that was processed already was accepted" ));
+    FD_TEST( ((fd_replay_slot_dead_t const *)msg)->slot==orig->slot );
+    long deadline = fd_log_wallclock()+(long)5e9;
+    while( tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_ALREADY_PROCESSED_OFF )!=1UL ) FD_TEST( fd_log_wallclock()<deadline );
+
+    /* The block as it was */
+    play_block( pl, orig, &rows[ slot_cnt-1UL ].block_id, &rows[ slot_cnt-1UL ].parent_block_id, 1, 2UL );
+    play_wait_completed( pl, orig );
+    FD_LOG_NOTICE(( "slot %lu: rejected with a copy of a transaction (%s), accepted without", orig->slot, dup ));
+  }
+
+  /* Report */
+
+  usleep( 50000 ); /* metrics are written out in housekeeping */
+  double ns_per_tick = 1.0/fd_tempo_tick_per_ns( NULL );
+# define EXEC_MS( m ) ( (double)tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_##m##_OFF )*ns_per_tick/1e6 )
+  FD_BASE58_ENCODE_32_BYTES( all.uc, all_b58 );
+  ulong  n      = good_cnt-warm_cnt;
+  double wall   = (double)( t1-t0 )/1e6;
+  double sorted[ SLOT_MAX ];
+  memcpy( sorted, ms+warm_cnt, n*sizeof(double) );
+  qsort( sorted, n, sizeof(double), cmp_double );
+  FD_LOG_NOTICE(( "result: execrp %lu vm %s jit %lu token %d ahead %lu slots %lu txns %lu wall_ms %.1f txn_per_s %.0f slot_ms_p50 %.2f slot_ms_p99 %.2f hashes %s",
+                  exec_cnt, vm_mode, strcmp( vm_mode, "interp" ) ? jit_cnt : 0UL, token, ahead, n, txn_cnt, wall, (double)txn_cnt/( wall/1e3 ), sorted[ n/2UL ], sorted[ (n*99UL)/100UL ], all_b58 ));
+  FD_LOG_NOTICE(( "stages, all %lu slots, summed over execrp tiles: load_ms %.1f exec_ms %.1f commit_ms %.1f vm_setup_ms %.1f vm_commit_ms %.1f cpi_setup_ms %.1f cpi_commit_ms %.1f vm_run_ms %.1f",
+                  slot_cnt, EXEC_MS( TXN_REGIME_DURATION_NANOS_LOAD ), EXEC_MS( TXN_REGIME_DURATION_NANOS_EXECUTE ), EXEC_MS( TXN_REGIME_DURATION_NANOS_COMMIT ),
+                  EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP ), EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT ), EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP_CPI ),
+                  EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT_CPI ), EXEC_MS( VM_REGIME_DURATION_NANOS_INTERPRETER ) ));
+  play_txns( pl );
+  if( pl->txn_file ) FD_TEST( !fclose( pl->txn_file ) );
+  if( pl->stage.cnt ) {
+    double us = ns_per_tick/1e3/(double)pl->stage.cnt;
+    FD_LOG_NOTICE(( "mean us of %lu transactions: wait %.1f handover %.1f load %.1f check %.1f exec %.1f commit %.1f (%lu messages missed)",
+                    pl->stage.cnt, (double)pl->stage.wait*us, (double)pl->stage.handover*us, (double)pl->stage.load*us, (double)pl->stage.check*us,
+                    (double)pl->stage.exec*us, (double)pl->stage.commit*us, pl->txn_lost ));
+  }
+  if( strcmp( vm_mode, "interp" ) ) {
+    ulong const volatile * jit = fd_metrics_tile( topo->tiles[ fd_topo_find_tile( topo, "jit", 0UL ) ].metrics ); /* each jit tile reports the work of all */
+    ulong compiled = jit[ FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF ]+jit[ FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF ];
+    FD_LOG_NOTICE(( "jit: %lu compiles, %lu rejected", compiled, jit[ FD_METRICS_COUNTER_JIT_REJECTED_OFF ] ));
+    FD_TEST( compiled );
+  }
+
+  if( threads ) { /* counted in the memory of the execution tiles */
+    fd_exec_conveyor_stats_t st[ 1 ];
+    fd_exec_conveyor_get_stats( st );
+    FD_LOG_NOTICE(( "direct token instructions: %lu SPL Token, %lu Token-2022, %lu that open, close or sync accounts; %lu left to the program",
+                    st->token_fastpath_spl_hits, st->token_fastpath_t22_hits, st->token_fastpath_lifecycle_hits, st->token_fastpath_fallbacks ));
+    FD_TEST( !!token==!!st->token_fastpath_spl_hits );
+  }
+
+  childs_stop();
+  workspaces_unlink();
+  owner = 0;
+  FD_LOG_NOTICE(( "pass" ));
+  if( threads ) _exit( 0 ); /* the tiles do not return */
+  fd_halt();
+  return 0;
+}

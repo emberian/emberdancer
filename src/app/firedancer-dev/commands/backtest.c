@@ -145,10 +145,21 @@ backtest_topo( config_t * config ) {
   fd_topob_wksp( topo, "execrp" );
   #define FOR(cnt) for( ulong i=0UL; i<cnt; i++ )
   FOR(execrp_tile_cnt) fd_topob_tile( topo, "execrp", "execrp", "metric_in", NEXT_CPU, 0, 0, 0 );
+  FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], &topo->objs[ progcache_obj_id ], FD_SHMEM_JOIN_MODE_READ_WRITE );
 
   fd_topob_wksp( topo, "bpf_frames" );
   fd_topo_obj_t * bpf_frames_obj = setup_topo_bpf_frames( topo, "bpf_frames", config->firedancer.runtime.bpf_shared_frames, config->firedancer.runtime.bpf_local_frames, execrp_tile_cnt );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], bpf_frames_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+
+  /**********************************************************************/
+  /* Add the native code tiles to topo                                  */
+  /**********************************************************************/
+  if( FD_UNLIKELY( setup_topo_jit_enabled( config ) ) ) {
+    fd_topob_wksp( topo, "jit" );
+    FOR(config->development.emberdancer.jit_tile_count) fd_topob_tile( topo, "jit", "jit", "metric_in", NEXT_CPU, 0, 0, 0 );
+    setup_topo_jit( topo, config );
+  }
+  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath ) );
 
   /**********************************************************************/
   /* Add the capture tile to topo                                       */

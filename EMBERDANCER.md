@@ -60,7 +60,9 @@ machine load they were taken under; the machine was never quiet.
    one of its own successors became runnable it runs that next. Idle
    workers sleep and are woken one per newly runnable transaction. A
    block that is a pure chain runs on the caller without waking the
-   pool.
+   pool. If the runtime has a status cache, transactions that were
+   processed before are rejected. Two copies in one block have the same
+   fee payer, so the DAG already orders them.
 5. Folds the LtHash. Each worker records the pre-state of every account
    the first time it commits a write to it; after the last transaction
    the first pre-state and the final post-state of each account are
@@ -135,6 +137,84 @@ the library is loaded; if the check fails, everything is scanned.
 including a race test. `test_sandbox_tile_exec --jit-lib <library>` runs
 a jit tile and an execution tile in separate processes under their real
 system call policies.
+
+## The replay tiles on mainnet blocks
+
+`test_replay_multitile` replays captured blocks through the validator's
+own pipeline rather than through the block harness:
+
+    test process -- shreds --> replay <-- tasks --> execrp x N
+                                  |                    |
+                                  +------ accdb        +-- native code -- jit
+
+The topology is the one the `backtest` command builds from a TOML
+configuration. `replay`, `execrp`, `accdb` and `jit` are the real tiles,
+each in its own process under its own sandbox and system call policy.
+The test process stands in for the tiles a capture cannot feed: it
+builds the state a snapshot would leave behind and publishes the
+blocks' shreds as repair would. Block parsing, PoH and signature checks,
+dispatch, the status cache, LtHash, footer certificates and vote rewards
+are what a validator runs. Replay compares every bank hash with the
+signed footer and marks the block dead if they differ.
+
+A commit does no LtHash work here. Replay hashes an account written many
+times in a block only before the first and after the last write, as
+separate tasks for the execution tiles. Stock Firedancer does this too,
+so the finding about in-band LtHash below is about the block harness and
+not about the validator.
+
+The same 200 slots as below, 136,961 transactions, on 16 virtual cores
+of an EPYC Genoa server, otherwise nearly idle, tiles pinned. Eight
+blocks are published ahead. Programs start uncompiled. Ranges are over
+the runs in the last column; every run reproduced all 200 signed bank
+hashes.
+
+| Execution tiles | Programs | Jit tiles | Total | p50 per slot | Execute, mean per transaction | Runs |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | interpreter | | 27.9 - 28.1 s | 136 - 140 ms | 144 - 146 us | 3 |
+| 1 | tiered | 1 | 18.3 s | 84 - 85 ms | 74 us | 3 |
+| 1 | tiered, direct token instructions | 1 | 17.7 - 18.0 s | 81 - 82 ms | 70 - 71 us | 3 |
+| 4 | interpreter | | 11.2 s | 64 ms | 147 - 148 us | 3 |
+| 4 | tiered | 1 | 7.6 - 7.8 s | 30 - 31 ms | 95 - 97 us | 3 |
+| 4 | tiered, direct token instructions | 1 | 7.2 - 8.1 s | 25 - 31 ms | 80 - 97 us | 4 |
+| 4 | tiered, direct token instructions | 3 | 5.6 - 7.6 s, median 5.7 s | 24 - 32 ms | 67 - 83 us | 13 |
+
+Loading a transaction's accounts takes 13 us with one execution tile and
+21 us with four, a commit 6 and 8 us, and the way between the tiles and
+back 2 and 5 us.
+
+- **Native code is worth 1.5x here, direct token instructions a few
+  percent on top**: 1.03x with one execution tile, less than the spread
+  between runs with four.
+- **Four execution tiles are 2.4x as fast as one**, the parallelism the
+  blocks have.
+- **One jit tile does not keep up at this speed.** 200 slots pass in 6 to
+  8 seconds instead of 80, and execution with four tiles is slower per
+  transaction than with one because more of it is still interpreted.
+  Three jit tiles make up for it.
+- **Growing the accounts database stalls commits.** A new partition is
+  allocated with `fallocate` inside the commit that needs it, and others
+  wait. That is stock code. On tmpfs, which clears the memory, it takes
+  240 ms per GiB; on the disk used here it did not show.
+- **Now and then a run is 1 to 3 s slower**, execution included and also
+  with the accounts on tmpfs. The likely reason is other load on the
+  host; this was not established.
+
+With `--dup` the test appends to a block a copy of a transaction that
+was processed earlier in the same block or in its parent, with valid
+PoH. Replay marks that block dead because the status cache rejects the
+copy, and still accepts the original block afterwards. This holds with
+the interpreter and with native code and direct token instructions.
+
+The test found three calls that a tile's policy forbids, all fixed:
+`pthread_once` in the GPU and ZK sidecar hooks, which makes a system
+call when it completes, and the compiler library asking for the CPU
+affinity once the sandbox had cleared the variable that sets its thread
+count. It needs a capture prepared with
+`contrib/emberdancer-bench/pack_capture.py`, and root for the sandbox;
+without a capture it does nothing. What it does not cover: gossip,
+turbine and repair, voting, block production, forks other than the
+rejected block, and epoch boundaries.
 
 ## What was measured
 
