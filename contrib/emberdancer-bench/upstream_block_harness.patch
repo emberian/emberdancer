@@ -1,0 +1,87 @@
+diff --git a/src/flamenco/runtime/tests/fd_block_harness.c b/src/flamenco/runtime/tests/fd_block_harness.c
+index 5c382ef..ed40594 100644
+--- a/src/flamenco/runtime/tests/fd_block_harness.c
++++ b/src/flamenco/runtime/tests/fd_block_harness.c
+@@ -17,6 +17,7 @@
+ #include "generated/block.pb.h"
+ #include "../../capture/fd_capture_ctx.h"
+ #include "../../capture/fd_solcap_writer.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ 
+ /* Templatized leader schedule sort helper functions */
+@@ -253,6 +254,8 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
+   bank->f.slot_params.hashes_per_tick        = (slot+1UL)*64UL;
+   bank->f.slot_params_default                = bank->f.slot_params;
+   fd_slot_params_raise_block_limit( &bank->f.slot_params, &bank->f.features, slot );
++  bank->f.slot_params.max_block_units            = ULONG_MAX;
++  bank->f.slot_params.max_writable_account_units = ULONG_MAX;
+ 
+   /* Load in accounts, populate stake delegations and vote accounts */
+   fd_stake_delegations_t * stake_delegations = fd_banks_stake_delegations_root_query( banks );
+@@ -263,7 +266,7 @@ fd_solfuzz_pb_block_ctx_create( fd_solfuzz_runner_t *                runner,
+   FD_TEST( block_bank->vote_accounts_t_1_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
+   FD_TEST( block_bank->vote_accounts_t_2_count<=FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS );
+ 
+-  for( ushort i=0; i<test_ctx->acct_states_count; i++ ) {
++  for( uint i=0U; i<test_ctx->acct_states_count; i++ ) {
+     fd_solfuzz_pb_load_account( runner->runtime, accdb, fork_id, &test_ctx->acct_states[i], i );
+ 
+     /* Update the stake delegations cache for epoch T */
+@@ -437,6 +440,10 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+        per-runner spad instead (one buffer, reused each iteration).  Must
+        be the spad, not static, since runner tiles execute concurrently. */
+     fd_txn_out_t * txn_out = fd_spad_alloc( runner->spad, alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
++    /* As in the validator, where other tasks hash the accounts.  With
++       BENCH_HASH set they are hashed here, for a valid bank hash. */
++    if( !getenv( "BENCH_HASH" ) ) runner->bank->lthash_mode = FD_BANK_LTHASH_MODE_OOB_SKIP;
++    long start = fd_log_wallclock();
+     for( ulong i=0UL; i<txn_cnt; i++ ) {
+       fd_txn_p_t * txn = &txn_ptrs[i];
+ 
+@@ -464,6 +471,9 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
+       }
+     }
+ 
++    fprintf( stderr, "bench txns %lu exec_ms %.3f ok %d\n", txn_cnt, (double)( fd_log_wallclock()-start )/1e6, !has_err );
++    runner->bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
++
+     /* At this point we want to set the poh.  This is what will get
+        updated in the blockhash queue. */
+     runner->bank->f.poh = *poh;
+diff --git a/src/flamenco/runtime/tests/fd_sol_compat.c b/src/flamenco/runtime/tests/fd_sol_compat.c
+index 507066e..c565dc7 100644
+--- a/src/flamenco/runtime/tests/fd_sol_compat.c
++++ b/src/flamenco/runtime/tests/fd_sol_compat.c
+@@ -83,7 +83,7 @@ sol_compat_init( int log_level ) {
+     FD_LOG_ERR(( "sol_compat_init() called multiple times" ));
+   }
+ 
+-  ulong footprint = 22UL<<30;
++  ulong footprint = 28UL<<30;
+   ulong part_max  = fd_wksp_part_max_est( footprint, 64UL<<10 );
+   ulong data_max  = fd_wksp_data_max_est( footprint, part_max );
+   wksp = fd_wksp_demand_paged_new( "sol_compat", 42U, part_max, data_max );
+diff --git a/src/flamenco/runtime/tests/fd_solfuzz.c b/src/flamenco/runtime/tests/fd_solfuzz.c
+index 177f230..27ee5b9 100644
+--- a/src/flamenco/runtime/tests/fd_solfuzz.c
++++ b/src/flamenco/runtime/tests/fd_solfuzz.c
+@@ -84,15 +84,15 @@ fd_solfuzz_runner_new( fd_wksp_t *                         wksp,
+ 
+   /* Allocate objects */
+   ulong const txn_max  = 16UL;
+-  ulong const progcache_sz = fd_progcache_shmem_min_sz( txn_max );
++  ulong const progcache_sz = 2048UL<<20;
+   ulong const spad_max = 2300000000UL; /* 2.3GB: 128 accounts * ~10MB + 100MB execute_wrapper
+                                           out buf + 64MB cmp_binary_strict scratch + headroom
+                                           + 4 more VM trace buffers of 128MiB */
+   ulong const bank_max = 2UL;
+ 
+-  ulong const max_accounts         = 1024UL;
++  ulong const max_accounts         = 524288UL;
+   ulong const max_live_slots       = txn_max;
+-  ulong const writes_per_slot      = 1024UL;
++  ulong const writes_per_slot      = 131072UL;
+   ulong const partition_cnt        = 8192UL;
+   ulong const partition_sz         = (1UL<<30UL);
+   ulong const cache_footprint      = (9UL<<30UL);

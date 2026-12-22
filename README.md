@@ -12,49 +12,84 @@
 
 ---
 
-## Performance at a Glance (vs. Stock Interpreter Baseline)
+## Performance at a Glance (vs. Upstream Firedancer)
 
-| Workload | Stock Baseline (C Interpreter) | emberdancer | Speedup | Throughput / Notes |
+"Upstream" is the unmodified validator code of [Firedancer `dc59571`](https://github.com/firedancer-io/firedancer/commit/dc59571f2a551cd31aefda6e087f857188fcc730), the commit this fork is based on, built and run beside it on the same machine.
+
+| Workload | Upstream `dc59571` | emberdancer | Speedup | Throughput / Notes |
 |---|---:|---:|---:|---|
-| **200 Mainnet Slots — 8 Sandboxed Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.1 s`<br>*(`63 ms` p50/slot)* | **`2.80 s`** (`2.74–2.85 s`)<br>*(`12 ms` p50/slot)* | **`3.6×`** *(same 8 tiles)*<br>**`9.4×`** *(vs. 1-tile `26.4 s`)* | **`48,900 tx/s` · `2.44 GCU/s`**<br>**`28.6×` live chain speed** *(all sigs + BLS + PoH on clock)* |
-| **200 Mainnet Slots — 4 Sandboxed Tiles**<br>*(without kept-path fission)* | `10.3 s`<br>*(`62 ms` p50/slot)* | **`4.30 s`**<br>*(`21 ms` p50/slot)* | **`2.4×`** *(same 4 tiles)*<br>**`6.1×`** *(vs. 1-tile `26.4 s`)* | **`31,850 tx/s` · `1.59 GCU/s`**<br>**`18.6×` live chain speed** |
-| **1 Contested AMM Pool — 16,384 Swaps**<br>*(7-CPI PumpSwap, all hitting 1 pool)* | `~5,680 swaps/s`<br>*(`176 µs/swap`, stuck on 1 core)* | **`339,900 swaps/s`** *(8c CPU)*<br>**`1,780,000 swaps/s`** *(GPU quote)* | **`59.8×`** *(CPU fission)*<br>**`313×`** *(RX 6750 XT quote)* | **`0.13 µs/swap`** in-order critical section<br>*(`10.3×` faster than 1-core native JIT `32,900/s`)* |
-| **Single Contested DeFi Hop (1 Core)**<br>*(7-CPI PumpSwap swap, Zen 5 @ 4.0 GHz)* | `176.0 µs/tx` | **`35.7 µs/tx`** | **`4.9×`** | **`28,000 swaps/s` · `0.45 ns/CU`** on 1 thread |
-| **Market-Maker Critical Chain (`dammHkt7`)**<br>*(43% of mainnet CUs, 86% of longest chains)* | `18.0 ms/slot` *(tile time)* | **`4.0 ms/slot`** *(kept paths)* | **`4.5×`** *(on native JIT)* | Median block DAG depth cut **`190 → 111`** |
-| **Block Account Lattice Hash (`LtHash`)**<br>*(200 mainnet slots, block harness)* | `14.7 s` *(in-band per commit)* | **`2.5–3.8 s`** *(telescoped CPU)*<br>**`44.4M accts/s`** *(Vulkan GPU)* | **`3.9×–5.8×`** *(CPU fold)*<br>**`16.2×`** *(GPU vs. 8T CPU)* | Hashes touched accounts once per slot instead of twice per write |
+| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.88 s`<br>*(`67 ms` p50/slot)* | **`2.86 s`** ¹<br>*(`12 ms` p50/slot)* | **`3.8×`** *(same 8 tiles)*<br>**`9.9×`** *(vs. 1 upstream tile)* | **`48,000 tx/s` · `2.4 GCU/s`** *(upstream: `12,600` · `0.63`)*<br>**`28×` live chain speed** *(all sigs + BLS + PoH on clock)* |
+| **200 Mainnet Slots — 4 Execution Tiles** | `11.22 s`<br>*(`67 ms` p50/slot)* | **`3.89 s`** ¹<br>*(`18 ms` p50/slot)* | **`2.9×`** *(same 4 tiles)* | **`35,200 tx/s` · `1.8 GCU/s`** *(upstream: `12,200` · `0.61`)* |
+| **200 Mainnet Slots — 1 Execution Tile** | `28.31 s`<br>*(`140 ms` p50/slot)* | **`12.14 s`**<br>*(`56 ms` p50/slot)* | **`2.3×`** *(same 1 tile)* | **`11,300 tx/s` · `0.56 GCU/s`** *(upstream: `4,800` · `0.24`)* |
+| **1 Contested AMM Pool — 16,384 Swaps**<br>*(7-CPI PumpSwap, block harness, execution only)* | `4,870 swaps/s`<br>*(stuck on 1 core)* | **`23,400 swaps/s`** *(1 core, in order)*<br>**`282,000 swaps/s`** *(8 cores, fission)* | **`4.8×`** *(native code)*<br>**`58×`** *(pool fission)* | Only `0.13 µs/swap` has to stay in order |
+| **sBPF Programs Alone, 5 DeFi Venues**<br>*(2,407 mainnet invocations, 1 core)* | `97.1 ms`<br>*(`0.22 GCU/s`)* | **`39.3 ms`**<br>*(`0.55 GCU/s`)* | **`2.5×`** | `2.3×` to `3.0×` by venue, see 2A |
 
-*(Note: The multi-tile "Stock Baseline" column runs `--vm-mode interp` in the same binary and already includes `STEM_POLL_READY` and `pda_cache`, making the `3.6×` / `9.4×` figures conservative lower bounds against unmodified upstream Firedancer `dc59571`; `contrib/emberdancer-bench/upstream_baseline.sh` builds pure `dc59571` directly for head-to-head comparison.)*
+¹ *Medians that include runs in which kept paths did not take effect. At 8 tiles that was 5 of 15 runs: those take `3.95 s` (`2.8×`), the other 10 take `2.72 s` (`4.0×`). Without kept paths it is `3.88 s` every time. See [below](#kept-paths-do-not-always-engage).*
 
 ---
 
 ## 1. End-to-End Validator Replay: Scaling & Feature Ablation
 
-**Workload**: 200 consecutive mainnet Alpenglow slots (`482,658,242 .. 482,658,441` — `136,961` transactions, `6.83 B` CUs, `80.0 s` of real chain time) replayed through the real `replay`, `execrp`, `accdb`, and `jit` validator tiles on a 16-vCPU AMD EPYC Genoa host (tiles pinned, workspaces on 2 MiB hugepages, **200 / 200 signed Alpenglow bank hashes verified** in every run).
+**Workload**: 200 consecutive mainnet Alpenglow slots (`482,658,242 .. 482,658,441` — `136,961` transactions, `6.83 B` CUs, `80.0 s` of real chain time) replayed through the real `replay`, `execrp`, `accdb`, and `jit` validator tiles, each a sandboxed process of its own.
 
-### Step-by-Step Ablation: Where the `26.4 s → 2.80 s` (`9.4×`) Speedup Comes From
+**Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row (15 for 8 tiles with everything on), configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. **All 80 runs, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
 
-| Step | Configuration | Total Wall Time | p50 / Slot | Effective TPS | vs. 1-Tile Baseline | vs. Same-Tile Interp | What Changed |
+| Execution tiles | Upstream `dc59571` | emberdancer, first boot<br>*(nothing compiled)* | emberdancer, warm<br>*(stored native code)* | + kept paths |
+|---:|---:|---:|---:|---:|
+| 1 | `28.31 s` `[28.02 – 28.40]` | `15.33 s` `[14.87 – 15.43]` · **`1.8×`** | `13.96 s` `[13.73 – 14.73]` · **`2.0×`** | `12.14 s` `[12.02 – 12.18]` · **`2.3×`** |
+| 4 | `11.22 s` `[11.14 – 11.23]` | `5.52 s` `[5.49 – 5.60]` · **`2.0×`** | `4.37 s` `[4.35 – 4.45]` · **`2.6×`** | `3.89 s` `[3.80 – 4.49]` · **`2.9×`** |
+| 8 | `10.88 s` `[10.75 – 10.97]` | `5.10 s` `[4.81 – 5.33]` · **`2.1×`** | `3.88 s` `[3.83 – 3.99]` · **`2.8×`** | `2.86 s` `[2.66 – 4.04]` · **`3.8×`** |
+
+emberdancer's columns also use three `jit` tiles, on cores of their own. On a warm start they compile nothing, and one of them records paths.
+
+### Step-by-Step Ablation: Where the `28.3 s → 2.86 s` (`9.9×`) Speedup Comes From
+
+Steps 3 to 7 each add one thing to the step before, at 8 tiles.
+
+| Step | Configuration | Total Wall Time | p50 / Slot | Effective TPS | vs. 1 Upstream Tile | vs. 8 Upstream Tiles | What Changed |
 |---:|---|---:|---:|---:|---:|---:|---|
-| 0 | **1 `execrp` tile — C Interpreter** | `26.4 s` | `132 ms` | `5,190 tx/s` | `1.00×` | `1.00×` | Single-tile interpreted baseline (`141 µs` mean exec/tx) |
-| 1 | **1 `execrp` tile — `trjitt` Warm + C Token** | `13.7 s` | `66 ms` | `10,000 tx/s` | `1.93×` | **`1.93×`** | Per-tx execution drops `141 → 48 µs` (`2.94×` faster exec) |
-| 2 | **4 `execrp` tiles — C Interpreter** | `10.3 s` | `62 ms` | `13,300 tx/s` | `2.56×` | `1.00×` | Parallelizes independent txns; hits mainnet's `2.5–3×` DAG ceiling |
-| 3 | **8 `execrp` tiles — C Interpreter** | `10.1 s` | `63 ms` | `13,560 tx/s` | `2.61×` | `1.00×` | **0 gain from 4 → 8 cores**: cores wait on `190`-tx serial chains |
-| 4 | **8 `execrp` tiles — `trjitt` Cold Boot + C Token** | `5.4 s` | `22 ms` | `25,360 tx/s` | `4.89×` | **`1.87×`** | Compiles all ~700 mainnet ELFs live from scratch in `jit` tiles |
-| 5 | **4 `execrp` tiles — `trjitt` Warm + C Token** | `4.3 s` | `21 ms` | `31,850 tx/s` | `6.14×` | **`2.40×`** | Preloads `1.03 GiB` native code from `jit_store_path` on startup |
-| 6 | **8 `execrp` tiles — `trjitt` Warm + C Token** | `3.85 s` | `20 ms` | `35,570 tx/s` | `6.86×` | **`2.62×`** | Quiet host (`3.7–4.0 s` across 16 runs); limited by serial hot chains |
-| 7 | **8 `execrp` tiles — + Kept-Path Subchain Fission** | **`2.80 s`** | **`12 ms`** | **`48,915 tx/s`** | **`9.43×`** | **`3.61×`** | Contracts dependent chains into single tile units (`2.74–2.85 s`, **`28.6×` chain speed**) |
+| 0 | **Upstream, 1 `execrp` tile** | `28.31 s` | `140 ms` | `4,840 tx/s` | `1.00×` | | `149 µs` to execute a transaction |
+| 1 | **Upstream, 4 `execrp` tiles** | `11.22 s` | `67 ms` | `12,200 tx/s` | `2.52×` | | Hits mainnet's `2.5–3×` DAG ceiling |
+| 2 | **Upstream, 8 `execrp` tiles** | `10.88 s` | `67 ms` | `12,600 tx/s` | `2.60×` | `1.00×` | **3% from 4 more cores**: they wait on `190`-tx serial chains |
+| 3 | **+ Always-on changes** | `10.22 s` | `62 ms` | `13,400 tx/s` | `2.77×` | `1.06×` | Ready-link polling, shared PDA table, cheaper account lookups |
+| 4 | **+ C Token / Token-2022** | `10.24 s` | `62 ms` | `13,400 tx/s` | `2.76×` | `1.06×` | **Nothing measurable** while programs are interpreted |
+| 5 | **+ `trjitt`, first boot** | `5.10 s` | `22 ms` | `26,900 tx/s` | `5.55×` | **`2.13×`** | Compiles ~700 mainnet programs while they are being replayed |
+| 6 | **+ Stored native code (warm)** | `3.88 s` | `21 ms` | `35,300 tx/s` | `7.30×` | **`2.80×`** | Loads `1.03 GiB` of native code before slot 1 |
+| 7 | **+ Kept-Path Subchain Fission** | **`2.86 s`** | **`12 ms`** | **`48,000 tx/s`** | **`9.90×`** | **`3.80×`** | Runs dependent chains as one unit (`2.72 s` when it engages) |
 
-### Why Whole-Validator Speedup Is `3.6×` (8T) While Pure Engine Speedups Are `5×–60×`: Per-Tx Time Breakdown
+### Where Every Millisecond Goes
 
-Once `trjitt` + C Token + Kept Paths cut sBPF program execution from `142 µs` down to `48 µs` (and `~4 µs` on kept paths), **non-VM validator work** (Ed25519 signature verification, Alpenglow BLS quorum certificates, PoH hashing, `accdb` account copies, and cross-tile IPC) accounts for the majority of the remaining `12 ms/slot`:
+Time of all 8 execution tiles together, per slot. Each column adds up to 8 × its wall time per slot.
 
-| Validator Stage (Mean per Transaction, Warm Tiles) | 1 Tile (Interp → Native) | 4 Tiles (Interp → Native) | 8 Tiles (Interp → Native) | Bottleneck & Notes |
+| 8 Execution Tiles, ms of Tile Time per Slot | Upstream | emberdancer, warm | + kept paths ² | Notes |
 |---|---:|---:|---:|---|
-| **sBPF Program Execution + Syscalls** | `141 µs` → **`48 µs`** (`2.9×`) | `142 µs` → **`51 µs`** (`2.8×`) | `144 µs` → **`52 µs`** (`2.8×`) | Drops further to **`~4 µs/tx`** (`17–21 µs` w/ stage & commit) on kept paths |
-| **Account Load (`fd_accdb`)** | `8.5 µs` | `9.9 µs` | `11.7 µs` | Median `< 7 µs`; cold disk read adds only `~5 µs/tx` (`+0.1 s` over 200 slots) |
-| **Pre-Checks (blockhash age, `fd_txncache`, fee payer)** | `2.2 µs` | `2.3 µs` | `2.4 µs` | Rejects intra-block and cross-slot duplicate txns |
-| **Account Commit (`fd_accdb`)** | `5.2 µs` | `5.9 µs` | `6.3 µs` | Median `~2 µs`; **`80%` of commit time** is copying `dammHkt7`'s `516 KiB` ring buffer |
-| **Replay ↔ Exec Tile Handover (round-trip IPC)** | `2.0 µs` | `4.3 µs` | `9.6 µs` | Cut `5.2 → 3.9 µs` (4T) by `STEM_POLL_READY`; kept-path chains amortize IPC over `≤ 128` txns |
+| **sBPF programs and their system calls** | `97.2` | **`29.6`** (`3.3×` less) | **`22.4`** (`4.3×` less) | The part `trjitt` replaces |
+| **Runtime around programs** | `8.3` | `6.8` | `8.2` | Instruction and CPI setup; running kept paths is in here |
+| **Account load + commit (`accdb`)** | `18.2` | `15.8` | `12.5` | A chain on kept paths commits once |
+| **Pre-checks (age, duplicates, fee payer)** | `1.7` | `1.7` | `1.5` | |
+| **Signatures, PoH, BLS certificates, `LtHash`, vote rewards** | `21.7` | `21.6` | `22.5` | Same code in both |
+| **Waiting for a transaction that may run** | `287.9` | `80.0` | `42.1` | Dependency chains, and tasks in flight to and from `replay` |
+| **Wall time per slot** | **`54.4`** | **`19.4`** | **`13.6`** | |
+
+² *Median of the 10 runs in which kept paths engaged.*
+
+**Why `3.3×` faster programs make replay `2.8×` faster**: programs are only two thirds of the work upstream's tiles do. Signatures, proofs, hashing and account copies cost the same as before and are now more than half of it. Upstream's 8 tiles also spend two thirds of their time waiting for the longest chain, so what counts is how fast that chain runs.
+
+Mean per transaction, in µs, upstream → emberdancer (warm, no kept paths):
+
+| Stage | 1 Tile | 4 Tiles | 8 Tiles |
+|---|---:|---:|---:|
+| **Execute** | `149` → **`49`** (`3.1×`) | `152` → **`51`** (`3.0×`) | `154` → **`53`** (`2.9×`) |
+| **Load accounts** | `13.4` → `9.4` | `15.3` → `11.7` | `17.8` → `14.3` |
+| **Pre-checks** | `2.2` → `2.2` | `2.3` → `2.4` | `2.5` → `2.5` |
+| **Commit** | `5.1` → `5.2` | `5.8` → `6.0` | `6.1` → `6.3` |
+| **Between `replay` and the tile, both ways** | `1.9` → `2.0` | `3.7` → `4.7` | `7.5` → `9.6` |
+
+### Kept Paths Do Not Always Engage
+
+In 5 of 15 runs with 8 tiles, and 2 of 5 with 4, almost no transaction ran on a kept path, and the run was as fast as without them. The results were right in every run. With 1 tile they engaged in all 5.
+
+What is lost is the paths of one market maker, which are nearly all of the gain. In two of the three slow runs with a detailed log, its program was ready to be recorded late: 1.3 and 1.7 s after the start, against 0.4 to 0.8 s in the full-speed runs with 4 and 8 tiles. The dispatcher tries a kind of transaction once per block and more and more rarely while nothing comes of it, so at 70 blocks per second a slow start may use up its tries. The third slow run does not fit that, so the cause is not settled. Whether it happens at 2.5 blocks per second, on a live network, was not measured.
 
 ### What Is On the Clock in `test_replay_multitile`
 
@@ -76,22 +111,37 @@ Once `trjitt` + C Token + Kept Paths cut sBPF program execution from `142 µs` d
 
 Mainnet blocks average only `685` txns (`34M` CU) across `190` serial dependency waves. To measure the execution engine without small-block Amdahl limits, `contrib/emberdancer-bench/defi_gauntlet.py` drives real mainnet contract bytecode and state across extreme contention topologies:
 
-### A. Contested Single-Pool Throughput (16,384 7-CPI PumpSwap Swaps on One Pool)
+### A. sBPF Programs Alone: Five DeFi Venues
 
-Every swap reads and mutates the exact same pool reserves, forcing stock validators onto a single serial thread:
+2,407 invocations recorded in mainnet slot `482,653,434`, 83% of its VM compute units. Each is replayed with its recorded system call results, so this is the engine alone. One isolated Zen 5 core at 4.0 GHz, medians of 24 passes. Every pass reproduced result, compute units and memory. Upstream's interpreter and loader are unchanged between the commit measured and `dc59571`.
 
-| Engine Mode | Hardware | Throughput | Latency / Swap | vs. Stock Interpreter |
-|---|---|---:|---:|---:|
-| **Stock Firedancer C Interpreter** *(in order, 1 core)* | Zen 5 @ 4.0 GHz | `~5,680 swaps/s` | `176.0 µs` | `1.0×` *(more cores = `1.0×`)* |
-| **`trjitt` Native JIT + C Token** *(in order, 1 core)* | Zen 5 @ 4.0 GHz | `32,900 swaps/s` | `30.4 µs` | **`5.8×`** *(serial ceiling)* |
-| **`emberdancer` CPU `PoolFission`** *(1 core)* | Zen 5 @ 4.0 GHz | `161,000 swaps/s` | `6.2 µs` | **`28.3×`** |
-| **`emberdancer` CPU `PoolFission`** *(3 isolated cores)* | Zen 5 @ 4.0 GHz | **`309,000 swaps/s`** | `3.2 µs` | **`54.4×`** |
-| **`emberdancer` CPU `PoolFission`** *(8 workers)* | EPYC Genoa 16-vCPU | **`339,900 swaps/s`** | `2.9 µs` | **`59.8×`** *(`0.13 µs` serial reduce)* |
-| **`trjitt` Vulkan GPU Bulk Quoting** *(16,384 amounts, host-to-host)* | Radeon RX 6750 XT / RTX 3080 | **`1.78M / 1.50M swaps/s`** | `0.56 µs` | **`313× / 264×`** *(counterfactual quotes)* |
+| Venue | Upstream `fd_vm` | `trjitt` quick | vs. Upstream |
+|---|---:|---:|---:|
+| **PumpSwap** | `275 µs/tx` | **`93 µs/tx`** | **`3.0×`** |
+| **Meteora** DAMM v2, DLMM | `203 µs/tx` | **`78 µs/tx`** | **`2.6×`** |
+| **Prop AMM `dammHkt7`** | `407 µs/tx` | **`168 µs/tx`** | **`2.4×`** |
+| **Pump.fun** *(6 transactions)* | `185 µs/tx` | **`78 µs/tx`** | **`2.4×`** |
+| **Raydium CLMM, Orca Whirlpool** | `244 µs/tx` | **`105 µs/tx`** | **`2.3×`** |
+| **All five** | `97.1 ms` · `0.22 GCU/s` | **`39.3 ms`** · **`0.55 GCU/s`** | **`2.5×`** |
 
-*(Across other mainnet venues on RX 6750 XT / RTX 3080, host-to-host 16,384-quote GPU throughput reaches **`2.29M / 1.87M swaps/s`** on Orca Whirlpool CLMM and **`3.26M / 2.41M swaps/s`** on Pump.fun.)*
+Half of the Prop AMM's time under `trjitt` goes to applying recorded system calls, which costs both engines the same.
 
-### B. Vulkan GPU Validator Co-Processors (Bit-Exact vs. Firedancer CPU)
+### B. Contested Single-Pool Throughput (16,384 7-CPI PumpSwap Swaps on One Pool)
+
+Every swap reads and changes the same reserves, so a validator that takes account locks runs them one after the other. Execution only, without signatures and account hash, on the server of section 1. Medians `[min – max]` of 5 quiet runs. All engines produce the same block effects, upstream's included.
+
+| Engine Mode | Cores | Throughput | Time per Swap | vs. Upstream |
+|---|---:|---:|---:|---:|
+| **Upstream `dc59571`** *(in order)* | 1 | `4,870 swaps/s` | `205 µs` `[203 – 210]` | `1.0×` *(more cores do not help)* |
+| **Native code + C Token** *(in order)* | 1 | `23,400 swaps/s` | `42.8 µs` `[41.2 – 45.6]` | **`4.8×`** |
+| **`PoolFission`** | 1 | `143,000 swaps/s` | `7.0 µs` `[6.6 – 7.1]` | **`29×`** |
+| **`PoolFission`** | 8 | **`282,000 swaps/s`** | `3.5 µs` `[3.5 – 3.6]` | **`58×`** |
+
+This engine runs in the block harness and not in the validator's tiles. Kept paths are the version for real blocks.
+
+**Quotes on a GPU.** `trjitt` can also price one swap at 16,384 different amounts at once, against the same starting state. These are quotes and not swaps that follow each other, so they do not compare with the table above. Host to host, on an RX 6750 XT / RTX 3080: **`1.78M / 1.50M`** per second for PumpSwap, **`2.29M / 1.87M`** for Orca Whirlpool, **`3.26M / 2.41M`** for Pump.fun.
+
+### C. Vulkan GPU Validator Co-Processors (Bit-Exact vs. Firedancer CPU)
 
 | Primitive | RX 6750 XT (Device-Resident) | RX 6750 XT (incl. PCIe Copy) | vs. 8-Thread CPU (i9-12900) | When It Wins in Full Replay |
 |---|---:|---:|---:|---|
@@ -105,7 +155,7 @@ Every swap reads and mutates the exact same pool reserves, forcing stock validat
 
 Instrumenting all `136,961` mainnet transactions and `34,433` critical-path dependency edges ([`docs/MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)) exposed four facts that drove every optimization above:
 
-1. **Mainnet blocks are `190` hops deep, not wide**: Writable-account locks cap natural transaction-level parallelism at **`2.5×–3.0×`**, which is why stock `8`-tile replay (`10.1 s`) is no faster than `4`-tile replay (`10.3 s`).
+1. **Mainnet blocks are `190` hops deep, not wide**: Writable-account locks cap natural transaction-level parallelism at **`2.5×–3.0×`**, which is why upstream gains only 3% from going from `4` tiles (`11.22 s`) to `8` (`10.88 s`).
 2. **One proprietary AMM (`dammHkt7jm…`) is `43.3%` of all chain CUs and `86.4%` of longest-chain hops (`76%` by time)**: Across `26,219` transactions (`213,602` calls), consecutive updates write into rotating `~4 KiB` slots of a `516 KiB` ring buffer — carrying **only three 8-byte words** (one maker sequence counter + two ring cursors) and the fee payer's lamport balance from one transaction to the next.
 3. **`96.5%` (`7,588 / 7,862`) of hot AMM pool edges carry zero pool bytes read by the successor**: Almost all hot-pool serialization on Raydium/CPMM pools comes from reverting or no-op arbitrage probes that write-lock the pool, inspect reserves, and exit without mutating pool state.
 4. **Outside `dammHkt7jm`, runtime overhead clusters in three places**: `180,685` `sol_try_find_program_address` derivations, `169,870` SPL Token / Token-2022 CPIs, and `22.8M` memory syscalls (`sol_memcpy_` / `sol_memcmp_` / `sol_memset_`) + post-call `256 KiB` stack/heap zero-fills.
@@ -169,14 +219,24 @@ Enable in your validator TOML ([`src/app/firedancer/config/default.toml`](src/ap
     kept_paths         = true
 ```
 
-To reproduce the 200-slot multi-tile benchmark (and optionally compare directly against a clean `dc59571` upstream Firedancer checkout built by [`contrib/emberdancer-bench/upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh)):
+To reproduce the 200-slot multi-tile benchmark. The capture is not in this repository; [`pack_capture.py`](contrib/emberdancer-bench/pack_capture.py) describes the input. The test needs root for the sandbox, up to 12 GiB of memory, and a `tmpfs` mounted with `huge=always` that has an empty directory `.normal` in it:
 
 ```bash
-./build/native/gcc/bin/firedancer-dev test_replay_multitile \
+make -j test_replay_multitile
+sudo "$(make --silent objdir)/unit-test/test_replay_multitile" \
     --pack /path/to/mainnet-200slot-pack \
-    --slots 200 --execrp 8 --jit-tiles 3 \
+    --shmem-path /path/to/tmpfs --work-dir /path/to/scratch \
+    --slots 200 --execrp 8 --jit-tiles 3 --cached 1 --cpus 1,2,3,4,5,6,7,8,9,10,11,12,13,14 \
     --vm-mode tiered --jit-lib /path/to/libleansvm_jit.so \
     --jit-store /path/to/jit.store --token-fastpath 1 --paths 1
+```
+
+The first run fills the store, the second is warm. Upstream, for comparison:
+
+```bash
+contrib/emberdancer-bench/upstream_baseline.sh /path/to/new-dir
+cd /path/to/new-dir && ./deps.sh && make -j test_replay_multitile
+# then as above, with --vm-mode interp and without --jit-*, --token-fastpath and --paths
 ```
 
 ### Deep-Dive Engineering Notes

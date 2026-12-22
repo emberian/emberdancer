@@ -303,6 +303,12 @@ separate tasks for the execution tiles. Stock Firedancer does this too,
 so the finding about in-band LtHash below is about the block harness and
 not about the validator.
 
+The README has newer times, all from a quiet machine and next to
+upstream Firedancer at `dc59571`, which
+`contrib/emberdancer-bench/upstream_baseline.sh` sets up. The interpreter
+rows here are this tree's, not upstream's: they have the changes that are
+always on, which are worth 6% with 8 tiles.
+
 The same 200 slots as below, 136,961 transactions, on 16 virtual cores
 of an EPYC Genoa server that other jobs use too, tiles pinned, three jit
 tiles, direct token instructions, workspaces on huge pages where the
@@ -416,6 +422,18 @@ For one of the two runs at the top, 2.74 s, the other load was not
 measured; the other, 2.85 s, had 8% of one core. With eight cores' worth
 of other work both kinds of run took over 18 s, and still got every hash
 right.
+
+**Paths do not always engage.** The two runs at the top are not what a
+quiet machine gives every time. Of 15 later runs with 8 tiles and nothing
+else running, 10 took 2.66 to 3.15 s. In the other 5 next to no
+transaction ran on a path, and they took 3.84 to 4.04 s, as without
+paths (3.83 to 3.99). With 4 tiles it was 2 runs of 5, with one tile none
+of 5. In some of the slow runs the market maker's program was ready to be
+recorded late, 1.3 to 1.7 s after the start instead of 0.4 to 0.8. The
+dispatcher (`fd_exec_fission_admit`) tries a kind once per block and
+backs off after eight tries that led nowhere, which at 70 blocks per
+second is soon. One slow run had the program in time, so this may not be
+all of it. The hashes were right in every run.
 
 The market maker's transactions took 18 ms of tile time per slot and now
 take 4 (slots 70 to 120). They no longer set the pace, so

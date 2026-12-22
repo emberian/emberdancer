@@ -41,7 +41,11 @@
    memory from the start, and with 4 KiB pages allocated on first use the
    page faults alone cost several microseconds per transaction.  The
    test takes up to 12 GiB.  Needs root for the sandbox.  --threads runs
-   the tiles as threads, without one. */
+   the tiles as threads, without one.
+
+   The test also builds in a tree of upstream Firedancer, where there is
+   nothing to switch on.  contrib/emberdancer-bench/upstream_baseline.sh
+   prepares one, to compare with. */
 
 #include "../../firedancer/topology.h"
 #include "../../firedancer/config.h"
@@ -63,8 +67,6 @@
 #include "../../../flamenco/features/fd_features.h"
 #include "../../../flamenco/genesis/fd_genesis_create.h"
 #include "../../../flamenco/runtime/fd_bank.h"
-#include "../../../flamenco/runtime/fd_exec_conveyor.h"
-#include "../../../flamenco/runtime/fd_exec_fission.h"
 #include "../../../flamenco/runtime/fd_runtime.h"
 #include "../../../flamenco/runtime/fd_runtime_stack_tmpl.h"
 #include "../../../flamenco/runtime/fd_system_ids.h"
@@ -72,8 +74,16 @@
 #include "../../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../../flamenco/runtime/tests/generated/block.pb.h"
 #include "../../../flamenco/stakes/fd_stake_types.h"
-#include "../../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../../util/pod/fd_pod_format.h"
+
+#if __has_include("../../../flamenco/vm/fd_vm_jitcode.h")
+#define IS_UPSTREAM 0
+#include "../../../flamenco/runtime/fd_exec_conveyor.h"
+#include "../../../flamenco/runtime/fd_exec_fission.h"
+#include "../../../flamenco/vm/fd_vm_jitcode.h"
+#else
+#define IS_UPSTREAM 1
+#endif
 
 #include <dirent.h>
 #include <errno.h>
@@ -892,8 +902,17 @@ config_build( char const * work_dir,
     "[development]\n"
     "    [development.genesis]\n        max_file_size_mib = 1\n"
     "    [development.accdb]\n        partition_size_gib = 1\n"
+    , user, work_dir, work_dir, execrp_cnt ) );
+#if IS_UPSTREAM
+  FD_TEST( !strcmp( vm_mode, "interp" ) && !token_fastpath && !paths );
+  (void)jit_lib; (void)jit_cnt; (void)jit_store;
+#else
+  ulong sect_len;
+  FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
     "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n",
-    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
+    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
+  len += sect_len;
+#endif
   fd_config_file_t dflt = fd_config_file_default();
   fd_config_load( 0, (char const *)dflt.data, dflt.data_sz, NULL, NULL, 0UL, toml, len, "test_replay_multitile", config, 1 );
   fd_action_backtest.topo( config );
@@ -1003,6 +1022,13 @@ tile_metric( char const * name,
   return sum;
 }
 
+/* Time that the tiles called name have spent on frags, in ticks */
+static ulong
+tile_work( char const * name ) {
+  return tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_POSTFRAG_OFF );
+}
+
+#if !IS_UPSTREAM
 /* Looks at every program in the program cache.  By the end of a run the
    jit tiles have answered all requests, so one that is not ready is
    either new or was interpreted all along. */
@@ -1029,6 +1055,7 @@ native_check( void ) {
   }
   FD_LOG_NOTICE(( "native code: %lu programs, %lu of them by the quick compiler; %lu without", ready, quick, none ));
 }
+#endif
 
 /* Replay *************************************************************/
 
@@ -1391,11 +1418,17 @@ main( int     argc,
   long          t0       = 0L;
   ulong         delay0   = childs_run_delay();
   long          t1       = 0L;
+  ulong         exec0    = 0UL;
+  ulong         replay0  = 0UL;
   ulong         txn_cnt  = 0UL;
   fd_sha256_t   sha[ 1 ];
   fd_sha256_init( fd_sha256_join( fd_sha256_new( sha ) ) );
   for( ulong done=0UL; done<good_cnt; done++ ) {
-    if( done==warm_cnt ) t0 = fd_log_wallclock();
+    if( done==warm_cnt ) {
+      exec0   = tile_work( "execrp" );
+      replay0 = tile_work( "replay" );
+      t0      = fd_log_wallclock();
+    }
     while( sent<good_cnt && sent<done+ahead && ( done>=warm_cnt || sent<warm_cnt ) ) {
       play_block( pl, &blocks[ sent ], &rows[ sent ].block_id, &rows[ sent ].parent_block_id, 0, 0UL );
       sent++;
@@ -1453,6 +1486,8 @@ main( int     argc,
                   slot_cnt, EXEC_MS( TXN_REGIME_DURATION_NANOS_LOAD ), EXEC_MS( TXN_REGIME_DURATION_NANOS_EXECUTE ), EXEC_MS( TXN_REGIME_DURATION_NANOS_COMMIT ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP ), EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT ), EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP_CPI ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT_CPI ), EXEC_MS( VM_REGIME_DURATION_NANOS_INTERPRETER ) ));
+  FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
+                  (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));
   double delay_ms = (double)( childs_run_delay()-delay0 )/1e6;
   if( FD_UNLIKELY( delay_ms>0.02*wall ) ) FD_LOG_WARNING(( "an execution tile waited %.0f ms for its CPU: other processes run there, and these times are not to be used", delay_ms ));
   else                                    FD_LOG_NOTICE (( "execution tiles waited at most %.1f ms for their CPUs", delay_ms ));
@@ -1464,9 +1499,11 @@ main( int     argc,
                     pl->stage.cnt, (double)pl->stage.wait*us, (double)pl->stage.handover*us, (double)pl->stage.load*us, (double)pl->stage.check*us,
                     (double)pl->stage.exec*us, (double)pl->stage.commit*us, pl->txn_lost ));
   }
+#if !IS_UPSTREAM
   FD_LOG_NOTICE(( "derived addresses: %lu from the tile's own table, %lu from the shared one, %lu computed",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_REMEMBERED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_SHARED_OFF ),
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_DERIVED_OFF ) ));
+#endif
   /* A spilled program is loaded again and interpreted at every use */
   ulong spilled = 0UL;
   for( ulong i=0UL; i<FD_METRICS_ENUM_PROGCACHE_CLASS_CNT; i++ ) spilled += tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PROGCACHE_SPILLED_OFF+i );
@@ -1485,6 +1522,7 @@ main( int     argc,
                   (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_WRITE_DURATION_NANOS_OFF+FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_WAITED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_COPIED_BYTES_OFF )>>20 ));
 # undef ACCDB_CLASSES
+#if !IS_UPSTREAM
   if( strcmp( vm_mode, "interp" ) ) {
     ulong const volatile * jit = fd_metrics_tile( topo->tiles[ fd_topo_find_tile( topo, "jit", 0UL ) ].metrics ); /* each jit tile reports the work of all */
     ulong compiled = jit[ FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF ]+jit[ FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF ];
@@ -1510,6 +1548,7 @@ main( int     argc,
                     st->token_fastpath_spl_hits, st->token_fastpath_t22_hits, st->token_fastpath_lifecycle_hits, st->token_fastpath_fallbacks ));
     FD_TEST( !!token==!!st->token_fastpath_spl_hits );
   }
+#endif
 
   childs_stop();
   workspaces_unlink();
