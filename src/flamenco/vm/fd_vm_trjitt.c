@@ -187,14 +187,22 @@ struct fd_vm_trjitt_scratch {
   ulong   stack_cap;
   uchar * heap;
   ulong   heap_cap;
-  uchar * jstack;    /* native stack the program runs on, FD_TRJITT_JSTACK_SZ bytes */
+  uchar * jstack;    /* native stack the program runs on */
+  ulong   jstack_sz;
 };
 typedef struct fd_vm_trjitt_scratch fd_vm_trjitt_scratch_t;
 
 /* Native code runs on a stack of its own, so that what it leaves there
    tells how deep the program's calls went.  The top WINDOW bytes, more
-   than FD_VM_MAX_CALL_DEPTH frames take, are zero before every run. */
+   than FD_VM_MAX_CALL_DEPTH frames take, are zero before every run.
+
+   Lazy and compact code has no entry point of its own to call, only the
+   library's exec function, and calls the library's compiler from where
+   it is when it needs more code.  That takes the same kind of stack, but
+   as large as a compiler thread's.  What the library leaves there only
+   makes a program look deeper than it went. */
 #define FD_TRJITT_JSTACK_SZ     (65536UL)
+#define FD_TRJITT_JSTACK_LIB_SZ (8UL<<20)
 #define FD_TRJITT_JSTACK_WINDOW (8192UL)
 
 /* Stack and heap bytes open to stores when a program starts, unless an
@@ -670,7 +678,7 @@ trjitt_tls_destructor( void * ptr ) {
     if( !keep_warm || d >= 2UL ) {
       trjitt_munmap_la48( sc->stack, sc->stack_cap );
       trjitt_munmap_la48( sc->heap,  sc->heap_cap  );
-      trjitt_munmap_la48( sc->jstack, FD_TRJITT_JSTACK_SZ );
+      trjitt_munmap_la48( sc->jstack, sc->jstack_sz );
       free( sc );
       tls->frames[ d ] = NULL;
     } else {
@@ -735,11 +743,23 @@ trjitt_get_tls( void ) {
   return tls;
 }
 
+/* A native stack of sz bytes, the lowest page of which is a guard */
+static uchar *
+trjitt_mmap_jstack( ulong sz ) {
+  uchar * jstack = trjitt_mmap_zero_la48( sz );
+  if( FD_UNLIKELY( jstack && mprotect( jstack, 4096UL, PROT_NONE ) ) ) {
+    trjitt_munmap_la48( jstack, sz );
+    return NULL;
+  }
+  return jstack;
+}
+
 static fd_vm_trjitt_scratch_t *
 trjitt_acquire_scratch( fd_vm_trjitt_tls_t * tls,
                         ulong                depth,
                         ulong                req_stack_sz,
-                        ulong                req_heap_sz ) {
+                        ulong                req_heap_sz,
+                        ulong                req_jstack_sz ) {
   if( FD_UNLIKELY( !tls || depth >= g_trjitt.max_cpi_depth ) ) return NULL;
 
   if( FD_UNLIKELY( depth >= tls->frames_cap ) ) {
@@ -768,8 +788,10 @@ trjitt_acquire_scratch( fd_vm_trjitt_tls_t * tls,
     tls->frames[ depth ] = sc;
   }
 
-  if( FD_UNLIKELY( !sc->jstack ) ) {
-    sc->jstack = trjitt_mmap_zero_la48( FD_TRJITT_JSTACK_SZ );
+  if( FD_UNLIKELY( sc->jstack_sz < req_jstack_sz ) ) {
+    trjitt_munmap_la48( sc->jstack, sc->jstack_sz );
+    sc->jstack    = trjitt_mmap_jstack( req_jstack_sz );
+    sc->jstack_sz = sc->jstack ? req_jstack_sz : 0UL;
     if( FD_UNLIKELY( !sc->jstack ) ) return NULL;
   }
 
@@ -1358,12 +1380,12 @@ trjitt_mode( void ) {
    for every CPI depth, so that running native code later needs no
    system call. */
 static void
-trjitt_prealloc_thread( void ) {
+trjitt_prealloc_thread( ulong jstack_sz ) {
   fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
   if( FD_UNLIKELY( !tls ) ) return;
   ulong depths = fd_ulong_min( 10UL, g_trjitt.max_cpi_depth );
   for( ulong d = 0UL; d < depths; d++ ) {
-    (void)trjitt_acquire_scratch( tls, d, FD_VM_STACK_MAX, FD_VM_HEAP_MAX );
+    (void)trjitt_acquire_scratch( tls, d, FD_VM_STACK_MAX, FD_VM_HEAP_MAX, jstack_sz );
   }
 }
 
@@ -1867,10 +1889,25 @@ trjitt_synthetic_key( fd_vm_t const * v,
 /* Entries of the table that has large accounts in pieces */
 #define FD_TRJITT_SPLIT_MAX (256U)
 
+/* Whether accounts may be in pieces, which overlap (trjitt_split_region).
+   The x86-64 lookup takes the last entry that starts at or below an
+   address.  The ARM64 one retries a store that called the host with the
+   first entry that holds it, which can be one that cannot be stored to:
+   the store would fail.  There the first store opens all of an account. */
+#ifndef FD_TRJITT_SPLIT
+#if defined(__x86_64__)
+#define FD_TRJITT_SPLIT 1
+#else
+#define FD_TRJITT_SPLIT 0
+#endif
+#endif
+
 struct fd_vm_trjitt_inv {
   TrjittNativeCtx   ctx; /* MUST stay at offset 0! */
   void *            host_sp; /* stack of the caller of native code, for its callbacks */
   fd_vm_t *         vm;
+  TrjittHostProgram const * prog;   /* what trjitt_exec_prog runs, and */
+  int64_t                   prog_rc; /* what came of it */
   ulong             syscall_cu_spent;
   uint              cow_cnt;
   uint              region0_in_ext;
@@ -1946,7 +1983,6 @@ __asm__(
   ".cfi_endproc\n"
   ".size trjitt_callback_on_host_stack,.-trjitt_callback_on_host_stack\n"
 );
-#endif
 
 /* Index of the first byte of buf[ [lo,hi) ] that is not zero, or hi */
 static ulong
@@ -1963,12 +1999,19 @@ trjitt_find_nonzero( uchar const * buf,
   return lo;
 }
 
-/* Bytes native code wrote below the top of jstack.  Zeroes them again.
-   ULONG_MAX if they may reach past the window. */
+/* Runs a program that has no entry point through the library, to be
+   called on a stack of FD_TRJITT_JSTACK_LIB_SZ bytes */
+static void
+trjitt_exec_prog( TrjittNativeCtx * ctx ) {
+  fd_vm_trjitt_inv_t * inv = (fd_vm_trjitt_inv_t *)ctx;
+  inv->prog_rc = g_trjitt.fn_exec( inv->prog, ctx );
+}
+
+/* Bytes written below top, the upper end of a native stack.  Zeroes them
+   again.  ULONG_MAX if they may reach past the window. */
 static ulong
-trjitt_jstack_used( uchar * jstack ) {
-  uchar * lo  = jstack + FD_TRJITT_JSTACK_SZ - FD_TRJITT_JSTACK_WINDOW;
-  uchar * top = jstack + FD_TRJITT_JSTACK_SZ;
+trjitt_jstack_used( uchar * top ) {
+  uchar * lo = top - FD_TRJITT_JSTACK_WINDOW;
 #if defined(__AVX512F__)
   for( ; lo < top; lo += 256UL ) {
     __m512i const * v = (__m512i const *)lo;
@@ -1993,6 +2036,7 @@ trjitt_jstack_used( uchar * jstack ) {
   memset( top - line, 0, line );
   return line == FD_TRJITT_JSTACK_WINDOW ? ULONG_MAX : used;
 }
+#endif
 
 static inline int
 trjitt_ptr_below_la48( void const * ptr,
@@ -2151,7 +2195,7 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
         v, &v->input_mem_regions[ j ], j, &inv->cow_cnt, &inv->la48_ok );
-    if( FD_UNLIKELY( (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
+    if( FD_UNLIKELY( FD_TRJITT_SPLIT && (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
   }
 
   c->input_ptr  = NULL;
@@ -2203,7 +2247,7 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
       v, &v->input_mem_regions[ j ], j, &new_cow, &inv->la48_ok );
   if( was_cow && !new_cow && inv->cow_cnt > 0U ) inv->cow_cnt--;
   else if( !was_cow && new_cow )                 inv->cow_cnt++;
-  if( FD_UNLIKELY( new_cow && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
+  if( FD_UNLIKELY( FD_TRJITT_SPLIT && new_cow && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
   if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
 
   if( FD_UNLIKELY( j == 0U && !inv->region0_in_ext ) ) {
@@ -2460,7 +2504,8 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       fd_acc_t * acc = trjitt_tracked_acc( v, j );
       if( FD_UNLIKELY( acc ) ) {
         ulong off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset;
-        fd_accdb_acc_own_range( acc, off, fd_ulong_min( (ulong)c->fault_len + FD_TRJITT_ACCESS_OVER, (ulong)v->input_mem_regions[ j ].region_sz - off ) );
+        if( FD_TRJITT_SPLIT ) fd_accdb_acc_own_range( acc, off, fd_ulong_min( (ulong)c->fault_len + FD_TRJITT_ACCESS_OVER, (ulong)v->input_mem_regions[ j ].region_sz - off ) );
+        else                  fd_accdb_acc_own( acc );
       }
     }
     trjitt_refresh_one_region( inv, v->input_cur_idx );
@@ -2705,11 +2750,15 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   uchar * stack_ptr = v->stack;
   uchar * heap_ptr  = v->heap;
 
+  /* NULL for lazy and compact code: see trjitt_exec_prog */
+  if( !direct_fn && g_trjitt.fn_fn_ptr ) direct_fn = g_trjitt.fn_fn_ptr( prog );
+  ulong const jstack_sz = direct_fn ? FD_TRJITT_JSTACK_SZ : FD_TRJITT_JSTACK_LIB_SZ;
+
   ulong const saved_stack_haddr = v->region_haddr[ FD_VM_STACK_REGION ];
   ulong const saved_heap_haddr  = v->region_haddr[ FD_VM_HEAP_REGION  ];
 
   if( FD_LIKELY( use_scratch ) ) {
-    sc = trjitt_acquire_scratch( tls, tls ? tls->depth : 0UL, stack_sz, heap_sz );
+    sc = trjitt_acquire_scratch( tls, tls ? tls->depth : 0UL, stack_sz, heap_sz, jstack_sz );
     if( FD_LIKELY( sc != NULL ) ) {
       stack_ptr = sc->stack;
       heap_ptr  = sc->heap;
@@ -2815,7 +2864,6 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 
   /* Direct unchecked native entry dispatch when all buffers lie inside LA48 (< 2^47),
      bypassing trjitt_host_exec's duplicate O(N) ext_regions validation scan! */
-  if( !direct_fn && g_trjitt.fn_fn_ptr ) direct_fn = g_trjitt.fn_fn_ptr( prog );
   if( direct_fn != NULL ) {
     if( FD_UNLIKELY( !inv.la48_ok ||
                      !trjitt_ptr_below_la48( &inv.ctx, sizeof(inv.ctx) ) ||
@@ -2847,13 +2895,24 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 #if defined(__x86_64__)
     if( FD_LIKELY( bounded ) ) {
       inv.ctx.syscall_trampoline = trjitt_callback_on_host_stack;
-      trjitt_call_on_stack( direct_fn, &inv.ctx, sc->jstack + FD_TRJITT_JSTACK_SZ );
+      trjitt_call_on_stack( direct_fn, &inv.ctx, sc->jstack + sc->jstack_sz );
     } else
 #endif
     direct_fn( &inv.ctx );
     rc = (int64_t)inv.ctx.exit_code;
   } else if( prog ) {
+#if defined(__x86_64__)
+    if( FD_LIKELY( bounded ) ) {
+      inv.prog                   = prog;
+      inv.ctx.syscall_trampoline = trjitt_callback_on_host_stack;
+      trjitt_call_on_stack( trjitt_exec_prog, &inv.ctx, sc->jstack + sc->jstack_sz );
+      rc = inv.prog_rc;
+    } else
+#endif
     rc = g_trjitt.fn_exec( prog, &inv.ctx );
+    /* It stopped for want of memory for more code, in the middle: what
+       it wrote is not undone, so nothing else can take over */
+    if( FD_UNLIKELY( rc < 0L && inv.ctx.exit_code == UINT_MAX ) ) FD_LOG_ERR(( "out of memory for native code" ));
   } else {
     rc = -1L;
   }
@@ -2869,8 +2928,8 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     ulong stack_dirty = stack_sz;
     ulong heap_dirty  = heap_sz;
 #if defined(__x86_64__)
-    if( FD_LIKELY( bounded && direct_fn ) ) {
-      ulong used   = trjitt_jstack_used( sc->jstack );
+    if( FD_LIKELY( bounded ) ) {
+      ulong used   = trjitt_jstack_used( sc->jstack + sc->jstack_sz );
       ulong frames = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
       stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
       stack_dirty = fd_ulong_min( stack_dirty, stack_sz );
@@ -3232,7 +3291,7 @@ fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
   pthread_once( &g_trjitt_once, trjitt_init_once );
   g_trjitt.shared_code = code;
   g_trjitt.shared_ctl  = ctl;
-  trjitt_prealloc_thread();
+  trjitt_prealloc_thread( FD_TRJITT_JSTACK_SZ );
   fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
   if( FD_UNLIKELY( !tls || !trjitt_join_shared( tls ) ) ) {
     g_trjitt.shared_code = NULL;
@@ -3245,13 +3304,9 @@ fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
 
 /* Compiler for the shared code region ********************************/
 
-static void *
-trjitt_compiler_compile( void *                       ctx,
-                         fd_vm_jitcode_prog_t const * prog,
-                         uint                         tier,
-                         uchar const **               code,
-                         ulong *                      code_sz ) {
-  (void)ctx;
+static TrjittHostProgram *
+trjitt_compile_prog( fd_vm_jitcode_prog_t const * prog,
+                     uint32_t                     flags ) {
   uint keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
   uint key_cnt = 0U;
   for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
@@ -3262,13 +3317,24 @@ trjitt_compiler_compile( void *                       ctx,
     .text_vaddr       = FD_VM_MEM_MAP_PROGRAM_REGION_START + prog->text_off,
     .max_call_depth   = (uint32_t)FD_VM_MAX_CALL_DEPTH,
     .stack_frame_size = (uint32_t)FD_VM_STACK_FRAME_SZ,
-    .flags            = tier == FD_VM_JITCODE_TIER_FULL ? 0U : TRJITT_HOST_FLAG_QUICK,
+    .flags            = flags,
   };
   TrjittHostProgram * out = NULL;
   int64_t rc = g_trjitt.fn_compile_reg( prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
                                         key_cnt ? keys : NULL, key_cnt,
                                         prog->func_pairs, prog->func_pairs_cnt, &out );
-  if( FD_UNLIKELY( rc != 0 || !out ) ) return NULL;
+  return rc ? NULL : out;
+}
+
+static void *
+trjitt_compiler_compile( void *                       ctx,
+                         fd_vm_jitcode_prog_t const * prog,
+                         uint                         tier,
+                         uchar const **               code,
+                         ulong *                      code_sz ) {
+  (void)ctx;
+  TrjittHostProgram * out = trjitt_compile_prog( prog, tier == FD_VM_JITCODE_TIER_FULL ? 0U : TRJITT_HOST_FLAG_QUICK );
+  if( FD_UNLIKELY( !out ) ) return NULL;
   *code_sz = g_trjitt.fn_code_len( out );
   *code    = g_trjitt.fn_code_ptr( out );
   if( FD_UNLIKELY( !*code || !*code_sz ) ) {
@@ -3372,20 +3438,21 @@ trjitt_probe_growth( fd_vm_jitcode_compiler_t const * compiler ) {
 
 /* Measures what a call between guest functions leaves on the native
    stack, by running a program that calls itself n times, directly or
-   through a register, for various n.  On success every program that went
-   n calls deep has written at least *out_base+n*(*out_sz) bytes. */
+   through a register, for various n, compiled with each of the two flags.
+   On success every program that went n calls deep has written at least
+   *out_base+n*(*out_sz) bytes. */
 static int
-trjitt_probe_frames( fd_vm_jitcode_compiler_t const * compiler,
-                     uint *                           out_base,
-                     uint *                           out_sz ) {
-  uchar * jstack = trjitt_mmap_zero_la48( FD_TRJITT_JSTACK_SZ );
+trjitt_probe_frames( uint32_t flags0,
+                     uint32_t flags1,
+                     uint *   out_base,
+                     uint *   out_sz ) {
+  uchar * jstack = trjitt_mmap_jstack( FD_TRJITT_JSTACK_LIB_SZ );
+  uchar * top    = jstack + FD_TRJITT_JSTACK_LIB_SZ;
   uchar * stack  = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
   int     ok     = jstack && stack && g_trjitt.fn_fn_ptr;
   ulong   used[ 8 ][ FD_VM_MAX_CALL_DEPTH ];
   ulong const n_max = FD_VM_MAX_CALL_DEPTH - 1UL;
-  ulong   base = ULONG_MAX, sz = ULONG_MAX;
   for( uint variant = 0U; ok && variant < 8U; variant++ ) {
-    uint const  tier    = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
     int  const  v3      = !!(variant & 2U);
     int  const  by_reg  = !!(variant & 4U);
     ulong const text[ 9 ] = {
@@ -3405,29 +3472,36 @@ trjitt_probe_frames( fd_vm_jitcode_compiler_t const * compiler,
       .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = v3 ? 3UL : 0UL,
       .func_pairs = v3 ? NULL : pairs, .func_pairs_cnt = v3 ? 0UL : 1UL
     };
-    uchar const *       code;
-    ulong               code_sz;
-    TrjittHostProgram * h  = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+    TrjittHostProgram * h  = trjitt_compile_prog( &p, (variant & 1U) ? flags1 : flags0 );
     trjitt_fn_t         fn = h ? g_trjitt.fn_fn_ptr( h ) : NULL;
-    ok = !!fn;
-    for( ulong n = 0UL; ok && n < n_max; n++ ) {
+    ok = !!h;
+    /* The first run is not counted: lazy code compiles itself in it */
+    for( ulong i = 0UL; ok && i <= n_max; i++ ) {
+      ulong n = i ? i - 1UL : n_max - 1UL;
       fd_vm_trjitt_inv_t inv;
       memset( &inv, 0, offsetof(fd_vm_trjitt_inv_t, inline_regions) );
       trjitt_probe_ctx( &inv.ctx, &p, stack );
       inv.ctx.regs[ 1 ] = n;
-      trjitt_call_on_stack( fn, &inv.ctx, jstack + FD_TRJITT_JSTACK_SZ );
-      used[ variant ][ n ] = trjitt_jstack_used( jstack );
-      ok = inv.ctx.exit_code == TRJITT_HOST_EXIT_OK && used[ variant ][ n ] != ULONG_MAX &&
-           ( !n || used[ variant ][ n ] > used[ variant ][ n-1UL ] );
-      if( FD_LIKELY( ok && n ) ) sz = fd_ulong_min( sz, used[ variant ][ n ] - used[ variant ][ n-1UL ] );
+      inv.prog          = h;
+      trjitt_call_on_stack( fn ? fn : trjitt_exec_prog, &inv.ctx, top );
+      used[ variant ][ n ] = trjitt_jstack_used( top );
+      ok = !inv.prog_rc && inv.ctx.exit_code == TRJITT_HOST_EXIT_OK &&
+           ( !i || ( used[ variant ][ n ] != ULONG_MAX && ( !n || used[ variant ][ n ] >= used[ variant ][ n-1UL ] ) ) );
     }
-    if( FD_LIKELY( ok ) ) base = fd_ulong_min( base, used[ variant ][ 0 ] );
     if( h ) g_trjitt.fn_free( h );
   }
+  /* What the library itself writes on the way in can hide the first few
+     calls, so the size of a frame is taken from the deeper ones */
+  ulong base = ULONG_MAX, sz = ULONG_MAX;
   for( uint variant = 0U; ok && variant < 8U; variant++ ) {
-    for( ulong n = 0UL; n < n_max; n++ ) ok &= used[ variant ][ n ] >= base + n * sz;
+    for( ulong n = n_max/2UL; n < n_max; n++ ) sz = fd_ulong_min( sz, used[ variant ][ n ] - used[ variant ][ n-1UL ] );
   }
-  if( jstack ) trjitt_munmap_la48( jstack, FD_TRJITT_JSTACK_SZ );
+  ok = ok && sz;
+  for( uint variant = 0U; ok && variant < 8U; variant++ ) {
+    for( ulong n = 0UL; n < n_max; n++ ) base = fd_ulong_min( base, fd_ulong_sat_sub( used[ variant ][ n ], n * sz ) );
+  }
+  ok = ok && base;
+  if( jstack ) trjitt_munmap_la48( jstack, FD_TRJITT_JSTACK_LIB_SZ );
   if( stack  ) trjitt_munmap_la48( stack,  FD_VM_STACK_MAX );
   if( FD_UNLIKELY( !ok ) ) {
     FD_LOG_WARNING(( "native call frames do not show how deep a program went: all of its stack and heap will be cleaned after each run" ));
@@ -3458,7 +3532,7 @@ fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
 #if defined(__x86_64__)
   if( FD_UNLIKELY( !trjitt_probe_growth( compiler ) ) ) return 0;
   uint base, sz;
-  if( FD_LIKELY( trjitt_probe_frames( compiler, &base, &sz ) ) ) {
+  if( FD_LIKELY( trjitt_probe_frames( TRJITT_HOST_FLAG_QUICK, 0U, &base, &sz ) ) ) {
     compiler->frame_base = base;
     compiler->frame_sz   = sz;
   }
@@ -3528,8 +3602,12 @@ fd_vm_trjitt_init( char const * lib_path,
       if( FD_LIKELY( fd_vm_trjitt_compiler_warm( &c ) ) ) {
         g_trjitt.frame_base = c.frame_base;
         g_trjitt.frame_sz   = c.frame_sz;
+        int const by_lib = mode == FD_VM_TRJITT_MODE_LAZY || mode == FD_VM_TRJITT_MODE_COMPACT;
+#if defined(__x86_64__)
+        if( by_lib && !trjitt_probe_frames( trjitt_mode_to_flags( mode ), trjitt_mode_to_flags( mode ), &g_trjitt.frame_base, &g_trjitt.frame_sz ) ) g_trjitt.frame_sz = 0U;
+#endif
         if( mode == FD_VM_TRJITT_MODE_TIERED ) trjitt_start_workers( workers );
-        trjitt_prealloc_thread();
+        trjitt_prealloc_thread( by_lib ? FD_TRJITT_JSTACK_LIB_SZ : FD_TRJITT_JSTACK_SZ );
       } else {
         mode = FD_VM_TRJITT_MODE_INTERP;
         err  = -1;
