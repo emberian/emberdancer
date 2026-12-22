@@ -795,6 +795,23 @@ FD_VM_SYSCALL_DECL( sol_create_program_address );
 
 FD_VM_SYSCALL_DECL( sol_try_find_program_address );
 
+/* Both syscalls above answer repeated derivations from a per-thread
+   memo cache (see fd_vm_syscall_pda.c).  It changes no result, compute
+   unit count or error.  fd_vm_pda_cache_set_enabled overrides the
+   EMBERDANCER_PDA_CACHE environment variable (cache on unless it is
+   "0").  fd_vm_pda_cache_stats sums, over all threads, the cacheable
+   calls answered from the cache, those computed, and (if out_skip_cnt
+   is not NULL) the hash-and-curve-check derivations the hits avoided
+   (a search that settles on bump seed b costs 256-b of them). */
+
+void
+fd_vm_pda_cache_set_enabled( int enabled );
+
+void
+fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                       ulong * out_miss_cnt,
+                       ulong * out_skip_cnt );
+
 /* fd_vm_syscall_cpi **************************************************/
 
 /* Prepare instruction method */

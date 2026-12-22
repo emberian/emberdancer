@@ -2,6 +2,177 @@
 
 #include "../../../ballet/ed25519/fd_curve25519.h"
 
+#include <stdlib.h>
+
+/* PDA memo cache.
+
+   Whether sha256( seeds .. [bump] .. program_id .. marker ) is off the
+   curve, and so which address and bump seed the two syscalls below
+   produce, depends on the seed bytes and the program id alone.  Programs
+   derive the same few addresses over and over (an associated token
+   account is searched for on every swap that names one), so each thread
+   remembers recent derivations in a direct-mapped table.
+
+   An entry holds its whole key: a lookup hits only on byte equality of
+   the seed count, every seed length, every seed byte and the program
+   id, so a hit is the value the derivation would have produced.  What a
+   hit skips is the hashing and the curve checks, nothing else: input
+   translation happens before the lookup, and compute units, output
+   translation and return codes are handled by the callers below exactly
+   as on a miss.
+
+   The table is thread-local static storage: lookups take no locks and
+   no atomics, and nothing is allocated after startup. */
+
+#define FD_VM_PDA_CACHE_ENT_CNT        (2048UL) /* power of 2 */
+#define FD_VM_PDA_CACHE_SEEDS_MAX      (8UL)
+#define FD_VM_PDA_CACHE_SEED_BYTES_MAX (128UL)
+
+#define FD_VM_PDA_CACHE_EMPTY       ((uchar)0)
+#define FD_VM_PDA_CACHE_FIND        ((uchar)1) /* try_find_program_address found out_pubkey with bump */
+#define FD_VM_PDA_CACHE_CREATE      ((uchar)2) /* create_program_address yields out_pubkey */
+#define FD_VM_PDA_CACHE_CREATE_ONCV ((uchar)3) /* create_program_address fails: the hash is a curve point */
+
+struct fd_vm_pda_cache_ent {
+  uchar valid;                                        /* FD_VM_PDA_CACHE_* */
+  uchar seeds_cnt;
+  uchar bump;
+  uchar seed_bytes;                                   /* sum of seed_lens */
+  uchar seed_lens [ FD_VM_PDA_CACHE_SEEDS_MAX ];      /* zero beyond seeds_cnt */
+  uchar program_id[ 32 ];
+  uchar flat_seeds[ FD_VM_PDA_CACHE_SEED_BYTES_MAX ]; /* the seeds, concatenated */
+  uchar out_pubkey[ 32 ];
+};
+typedef struct fd_vm_pda_cache_ent fd_vm_pda_cache_ent_t;
+
+/* One counter slot per thread that has used the cache.  A slot is
+   written by its thread only and never handed back, so the totals can
+   be summed at any time from any thread. */
+
+#define FD_VM_PDA_CACHE_STAT_SLOT_CNT (1024UL)
+
+struct __attribute__((aligned(64))) fd_vm_pda_cache_stat {
+  ulong hit_cnt;
+  ulong miss_cnt;
+  ulong skip_cnt; /* hash-and-curve-check derivations the hits did not have to do */
+};
+typedef struct fd_vm_pda_cache_stat fd_vm_pda_cache_stat_t;
+
+static fd_vm_pda_cache_stat_t g_pda_cache_stat[ FD_VM_PDA_CACHE_STAT_SLOT_CNT ];
+static ulong                  g_pda_cache_stat_next = 0UL;
+static int                    g_pda_cache_enabled   = -1; /* -1: EMBERDANCER_PDA_CACHE (default 1) */
+
+static FD_TL fd_vm_pda_cache_ent_t    t_pda_cache[ FD_VM_PDA_CACHE_ENT_CNT ];
+static FD_TL fd_vm_pda_cache_stat_t * t_pda_cache_stat = NULL;
+static FD_TL fd_vm_pda_cache_stat_t   t_pda_cache_stat_overflow[1];
+
+void
+fd_vm_pda_cache_set_enabled( int enabled ) {
+  FD_VOLATILE( g_pda_cache_enabled ) = enabled ? 1 : 0;
+}
+
+void
+fd_vm_pda_cache_stats( ulong * out_hit_cnt,
+                       ulong * out_miss_cnt,
+                       ulong * out_skip_cnt ) {
+  ulong hit  = 0UL;
+  ulong miss = 0UL;
+  ulong skip = 0UL;
+  ulong used = fd_ulong_min( FD_VOLATILE_CONST( g_pda_cache_stat_next ), FD_VM_PDA_CACHE_STAT_SLOT_CNT );
+  for( ulong i=0UL; i<used; i++ ) {
+    hit  += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].hit_cnt  );
+    miss += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].miss_cnt );
+    skip += FD_VOLATILE_CONST( g_pda_cache_stat[ i ].skip_cnt );
+  }
+  *out_hit_cnt  = hit;
+  *out_miss_cnt = miss;
+  if( out_skip_cnt ) *out_skip_cnt = skip;
+}
+
+static inline int
+fd_vm_pda_cache_enabled( void ) {
+  int enabled = g_pda_cache_enabled;
+  if( FD_UNLIKELY( enabled<0 ) ) {
+    char const * s = getenv( "EMBERDANCER_PDA_CACHE" );
+    enabled = !( s && s[0]=='0' && !s[1] );
+    FD_VOLATILE( g_pda_cache_enabled ) = enabled;
+  }
+  return enabled;
+}
+
+static inline fd_vm_pda_cache_stat_t *
+fd_vm_pda_cache_stat( void ) {
+  fd_vm_pda_cache_stat_t * stat = t_pda_cache_stat;
+  if( FD_UNLIKELY( !stat ) ) {
+    ulong slot = FD_ATOMIC_FETCH_AND_ADD( &g_pda_cache_stat_next, 1UL ); /* once per thread */
+    stat = slot<FD_VM_PDA_CACHE_STAT_SLOT_CNT ? &g_pda_cache_stat[ slot ] : t_pda_cache_stat_overflow;
+    t_pda_cache_stat = stat;
+  }
+  return stat;
+}
+
+/* fd_vm_pda_cache_key fills key with the derivation inputs and returns
+   the table slot they map to, or NULL if this derivation is not cached
+   (cache off, more than 8 seeds or more than 128 seed bytes).  seed_szs
+   are at most FD_VM_PDA_SEED_MEM_MAX each (checked at translation). */
+
+static inline fd_vm_pda_cache_ent_t *
+fd_vm_pda_cache_key( fd_vm_pda_cache_ent_t * key,
+                     fd_pubkey_t const *     program_id,
+                     void const * *          seed_haddrs,
+                     ulong const *           seed_szs,
+                     ulong                   seeds_cnt ) {
+  if( FD_UNLIKELY( seeds_cnt>FD_VM_PDA_CACHE_SEEDS_MAX || !fd_vm_pda_cache_enabled() ) ) return NULL;
+
+  ulong seed_bytes = 0UL;
+  memset( key->seed_lens, 0, sizeof(key->seed_lens) );
+  for( ulong i=0UL; i<seeds_cnt; i++ ) {
+    ulong seed_sz = seed_szs[ i ];
+    if( FD_UNLIKELY( seed_sz>FD_VM_PDA_SEED_MEM_MAX || seed_bytes+seed_sz>FD_VM_PDA_CACHE_SEED_BYTES_MAX ) ) return NULL;
+    key->seed_lens[ i ] = (uchar)seed_sz;
+    if( FD_LIKELY( seed_sz ) ) memcpy( key->flat_seeds + seed_bytes, seed_haddrs[ i ], seed_sz );
+    seed_bytes += seed_sz;
+  }
+  key->seeds_cnt  = (uchar)seeds_cnt;
+  key->seed_bytes = (uchar)seed_bytes;
+  memcpy( key->program_id, program_id, 32UL );
+
+  /* seed_lens and program_id are adjacent */
+  ulong h = fd_hash( seeds_cnt, key->seed_lens, sizeof(key->seed_lens) + sizeof(key->program_id) );
+  h       = fd_hash( h, key->flat_seeds, seed_bytes );
+  return &t_pda_cache[ h & (FD_VM_PDA_CACHE_ENT_CNT-1UL) ];
+}
+
+/* fd_vm_pda_cache_match returns 1 iff ent holds a result of the given
+   class (find or create) for exactly the inputs in key. */
+
+static inline int
+fd_vm_pda_cache_match( fd_vm_pda_cache_ent_t const * ent,
+                       fd_vm_pda_cache_ent_t const * key,
+                       int                           is_find ) {
+  return ( is_find ? ent->valid==FD_VM_PDA_CACHE_FIND
+                   : ( ent->valid==FD_VM_PDA_CACHE_CREATE || ent->valid==FD_VM_PDA_CACHE_CREATE_ONCV ) ) &&
+         ent->seeds_cnt ==key->seeds_cnt  &&
+         ent->seed_bytes==key->seed_bytes &&
+         !memcmp( ent->seed_lens, key->seed_lens, sizeof(key->seed_lens) + sizeof(key->program_id) ) &&
+         !memcmp( ent->flat_seeds, key->flat_seeds, (ulong)key->seed_bytes );
+}
+
+static inline void
+fd_vm_pda_cache_store( fd_vm_pda_cache_ent_t *       ent,
+                       fd_vm_pda_cache_ent_t const * key,
+                       uchar                         valid,
+                       uchar                         bump,
+                       fd_pubkey_t const *           out_pubkey ) {
+  ent->valid      = valid;
+  ent->seeds_cnt  = key->seeds_cnt;
+  ent->bump       = bump;
+  ent->seed_bytes = key->seed_bytes;
+  memcpy( ent->seed_lens, key->seed_lens, sizeof(key->seed_lens) + sizeof(key->program_id) );
+  memcpy( ent->flat_seeds, key->flat_seeds, (ulong)key->seed_bytes );
+  if( out_pubkey ) memcpy( ent->out_pubkey, out_pubkey, 32UL );
+}
+
 /* fd_compute_pda derives a PDA given:
    - the vm
    - the program id, which should be provided through either program_id or program_id_vaddr
@@ -198,7 +369,30 @@ fd_vm_syscall_sol_create_program_address( /**/            void *  _vm,
 
   fd_pubkey_t derived[1];
   uchar *     bump_seed = NULL;
-  err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
+
+  /* A derivation this thread has done before is answered from the memo
+     cache.  The result goes through the same code below as a fresh
+     one. */
+  fd_vm_pda_cache_ent_t   cache_key[1];
+  fd_vm_pda_cache_ent_t * cache_ent = fd_vm_pda_cache_key( cache_key, program_id, seed_haddrs, seed_szs, seeds_cnt );
+  if( cache_ent && fd_vm_pda_cache_match( cache_ent, cache_key, 0 ) ) {
+    fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();
+    stat->hit_cnt++;
+    stat->skip_cnt++;
+    if( cache_ent->valid==FD_VM_PDA_CACHE_CREATE ) {
+      memcpy( derived->uc, cache_ent->out_pubkey, FD_PUBKEY_FOOTPRINT );
+      err = FD_VM_SUCCESS;
+    } else {
+      err = FD_VM_SYSCALL_ERR_INVALID_PDA;
+    }
+  } else {
+    err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
+    if( cache_ent ) {
+      fd_vm_pda_cache_stat()->miss_cnt++;
+      if(      err==FD_VM_SUCCESS                 ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_CREATE,      0, derived );
+      else if( err==FD_VM_SYSCALL_ERR_INVALID_PDA ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_CREATE_ONCV, 0, NULL    );
+    }
+  }
   /* Agave does their translation before the calculation, so if the translation fails we should fail
      the syscall.
 
@@ -272,45 +466,77 @@ fd_vm_syscall_sol_try_find_program_address( void *  _vm,
     return err;
   }
 
-  for( ulong i=0UL; i<255UL; i++ ) {
-    bump_seed[0] = (uchar)(255UL - i);
+  fd_pubkey_t derived[1];
+  int         found = 0;
 
-    fd_pubkey_t derived[1];
-    err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
-
-    /* Stop looking if we have found a valid PDA */
-    if( FD_LIKELY( err==FD_VM_SUCCESS ) ) {
-
-      /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L883-L887 */
-      fd_vm_haddr_query_t bump_seed_ref_query = {
-        .vaddr    = out_bump_seed_vaddr,
-        .align    = FD_VM_ALIGN_RUST_U8,
-        .sz       = 1UL,
-        .is_slice = 0,
-      };
-
-      fd_vm_haddr_query_t address_query = {
-        .vaddr    = out_vaddr,
-        .align    = FD_VM_ALIGN_RUST_U8,
-        .sz       = FD_PUBKEY_FOOTPRINT,
-        .is_slice = 1,
-      };
-
-      fd_vm_haddr_query_t * queries[] = { &bump_seed_ref_query, &address_query };
-      FD_VM_TRANSLATE_MUT( vm, queries );
-
-      memcpy( address_query.haddr, derived->uc, sizeof(fd_pubkey_t) );
-      memcpy( bump_seed_ref_query.haddr, bump_seed, sizeof(uchar) );
-
-      vm->reg[0] = 0UL;
-      return FD_VM_SUCCESS;
-    } else if( FD_UNLIKELY( err!=FD_VM_SYSCALL_ERR_INVALID_PDA ) ) {
-      return err;
+  /* A search this thread has done before is answered from the memo
+     cache.  The uncached loop below charges one derivation for every
+     bump seed it rejects before the one it accepts, 255-bump of them.
+     A hit charges the same, provided the budget covers it; if not, the
+     loop runs and exhausts the budget at the iteration it always
+     would. */
+  fd_vm_pda_cache_ent_t   cache_key[1];
+  fd_vm_pda_cache_ent_t * cache_ent = fd_vm_pda_cache_key( cache_key, program_id, seed_haddrs, seed_szs, seeds_cnt );
+  if( cache_ent ) {
+    if( fd_vm_pda_cache_match( cache_ent, cache_key, 1 ) ) {
+      ulong reject_cost = (255UL - (ulong)cache_ent->bump) * FD_VM_CREATE_PROGRAM_ADDRESS_UNITS;
+      if( FD_LIKELY( vm->cu>=reject_cost ) ) {
+        vm->cu      -= reject_cost;
+        bump_seed[0] = cache_ent->bump;
+        memcpy( derived->uc, cache_ent->out_pubkey, FD_PUBKEY_FOOTPRINT );
+        found = 1;
+      }
     }
-
-    FD_VM_CU_UPDATE( vm, FD_VM_CREATE_PROGRAM_ADDRESS_UNITS );
+    fd_vm_pda_cache_stat_t * stat = fd_vm_pda_cache_stat();
+    if( found ) { stat->hit_cnt++; stat->skip_cnt += 256UL - (ulong)bump_seed[0]; }
+    else        stat->miss_cnt++;
   }
 
-  vm->reg[0] = 1UL;
+  if( !found ) {
+    for( ulong i=0UL; i<255UL; i++ ) {
+      bump_seed[0] = (uchar)(255UL - i);
+
+      err = fd_vm_derive_pda( vm, program_id, seed_haddrs, seed_szs, seeds_cnt, bump_seed, derived );
+
+      /* Stop looking if we have found a valid PDA */
+      if( FD_LIKELY( err==FD_VM_SUCCESS ) ) {
+        found = 1;
+        break;
+      } else if( FD_UNLIKELY( err!=FD_VM_SYSCALL_ERR_INVALID_PDA ) ) {
+        return err;
+      }
+
+      FD_VM_CU_UPDATE( vm, FD_VM_CREATE_PROGRAM_ADDRESS_UNITS );
+    }
+    if( found && cache_ent ) fd_vm_pda_cache_store( cache_ent, cache_key, FD_VM_PDA_CACHE_FIND, bump_seed[0], derived );
+  }
+
+  if( FD_UNLIKELY( !found ) ) {
+    vm->reg[0] = 1UL;
+    return FD_VM_SUCCESS;
+  }
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L883-L887 */
+  fd_vm_haddr_query_t bump_seed_ref_query = {
+    .vaddr    = out_bump_seed_vaddr,
+    .align    = FD_VM_ALIGN_RUST_U8,
+    .sz       = 1UL,
+    .is_slice = 0,
+  };
+
+  fd_vm_haddr_query_t address_query = {
+    .vaddr    = out_vaddr,
+    .align    = FD_VM_ALIGN_RUST_U8,
+    .sz       = FD_PUBKEY_FOOTPRINT,
+    .is_slice = 1,
+  };
+
+  fd_vm_haddr_query_t * queries[] = { &bump_seed_ref_query, &address_query };
+  FD_VM_TRANSLATE_MUT( vm, queries );
+
+  memcpy( address_query.haddr, derived->uc, sizeof(fd_pubkey_t) );
+  memcpy( bump_seed_ref_query.haddr, bump_seed, sizeof(uchar) );
+
+  vm->reg[0] = 0UL;
   return FD_VM_SUCCESS;
 }

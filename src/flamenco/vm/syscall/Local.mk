@@ -15,6 +15,8 @@ endif
 
 $(call make-unit-test,test_vm_syscalls,test_vm_syscalls,fd_flamenco_test fd_flamenco fd_util fd_ballet)
 $(call run-unit-test,test_vm_syscalls)
+$(call make-unit-test,test_vm_syscall_pda,test_vm_syscall_pda,fd_flamenco_test fd_flamenco fd_util fd_ballet)
+$(call run-unit-test,test_vm_syscall_pda)
 $(call make-unit-test,test_vm_syscall_curve,test_vm_syscall_curve,fd_flamenco_test fd_flamenco fd_util fd_ballet)
 $(call run-unit-test,test_vm_syscall_curve)
 $(call make-unit-test,test_cpi_semantics,test_cpi_semantics,fd_flamenco_test fd_flamenco fd_util fd_ballet)
