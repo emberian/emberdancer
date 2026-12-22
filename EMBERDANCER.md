@@ -40,9 +40,11 @@ machine load they were taken under; the machine was never quiet.
    transactions it covered are byte-identical to the block being
    executed. They go to `fd_ed25519_verifier` in sets of eight, as in
    the execution tiles: with AVX-512 IFMA a set is verified at once,
-   without it one signature after the other with a cache of signers. One
-   core takes 7 us per signature that way (see
-   [`MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)).
+   without it one signature after the other with a cache of signers. The
+   workers share tables of keys that sign often, also as in the tiles,
+   and collect signatures by such keys in sets of their own: 4.6 us per
+   signature on one core, 6.9 without the tables (first 80 of the 200
+   slots, 3 runs each).
 2. Builds the conflict DAG: two transactions are ordered when one
    writes an account the other reads or writes (fee payers count as
    written), using the runtime's own writable-account predicate. Loader
@@ -434,13 +436,30 @@ PoH 0.02. Execution tiles count this now (`TaskDurationNanos`,
   tile's cache as to compute it. Those go through `fd_lthash_adder`, which
   now fills up a batch of ten or more with empty messages and subtracts
   their hashes.
+- **Trees of large accounts** (`fd_lthash_tree_cache`). Of the 1,830 MiB
+  that were still hashed, 91% were accounts above 128 KiB, and nearly all
+  of those had been hashed a few blocks before. The tiles share BLAKE3
+  trees of 84 accounts from 32 KiB to 10 MiB, in 120 MiB of memory. A tree
+  has a copy of the account as it was hashed last. The next version is
+  compared with that, 1 KiB at a time, and only what differs is hashed. A
+  516 KiB account with one KiB changed takes 14 us instead of 91 to 105.
+  One tile at a time uses a tree. Another tile that wants the same one
+  hashes the account as a whole and does not wait. The marks of written
+  chunks (see "Large accounts" above) are not used: they say what changed
+  since the version before, and the tree may be of an older one or of
+  another fork. With 8 tiles account hashes take 4.6 ms of tile time per
+  slot instead of 6.2 (5 runs each). The rest is small accounts, finding
+  accounts in the cache, and the comparison.
 
 What did not help: batches of 16 accounts instead of 8 while transactions
-run. What is not worth it: the sum of the signers' keys for a certificate is
+run, prefetching for the comparison with a tree, and a walk over the vote
+accounts that copies less for each one a reward slice skips (3.58 and 3.55
+ms per slot). Vote rewards are storing, hashing and finding accounts. What is not worth it: the sum of the signers' keys for a certificate is
 already the sum of all keys minus the missing ones, with one final
 exponentiation, and all certificates of a slot take 0.9 ms together.
 
-`--lthash-memo 0` and `--signer-cache 0` turn them off in the test.
+`--lthash-memo 0`, `--lthash-trees 0` and `--signer-cache 0` turn them off
+in the test.
 
 ### Chains on kept paths in the tiles
 

@@ -18,9 +18,9 @@
 
 | Workload | Upstream `dc59571` | emberdancer | Speedup | Throughput / Notes |
 |---|---:|---:|---:|---|
-| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.88 s`<br>*(`67 ms` p50/slot)* | **`2.75 s`**<br>*(`12 ms` p50/slot)* | **`4.0×`** *(same 8 tiles)*<br>**`10.3×`** *(vs. 1 upstream tile)* | **`49,900 tx/s` · `2.5 GCU/s`** *(upstream: `12,600` · `0.63`)*<br>**`29×` live chain speed** *(all sigs + BLS + PoH on clock)* |
-| **200 Mainnet Slots — 4 Execution Tiles** | `11.22 s`<br>*(`67 ms` p50/slot)* | **`3.81 s`**<br>*(`17 ms` p50/slot)* | **`2.9×`** *(same 4 tiles)* | **`35,900 tx/s` · `1.8 GCU/s`** *(upstream: `12,200` · `0.61`)* |
-| **200 Mainnet Slots — 1 Execution Tile** | `28.31 s`<br>*(`140 ms` p50/slot)* | **`11.98 s`**<br>*(`55 ms` p50/slot)* | **`2.4×`** *(same 1 tile)* | **`11,400 tx/s` · `0.57 GCU/s`** *(upstream: `4,800` · `0.24`)* |
+| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.94 s`<br>*(`67 ms` p50/slot)* | **`2.35 s`**<br>*(`9.3 ms` p50/slot)* | **`4.7×`** *(same 8 tiles)*<br>**`12.1×`** *(vs. 1 upstream tile)* | **`58,300 tx/s` · `2.9 GCU/s`** *(upstream: `12,500` · `0.62`)*<br>**`34×` live chain speed** *(all sigs + BLS + PoH on clock)* |
+| **200 Mainnet Slots — 4 Execution Tiles** | `11.23 s`<br>*(`67 ms` p50/slot)* | **`3.14 s`**<br>*(`14 ms` p50/slot)* | **`3.6×`** *(same 4 tiles)* | **`43,700 tx/s` · `2.2 GCU/s`** *(upstream: `12,200` · `0.61`)* |
+| **200 Mainnet Slots — 1 Execution Tile** | `28.41 s`<br>*(`142 ms` p50/slot)* | **`10.42 s`**<br>*(`47 ms` p50/slot)* | **`2.7×`** *(same 1 tile)* | **`13,100 tx/s` · `0.66 GCU/s`** *(upstream: `4,800` · `0.24`)* |
 | **1 Contested AMM Pool — 16,384 Swaps**<br>*(7-CPI PumpSwap, block harness, execution only)* | `4,870 swaps/s`<br>*(stuck on 1 core)* | **`23,400 swaps/s`** *(1 core, in order)*<br>**`282,000 swaps/s`** *(8 cores, fission)* | **`4.8×`** *(native code)*<br>**`58×`** *(pool fission)* | Only `0.13 µs/swap` has to stay in order |
 | **sBPF Programs Alone, 5 DeFi Venues**<br>*(2,407 mainnet invocations, 1 core)* | `97.1 ms`<br>*(`0.22 GCU/s`)* | **`39.3 ms`**<br>*(`0.55 GCU/s`)* | **`2.5×`** | `2.3×` to `3.0×` by venue, see 2A |
 
@@ -30,76 +30,84 @@
 
 **Workload**: 200 consecutive mainnet Alpenglow slots (`482,658,242 .. 482,658,441` — `136,961` transactions, `6.83 B` CUs, `80.0 s` of real chain time) replayed through the real `replay`, `execrp`, `accdb`, and `jit` validator tiles, each a sandboxed process of its own.
 
-**Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row (15 for 8 tiles with everything on), configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. The kept-path column is from a later series on the same server, with a fix to when paths are recorded; warm runs taken in turn with it gave `3.92 s` `[3.79 – 4.01]`, against `3.88 s` in the table. **Every run, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
+**Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row, all from one series with emberdancer at `2838408`, configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. **Every run, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
 
 | Execution tiles | Upstream `dc59571` | emberdancer, first boot<br>*(nothing compiled)* | emberdancer, warm<br>*(stored native code)* | + kept paths |
 |---:|---:|---:|---:|---:|
-| 1 | `28.31 s` `[28.02 – 28.40]` | `15.33 s` `[14.87 – 15.43]` · **`1.8×`** | `13.96 s` `[13.73 – 14.73]` · **`2.0×`** | `11.98 s` `[11.89 – 12.09]` · **`2.4×`** |
-| 4 | `11.22 s` `[11.14 – 11.23]` | `5.52 s` `[5.49 – 5.60]` · **`2.0×`** | `4.37 s` `[4.35 – 4.45]` · **`2.6×`** | `3.81 s` `[3.70 – 3.88]` · **`2.9×`** |
-| 8 | `10.88 s` `[10.75 – 10.97]` | `5.10 s` `[4.81 – 5.33]` · **`2.1×`** | `3.88 s` `[3.83 – 3.99]` · **`2.8×`** | `2.75 s` `[2.68 – 3.01]` · **`4.0×`** |
+| 1 | `28.41 s` `[28.20 – 28.63]` | `13.28 s` `[13.15 – 13.66]` · **`2.1×`** | `11.92 s` `[11.80 – 12.20]` · **`2.4×`** | `10.42 s` `[10.08 – 10.45]` · **`2.7×`** |
+| 4 | `11.23 s` `[11.19 – 11.28]` | `5.04 s` `[4.72 – 5.12]` · **`2.2×`** | `3.70 s` `[3.65 – 3.79]` · **`3.0×`** | `3.14 s` `[3.03 – 3.24]` · **`3.6×`** |
+| 8 | `10.94 s` `[10.87 – 10.98]` | `4.31 s` `[4.26 – 4.67]` · **`2.5×`** | `3.38 s` `[3.35 – 3.43]` · **`3.2×`** | `2.35 s` `[2.32 – 2.43]` · **`4.7×`** |
 
 emberdancer's columns also use three `jit` tiles, on cores of their own. On a warm start they compile nothing, and one of them records paths.
 
-### Step-by-Step Ablation: Where the `28.3 s → 2.75 s` (`10.3×`) Speedup Comes From
+### Step-by-Step Ablation: Where the `28.4 s → 2.35 s` (`12.1×`) Speedup Comes From
 
 Steps 3 to 7 each add one thing to the step before, at 8 tiles.
 
 | Step | Configuration | Total Wall Time | p50 / Slot | Effective TPS | vs. 1 Upstream Tile | vs. 8 Upstream Tiles | What Changed |
 |---:|---|---:|---:|---:|---:|---:|---|
-| 0 | **Upstream, 1 `execrp` tile** | `28.31 s` | `140 ms` | `4,840 tx/s` | `1.00×` | | `149 µs` to execute a transaction |
-| 1 | **Upstream, 4 `execrp` tiles** | `11.22 s` | `67 ms` | `12,200 tx/s` | `2.52×` | | Hits mainnet's `2.5–3×` DAG ceiling |
-| 2 | **Upstream, 8 `execrp` tiles** | `10.88 s` | `67 ms` | `12,600 tx/s` | `2.60×` | `1.00×` | **3% from 4 more cores**: they wait on `190`-tx serial chains |
-| 3 | **+ Always-on changes** | `10.22 s` | `62 ms` | `13,400 tx/s` | `2.77×` | `1.06×` | Ready-link polling, shared PDA table, cheaper account lookups |
-| 4 | **+ C Token / Token-2022** | `10.24 s` | `62 ms` | `13,400 tx/s` | `2.76×` | `1.06×` | **Nothing measurable** while programs are interpreted |
-| 5 | **+ `trjitt`, first boot** | `5.10 s` | `22 ms` | `26,900 tx/s` | `5.55×` | **`2.13×`** | Compiles ~700 mainnet programs while they are being replayed |
-| 6 | **+ Stored native code (warm)** | `3.88 s` | `21 ms` | `35,300 tx/s` | `7.30×` | **`2.80×`** | Loads `1.03 GiB` of native code before slot 1 |
-| 7 | **+ Kept-Path Subchain Fission** | **`2.75 s`** | **`12 ms`** | **`49,900 tx/s`** | **`10.3×`** | **`3.96×`** | Runs dependent chains as one unit |
+| 0 | **Upstream, 1 `execrp` tile** | `28.41 s` | `142 ms` | `4,820 tx/s` | `1.00×` | | `150 µs` to execute a transaction |
+| 1 | **Upstream, 4 `execrp` tiles** | `11.23 s` | `67 ms` | `12,200 tx/s` | `2.53×` | | Hits mainnet's `2.5–3×` DAG ceiling |
+| 2 | **Upstream, 8 `execrp` tiles** | `10.94 s` | `67 ms` | `12,500 tx/s` | `2.60×` | `1.00×` | **3% from 4 more cores**: they wait on `190`-tx serial chains |
+| 3 | **+ Always-on changes** | `9.96 s` | `61 ms` | `13,800 tx/s` | `2.85×` | `1.10×` | Ready-link polling, shared PDA table, chunk copies of large accounts, signer tables, hash trees |
+| 4 | **+ C Token / Token-2022** | `9.85 s` | `60 ms` | `13,900 tx/s` | `2.88×` | `1.11×` | **Nothing measurable** while programs are interpreted: the ranges overlap |
+| 5 | **+ `trjitt`, first boot** | `4.31 s` | `18 ms` | `31,800 tx/s` | `6.59×` | **`2.54×`** | Compiles some 130 programs while they are being replayed |
+| 6 | **+ Stored native code (warm)** | `3.38 s` | `17 ms` | `40,600 tx/s` | `8.41×` | **`3.24×`** | Loads `1.01 GiB` of native code before slot 1 |
+| 7 | **+ Kept-Path Subchain Fission** | **`2.35 s`** | **`9.3 ms`** | **`58,300 tx/s`** | **`12.1×`** | **`4.66×`** | Runs dependent chains as one unit |
+
+Step 7 was `2.75 s` when it was first measured against upstream. Four changes since, each measured in runs taken in turn with the build before it. The series are from different hours on a shared server, so they do not line up exactly:
+
+| Change | Runs Each | Before | After |
+|---|---:|---:|---:|
+| Kept paths for version 1 transactions, tips, derived addresses (`0491e0d`) | 4 | `2.77 s` `[2.69 – 2.96]` | `2.56 s` `[2.53 – 2.69]` |
+| Copy only the 4 KiB chunks of a large account that were written (`57e74a5`) | 5, 4 | `2.76 s` | `2.46 s` |
+| Tables of busy signers, remembered account hashes (`e6687d9`) | 3 | `2.60 s` `[2.50 – 3.00]` | `2.43 s` `[2.39 – 2.66]` |
+| Hash trees of large accounts (`2838408`) | 5 | `2.45 s` `[2.36 – 2.51]` | `2.35 s` `[2.32 – 2.43]` |
+
+The ranges of the last two overlap. What they save is certain in tile time (below) and small in wall time, because with 8 tiles the longest chains set the pace.
 
 ### Where Every Millisecond Goes
 
-Time of all 8 execution tiles together, per slot. Each column adds up to 8 × its wall time per slot.
+Time of all 8 execution tiles together, per slot. Medians of the runs above, so a column adds up to 8 × its wall time per slot only to within 1%.
 
 | 8 Execution Tiles, ms of Tile Time per Slot | Upstream | emberdancer, warm | + kept paths | Notes |
 |---|---:|---:|---:|---|
-| **sBPF programs and their system calls** | `97.2` | **`29.6`** (`3.3×` less) | **`21.8`** (`4.5×` less) | The part `trjitt` replaces |
-| **Runtime around programs** | `8.3` | `6.8` | `8.3` | Instruction and CPI setup; running kept paths is in here |
-| **Account load + commit (`accdb`)** | `18.2` | `15.8` | `13.1` | A chain on kept paths commits once |
+| **sBPF programs and their system calls** | `97.6` | **`32.9`** (`3.0×` less) | **`23.7`** (`4.1×` less) | The part `trjitt` replaces |
+| **Runtime around programs** | `8.2` | `5.9` | `7.2` | Instruction and CPI setup; running kept paths is in here |
+| **Account load + commit (`accdb`)** | `18.4` | `9.1` | `7.8` | Large accounts are copied by the chunk; a chain on kept paths commits once |
 | **Pre-checks (age, duplicates, fee payer)** | `1.7` | `1.7` | `1.4` | |
-| **Signatures, PoH, BLS certificates, `LtHash`, vote rewards** | `21.7` | `21.6` | `22.4` | Same code in both |
-| **Waiting for a transaction that may run** | `287.9` | `80.0` | `43.1` | Dependency chains, and tasks in flight to and from `replay` |
-| **Wall time per slot** | **`54.4`** | **`19.4`** | **`13.7`** | |
+| **Signatures, PoH, BLS certificates, `LtHash`, vote rewards** | `21.8` | `15.5` | `15.2` | Split up below |
+| **Waiting for a transaction that may run** | `288.4` | `69.6` | `38.4` | Dependency chains, and tasks in flight to and from `replay` |
+| **Wall time per slot** | **`54.7`** | **`16.9`** | **`11.7`** | |
 
-**The row of signatures and hashes is `16.8` now.** The table is from before two changes, measured since on the same server in 3 runs each, taken in turn, 8 tiles, kept paths on:
+Signatures and hashes, with kept paths on. The first column is from an earlier series (3 runs), the others are 5 runs each, taken in turn:
 
-| ms of Tile Time per Slot | Before | After | What changed |
-|---|---:|---:|---|
-| **Transaction signatures** | `8.4` | **`6.2`** | 9 of 10 are by a key that signed shortly before. The tiles share tables of such keys |
-| **`LtHash`** | `9.2` | **`6.1`** | The hash a block subtracts for an account is one that an earlier block added. It is remembered |
-| **Vote rewards** | `3.6` | `3.6` | |
-| **BLS certificates** | `0.9` | `0.9` | Keys, their sum and hashed messages were remembered already |
-| **PoH** | `0.02` | `0.02` | |
-| **Together** | **`22.1`** | **`16.8`** | |
-| **Wall time, 200 slots** | `2.60 s` `[2.50 – 3.00]` | **`2.43 s`** `[2.39 – 2.66]` | |
+| ms of Tile Time per Slot | Before `e6687d9` | Before `2838408` | Now | What changed |
+|---|---:|---:|---:|---|
+| **Transaction signatures** | `8.4` | `6.2` | **`6.1`** | 9 of 10 are by a key that signed shortly before. The tiles share tables of such keys |
+| **`LtHash`** | `9.2` | `6.2` | **`4.6`** | The hash a block subtracts for an account is one that an earlier block added, so it is remembered. Of a large account only the KiB that changed are hashed: `0.5` instead of `1.8 GiB` in 200 slots |
+| **Vote rewards** | `3.6` | `3.6` | `3.5` | Storing, hashing and looking up some 4 KB per vote account |
+| **BLS certificates** | `0.9` | `1.0` | `0.9` | Keys, their sum and hashed messages were remembered already |
+| **PoH** | `0.02` | `0.02` | `0.02` | |
+| **Together** | **`22.1`** | **`17.0`** | **`15.2`** | |
 
-**Why `3.3×` faster programs make replay `2.8×` faster**: programs are only two thirds of the work upstream's tiles do. Signatures, proofs, hashing and account copies cost the same as before and are now more than half of it. Upstream's 8 tiles also spend two thirds of their time waiting for the longest chain, so what counts is how fast that chain runs.
+**Why `3.0×` faster programs make replay `3.2×` faster**: upstream's 8 tiles spend two thirds of their time waiting for the longest chain, so what counts is how fast that chain runs. Most of it is one market maker's updates of a 516 KiB account, and those also load and commit faster now that only written chunks are copied.
 
 Mean per transaction, in µs, upstream → emberdancer (warm, no kept paths):
 
 | Stage | 1 Tile | 4 Tiles | 8 Tiles |
 |---|---:|---:|---:|
-| **Execute** | `149` → **`49`** (`3.1×`) | `152` → **`51`** (`3.0×`) | `154` → **`53`** (`2.9×`) |
-| **Load accounts** | `13.4` → `9.4` | `15.3` → `11.7` | `17.8` → `14.3` |
-| **Pre-checks** | `2.2` → `2.2` | `2.3` → `2.4` | `2.5` → `2.5` |
-| **Commit** | `5.1` → `5.2` | `5.8` → `6.0` | `6.1` → `6.3` |
-| **Between `replay` and the tile, both ways** | `1.9` → `2.0` | `3.7` → `4.7` | `7.5` → `9.6` |
+| **Execute** | `150` → **`52`** (`2.9×`) | `152` → **`55`** (`2.8×`) | `154` → **`58`** (`2.7×`) |
+| **Load accounts** | `13.7` → **`5.3`** | `15.5` → **`5.8`** | `18.2` → **`8.0`** |
+| **Pre-checks** | `2.2` → `2.2` | `2.3` → `2.3` | `2.5` → `2.5` |
+| **Commit** | `5.1` → **`1.9`** | `5.8` → **`2.5`** | `6.1` → **`2.8`** |
+| **Between `replay` and the tile, both ways** | `1.9` → `2.1` | `3.6` → `4.7` | `7.6` → `11.6` |
 
 ### When Kept Paths Engage
 
-They engaged in all 15 runs with 8 tiles, all 5 with 4 and all 5 with 1: 21,100 to 25,100 transactions ran on paths each time. Nearly all of the gain is one market maker's transactions. It hardly trades in the first 47 of these slots, which is why the gain starts about a second in.
+They engaged in all 15 runs of the table, 5 each with 8, 4 and 1 tiles: 24,600 to 25,800 transactions ran on paths each time. Nearly all of the gain is one market maker's transactions. It hardly trades in the first 47 of these slots.
 
-These runs, and the replay tables above, are from before version 1 transactions, tips and derived addresses could go on paths, and before chains took transactions without a path. With that, in runs taken in turn with the build in the table, 8 tiles took `2.56 s` `[2.53 – 2.69]` against `2.77 s` `[2.69 – 2.96]` (4 each, on a day when the server was slower and rarely quiet). There were no quiet runs with 1 or 4 tiles.
-
-Before the fix, 5 of 15 runs with 8 tiles and 2 of 5 with 4 got next to no gain. The dispatcher tries a new kind of transaction once per block and backs off when nothing comes of it, and it also counted tries that nobody could have answered yet: the program was still loading, or the recorder was busy. At 70 blocks per second one slow load used them all up. Now only a real answer counts. With the recorder held up for 600 ms on purpose, the old code missed in 5 of 5 runs and the new one engaged in 4 of 4.
+They did not always. Once, 5 of 15 runs with 8 tiles and 2 of 5 with 4 got next to no gain. The dispatcher tries a new kind of transaction once per block and backs off when nothing comes of it, and it also counted tries that nobody could have answered yet: the program was still loading, or the recorder was busy. At 70 blocks per second one slow load used them all up. Now only a real answer counts. With the recorder held up for 600 ms on purpose, the old code missed in 5 of 5 runs and the new one engaged in 4 of 4.
 
 ### What Is On the Clock in `test_replay_multitile`
 
@@ -165,7 +173,7 @@ This engine runs in the block harness and not in the validator's tiles. Kept pat
 
 Instrumenting all `136,961` mainnet transactions and `34,433` critical-path dependency edges ([`docs/MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)) exposed four facts that drove every optimization above:
 
-1. **Mainnet blocks are `190` hops deep, not wide**: Writable-account locks cap natural transaction-level parallelism at **`2.5×–3.0×`**, which is why upstream gains only 3% from going from `4` tiles (`11.22 s`) to `8` (`10.88 s`).
+1. **Mainnet blocks are `190` hops deep, not wide**: Writable-account locks cap natural transaction-level parallelism at **`2.5×–3.0×`**, which is why upstream gains only 3% from going from `4` tiles (`11.23 s`) to `8` (`10.94 s`).
 2. **One proprietary AMM (`dammHkt7jm…`) is `43.3%` of all chain CUs and `86.4%` of longest-chain hops (`76%` by time)**: Across `26,219` transactions (`213,602` calls), consecutive updates write into rotating `~4 KiB` slots of a `516 KiB` ring buffer — carrying **only three 8-byte words** (one maker sequence counter + two ring cursors) and the fee payer's lamport balance from one transaction to the next.
 3. **`96.5%` (`7,588 / 7,862`) of hot AMM pool edges carry zero pool bytes read by the successor**: Almost all hot-pool serialization on Raydium/CPMM pools comes from reverting or no-op arbitrage probes that write-lock the pool, inspect reserves, and exit without mutating pool state.
 4. **Outside `dammHkt7jm`, runtime overhead clusters in three places**: `180,685` `sol_try_find_program_address` derivations, `169,870` SPL Token / Token-2022 CPIs, and `22.8M` memory syscalls (`sol_memcpy_` / `sol_memcmp_` / `sol_memset_`) + post-call `256 KiB` stack/heap zero-fills.
@@ -178,7 +186,7 @@ Instrumenting all `136,961` mainnet transactions and `34,433` critical-path depe
 Firedancer's `execrp` sandbox forbids `open`, `mmap`, `mprotect`, threads, and `W+X` pages (`RLIMIT_NOFILE=0`). Instead of weakening the sandbox:
 - **Cross-Process `W^X` Workspace (`jitcode`, `1.5 GiB`)**: Unsandboxed compilation happens inside dedicated `jit` tiles (forked after runtime init into a heap+store-only seccomp policy). `execrp` tiles map `jitcode` **`PROT_READ | PROT_EXEC` only** before entering seccomp lockdown.
 - **Zero-Stall Lock-Free Tiering & RCU Epochs (`jitctl`)**: Each program-cache entry carries one atomic 32-bit state word. Cache misses enqueue a shared-memory compile request and run the interpreter with zero stall; `Quick` code promotes to optimizing `Full` code after `64` calls or `2M` CUs, and evicted code reclaims only after all `execrp` reader epochs advance.
-- **Instant Warm Restarts (`jit_store_path`)**: Every `jit` tile preloads stored machine code (keyed by `(elf_sha256, compiler_hash, cpu_features)`) into the shared `1.5 GiB` RX arena before slot 1 so all ~700 mainnet programs start hot (`1.03 GiB`).
+- **Instant Warm Restarts (`jit_store_path`)**: Every `jit` tile preloads stored machine code (keyed by `(elf_sha256, compiler_hash, cpu_features)`) into the shared `1.5 GiB` RX arena before slot 1 so the programs of an earlier run start hot (`1.01 GiB`).
 - **Region-Table Memory Syscalls & Dirty-Watermark Stack/Heap Reset**: `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, and `sol_memcmp_` resolve directly against `trjitt`'s region table without host address walks, and post-call zeroing clears only up to the program's high-water store mark and native call-frame depth (**`298 KB → 59 KB` cleared per call**).
 - **Formal Verification Scope**: Lean 4 kernel proofs in [`trjitt`](https://github.com/emberian/trjitt) cover sBPF verification/lifting, IR optimizer passes (`Quick`, `Full`, loop superblocks, `SlotSpec` partial evaluation, 8-lane AVX-512 block semantics), and x86-64/ARM64 instruction & slice simulations (whole-program `VerifiedTarget` composition is actively closing; ELF relocation parity has kernel proofs; C FFI glue in this repo is differentially tested).
 
