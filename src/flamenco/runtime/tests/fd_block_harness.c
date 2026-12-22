@@ -654,7 +654,8 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
     /* Finalize the block */
     long t_fin0 = bench_metrics ? fd_log_wallclock() : 0L;
     if( solcap_mode ) {
-      FD_TEST( !fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, &solcap_marker.footer, solcap_version, NULL ) );
+      if( used_wave ) FD_TEST( !fd_exec_wave_finalize_block( runner->wave_pool, runner->bank, capture_ctx, &solcap_marker.footer, solcap_version ) );
+      else            FD_TEST( !fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, &solcap_marker.footer, solcap_version, NULL ) );
     } else {
       fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
     }
@@ -689,7 +690,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
                "wave_stage slot %lu workers %u engine %d load_ms %.3f exec_ms %.3f commit_ms %.3f "
                "sched_ms %.3f idle_ms %.3f vm_setup_ms %.3f vm_commit_ms %.3f cpi_setup_ms %.3f cpi_commit_ms %.3f cpu_ms %.3f "
                "pc_pull_ms %.3f pc_load_ms %.3f pc_miss %lu pc_evict %lu crit_ms %.3f serial_ms %.3f "
-               "prewarm_cum_ms %.3f prewarm_cnt %lu pc_spill %lu pc_class_full %lu engine_probe_ms %.3f load_acct_ms %.3f\n",
+               "prewarm_cum_ms %.3f prewarm_cnt %lu pc_spill %lu pc_class_full %lu engine_probe_ms %.3f load_acct_ms %.3f prewarm_cpi_cnt %lu exec_miss %lu\n",
                runner->bank->f.slot, wstats.workers, wstats.used_block_engine,
                wstats.load_cum_ms, wstats.exec_cum_ms, wstats.commit_cum_ms,
                wstats.sched_cum_ms, wstats.idle_cum_ms, wstats.vm_setup_cum_ms,
@@ -700,7 +701,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
                wstats.crit_path_ms, wstats.serial_ms,
                wstats.prewarm_cum_ms, wstats.prewarm_cnt,
                wstats.progcache_spill_cnt, wstats.progcache_class_full_cnt,
-               wstats.engine_probe_ms, wstats.load_acct_cum_ms );
+               wstats.engine_probe_ms, wstats.load_acct_cum_ms, wstats.prewarm_cpi_cnt, wstats.exec_miss_cnt );
 
       /* Shared-vault engine and PDA memo cache counters, cumulative
          since process start */

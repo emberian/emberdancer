@@ -9,13 +9,16 @@
         slots in the background and is reused only for a byte-identical
         block.
      2. An account read/write conflict DAG over static keys and v0 address
-        lookup tables, using the runtime's own writable-account predicate.
+        lookup tables, using the runtime's own writable-account predicate,
+        built on the worker pool (fd_exec_par_dag.h).
         Loader management transactions, unresolved lookups and duplicate
         keys become serial barriers.
      3. Program-cache prewarm: the block's top-level programs that were
         not seen in recent blocks are loaded next to execution by all
         workers but the first, a bounded number ahead of runnable
-        transactions and the rest only by otherwise idle workers.
+        transactions and the rest only by otherwise idle workers.  They
+        are followed by the programs that the block's transactions can
+        reach only through CPI.
      4. Dataflow execution of the DAG: a transaction becomes runnable when
         every transaction it conflicts with has committed.  Workers execute
         and commit without holding a shared lock; the scheduler lock covers
@@ -24,6 +27,8 @@
      5. Telescoped out-of-band LtHash: an account written k times in a
         block is hashed twice (first pre-state, final post-state) instead
         of 2k times, in one parallel fold after the last transaction.
+     6. The block footer (fd_exec_wave_finalize_block): certificates and
+        vote rewards on the worker pool, next to the sysvar updates.
 
    It is a replay harness, not a validator component: it runs without
    the status cache, so it does not reject duplicate transactions, and
@@ -31,6 +36,7 @@
 
 #include "fd_runtime.h"
 #include "fd_bank.h"
+#include "../alpenglow/fd_block_marker.h"
 
 struct fd_exec_wave_txn {
   uint        txn_idx;           /* 0-indexed position in block [0, txn_cnt) */
@@ -79,6 +85,8 @@ struct fd_exec_wave_stats {
   double dag_ms;
   double prewarm_cum_ms;     /* worker time loading programs ahead of use, next to execution */
   ulong  prewarm_cnt;        /* programs it pulled (not seen in recent blocks)  */
+  ulong  prewarm_cpi_cnt;    /* of which: named by no instruction of the block  */
+  ulong  exec_miss_cnt;      /* program cache misses inside transactions        */
   double exec_wall_ms;
   double vm_cpu_cum_ms;
   double vm_gpu_ms;
@@ -148,6 +156,17 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
                             ulong                       txn_cnt,
                             fd_exec_wave_tx_summary_t * out_summaries, /* optional [txn_cnt] */
                             fd_exec_wave_stats_t *      out_stats );   /* optional */
+
+/* fd_exec_wave_finalize_block is fd_runtime_block_execute_finalize for
+   the block fd_exec_wave_execute_block ran last, with the footer's work
+   spread over the pool.  Returns -1 if the footer is invalid and the
+   bank must be discarded. */
+int
+fd_exec_wave_finalize_block( fd_exec_wave_pool_t *     pool,
+                             fd_bank_t *               bank,
+                             fd_capture_ctx_t *        capture_ctx,
+                             fd_block_footer_t const * footer,
+                             ushort                    shred_version );
 
 /* Snapshot the most recent block's wave scheduler & stage breakdown telemetry. */
 void

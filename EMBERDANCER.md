@@ -18,6 +18,7 @@ machine load they were taken under; the machine was never quiet.
 
 | Component | Where | What it does |
 |---|---|---|
+| Conflict DAG, CPI callee scan, block footer | `src/flamenco/runtime/fd_exec_par_dag.{h,c}` | Builds the DAG on the worker pool; finds programs reached only through CPI; spreads the footer's certificates and vote rewards over the pool |
 | Block executor | `src/flamenco/runtime/fd_exec_wave.{h,c}` | Builds an account read/write conflict DAG for a block and executes it on a worker pool; program-cache prewarm; telescoped LtHash; signature lookahead |
 | Native code for sBPF | `src/flamenco/vm/fd_vm_jitcode.{h,c}`, `fd_vm_trjitt.{h,c}`, `src/discof/jit/` | `jit` tiles compile programs with an external JIT library and share the code with the execution tiles; see below |
 | Sealed-memfd compile service | `src/flamenco/vm/fd_vm_memfd.{h,c}` | An earlier way to get code into a sandbox. Needs system calls the execution tiles' policies forbid; unit tests only, superseded by the above |
@@ -39,11 +40,18 @@ machine load they were taken under; the machine was never quiet.
    writes an account the other reads or writes (fee payers count as
    written), using the runtime's own writable-account predicate. Loader
    management transactions, lookup tables that do not resolve, and
-   duplicate keys become serial barriers. About 2 us per transaction.
+   duplicate keys become serial barriers. The build runs on the worker
+   pool (`fd_exec_par_dag`): transactions are resolved and their
+   accounts filed under hash shards in parallel, each shard is walked in
+   block order by one worker, and each transaction's edges are merged in
+   parallel.
 3. Loads the block's top-level programs that were not seen in the last
    64 blocks, next to execution: every worker but the first starts with
    at most two of them, the rest are left to workers with nothing to
-   run. No transaction waits for a program it does not need.
+   run. Programs the block can reach only through CPI follow. A callee
+   has to be one of the transaction's accounts, so they are found by
+   looking up the owner of every account the block reads that recent
+   blocks did not. No transaction waits for a program it does not need.
 4. Executes. A transaction is runnable when every transaction it
    depends on has committed. A worker pops the lowest-index runnable
    transaction, executes and commits it without holding any shared
@@ -56,6 +64,11 @@ machine load they were taken under; the machine was never quiet.
    the first time it commits a write to it; after the last transaction
    the first pre-state and the final post-state of each account are
    hashed once, in parallel.
+6. Finishes the block (`fd_exec_wave_finalize_block`). The workers verify
+   the footer's certificates and apply its vote rewards in slices while
+   the caller updates the sysvars; fees and the bank hash come last. The
+   LtHash of each vote account's previous image is remembered from the
+   block before.
 
 Before step 4 the block is offered to the opt-vault and conveyor
 engines, which take it whole only if one account dominates it.
@@ -142,6 +155,10 @@ Fixed in this pass:
 | JIT glue incremented two process-global atomics on every VM invocation | one cache line bounced between all worker cores | Per-thread counters, summed on read |
 | JIT table entry could be evicted and reclaimed for another program between lookup and use | a preempted thread could run, or permanently memoize, another program's native code (needs a full 8,192-entry table) | Lookup returns the validated generation; dispatch re-checks it after loading the code pointer and before capturing bytecode for compilation |
 | `EMBERDANCER_STRICT_COMMIT` debug mode hung with the GPU path enabled | a 2-slot run spun for 29 minutes | Mode removed |
+| Finalize ran on the caller alone: 9.5 ms per slot whatever the slot's size, three quarters of it the footer's vote rewards, a fifth its certificates, a thirtieth sysvars and fees | 14% of an 8-worker slot | Certificates and reward slices on the workers, and the previous image's LtHash remembered from the block before: 3.7 ms with 4 workers |
+| The DAG was built on the caller | 1.6 ms per slot | Built on the workers: 1.1 ms with 4 |
+| Every parallel phase waited for all workers to wake up, even once its work was done | milliseconds per phase on a busy machine | A phase waits only for workers that entered it |
+| Prewarm covered only top-level programs | programs reached through CPI loaded inside the first transaction that needed them | The block's other read-only accounts are checked for programs too |
 | A stalled scheduler slept forever | silent hang | An empty ready queue with nothing in flight is a logged fatal error |
 
 Measured and not fixed:
@@ -149,10 +166,11 @@ Measured and not fixed:
 - **Tiered JIT can lose to the interpreter when everything is cold.** On
   the 32-block synthetic stress span a single worker with the JIT took
   8.4 s against the interpreter's 7.2 s.
-- **Finalize is 14% of an 8-worker slot** and runs serially with in-band
-  LtHash (footer effects, sysvars, fees).
-- **Program prewarm covers only top-level programs.** Programs reached
-  through CPI still load inside the first transaction that needs them.
+- **A cold program can still load inside a transaction**: one that is
+  runnable at once reaches the program before an idle worker does. That
+  is most of the loads in the first blocks after a cold start and a few
+  per 16 blocks later on. Loading the next block's programs during this
+  one would remove them.
 - **Scheduler lock contention is visible at 8 workers on a busy
   machine** (2 - 7 s of worker time over 200 slots). It is not the
   bottleneck while the DAG is.

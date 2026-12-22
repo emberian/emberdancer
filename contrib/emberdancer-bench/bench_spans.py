@@ -61,7 +61,8 @@ STAGE_RE = re.compile(
     r"cpu_ms (?P<cpu_ms>[0-9.]+) pc_pull_ms (?P<pc_pull_ms>[0-9.]+) pc_load_ms (?P<pc_load_ms>[0-9.]+) "
     r"pc_miss (?P<pc_miss>\d+) pc_evict (?P<pc_evict>\d+) crit_ms (?P<crit_ms>[0-9.]+) serial_ms (?P<serial_ms>[0-9.]+) "
     r"prewarm_cum_ms (?P<prewarm_cum_ms>[0-9.]+) prewarm_cnt (?P<prewarm_cnt>\d+) "
-    r"pc_spill (?P<pc_spill>\d+) pc_class_full (?P<pc_class_full>\d+) engine_probe_ms (?P<engine_probe_ms>[0-9.]+) load_acct_ms (?P<load_acct_ms>[0-9.]+)"
+    r"pc_spill (?P<pc_spill>\d+) pc_class_full (?P<pc_class_full>\d+) engine_probe_ms (?P<engine_probe_ms>[0-9.]+) load_acct_ms (?P<load_acct_ms>[0-9.]+) "
+    r"prewarm_cpi_cnt (?P<prewarm_cpi_cnt>\d+) exec_miss (?P<exec_miss>\d+)"
 )
 RUNTIME_RE = re.compile(r"runtime (?P<rt_ns>\d+) tsc (?P<tsc>\d+)")
 VMTICKS_RE = re.compile(r"VM ticks (?P<vm_ticks>\d+) tx (?P<tx>\d+)")
@@ -451,6 +452,8 @@ def worker_main(args: argparse.Namespace) -> int:
         },
         "engine_slots": sum(r.get("stage", {}).get("engine", 0) for r in slot_records),
         "prewarmed_programs": sum(r.get("stage", {}).get("prewarm_cnt", 0) for r in slot_records),
+        "prewarmed_cpi_only_programs": sum(r.get("stage", {}).get("prewarm_cpi_cnt", 0) for r in slot_records),
+        "programs_loaded_inside_transactions": sum(r.get("stage", {}).get("exec_miss", 0) for r in slot_records),
         "progcache_spills": sum(r.get("stage", {}).get("pc_spill", 0) for r in slot_records),
         "progcache_class_full": sum(r.get("stage", {}).get("pc_class_full", 0) for r in slot_records),
         "progcache_misses": sum(r.get("stage", {}).get("pc_miss", 0) for r in slot_records),

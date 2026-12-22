@@ -87,11 +87,13 @@ $(call make-unit-test,test_txncache,test_txncache,fd_flamenco fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_txncache_fork_graph,fuzz_txncache_fork_graph,fd_flamenco fd_ballet fd_util)
 endif
 
-$(call add-hdrs,fd_runtime.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_conveyor.h fd_exec_opt_vault.h fd_exec_census.h fd_fork_journal.h fd_zk_sidecar.h)
-$(call add-objs,fd_runtime fd_exec_gpu fd_exec_wave fd_exec_conveyor fd_exec_opt_vault fd_exec_census fd_fork_journal fd_zk_sidecar,fd_flamenco)
+$(call add-hdrs,fd_runtime.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_par_dag.h fd_exec_conveyor.h fd_exec_opt_vault.h fd_exec_census.h fd_fork_journal.h fd_zk_sidecar.h)
+$(call add-objs,fd_runtime fd_exec_gpu fd_exec_wave fd_exec_par_dag fd_exec_conveyor fd_exec_opt_vault fd_exec_census fd_fork_journal fd_zk_sidecar,fd_flamenco)
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_exec_wave,test_exec_wave,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_wave)
+$(call make-unit-test,test_exec_par_dag,test_exec_par_dag,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_exec_par_dag)
 $(call make-unit-test,test_fork_journal,test_fork_journal,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_fork_journal)
 $(call make-unit-test,test_exec_gpu_fork,test_exec_gpu_fork,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)

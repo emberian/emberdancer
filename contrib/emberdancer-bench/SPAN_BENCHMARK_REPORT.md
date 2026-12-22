@@ -155,6 +155,28 @@ callee is loaded while the caller's VM clock runs), so "VM" and
    the JIT cache key cost 0.24 s, and 1.67 s summed across 8 workers
    because the digest memo is per thread.
 
+## Later change: finalize, DAG build and CPI prewarm
+
+The tables above predate `fd_exec_par_dag`. Its effect was measured on a
+different machine (24-thread Zen 5 / Zen 5c, load average 60 to 90) by
+running the tree before and after it side by side, 4 workers each, on
+the first 48 slots, 4 rounds, swapping cores between rounds. Load made
+total times vary by up to 1.8x between rounds of the same build, so
+only per-slot minima over the rounds are compared, and no total is
+claimed. All rounds reproduced every footer and every slot's effects.
+
+| Mean over slots of the per-slot minimum (ms) | before | after |
+|---|---:|---:|
+| finalize | 9.48 | 3.67 |
+| DAG build | 1.60 | 1.09 |
+| programs loaded inside transactions, slots 33-48 (count) | 8 | 3 - 7 |
+
+Finalize does not scale with transactions: over slots 33 to 200 of the
+8-worker runs above, a straight line fits it as about 9 to 10 ms per
+slot plus nothing distinguishable from zero per transaction (R2 below
+0.01). Dividing it by the transaction count therefore says nothing about
+larger blocks.
+
 ## Reproducing
 
 ```bash

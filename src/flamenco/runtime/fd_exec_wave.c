@@ -3,6 +3,7 @@
 #include "fd_exec_census.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_opt_vault.h"
+#include "fd_exec_par_dag.h"
 #include "fd_exec_gpu.h"
 #include "fd_alut.h"
 #include "fd_executor.h"
@@ -84,27 +85,9 @@ wave_hash_pubkey( fd_pubkey_t const * pk ) {
 
 #define FD_WAVE_MAX_WORKERS     (16U)
 
-/* Smallest account map the DAG builder probes.  A block with more
-   account references gets a larger one (wave_acct_map_begin). */
-#define FD_WAVE_ACCT_MAP_MIN    (1U<<15)
-
 /* Accounts hashed per fd_hashes_account_lthash_xn call in the slot-end
    fold (each account contributes a prev and a post hash). */
 #define FD_WAVE_LT_BATCH        (FD_BLAKE3_XN_MAX / 2UL)
-
-struct fd_wave_acct_bucket {
-  uint        gen;
-  uint        last_writer;
-  uint        reader_head;
-  fd_pubkey_t key;
-};
-typedef struct fd_wave_acct_bucket fd_wave_acct_bucket_t;
-
-struct fd_wave_reader_node {
-  uint txn_idx;
-  uint next;
-};
-typedef struct fd_wave_reader_node fd_wave_reader_node_t;
 
 /* Binary min-heap of transaction indices.  Lowest index first keeps the
    executor close to block order, which is the order the longest
@@ -206,6 +189,8 @@ struct fd_wave_stage_ticks {
   long  idle;    /* asleep waiting for a runnable transaction           */
   long  prewarm; /* loading programs ahead of their first use           */
   ulong prewarm_cnt;
+  ulong prewarm_cpi_cnt;
+  ulong prewarm_miss_cnt;
   ulong pc_pull;   /* program cache lookups, loads included (inside exec)  */
   ulong pc_load;   /* of which: loading and verifying a missed program     */
   ulong pc_miss;
@@ -290,6 +275,10 @@ typedef struct fd_wave_sig_prefetch fd_wave_sig_prefetch_t;
 #define FD_WAVE_PHASE_LTHASH    (3)
 #define FD_WAVE_PHASE_SHUTDOWN  (4)
 #define FD_WAVE_PHASE_SPEC      (5)
+#define FD_WAVE_PHASE_DAG_BUILD (6)
+
+/* A block with fewer transactions than this is built on the caller. */
+#define FD_WAVE_DAG_FAN_MIN     (2UL*FD_EXEC_PAR_DAG_CHUNK)
 
 /* Programs prewarmed in recent blocks.  A hint only: a hit skips the
    prewarm pull, and a program that was evicted since is loaded on demand
@@ -307,6 +296,9 @@ typedef struct fd_wave_sig_prefetch fd_wave_sig_prefetch_t;
    transaction ever waits for a prewarm it does not need. */
 #define FD_WAVE_PREWARM_AHEAD_MAX (2U)
 #define FD_WAVE_PREWARM_BUDGET_MS (10.0)
+
+/* Accounts per block looked at as possible CPI callees. */
+#define FD_WAVE_CPI_CAND_MAX      (4096UL)
 
 struct fd_wave_prog_bucket {
   uint        gen;
@@ -341,7 +333,8 @@ struct fd_exec_wave_pool {
   pthread_cond_t              done_cv;
   int                         phase;
   uint                        phase_epoch;
-  uint                        active_workers;
+  int                         phase_open;     /* workers may still enter the phase */
+  uint                        active_workers; /* spawned workers inside the phase */
 
   /* DAG scheduler state.  sched_lock covers the ready heaps, in_degree,
      the counters below and nothing else: transactions execute and
@@ -378,11 +371,6 @@ struct fd_exec_wave_pool {
   /* DAG & transaction metadata buffers (grown when txn_cnt > cap) */
   ulong                       txn_cap;
   fd_exec_wave_txn_t *        txn_meta;
-  uint *                      in_degree;
-  uint *                      wave_level;
-  uint *                      level_cnt;
-  uint *                      succ_head;
-  uint *                      last_pred_stamp;
   fd_exec_wave_tx_summary_t * summaries;
   ulong *                     tx_ticks; /* load+exec+commit ticks of each CPU-executed txn */
   ulong *                     tx_start; /* scratch for the critical-path pass */
@@ -395,19 +383,14 @@ struct fd_exec_wave_pool {
   uint *                      gpu_custom_err;
   ulong *                     gpu_cu_used;
 
-  ulong                       edge_cap;
-  uint *                      edge_to;
-  uint *                      edge_next;
-
-  ulong                       reader_cap;
-  fd_wave_reader_node_t *     reader_nodes;
-
-  /* Account map of the DAG builder: generation-stamped open addressing.
-     Each block probes acct_map_mask+1 <= acct_map_cap buckets. */
-  uint                        acct_map_gen;
-  uint                        acct_map_mask;
-  ulong                       acct_map_cap;
-  fd_wave_acct_bucket_t *     acct_map;
+  /* Conflict DAG of the block.  The arrays belong to dag. */
+  fd_exec_par_dag_t *         dag;
+  uint *                      in_degree;
+  uint *                      succ_head;
+  uint const *                edge_to;
+  uint const *                edge_next;
+  fd_slot_hashes_t            dag_slot_hashes[1];
+  int                         dag_has_slot_hashes;
 
   /* CPU batch Ed25519 state */
   fd_gpu_ed25519_item_t *     sig_items;
@@ -441,6 +424,10 @@ struct fd_exec_wave_pool {
   ulong                       prewarm_cap;
   ulong                       prewarm_cnt;
   ulong                       prewarm_cursor;
+  ulong                       prewarm_top_cnt; /* the first of prewarm_keys name programs, the rest accounts that may be */
+  fd_exec_cpi_scan_t *        cpi_scan;
+  fd_exec_par_dag_ro_t *      cpi_cand;        /* indexed [0,FD_WAVE_CPI_CAND_MAX) */
+  fd_footer_cache_t *         footer_cache;
 
   /* Async Slot s+1 wire signature prefetch */
   fd_wave_sig_prefetch_t      prefetch;
@@ -478,11 +465,6 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   while( cap < need ) cap *= 2UL;
 
   free( pool->txn_meta );
-  free( pool->in_degree );
-  free( pool->wave_level );
-  free( pool->level_cnt );
-  free( pool->succ_head );
-  free( pool->last_pred_stamp );
   free( pool->ready_cpu.a );
   free( pool->ready_gpu.a );
   free( pool->summaries );
@@ -496,11 +478,6 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   free( pool->gpu_cu_used );
 
   pool->txn_meta        = (fd_exec_wave_txn_t *)calloc( cap, sizeof(fd_exec_wave_txn_t) );
-  pool->in_degree       = (uint *)calloc( cap, sizeof(uint) );
-  pool->wave_level      = (uint *)calloc( cap, sizeof(uint) );
-  pool->level_cnt       = (uint *)calloc( cap, sizeof(uint) );
-  pool->succ_head       = (uint *)calloc( cap, sizeof(uint) );
-  pool->last_pred_stamp = (uint *)calloc( cap, sizeof(uint) );
   pool->ready_cpu.a     = (uint *)calloc( cap, sizeof(uint) );
   pool->ready_gpu.a     = (uint *)calloc( cap, sizeof(uint) );
   pool->summaries       = (fd_exec_wave_tx_summary_t *)calloc( cap, sizeof(fd_exec_wave_tx_summary_t) );
@@ -513,8 +490,7 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   pool->gpu_custom_err  = (uint *)calloc( cap, sizeof(uint) );
   pool->gpu_cu_used     = (ulong *)calloc( cap, sizeof(ulong) );
 
-  if( FD_UNLIKELY( !pool->txn_meta || !pool->in_degree || !pool->wave_level ||
-                   !pool->level_cnt || !pool->succ_head || !pool->last_pred_stamp ||
+  if( FD_UNLIKELY( !pool->txn_meta ||
                    !pool->ready_cpu.a || !pool->ready_gpu.a || !pool->summaries ||
                    !pool->tx_ticks || !pool->tx_start ||
                    !pool->gpu_batch_txs || !pool->gpu_handled || !pool->gpu_res ||
@@ -525,35 +501,6 @@ wave_ensure_txn_cap( fd_exec_wave_pool_t * pool,
   pool->ready_cpu.cnt = 0U;
   pool->ready_gpu.cnt = 0U;
   pool->txn_cap       = cap;
-  return 1;
-}
-
-static int
-wave_ensure_edge_cap( fd_exec_wave_pool_t * pool,
-                      ulong                 need ) {
-  if( FD_LIKELY( need <= pool->edge_cap ) ) return 1;
-  ulong cap = pool->edge_cap ? pool->edge_cap * 2UL : 65536UL;
-  while( cap < need ) cap *= 2UL;
-  uint * to   = (uint *)realloc( pool->edge_to,   cap * sizeof(uint) );
-  uint * next = (uint *)realloc( pool->edge_next, cap * sizeof(uint) );
-  if( FD_UNLIKELY( !to || !next ) ) return 0;
-  pool->edge_to   = to;
-  pool->edge_next = next;
-  pool->edge_cap  = cap;
-  return 1;
-}
-
-static int
-wave_ensure_reader_cap( fd_exec_wave_pool_t * pool,
-                        ulong                 need ) {
-  if( FD_LIKELY( need <= pool->reader_cap ) ) return 1;
-  ulong cap = pool->reader_cap ? pool->reader_cap * 2UL : 65536UL;
-  while( cap < need ) cap *= 2UL;
-  fd_wave_reader_node_t * rn = (fd_wave_reader_node_t *)realloc(
-      pool->reader_nodes, cap * sizeof(fd_wave_reader_node_t) );
-  if( FD_UNLIKELY( !rn ) ) return 0;
-  pool->reader_nodes = rn;
-  pool->reader_cap   = cap;
   return 1;
 }
 
@@ -782,6 +729,21 @@ wave_prewarm_begin_block( fd_exec_wave_pool_t * pool ) {
   }
 }
 
+/* Returns 0 if memory runs out, in which case key goes without. */
+static int
+wave_prewarm_push( fd_exec_wave_pool_t * pool,
+                   fd_pubkey_t const *   key ) {
+  if( FD_UNLIKELY( pool->prewarm_cnt >= pool->prewarm_cap ) ) {
+    ulong         cap = pool->prewarm_cap ? pool->prewarm_cap * 2UL : 256UL;
+    fd_pubkey_t * nk  = (fd_pubkey_t *)realloc( pool->prewarm_keys, cap * sizeof(fd_pubkey_t) );
+    if( FD_UNLIKELY( !nk ) ) return 0;
+    pool->prewarm_keys = nk;
+    pool->prewarm_cap  = cap;
+  }
+  pool->prewarm_keys[ pool->prewarm_cnt++ ] = *key;
+  return 1;
+}
+
 /* Queues prog for this block's prewarm unless a recent block already
    pulled it. */
 static void
@@ -797,285 +759,158 @@ wave_prewarm_note( fd_exec_wave_pool_t * pool,
       continue;
     }
     if( FD_UNLIKELY( pool->prog_memo_cnt >= FD_WAVE_PROG_MEMO_FILL ) ) return; /* reset next block */
-    if( FD_UNLIKELY( pool->prewarm_cnt >= pool->prewarm_cap ) ) {
-      ulong         cap = pool->prewarm_cap ? pool->prewarm_cap * 2UL : 256UL;
-      fd_pubkey_t * nk  = (fd_pubkey_t *)realloc( pool->prewarm_keys, cap * sizeof(fd_pubkey_t) );
-      if( FD_UNLIKELY( !nk ) ) return;
-      pool->prewarm_keys = nk;
-      pool->prewarm_cap  = cap;
-    }
+    if( FD_UNLIKELY( !wave_prewarm_push( pool, prog ) ) ) return;
     b->gen = gen;
     b->key = *prog;
     pool->prog_memo_cnt++;
-    pool->prewarm_keys[ pool->prewarm_cnt++ ] = *prog;
     return;
   }
 }
 
-/* Loads one queued program.  Returns 0 if none are left. */
+static int
+wave_is_loader( uchar const owner[ static 32 ] ) {
+  return !memcmp( owner, &fd_solana_bpf_loader_upgradeable_program_id, 32UL ) ||
+         !memcmp( owner, &fd_solana_bpf_loader_program_id,             32UL ) ||
+         !memcmp( owner, &fd_solana_bpf_loader_deprecated_program_id,  32UL );
+}
+
+/* Loads one queued program, or finds that the queued account is not one.
+   Returns 0 if none are left. */
 static int
 wave_worker_prewarm_one( fd_wave_worker_t * w ) {
   fd_exec_wave_pool_t * pool = w->pool;
   if( __atomic_load_n( &pool->prewarm_cursor, __ATOMIC_RELAXED ) >= pool->prewarm_cnt ) return 0;
   ulong i = __atomic_fetch_add( &pool->prewarm_cursor, 1UL, __ATOMIC_RELAXED );
   if( i >= pool->prewarm_cnt ) return 0;
-  long t0 = fd_tickcount();
-  fd_bpf_loader_program_prewarm( w->runtime, pool->cur_bank, &pool->prewarm_keys[ i ] );
+  long t0      = fd_tickcount();
+  int  program = 1;
+  if( i >= pool->prewarm_top_cnt ) {
+    uchar owner[ 32 ];
+    ulong data_len;
+    program = pool->cur_bank->parent_accdb_fork_id.val != USHORT_MAX &&
+              fd_accdb_read_one_meta( w->accdb, pool->cur_bank->parent_accdb_fork_id, pool->prewarm_keys[ i ].uc, owner, &data_len ) &&
+              wave_is_loader( owner );
+  }
+  if( program ) {
+    ulong miss0 = w->runtime->progcache->metrics->miss_cnt;
+    fd_bpf_loader_program_prewarm( w->runtime, pool->cur_bank, &pool->prewarm_keys[ i ] );
+    w->ticks.prewarm_miss_cnt += w->runtime->progcache->metrics->miss_cnt - miss0;
+    w->ticks.prewarm_cnt++;
+    if( i >= pool->prewarm_top_cnt ) w->ticks.prewarm_cpi_cnt++;
+  }
   w->ticks.prewarm += fd_tickcount() - t0;
-  w->ticks.prewarm_cnt++;
   return 1;
 }
 
 /* ============================================================================
- * Stage 2: Generation-Stamped O(1) Conflict-DAG Construction
+ * Stage 2: Conflict DAG (built by fd_exec_par_dag on the worker pool)
  * ============================================================================ */
 
-static inline int
-wave_add_edge( fd_exec_wave_pool_t * pool,
-               uint                  from_tx,
-               uint                  to_tx,
-               ulong *               inout_edge_cnt ) {
-  if( from_tx == to_tx ) return 1;
-  if( pool->last_pred_stamp[ from_tx ] == to_tx ) return 1; /* already added! */
-  pool->last_pred_stamp[ from_tx ] = to_tx;
+static void
+wave_run_phase( fd_exec_wave_pool_t * pool,
+                int                   phase,
+                int                   parallel );
 
-  ulong ec = *inout_edge_cnt;
-  if( FD_UNLIKELY( !wave_ensure_edge_cap( pool, ec + 1UL ) ) ) return 0;
-  pool->edge_to  [ ec ]     = to_tx;
-  pool->edge_next[ ec ]     = pool->succ_head[ from_tx ];
-  pool->succ_head[ from_tx ] = (uint)ec;
-  *inout_edge_cnt = ec + 1UL;
+/* Looks up txn_idx's accounts.  Runs on any worker. */
+static void
+wave_resolve_txn( void *               ctx,
+                  ulong                thr_idx,
+                  ulong                txn_idx,
+                  fd_exec_wave_txn_t * m ) {
+  fd_exec_wave_pool_t * pool    = (fd_exec_wave_pool_t *)ctx;
+  fd_bank_t *           bank    = pool->cur_bank;
+  fd_txn_t const *      txn     = TXN( &pool->cur_txns[ txn_idx ] );
+  uchar const *         payload = pool->cur_txns[ txn_idx ].payload;
 
-  pool->in_degree[ to_tx ]++;
-  uint cand_lvl = pool->wave_level[ from_tx ] + 1U;
-  if( cand_lvl > pool->wave_level[ to_tx ] ) {
-    pool->wave_level[ to_tx ] = cand_lvl;
+  m->txn_idx           = (uint)txn_idx;
+  m->wave_idx          = 0U;
+  m->acct_cnt          = 0U;
+  m->is_barrier        = 0U;
+  m->is_sbpf_candidate = 0U;
+  m->gpu_deferred      = 0U;
+
+  ushort static_cnt = txn->acct_addr_cnt;
+  if( FD_UNLIKELY( (ulong)static_cnt + (ulong)txn->addr_table_adtl_cnt > FD_TXN_ACCT_ADDR_MAX ) ) {
+    m->is_barrier = 1U;
+    return;
   }
-  return 1;
+  memcpy( m->keys, payload + txn->acct_addr_off, (ulong)static_cnt * sizeof(fd_pubkey_t) );
+  m->acct_cnt = static_cnt;
+
+  if( txn->transaction_version == FD_TXN_V0 && txn->addr_table_lookup_cnt > 0U ) {
+    if( FD_UNLIKELY( !pool->dag_has_slot_hashes ||
+                     fd_runtime_load_txn_address_lookup_tables(
+                         txn, payload, pool->workers[ thr_idx ].accdb, bank->parent_accdb_fork_id,
+                         bank->f.slot, pool->dag_slot_hashes, fd_type_pun( &m->keys[ static_cnt ] ) ) != FD_RUNTIME_EXECUTE_SUCCESS ) ) {
+      m->is_barrier = 1U;
+      return;
+    }
+    m->acct_cnt = (ushort)(static_cnt + txn->addr_table_adtl_cnt);
+  }
+
+  uint bpf_upg = fd_txn_account_has_bpf_loader_upgradeable( m->keys, m->acct_cnt );
+  for( ushort k = 0U; k < txn->instr_cnt; k++ ) {
+    uchar pid = txn->instr[k].program_id;
+    if( FD_UNLIKELY( pid >= m->acct_cnt ) ) continue;
+    /* Deploys, upgrades and other loader management are barriers */
+    if( FD_UNLIKELY( bpf_upg && fd_pubkey_eq( &m->keys[ pid ], &fd_solana_bpf_loader_upgradeable_program_id ) ) ) m->is_barrier = 1U;
+    if( !wave_is_non_sbpf_program( &m->keys[ pid ] ) ) m->is_sbpf_candidate = 1U;
+  }
+  for( ushort j = 0U; j < m->acct_cnt; j++ ) {
+    m->is_writable[ j ] = (uchar)fd_runtime_account_is_writable_idx_flat( j, &m->keys[ j ], txn, bpf_upg );
+  }
 }
 
-/* Empties the account map and sizes it for ref_cnt account references,
-   the most distinct accounts the block can name.  At a load factor of
-   at most 1/2 a probe always ends at an empty bucket, so no block, however
-   wide, can fill the map.  Returns 0 if memory runs out. */
+/* Builds the block's DAG and its prewarm queue.  Returns 0 only if
+   memory runs out. */
 static int
-wave_acct_map_begin( fd_exec_wave_pool_t * pool,
-                     ulong                 ref_cnt ) {
-  ulong need = FD_WAVE_ACCT_MAP_MIN;
-  while( need < 2UL*ref_cnt ) need *= 2UL;
-  if( FD_UNLIKELY( need > pool->acct_map_cap ) ) {
-    if( FD_UNLIKELY( need > (1UL<<31) ) ) return 0;
-    fd_wave_acct_bucket_t * map = (fd_wave_acct_bucket_t *)calloc( need, sizeof(fd_wave_acct_bucket_t) );
-    if( FD_UNLIKELY( !map ) ) return 0;
-    free( pool->acct_map );
-    pool->acct_map     = map;
-    pool->acct_map_cap = need;
-    pool->acct_map_gen = 0U;
-  }
-  pool->acct_map_mask = (uint)( need-1UL );
-  pool->acct_map_gen++;
-  if( FD_UNLIKELY( pool->acct_map_gen == 0U ) ) {
-    memset( pool->acct_map, 0, pool->acct_map_cap*sizeof(fd_wave_acct_bucket_t) );
-    pool->acct_map_gen = 1U;
-  }
-  return 1;
-}
-
-/* Returns 0 only if memory runs out. */
-static int
-wave_build_conflict_dag( fd_exec_wave_pool_t * pool,
-                         fd_bank_t *           bank,
-                         fd_txn_p_t const *    txn_ptrs,
-                         ulong                 txn_cnt,
-                         ulong *               out_wave_cnt,
-                         ulong *               out_max_width,
-                         ulong *               out_sbpf_cnt ) {
+wave_build_conflict_dag( fd_exec_wave_pool_t *    pool,
+                         fd_bank_t *              bank,
+                         fd_txn_p_t const *       txn_ptrs,
+                         ulong                    txn_cnt,
+                         fd_exec_par_dag_view_t * view,
+                         ulong *                  out_sbpf_cnt ) {
   if( FD_UNLIKELY( !wave_ensure_txn_cap( pool, txn_cnt ? txn_cnt : 1UL ) ) ) return 0;
 
-  wave_prewarm_begin_block( pool );
-
-  ulong ref_cnt = 0UL;
-  for( ulong i = 0UL; i < txn_cnt; i++ ) {
-    fd_txn_t const * txn = TXN( &txn_ptrs[ i ] );
-    ref_cnt += (ulong)txn->acct_addr_cnt + (ulong)txn->addr_table_adtl_cnt;
-  }
-  if( FD_UNLIKELY( !wave_acct_map_begin( pool, ref_cnt ) ) ) return 0;
-  uint const gen      = pool->acct_map_gen;
-  uint const map_mask = pool->acct_map_mask;
-
-  fd_slot_hashes_t slot_hashes_view[1];
+  pool->cur_bank                      = bank;
+  pool->cur_txns                      = txn_ptrs;
   pool->main_runtime->accdb           = pool->main_accdb;
   pool->main_runtime->sysvar_bank_seq = 0UL;
   fd_runtime_sysvar_cache_refresh( pool->main_runtime, bank );
-  int const has_slot_hashes = !!fd_sysvar_cache_slot_hashes_view(
-      pool->main_runtime->sysvar_cache, slot_hashes_view );
+  pool->dag_has_slot_hashes = !!fd_sysvar_cache_slot_hashes_view( pool->main_runtime->sysvar_cache, pool->dag_slot_hashes );
 
+  /* The block engines do not expect repeated accounts, and a transaction
+     that has them fails to load, so it may as well run alone. */
+  if( FD_UNLIKELY( !fd_exec_par_dag_begin( pool->dag, pool->txn_meta, txn_cnt, 1, wave_resolve_txn, pool ) ) ) return 0;
+  wave_run_phase( pool, FD_WAVE_PHASE_DAG_BUILD, txn_cnt >= FD_WAVE_DAG_FAN_MIN );
+  if( FD_UNLIKELY( !fd_exec_par_dag_result( pool->dag, view ) ) ) return 0;
+  pool->in_degree = view->in_degree;
+  pool->succ_head = view->succ_head;
+  pool->edge_to   = view->edge_to;
+  pool->edge_next = view->edge_next;
+
+  wave_prewarm_begin_block( pool );
+  ulong sbpf_cnt = 0UL;
   for( ulong i = 0UL; i < txn_cnt; i++ ) {
-    pool->in_degree      [ i ] = 0U;
-    pool->wave_level     [ i ] = 0U;
-    pool->succ_head      [ i ] = UINT_MAX;
-    pool->last_pred_stamp[ i ] = UINT_MAX;
+    fd_exec_wave_txn_t * m   = &pool->txn_meta[ i ];
+    fd_txn_t const *     txn = TXN( &txn_ptrs[ i ] );
+    m->wave_idx = view->level[ i ];
+    if( !m->is_sbpf_candidate ) continue;
+    sbpf_cnt++;
+    for( ushort k = 0U; k < txn->instr_cnt; k++ ) {
+      uchar pid = txn->instr[k].program_id;
+      if( pid < m->acct_cnt && !wave_is_non_sbpf_program( &m->keys[ pid ] ) ) wave_prewarm_note( pool, &m->keys[ pid ] );
+    }
+  }
+  pool->prewarm_top_cnt = pool->prewarm_cnt;
+  if( pool->num_workers > 1U ) {
+    ulong cand_cnt = fd_exec_scan_cpi_callees( pool->cpi_scan, pool->dag, txn_ptrs, pool->cpi_cand, FD_WAVE_CPI_CAND_MAX );
+    for( ulong i = 0UL; i < cand_cnt; i++ ) {
+      if( FD_UNLIKELY( !wave_prewarm_push( pool, &pool->txn_meta[ pool->cpi_cand[ i ].txn_idx ].keys[ pool->cpi_cand[ i ].key_idx ] ) ) ) break;
+    }
   }
 
-  ulong edge_cnt      = 0UL;
-  ulong reader_cnt    = 0UL;
-  ulong sbpf_cnt      = 0UL;
-  uint  last_barrier  = UINT_MAX;
-  uint  max_level     = 0U;
-
-  for( uint i = 0U; i < (uint)txn_cnt; i++ ) {
-    fd_txn_p_t const * txn_p   = &txn_ptrs[ i ];
-    fd_txn_t const *   txn     = TXN( txn_p );
-    uchar const *      payload = txn_p->payload;
-    fd_exec_wave_txn_t * m     = &pool->txn_meta[ i ];
-
-    m->txn_idx           = i;
-    m->wave_idx          = 0U;
-    m->is_barrier        = 0U;
-    m->is_sbpf_candidate = 0U;
-    m->gpu_deferred      = 0U;
-
-    ushort static_cnt = txn->acct_addr_cnt;
-    if( FD_UNLIKELY( (ulong)static_cnt + (ulong)txn->addr_table_adtl_cnt > FD_TXN_ACCT_ADDR_MAX ) ) {
-      m->acct_cnt   = 0U;
-      m->is_barrier = 1U;
-    } else {
-      fd_pubkey_t const * tx_accs = (fd_pubkey_t const *)(payload + txn->acct_addr_off);
-      for( ushort j = 0U; j < static_cnt; j++ ) {
-        m->keys[ j ] = tx_accs[ j ];
-      }
-      m->acct_cnt = static_cnt;
-
-      if( txn->transaction_version == FD_TXN_V0 && txn->addr_table_lookup_cnt > 0U ) {
-        if( FD_UNLIKELY( !has_slot_hashes ) ) {
-          m->is_barrier = 1U;
-        } else {
-          fd_acct_addr_t * alt_dst = fd_type_pun( &m->keys[ static_cnt ] );
-          int alut_err = fd_runtime_load_txn_address_lookup_tables(
-              txn, payload, pool->main_accdb, bank->parent_accdb_fork_id,
-              bank->f.slot, slot_hashes_view, alt_dst );
-          if( FD_UNLIKELY( alut_err != FD_RUNTIME_EXECUTE_SUCCESS ) ) {
-            m->is_barrier = 1U;
-          } else {
-            m->acct_cnt = (ushort)(static_cnt + txn->addr_table_adtl_cnt);
-          }
-        }
-      }
-    }
-
-    if( FD_LIKELY( !m->is_barrier ) ) {
-      /* Duplicate key check + BPFLoaderUpgradeable barrier check */
-      uint bpf_upg = fd_txn_account_has_bpf_loader_upgradeable( m->keys, m->acct_cnt );
-      if( FD_UNLIKELY( bpf_upg ) ) {
-        /* Any loader management / deploy / upgrade tx acts as a full causal barrier */
-        for( ushort k = 0U; k < txn->instr_cnt; k++ ) {
-          uchar pid = txn->instr[k].program_id;
-          if( pid < m->acct_cnt &&
-              fd_pubkey_eq( &m->keys[ pid ], &fd_solana_bpf_loader_upgradeable_program_id ) ) {
-            m->is_barrier = 1U;
-            break;
-          }
-        }
-      }
-      for( ushort j = 0U; j < m->acct_cnt; j++ ) {
-        m->is_writable[ j ] = (uchar)fd_runtime_account_is_writable_idx_flat(
-            j, &m->keys[ j ], txn, bpf_upg );
-        for( ushort k = (ushort)(j + 1U); k < m->acct_cnt; k++ ) {
-          if( FD_UNLIKELY( fd_pubkey_eq( &m->keys[ j ], &m->keys[ k ] ) ) ) {
-            m->is_barrier = 1U;
-            break;
-          }
-        }
-        if( m->is_barrier ) break;
-      }
-
-      for( ushort k = 0U; k < txn->instr_cnt; k++ ) {
-        uchar pid = txn->instr[k].program_id;
-        if( pid < m->acct_cnt && !wave_is_non_sbpf_program( &m->keys[ pid ] ) ) {
-          m->is_sbpf_candidate = 1U;
-          wave_prewarm_note( pool, &m->keys[ pid ] );
-        }
-      }
-    }
-
-    if( m->is_sbpf_candidate ) sbpf_cnt++;
-
-    if( FD_UNLIKELY( m->is_barrier ) ) {
-      /* Serial barrier depends on every preceding tx that currently has no successor */
-      for( uint p = (last_barrier == UINT_MAX ? 0U : last_barrier); p < i; p++ ) {
-        if( pool->succ_head[ p ] == UINT_MAX ) {
-          if( !wave_add_edge( pool, p, i, &edge_cnt ) ) return 0;
-        }
-      }
-      last_barrier = i;
-      if( pool->wave_level[ i ] > max_level ) max_level = pool->wave_level[ i ];
-      continue;
-    }
-
-    if( last_barrier != UINT_MAX ) {
-      if( !wave_add_edge( pool, last_barrier, i, &edge_cnt ) ) return 0;
-    }
-
-    for( ushort j = 0U; j < m->acct_cnt; j++ ) {
-      fd_pubkey_t const * pk = &m->keys[ j ];
-      /* Always treat fee payer (j == 0) as write-conflicting in the DAG */
-      int const is_wr = (j == 0U) || (m->is_writable[ j ] != 0U);
-
-      ulong h    = wave_hash_pubkey( pk );
-      uint  bidx = (uint)h & map_mask;
-      while( pool->acct_map[ bidx ].gen == gen && !fd_pubkey_eq( &pool->acct_map[ bidx ].key, pk ) ) {
-        bidx = (bidx + 1U) & map_mask;
-      }
-      fd_wave_acct_bucket_t * b = &pool->acct_map[ bidx ];
-      if( b->gen != gen ) {
-        b->gen         = gen;
-        b->last_writer = UINT_MAX;
-        b->reader_head = UINT_MAX;
-        b->key         = *pk;
-      }
-
-      if( is_wr ) {
-        if( b->reader_head != UINT_MAX ) {
-          uint rnode = b->reader_head;
-          while( rnode != UINT_MAX ) {
-            uint r_tx = pool->reader_nodes[ rnode ].txn_idx;
-            if( !wave_add_edge( pool, r_tx, i, &edge_cnt ) ) return 0;
-            rnode = pool->reader_nodes[ rnode ].next;
-          }
-          b->reader_head = UINT_MAX;
-        } else if( b->last_writer != UINT_MAX ) {
-          if( !wave_add_edge( pool, b->last_writer, i, &edge_cnt ) ) return 0;
-        }
-        b->last_writer = i;
-      } else {
-        if( b->last_writer != UINT_MAX ) {
-          if( !wave_add_edge( pool, b->last_writer, i, &edge_cnt ) ) return 0;
-        }
-        if( FD_UNLIKELY( !wave_ensure_reader_cap( pool, reader_cnt + 1UL ) ) ) return 0;
-        uint rn = (uint)reader_cnt++;
-        pool->reader_nodes[ rn ] = (fd_wave_reader_node_t){
-          .txn_idx = i,
-          .next    = b->reader_head,
-        };
-        b->reader_head = rn;
-      }
-    }
-
-    m->wave_idx = pool->wave_level[ i ];
-    if( m->wave_idx > max_level ) max_level = m->wave_idx;
-  }
-
-  ulong wave_cnt  = txn_cnt ? ((ulong)max_level + 1UL) : 0UL;
-  ulong max_width = 0UL;
-  for( ulong w = 0UL; w < wave_cnt; w++ ) pool->level_cnt[ w ] = 0U;
-  for( uint i = 0U; i < (uint)txn_cnt; i++ ) {
-    ulong c = ++pool->level_cnt[ pool->wave_level[ i ] ];
-    if( c > max_width ) max_width = c;
-  }
-
-  *out_wave_cnt  = wave_cnt;
-  *out_max_width = max_width;
-  *out_sbpf_cnt  = sbpf_cnt;
+  *out_sbpf_cnt = sbpf_cnt;
   return 1;
 }
 
@@ -1551,7 +1386,10 @@ wave_worker_thread_main( void * arg ) {
     }
     seen_epoch = pool->phase_epoch;
     int phase  = pool->phase;
+    int open   = pool->phase_open;
+    if( open ) pool->active_workers++;
     pthread_mutex_unlock( &pool->phase_lock );
+    if( !open ) continue; /* woke up after the work was done */
 
     if( phase == FD_WAVE_PHASE_SIGVERIFY ) {
       wave_worker_run_sigverify( w );
@@ -1559,6 +1397,8 @@ wave_worker_thread_main( void * arg ) {
       wave_worker_run_dag_exec( w );
     } else if( phase == FD_WAVE_PHASE_LTHASH ) {
       wave_worker_run_cpu_lthash( w );
+    } else if( phase == FD_WAVE_PHASE_DAG_BUILD ) {
+      fd_exec_par_dag_work( pool->dag, w->worker_id );
     } else if( phase == FD_WAVE_PHASE_SPEC ) {
       pool->spec_fn( pool->spec_arg, w->worker_id );
     }
@@ -1573,22 +1413,40 @@ wave_worker_thread_main( void * arg ) {
   return NULL;
 }
 
+/* Lets the spawned workers into phase. */
+static void
+wave_phase_open( fd_exec_wave_pool_t * pool,
+                 int                   phase ) {
+  pthread_mutex_lock( &pool->phase_lock );
+  pool->phase      = phase;
+  pool->phase_open = 1;
+  pool->phase_epoch++;
+  pthread_cond_broadcast( &pool->phase_cv );
+  pthread_mutex_unlock( &pool->phase_lock );
+}
+
+/* Ends the phase once the workers inside it have left.  One that never
+   got to it is not waited for: on a busy machine it can take
+   milliseconds to wake up, and it would find nothing to do. */
+static void
+wave_phase_close( fd_exec_wave_pool_t * pool ) {
+  pthread_mutex_lock( &pool->phase_lock );
+  pool->phase_open = 0;
+  while( pool->active_workers > 0U ) pthread_cond_wait( &pool->done_cv, &pool->phase_lock );
+  pool->phase = FD_WAVE_PHASE_IDLE;
+  pthread_mutex_unlock( &pool->phase_lock );
+}
+
 /* Runs phase on worker 0 (the calling thread) and, when parallel is set,
-   on every spawned worker too.  A phase with too little work to share
-   stays on the caller and wakes nobody. */
+   on the spawned workers too.  The caller's own part must see the work
+   through even if no other worker turns up.  A phase with too little
+   work to share stays on the caller and wakes nobody. */
 static void
 wave_run_phase( fd_exec_wave_pool_t * pool,
                 int                   phase,
                 int                   parallel ) {
   int fan_out = parallel && pool->spawned_workers > 0U;
-  if( fan_out ) {
-    pthread_mutex_lock( &pool->phase_lock );
-    pool->phase          = phase;
-    pool->active_workers = pool->spawned_workers;
-    pool->phase_epoch++;
-    pthread_cond_broadcast( &pool->phase_cv );
-    pthread_mutex_unlock( &pool->phase_lock );
-  }
+  if( fan_out ) wave_phase_open( pool, phase );
 
   if( phase == FD_WAVE_PHASE_SIGVERIFY ) {
     wave_worker_run_sigverify( &pool->workers[0] );
@@ -1596,16 +1454,11 @@ wave_run_phase( fd_exec_wave_pool_t * pool,
     wave_worker_run_dag_exec( &pool->workers[0] );
   } else if( phase == FD_WAVE_PHASE_LTHASH ) {
     wave_worker_run_cpu_lthash( &pool->workers[0] );
+  } else if( phase == FD_WAVE_PHASE_DAG_BUILD ) {
+    fd_exec_par_dag_work( pool->dag, 0UL );
   }
 
-  if( fan_out ) {
-    pthread_mutex_lock( &pool->phase_lock );
-    while( pool->active_workers > 0U ) {
-      pthread_cond_wait( &pool->done_cv, &pool->phase_lock );
-    }
-    pool->phase = FD_WAVE_PHASE_IDLE;
-    pthread_mutex_unlock( &pool->phase_lock );
-  }
+  if( fan_out ) wave_phase_close( pool );
 }
 
 /* ============================================================================
@@ -2029,6 +1882,16 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   int census = (int)wave_env_ulong( "EMBERDANCER_EDGE_CENSUS", 0UL, 0UL, 2UL );
   if( FD_UNLIKELY( census ) ) pool->census = fd_exec_census_new( census );
 
+  void * cache_mem = wave_aligned_zalloc( fd_footer_cache_align(), fd_footer_cache_footprint() );
+  pool->footer_cache = cache_mem ? fd_footer_cache_join( fd_footer_cache_new( cache_mem ) ) : NULL;
+  pool->dag          = fd_exec_par_dag_new( n_workers, 0UL );
+  pool->cpi_scan     = fd_exec_cpi_scan_new();
+  pool->cpi_cand     = (fd_exec_par_dag_ro_t *)calloc( FD_WAVE_CPI_CAND_MAX, sizeof(fd_exec_par_dag_ro_t) );
+  if( !pool->footer_cache || !pool->dag || !pool->cpi_scan || !pool->cpi_cand ) {
+    fd_exec_wave_pool_destroy( pool );
+    return NULL;
+  }
+
   wave_parse_cpu_pins( pool->cpu_pins, n_workers );
 
   /* Worker 0 is the calling thread: it reuses the caller's accdb and
@@ -2167,13 +2030,12 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
   wave_dirty_tab_free( &pool->merge_tab );
   free( pool->dirty_refs );
   free( pool->prewarm_keys );
+  fd_exec_par_dag_delete( pool->dag );
+  fd_exec_cpi_scan_delete( pool->cpi_scan );
+  free( pool->cpi_cand );
+  free( pool->footer_cache );
 
   free( pool->txn_meta );
-  free( pool->in_degree );
-  free( pool->wave_level );
-  free( pool->level_cnt );
-  free( pool->succ_head );
-  free( pool->last_pred_stamp );
   free( pool->ready_cpu.a );
   free( pool->ready_gpu.a );
   free( pool->summaries );
@@ -2185,10 +2047,6 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
   free( pool->gpu_exec_err );
   free( pool->gpu_custom_err );
   free( pool->gpu_cu_used );
-  free( pool->edge_to );
-  free( pool->edge_next );
-  free( pool->reader_nodes );
-  free( pool->acct_map );
   free( pool->sig_items );
   free( pool->sig_msg_arena );
   free( pool->sig_valid_flags );
@@ -2304,15 +2162,15 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
 
   /* 2. Account read/write conflict DAG */
   double t_dag0    = wave_now_ms();
-  ulong  wave_cnt  = 0UL;
-  ulong  max_width = 0UL;
   ulong  sbpf_cnt  = 0UL;
-  int dag_ok = wave_build_conflict_dag( pool, bank, txn_ptrs, txn_cnt, &wave_cnt, &max_width, &sbpf_cnt );
+  fd_exec_par_dag_view_t dag[1];
+  int dag_ok = wave_build_conflict_dag( pool, bank, txn_ptrs, txn_cnt, dag, &sbpf_cnt );
   pool->last_stats.dag_ms         = wave_now_ms() - t_dag0;
-  pool->last_stats.wave_cnt       = wave_cnt;
-  pool->last_stats.max_wave_width = max_width;
-  pool->last_stats.sbpf_txn_cnt   = sbpf_cnt;
   if( FD_UNLIKELY( !dag_ok ) ) FD_LOG_ERR(( "fd_exec_wave: out of memory building the conflict DAG of slot %lu (%lu transactions)", bank->f.slot, txn_cnt ));
+  pool->last_stats.wave_cnt       = dag->level_cnt;
+  pool->last_stats.max_wave_width = dag->level_width;
+  pool->last_stats.sbpf_txn_cnt   = sbpf_cnt;
+  ulong const max_width = dag->level_width;
 
   /* 3. The block's not-recently-seen programs are loaded into the
         program cache by workers other than the first, next to execution
@@ -2416,6 +2274,8 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
     tk.idle       += wt->idle;
     tk.prewarm     += wt->prewarm;
     tk.prewarm_cnt += wt->prewarm_cnt;
+    tk.prewarm_cpi_cnt  += wt->prewarm_cpi_cnt;
+    tk.prewarm_miss_cnt += wt->prewarm_miss_cnt;
     tk.cpu_ns     += wt->cpu_ns;
     tk.pc_pull    += wt->pc_pull;
     tk.pc_load    += wt->pc_load;
@@ -2472,6 +2332,8 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   pool->last_stats.idle_cum_ms              = (double)tk.idle       / tsc_per_ms;
   pool->last_stats.prewarm_cum_ms           = (double)tk.prewarm    / tsc_per_ms;
   pool->last_stats.prewarm_cnt              = tk.prewarm_cnt;
+  pool->last_stats.prewarm_cpi_cnt          = tk.prewarm_cpi_cnt;
+  pool->last_stats.exec_miss_cnt            = tk.pc_miss - tk.prewarm_miss_cnt;
   pool->last_stats.worker_cpu_cum_ms        = (double)tk.cpu_ns * 1e-6;
   pool->last_stats.progcache_pull_cum_ms    = (double)tk.pc_pull    / tsc_per_ms;
   pool->last_stats.progcache_load_cum_ms    = (double)tk.pc_load    / tsc_per_ms;
@@ -2532,6 +2394,15 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
     *out_stats = pool->last_stats;
   }
   return !pool->block_has_err;
+}
+
+int
+fd_exec_wave_finalize_block( fd_exec_wave_pool_t *     pool,
+                             fd_bank_t *               bank,
+                             fd_capture_ctx_t *        capture_ctx,
+                             fd_block_footer_t const * footer,
+                             ushort                    shred_version ) {
+  return fd_exec_finalize_telescoped( pool, bank, pool->main_accdb, capture_ctx, footer, shred_version, pool->footer_cache );
 }
 
 void
@@ -2612,27 +2483,17 @@ fd_exec_wave_pool_wake_spec( fd_exec_wave_pool_t * pool,
                              void               (* fn)( void * arg, uint worker_id ),
                              void *                arg ) {
   if( pool->spawned_workers == 0U ) return;
-  pthread_mutex_lock( &pool->phase_lock );
-  pool->spec_fn        = fn;
-  pool->spec_arg       = arg;
-  pool->phase          = FD_WAVE_PHASE_SPEC;
-  pool->active_workers = pool->spawned_workers;
-  pool->phase_epoch++;
-  pthread_cond_broadcast( &pool->phase_cv );
-  pthread_mutex_unlock( &pool->phase_lock );
+  pool->spec_fn  = fn;
+  pool->spec_arg = arg;
+  wave_phase_open( pool, FD_WAVE_PHASE_SPEC );
 }
 
 void
 fd_exec_wave_pool_join_spec( fd_exec_wave_pool_t * pool ) {
   if( pool->spawned_workers == 0U ) return;
-  pthread_mutex_lock( &pool->phase_lock );
-  while( pool->active_workers > 0U ) {
-    pthread_cond_wait( &pool->done_cv, &pool->phase_lock );
-  }
-  pool->phase    = FD_WAVE_PHASE_IDLE;
+  wave_phase_close( pool );
   pool->spec_fn  = NULL;
   pool->spec_arg = NULL;
-  pthread_mutex_unlock( &pool->phase_lock );
 }
 
 void *
