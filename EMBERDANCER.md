@@ -165,9 +165,17 @@ threads, new mappings, executable memory. So it does not compile.
   child, which has neither. Its policy allows heap management, the store
   file and nothing else.
 
+Memory system calls (`sol_memcpy_`, `sol_memmove_`, `sol_memset_`,
+`sol_memcmp_`) are answered from the table of memory regions that native
+code itself uses, if every operand lies in one region and every byte
+written could be stored to directly. Everything else, errors included,
+goes through the system call's own code. This is part of the glue and
+needs nothing from the compiler library, so it works in the tiles too.
+
 After each run the program's stack and heap must be zero again. Instead
 of scanning all of both, the glue bounds what can be dirty: they are open
-to stores only up to a limit that a store past it extends, and the depth
+to stores only up to what the program used in earlier runs, a store past
+that extends it, and the depth
 of the program's calls is read off the native stack it ran on. This
 depends on how the library lays out call frames, which is checked when
 the library is loaded; if the check fails, everything is scanned.
@@ -270,6 +278,11 @@ configurations (see the span report for the conditions and caveats):
 Skipping the first 32 (cold) slots the 8-worker figure is 11.7 s
 against 45.7 s, and no slot exceeds 400 ms.
 
+What these slots execute, program by program, and which accounts put
+their transactions in order is in
+[docs/MAINNET_WORKLOAD_200SLOT.md](docs/MAINNET_WORKLOAD_200SLOT.md): the
+quote updates of one market maker are most of the critical path.
+
 The three findings that matter:
 
 - **In the stock single-worker path, a third of the time is in-band
@@ -352,6 +365,8 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_SIM_LIB` | unset | Library with the fission engine, if it is not in the JIT library |
 | `EMBERDANCER_FISSION_SYNC`, `EMBERDANCER_FISSION_FORCE`, `EMBERDANCER_FISSION_MEMBERS`, `EMBERDANCER_FISSION_REPORT` | 0, 0, 8, 0 | For tests and benchmarks: wait for programs to be compiled instead of declining the block; take blocks without an expected gain; how many transactions a recorded path has to be good for; a line of stage times per block |
 | `EMBERDANCER_VERIFY_CREDIT`, `EMBERDANCER_VERIFY_PDA_CACHE`, `EMBERDANCER_VERIFY_TOKEN_FASTPATH` | 0 | Check every credit, remembered address or direct token instruction against a full execution; a difference is fatal |
+| `EMBERDANCER_VERIFY_REGION_MEM` | 0 | Run every memory system call through its own code as well; a difference is fatal |
+| `EMBERDANCER_WORKLOAD_CENSUS`, `EMBERDANCER_WORKLOAD_OUT` | 0, `workload_census.bin` | Record what every program and transaction did, for `contrib/emberdancer-bench/workload_census.py`. Turns fission off |
 | `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first. Without the Vulkan headers at build time the GPU path is left out, and all that says so is a warning that no GPU is available |
 | `EMBERDANCER_GPU_LTHASH` | 1 | 0 leaves the account hash to the workers while the GPU verifies signatures |
 

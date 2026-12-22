@@ -47,6 +47,13 @@ variables, read once when they start:
 
 sBPF call depth is a protocol constant and cannot be configured.
 
+- `EMBERDANCER_WORKLOAD_CENSUS=1`, `EMBERDANCER_WORKLOAD_OUT=<file>`:
+  record calls, system calls, times and dependency chains, which
+  `workload_census.py` turns into the tables of
+  [MAINNET_WORKLOAD_200SLOT.md](../../docs/MAINNET_WORKLOAD_200SLOT.md).
+- `EMBERDANCER_VERIFY_REGION_MEM=1`: check every memory system call that
+  is answered from the region table against the general path.
+
 ## Building & Running Unit Tests
 
 ```bash
