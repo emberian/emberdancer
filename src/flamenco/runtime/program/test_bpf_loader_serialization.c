@@ -777,6 +777,183 @@ test_touched( fd_svm_mini_t * mini,
   FD_LOG_NOTICE(( "touched parity... ok" ));
 }
 
+/* Direct mapping of account data.  Serializes accounts A (writable,
+   owned by the program) and B (read-only) as A A B B A and checks that
+
+     - data regions are the accounts' own buffers, not copies
+     - repeated accounts are 8-byte markers naming the first occurrence
+     - loads end at the data length; a store may run past it, which
+       grows the account, up to MAX_PERMITTED_DATA_INCREASE and no
+       further
+     - the length the program leaves behind is applied on
+       deserialization, growth being zero filled
+     - prior_data, which a failed transaction falls back to, and the
+       bytes around the account are never written */
+
+#define MAPPED_KEEP     (0) /* length unchanged                         */
+#define MAPPED_ZERO     (1) /* length set to 0                          */
+#define MAPPED_GROW_MAX (2) /* length raised by the most allowed        */
+#define MAPPED_GROW_BAD (3) /* ... and by one more                      */
+
+#define MAPPED_GUARD    (64UL)
+#define MAPPED_BUF_SZ   (74800UL+MAX_PERMITTED_DATA_INCREASE+2UL*MAPPED_GUARD)
+
+static void
+test_mapped_case( fd_svm_mini_t * mini,
+                  fd_alloc_t *    alloc,
+                  ulong           dlen,
+                  int             resize ) {
+  static uchar orig [ MAPPED_BUF_SZ ];
+  static uchar buf_a[ MAPPED_BUF_SZ ];
+  for( ulong i=0UL; i<MAPPED_BUF_SZ; i++ ) orig[ i ] = (uchar)( 1UL + i%251UL );
+
+  fixture_account_t accs[3] = {
+    { .pubkey = { .ul = { 0x10 } }, .lamports = 1UL, .executable = 1 },
+    { .pubkey = { .ul = { 0x11 } }, .owner = { .ul = { 0x10 } }, .data = orig, .data_len = dlen, .lamports = 1000UL },
+    { .pubkey = { .ul = { 0x12 } }, .owner = { .ul = { 0x10 } }, .data = orig, .data_len = dlen, .lamports = 2000UL },
+  };
+  accs[0].owner = fd_solana_bpf_loader_upgradeable_program_id;
+  fixture_instr_account_t iaccs[5] = {
+    { .index_in_transaction = 1, .is_writable = 1 },
+    { .index_in_transaction = 1, .is_writable = 1 },
+    { .index_in_transaction = 2, .is_writable = 0 },
+    { .index_in_transaction = 2, .is_writable = 0 },
+    { .index_in_transaction = 1, .is_writable = 1 },
+  };
+  fixture_input_t in = {
+    .name = "mapped", .accounts = accs, .instr_accounts = iaccs,
+    .num_accounts = 3UL, .num_instr_accounts = 5UL,
+    .program_id = { .ul = { 0x10 } }
+  };
+
+  uchar **            storage = NULL;
+  fd_exec_instr_ctx_t ctx[1];
+  setup_instr_ctx( &in, 0, mini, alloc, &storage, ctx );
+
+  /* A lives in a buffer with room to grow, as a writable account's
+     does.  Room and guards start out dirty. */
+  fd_acc_t * a = ctx->txn_out->accounts.account[ 1 ];
+  fd_acc_t * b = ctx->txn_out->accounts.account[ 2 ];
+  fd_memset( buf_a, 0xEE, sizeof(buf_a) );
+  fd_memcpy( buf_a+MAPPED_GUARD, orig, dlen );
+  a->data           = buf_a+MAPPED_GUARD;
+  a->prior_data     = storage[ 1 ];
+  a->prior_data_len = dlen;
+
+  ulong                       pre_lens[ FD_TXN_INSTR_ACCT_MAX ];
+  static fd_vm_input_region_t regions[ 1000 ];
+  uint                        region_cnt = 0U;
+  fd_vm_acc_region_meta_t     metas[ FD_TXN_INSTR_ACCT_MAX ];
+  ulong idata_off = 0UL;
+  ulong aptr_off  = 0UL;
+  ulong ser_sz    = 0UL;
+  FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, regions, &region_cnt, metas, 0, 0, &idata_off, &aptr_off, &ser_sz ) );
+  uchar * ser = ctx->runtime->bpf_loader_serialization.frame[ ctx->runtime->instr.stack_sz-1UL ];
+  g_vm->instr_ctx = ctx;
+
+  /* Metadata, A, metadata, B, metadata: what was copied does not depend
+     on the data length */
+  FD_TEST( region_cnt==5U );
+  FD_TEST( regions[ 1 ].haddr==(ulong)a->data && regions[ 3 ].haddr==(ulong)b->data );
+  FD_TEST( regions[ 1 ].is_writable && !regions[ 3 ].is_writable );
+  FD_TEST( ser_sz<512UL );
+
+# define HADDR( vaddr, sz, wr ) touch_vm_haddr( regions, region_cnt, metas, (vaddr), (sz), (wr) )
+
+  ulong va_a = metas[ 0 ].vm_data_addr;
+  ulong va_b = metas[ 2 ].vm_data_addr;
+  FD_TEST( metas[ 1 ].vm_data_addr==va_a && metas[ 4 ].vm_data_addr==va_a && metas[ 3 ].vm_data_addr==va_b );
+
+  /* The markers follow alignment padding and the rent epoch */
+  ulong tail = fd_ulong_align_up( dlen, FD_BPF_ALIGN_OF_U128 ) + MAX_PERMITTED_DATA_INCREASE + 8UL;
+  ulong mark_a = HADDR( va_a+tail, 8UL, 0 );
+  ulong mark_b = HADDR( va_b+tail, 8UL, 0 );
+  ulong mark_c = HADDR( va_b+tail+8UL, 8UL, 0 );
+  FD_TEST( mark_a && FD_LOAD( ulong, mark_a )==0UL );
+  FD_TEST( mark_b && FD_LOAD( ulong, mark_b )==2UL );
+  FD_TEST( mark_c && FD_LOAD( ulong, mark_c )==0UL );
+
+  /* Loads stop at the data length, and so do stores to B */
+  if( dlen ) {
+    FD_TEST( HADDR( va_a+dlen-1UL, 1UL, 0 )==(ulong)a->data+dlen-1UL );
+    FD_TEST( HADDR( va_b+dlen-1UL, 1UL, 0 )==(ulong)b->data+dlen-1UL );
+    FD_TEST( !HADDR( va_a+dlen-1UL, 2UL, 0 ) );
+    FD_TEST( !HADDR( va_b,          1UL, 1 ) );
+  }
+  FD_TEST( !HADDR( va_a+dlen, 1UL, 0 ) );
+  FD_TEST( !HADDR( va_b+dlen, 1UL, 0 ) );
+  FD_TEST( !HADDR( va_b+dlen, 1UL, 1 ) );
+  FD_TEST( !ctx->txn_out->accounts.touched[ 1 ] && a->data_len==dlen );
+
+  /* The next metadata region starts where the room to grow ends.  A
+     store there is one to metadata; a store across the boundary is
+     refused.  Neither changes the account. */
+  ulong end = va_a+dlen+MAX_PERMITTED_DATA_INCREASE;
+  FD_TEST( HADDR( end, 1UL, 1 )==regions[ 2 ].haddr );
+  FD_TEST( !HADDR( end-7UL, 8UL, 1 ) );
+  FD_TEST( !HADDR( end-1UL, 2UL, 1 ) );
+  FD_TEST( !ctx->txn_out->accounts.touched[ 1 ] && a->data_len==dlen );
+  FD_TEST( !ctx->txn_out->details.accounts_resize_delta );
+
+  /* The last byte of the room: the account grows, reading as zero */
+  uchar * last = (uchar *)HADDR( end-1UL, 1UL, 1 );
+  FD_TEST( last==a->data+dlen+MAX_PERMITTED_DATA_INCREASE-1UL );
+  FD_TEST( ctx->txn_out->accounts.touched[ 1 ] );
+  FD_TEST( a->data_len==dlen+MAX_PERMITTED_DATA_INCREASE );
+  FD_TEST( ctx->txn_out->details.accounts_resize_delta==(long)MAX_PERMITTED_DATA_INCREASE );
+  for( ulong i=0UL; i<MAX_PERMITTED_DATA_INCREASE; i++ ) FD_TEST( !a->data[ dlen+i ] );
+  FD_TEST( !HADDR( end-1UL, 2UL, 1 ) );
+  *last = 0x5A;
+  if( dlen ) {
+    uchar * first = (uchar *)HADDR( va_a, 1UL, 1 );
+    FD_TEST( first==a->data );
+    *first = 0xA5;
+  }
+
+  /* Leave a length behind, through the field next to the lamports */
+  ulong * len_field = (ulong *)HADDR( metas[ 0 ].vm_lamports_addr+8UL, 8UL, 1 );
+  FD_TEST( len_field && FD_LOAD( ulong, len_field )==dlen );
+  ulong post = resize==MAPPED_KEEP     ? dlen
+             : resize==MAPPED_ZERO     ? 0UL
+             : resize==MAPPED_GROW_MAX ? dlen+MAX_PERMITTED_DATA_INCREASE
+             :                           dlen+MAX_PERMITTED_DATA_INCREASE+1UL;
+  FD_STORE( ulong, len_field, post );
+
+  int err = fd_bpf_loader_input_deserialize_parameters( ctx, pre_lens, ser, ser_sz, 0 );
+  if( resize==MAPPED_GROW_BAD ) {
+    FD_TEST( err==FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC );
+  } else {
+    FD_TEST( !err );
+    FD_TEST( a->data_len==post );
+    FD_TEST( ctx->txn_out->details.accounts_resize_delta==(long)post-(long)dlen );
+    if( post && dlen ) FD_TEST( a->data[ 0 ]==0xA5 && fd_memeq( a->data+1, orig+1, dlen-1UL ) );
+    if( post>dlen    ) FD_TEST( a->data[ post-1UL ]==0x5A );
+  }
+  FD_TEST( b->data_len==dlen && fd_memeq( b->data, orig, dlen ) && !ctx->txn_out->accounts.touched[ 2 ] );
+
+  /* What a failed transaction restores is intact */
+  FD_TEST( a->prior_data_len==dlen && fd_memeq( a->prior_data, orig, dlen ) );
+  for( ulong i=0UL; i<MAPPED_GUARD; i++ ) {
+    FD_TEST( buf_a[ i ]==0xEE );
+    FD_TEST( buf_a[ MAPPED_GUARD+dlen+MAX_PERMITTED_DATA_INCREASE+i ]==0xEE );
+  }
+
+# undef HADDR
+  g_vm->instr_ctx = NULL;
+  fd_bpf_frames_release( ctx->runtime->bpf_frames, ctx->runtime->bpf_loader_serialization.frame[ 0 ] );
+  cleanup_instr_ctx( &in, alloc, storage );
+}
+
+static void
+test_mapped( fd_svm_mini_t * mini,
+             fd_alloc_t *    alloc ) {
+  static ulong const len[] = { 0UL, 1UL, 15UL, 16UL, 165UL, 170UL, 182UL, 74800UL };
+  for( ulong i=0UL; i<sizeof(len)/sizeof(len[0]); i++ ) {
+    for( int r=MAPPED_KEEP; r<=MAPPED_GROW_BAD; r++ ) test_mapped_case( mini, alloc, len[ i ], r );
+  }
+  FD_LOG_NOTICE(( "mapped account data... ok" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -843,6 +1020,7 @@ main( int argc, char ** argv ) {
   fd_alloc_free( alloc, data );
 
   test_touched( mini, alloc );
+  test_mapped( mini, alloc );
   fd_wksp_free_laddr( fd_alloc_delete( fd_alloc_leave( alloc ) ) );
   fd_wksp_delete_anonymous( fix_wksp );
 
