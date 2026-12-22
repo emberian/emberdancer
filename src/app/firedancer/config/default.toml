@@ -2511,9 +2511,9 @@ telemetry = true
         jit_store_path = ""
         jit_store_size_mib = 4096
 
-        # Run plain SPL Token and Token-2022 transfers, and the
-        # instructions that create, sync and close token accounts,
+        # Run SPL Token and Token-2022 transfers and burns, and the
+        # instructions that create, sync, close and thaw token accounts,
         # directly instead of in the VM.  Applies only to the known
-        # program binaries, in cases whose compute unit cost is a
-        # constant, and has the same effects.
+        # program binaries, in cases whose compute unit cost is known
+        # exactly, and has the same effects.
         token_cpi_fastpath = false
