@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Checks the native token transfer path against the real token programs.
+"""Checks the native token instruction paths against the real token programs.
 
 Takes the deployed SPL Token and Token-2022 images and every Token-2022
-mint out of a captured chain, builds random transfers around the guards
-of conveyor_try_token_fastpath_core (fd_exec_conveyor.c), and runs each
+mint out of a captured chain, builds random transfers and account
+creations, syncs and closes around the guards of
+conveyor_try_token_fastpath_core and conveyor_try_token_lifecycle
+(fd_exec_conveyor.c), and runs each
 one with EMBERDANCER_VERIFY_TOKEN_FASTPATH=1: the library then executes
 every transfer the native path accepts a second time in the VM and
 aborts unless result, compute units and accounts agree.
@@ -26,7 +28,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from defi_gauntlet import PAMM, SYSTEM, TOKEN, TOKEN22, Account, Capture, b58dec, encode_account, fields, pb_bytes, pb_uint  # noqa: E402
+from defi_gauntlet import PAMM, SYSTEM, TOKEN, TOKEN22, WSOL, Account, Capture, b58dec, encode_account, fields, pb_bytes, pb_uint  # noqa: E402
 
 SYSVARS = [b58dec(s) for s in ("SysvarC1ock11111111111111111111111111111111", "SysvarEpochSchedu1e111111111111111111111111",
                                "SysvarRent111111111111111111111111111111111")]
@@ -88,6 +90,77 @@ class Harness:
         return res, cu - left
 
 
+def make_lifecycle_case(rnd, mints):
+    """One random instruction that is not a transfer"""
+    chance = lambda p: rnd.random() < p
+    key = lambda: rnd.randbytes(32)
+    t22 = chance(0.5)
+    prog = TOKEN22 if t22 else TOKEN
+    lam = lambda: rnd.getrandbits(40) + 1
+    if t22 and chance(0.85):
+        mkey, mint = rnd.choice(mints)
+    else:
+        mkey, mint = key(), mint82(rnd.randrange(256), rnd.getrandbits(64))
+        if not t22 and chance(0.4):
+            mkey = WSOL
+    if chance(0.03):
+        mint = mint[:45] + b"\0" + mint[46:]
+    exts = ext_types(mint) if len(mint) > 82 else ()
+    imm = b"\x07\0\0\0"
+    base = 170 if t22 and chance(0.7) else 165
+    size_ok = chance(0.95)
+    op = rnd.choice((9, 9, 17, 18, 18, 21, 22))
+    data = bytes([op])
+    if op == 21:
+        data += rnd.choice((b"", b"\x07\0", b"\x07\0", b"\x08\0" if chance(0.1) else b""))
+        accs, metas = [(mkey, Account(lam(), 0, prog, mint))], [(0, chance(0.3), chance(0.03))]
+        kind = (exts if t22 else "")
+    elif op == 22:
+        d = bytes(base if size_ok else 182)
+        if chance(0.05):
+            d = d[:rnd.randrange(len(d))].ljust(len(d), b"\1")
+        accs, metas = [(key(), Account(lam(), 0, prog, d))], [(0, chance(0.97), chance(0.3))]
+        kind = ""
+    elif op == 18:
+        d = bytes(165) + (rnd.choice((b"\0", b"\0", b"\2")) + imm if base == 170 else b"")
+        if chance(0.05):
+            i = rnd.randrange(len(d))
+            d = d[:i] + bytes([rnd.randrange(256)]) + d[i + 1:]
+        accs = [(key(), Account(rnd.choice((2039280, 2074080, 2039279, 1000, 10**9 + rnd.getrandbits(30))), 0, prog, d)),
+                (mkey, Account(lam(), 0, prog, mint))]
+        metas = [(0, chance(0.97), chance(0.3)), (1, chance(0.3), chance(0.03))]
+        data += key()
+        kind = exts if t22 else "native" if mkey == WSOL else ""
+    elif op == 17:
+        rent, amt = rnd.choice((2039280, 754475)), rnd.getrandbits(40)
+        d = token_acct(WSOL, key(), amt, native=rent if chance(0.95) else None, delegate=key() if chance(0.2) else None, state=rnd.choice((1, 1, 1, 1, 2, 0)))
+        accs = [(key(), Account(max(1, rent + amt + rnd.choice((0, 0, rnd.getrandbits(40), -1, -rnd.getrandbits(20)))), 0, prog, d))]
+        metas, kind = [(0, chance(0.97), chance(0.1))], ""
+    else:
+        nat = rnd.choice((2039280, 754475)) if chance(0.4) else None
+        amt = rnd.getrandbits(40) if nat or chance(0.05) else 0
+        own = key()
+        ext = b"\x02" + imm if base == 170 else b""
+        d = token_acct(mkey, own if chance(0.95) else key(), amt, imm if ext else b"", nat, key() if chance(0.2) else None, 0,
+                       rnd.choice((1,) * 15 + (2, 0)), key() if chance(0.05) else None)
+        alen = rnd.choice((0, 0, 0, 0, 1, 82, 165, 355, 1024))
+        a = Account(lam(), 0, rnd.choice((SYSTEM, SYSTEM, SYSTEM, PAMM, TOKEN, TOKEN22)), rnd.randbytes(alen))
+        me = (key(), Account((nat or 2039280) + amt + rnd.choice((0, 0, rnd.getrandbits(20))), 0, prog, d))
+        if chance(0.6):
+            accs, metas = [me, (own, a)], [(0, chance(0.97), chance(0.03)), (1, True, True), (1, True, True)]
+        else:
+            dlen = rnd.choice((0, 0, 0, 0, 0, 165, 82))
+            accs = [me, (key(), Account(lam(), 0, SYSTEM, rnd.randbytes(dlen))), (own, a)]
+            metas = [(0, chance(0.97), False), (1, chance(0.97), chance(0.1)), (2, chance(0.5), chance(0.97))]
+        kind = ("native" if nat else "") + (" immutable" if ext else "") + (" to owner" if len(accs) == 2 else "")
+    if chance(0.03):
+        data += b"\0"
+    return prog, accs, metas, data, 200_000 if chance(0.95) else rnd.randrange(3600), ("t22" if t22 else "spl", OPS[op], kind)
+
+
+OPS = {9: "CloseAccount", 17: "SyncNative", 18: "InitializeAccount3", 21: "GetAccountDataSize", 22: "InitializeImmutableOwner"}
+
+
 def make_case(rnd, mints):
     """One random transfer: (program, accounts, metas, data, units, class)"""
     def key():
@@ -144,6 +217,9 @@ def make_case(rnd, mints):
 
 COVERED = [("t22", ()), ("t22", (18,)), ("t22", (18, 19)), ("t22", (18, 3, 19))] + [
     ("spl", t, n, d) for t in (3, 12) for n in ("", "native") for d in ("", "delegate")]
+COVERED += [("t22", OPS[t], e) for t in (18, 21) for e in ((), (18,), (18, 19), (18, 3, 19))] + [("t22", OPS[22], ""), ("spl", OPS[22], "")]
+COVERED += [("spl", OPS[17], ""), ("spl", OPS[21], ""), ("spl", OPS[18], ""), ("spl", OPS[18], "native")]
+COVERED += [(p, OPS[9], n + i + o) for p, i in (("spl", ""), ("t22", ""), ("t22", " immutable")) for n in ("", "native") for o in ("", " to owner")]
 
 
 def main():
@@ -153,6 +229,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--cases", type=int, default=20000)
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--lifecycle", type=float, default=0.6, help="share of instructions that are not transfers")
     args = ap.parse_args()
 
     os.environ["EMBERDANCER_VERIFY_TOKEN_FASTPATH"] = "1"
@@ -171,6 +248,7 @@ def main():
     rnd = random.Random(args.seed)
     pool = [rnd.choice(by_layout[rnd.choice(layouts)]) for _ in range(4000)]
     pool += [rnd.choice(by_layout[(18, 19)]) for _ in range(4000)]
+    pool += [rnd.choice(by_layout[k]) for k in ((18,), (18, 3, 19)) for _ in range(1000)]
 
     h = Harness(cap, args.so)
     count = h.lib.sol_compat_token_fastpath_verified_v1
@@ -178,14 +256,14 @@ def main():
     ran, accepted, ok = collections.Counter(), collections.Counter(), 0
     digest = hashlib.sha256()
     for _ in range(args.cases):
-        prog, accs, metas, data, units, kind = make_case(rnd, pool)
+        prog, accs, metas, data, units, kind = (make_lifecycle_case if rnd.random() < args.lifecycle else make_case)(rnd, pool)
         before = count()
         res, used = h.run(prog, accs, metas, data, units)
         digest.update(b"%d %d;" % (res, used))
         ran[kind] += 1
         ok += res == 0
         accepted[kind] += count() - before
-    print(f"seed {args.seed}: {args.cases} transfers, {ok} succeed in the VM, {sum(accepted.values())} accepted by the native path "
+    print(f"seed {args.seed}: {args.cases} instructions, {ok} succeed in the VM, {sum(accepted.values())} accepted by the native path "
           f"and equal; results {digest.hexdigest()[:16]}")
     for k in sorted(ran, key=str):
         if accepted[k] or k in COVERED:

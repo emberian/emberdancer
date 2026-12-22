@@ -273,8 +273,8 @@ fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
   if( getenv( "EMBERDANCER_VM_REPORT" ) ) {
     fd_exec_conveyor_stats_t cs[1];
     fd_exec_conveyor_get_stats( cs );
-    fprintf( stderr, "token transfers run directly %lu (of these Token-2022 %lu), checked against the VM %lu, left to the VM %lu\n",
-             cs->token_fastpath_spl_hits+cs->token_fastpath_t22_hits, cs->token_fastpath_t22_hits, cs->token_fastpath_verified, cs->token_fastpath_fallbacks );
+    fprintf( stderr, "token transfers run directly %lu (of these Token-2022 %lu), other token instructions %lu, checked against the VM %lu, left to the VM %lu\n",
+             cs->token_fastpath_spl_hits+cs->token_fastpath_t22_hits, cs->token_fastpath_t22_hits, cs->token_fastpath_lifecycle_hits, cs->token_fastpath_verified, cs->token_fastpath_fallbacks );
   }
   if( runner->jit ) {
     if( getenv( "EMBERDANCER_VM_REPORT" ) ) {

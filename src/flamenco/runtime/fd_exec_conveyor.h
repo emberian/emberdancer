@@ -147,6 +147,7 @@ struct fd_exec_conveyor_stats {
 
   ulong token_fastpath_spl_hits;
   ulong token_fastpath_t22_hits;
+  ulong token_fastpath_lifecycle_hits; /* SyncNative, CloseAccount and the three that create an account */
   ulong token_fastpath_fallbacks;
   ulong token_fastpath_verified;
 
