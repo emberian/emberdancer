@@ -203,6 +203,7 @@ fd_exec_conveyor_get_stats( fd_exec_conveyor_stats_t * out ) {
   out->token_fastpath_t22_hits    = __atomic_load_n( &g_conveyor_stats.token_fastpath_t22_hits,    __ATOMIC_RELAXED );
   out->token_fastpath_fallbacks   = __atomic_load_n( &g_conveyor_stats.token_fastpath_fallbacks,   __ATOMIC_RELAXED );
   out->token_fastpath_verified    = __atomic_load_n( &g_conveyor_stats.token_fastpath_verified,    __ATOMIC_RELAXED );
+  out->token_fastpath_prog_hashes = __atomic_load_n( &g_conveyor_stats.token_fastpath_prog_hashes, __ATOMIC_RELAXED );
   out->spec_revert_batches        = __atomic_load_n( &g_conveyor_stats.spec_revert_batches,        __ATOMIC_RELAXED );
   out->spec_revert_candidates     = __atomic_load_n( &g_conveyor_stats.spec_revert_candidates,     __ATOMIC_RELAXED );
   out->spec_revert_elided_txns    = __atomic_load_n( &g_conveyor_stats.spec_revert_elided_txns,    __ATOMIC_RELAXED );
@@ -228,29 +229,38 @@ fd_exec_conveyor_note_l1_handoff( void ) {
  * Pillar 1B: Guard-Checked Canonical SPL Token & Token-2022 Native Fast-Path
  * ============================================================================ */
 
-#define FD_TOKEN_KIND_NONE      (0)
-#define FD_TOKEN_KIND_SPL       (1)
-#define FD_TOKEN_KIND_TOKEN2022 (2)
+#define FD_TOKEN_KIND_NONE      FD_EXEC_TOKEN_KIND_NONE
+#define FD_TOKEN_KIND_SPL       FD_EXEC_TOKEN_KIND_SPL
+#define FD_TOKEN_KIND_TOKEN2022 FD_EXEC_TOKEN_KIND_TOKEN2022
 #define FD_TOKEN_KIND_REJECTED  (-1)
 
-#define FD_CONVEYOR_PROG_MEMO_SLOTS (16U)
-#define FD_CONVEYOR_PROG_MEMO_MASK  (FD_CONVEYOR_PROG_MEMO_SLOTS - 1U)
+/* What this thread knows about the program images it was asked about:
+   whether an image is the canonical one, which takes a hash over up to
+   577 KB to find out.  Set associative, replacing the way used longest
+   ago, so an image in use stays however its record and data happen to
+   be placed. */
+#define FD_CONVEYOR_PROG_MEMO_SET_LG (6)
+#define FD_CONVEYOR_PROG_MEMO_SETS   (1UL<<FD_CONVEYOR_PROG_MEMO_SET_LG)
+#define FD_CONVEYOR_PROG_MEMO_WAYS   (4UL)
 
 struct fd_conveyor_prog_memo {
-  struct fd_progcache_rec const * rec;
+  struct fd_progcache_rec const * rec; /* NULL if unused */
   fd_progcache_fork_id_t          xid;
   ulong                           deploy_slot;
   ulong                           feature_slot;
   ulong                           data_gaddr;
   uchar const *                   rodata_ptr;
   uint                            rodata_sz;
+  int                             expected_kind;
   int                             verified_kind;
   ulong                           canary0;
   ulong                           canary1;
+  ulong                           used; /* t_prog_memo_tick at the last use */
 };
 typedef struct fd_conveyor_prog_memo fd_conveyor_prog_memo_t;
 
-static FD_TL fd_conveyor_prog_memo_t t_prog_memo[ FD_CONVEYOR_PROG_MEMO_SLOTS ];
+static FD_TL fd_conveyor_prog_memo_t t_prog_memo[ FD_CONVEYOR_PROG_MEMO_SETS ][ FD_CONVEYOR_PROG_MEMO_WAYS ];
+static FD_TL ulong                   t_prog_memo_tick = 0UL;
 static FD_TL int                     t_in_fastpath_verify = 0;
 
 static inline ulong
@@ -262,10 +272,17 @@ conveyor_calculate_heap_cost( ulong heap_size,
   return fd_ulong_sat_mul( fd_ulong_sat_sub( heap_size / kib_pages, 1UL ), heap_cost );
 }
 
-static int
-conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
-                                struct fd_progcache_rec const * rec,
+ulong
+fd_exec_conveyor_prog_memo_set( struct fd_progcache_rec const * rec,
                                 int                             expected_kind ) {
+  ulong h = ((ulong)(uintptr_t)rec >> 6) ^ rec->data_gaddr ^ (ulong)rec->pair.xid ^ ((ulong)(uint)expected_kind << 32);
+  return ( h * 0x9E3779B97F4A7C15UL ) >> ( 64-FD_CONVEYOR_PROG_MEMO_SET_LG );
+}
+
+int
+fd_exec_conveyor_prog_kind( fd_wksp_t *                     wksp,
+                            struct fd_progcache_rec const * rec,
+                            int                             expected_kind ) {
   if( FD_UNLIKELY( !rec || !rec->data_gaddr || rec->sbpf_version != 0U ) ) return FD_TOKEN_KIND_REJECTED;
 
   if( expected_kind == FD_TOKEN_KIND_SPL ) {
@@ -278,7 +295,6 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
     }
   }
 
-  fd_wksp_t *   wksp   = instr_ctx->runtime->progcache->join->data_base;
   uchar const * rodata = fd_progcache_rec_rodata( rec, wksp );
   if( FD_UNLIKELY( !rodata ) ) return FD_TOKEN_KIND_REJECTED;
 
@@ -286,22 +302,30 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
   memcpy( &c0, rodata + (ulong)rec->text_off, 8UL );
   memcpy( &c1, rodata + (ulong)rec->rodata_sz - 8UL, 8UL );
 
-  ulong mh = ((ulong)(uintptr_t)rec >> 6) ^ rec->data_gaddr ^ (ulong)rec->pair.xid;
-  fd_conveyor_prog_memo_t * m = &t_prog_memo[ (uint)mh & FD_CONVEYOR_PROG_MEMO_MASK ];
-  if( FD_LIKELY( m->rec          == rec             &&
-                 m->xid          == rec->pair.xid   &&
-                 m->deploy_slot  == rec->deploy_slot &&
-                 m->feature_slot == rec->feature_slot &&
-                 m->data_gaddr   == rec->data_gaddr &&
-                 m->rodata_ptr   == rodata          &&
-                 m->rodata_sz    == rec->rodata_sz  &&
-                 m->canary0      == c0              &&
-                 m->canary1      == c1 ) ) {
-    return (m->verified_kind == expected_kind) ? expected_kind : FD_TOKEN_KIND_REJECTED;
+  fd_conveyor_prog_memo_t * way = t_prog_memo[ fd_exec_conveyor_prog_memo_set( rec, expected_kind ) ];
+  fd_conveyor_prog_memo_t * m   = way;
+  ulong const               now = ++t_prog_memo_tick;
+  for( ulong i=0UL; i<FD_CONVEYOR_PROG_MEMO_WAYS; i++ ) {
+    fd_conveyor_prog_memo_t * w = &way[ i ];
+    if( FD_LIKELY( w->rec           == rec               &&
+                   w->expected_kind == expected_kind     &&
+                   w->xid           == rec->pair.xid     &&
+                   w->deploy_slot   == rec->deploy_slot  &&
+                   w->feature_slot  == rec->feature_slot &&
+                   w->data_gaddr    == rec->data_gaddr   &&
+                   w->rodata_ptr    == rodata            &&
+                   w->rodata_sz     == rec->rodata_sz    &&
+                   w->canary0       == c0                &&
+                   w->canary1       == c1 ) ) {
+      w->used = now;
+      return w->verified_kind;
+    }
+    if( w->used<m->used ) m = w; /* an unused way has used 0 */
   }
 
   uchar sha[ 32 ];
   fd_sha256_hash( rodata, (ulong)rec->rodata_sz, sha );
+  __atomic_fetch_add( &g_conveyor_stats.token_fastpath_prog_hashes, 1UL, __ATOMIC_RELAXED );
   int kind = FD_TOKEN_KIND_REJECTED;
   if( expected_kind == FD_TOKEN_KIND_SPL &&
       !memcmp( sha, g_canonical_spl_token_reloc_sha256, 32UL ) ) {
@@ -320,7 +344,9 @@ conveyor_verify_canonical_prog( fd_exec_instr_ctx_t const *     instr_ctx,
   m->rodata_sz     = rec->rodata_sz;
   m->canary0       = c0;
   m->canary1       = c1;
+  m->expected_kind = expected_kind;
   m->verified_kind = kind;
+  m->used          = now;
   return kind;
 }
 
@@ -1117,7 +1143,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
                : fd_pubkey_eq( pid, &g_token_2022_id ) ? FD_TOKEN_KIND_TOKEN2022
                : FD_TOKEN_KIND_NONE;
       if( want != FD_TOKEN_KIND_NONE &&
-          conveyor_verify_canonical_prog( instr_ctx, cache_entry, want ) == want ) {
+          fd_exec_conveyor_prog_kind( instr_ctx->runtime->progcache->join->data_base, cache_entry, want ) == want ) {
         kind = (want == FD_TOKEN_KIND_SPL) ? FD_EXEC_TOKEN_KIND_SPL : FD_EXEC_TOKEN_KIND_TOKEN2022;
       }
     }
@@ -1166,7 +1192,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
   }
 
   /* Cryptographic relocated-rodata SHA-256 verification against canonical ELF */
-  int prog_kind = conveyor_verify_canonical_prog( instr_ctx, cache_entry, expected_kind );
+  int prog_kind = fd_exec_conveyor_prog_kind( instr_ctx->runtime->progcache->join->data_base, cache_entry, expected_kind );
   if( FD_UNLIKELY( prog_kind <= 0 ) ) {
     __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
     return 0;

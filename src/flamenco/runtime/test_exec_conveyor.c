@@ -14,6 +14,7 @@
 #include "../features/fd_features.h"
 #include "../log_collector/fd_log_collector.h"
 #include "../progcache/fd_progcache_admin.h"
+#include "../progcache/fd_progcache_rec.h"
 #include "../vm/fd_vm_trjitt.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../ballet/ed25519/fd_ed25519.h"
@@ -1049,6 +1050,85 @@ test_random_blocks( diff_env_t * env,
   FD_TEST( mvcc_merged > 0UL && mvcc_retry > 0UL && spec_elided > 0UL && spec_rollback > 0UL );
 }
 
+/* Program images are hashed once however their records are placed.  The
+   records here have the dimensions of the canonical programs but not
+   their contents; that answer is remembered like the other. */
+
+static ulong
+prog_hash_cnt( void ) {
+  fd_exec_conveyor_stats_t stats;
+  fd_exec_conveyor_get_stats( &stats );
+  return stats.token_fastpath_prog_hashes;
+}
+
+static void
+prog_rec_init( fd_progcache_rec_t * rec,
+               int                  kind,
+               ulong                data_gaddr,
+               ulong                xid ) {
+  int spl = kind==FD_EXEC_TOKEN_KIND_SPL;
+  memset( rec, 0, sizeof(fd_progcache_rec_t) );
+  rec->pair.xid   = xid;
+  rec->data_gaddr = data_gaddr;
+  rec->entry_pc   = spl ?    225U :  39404U;
+  rec->text_cnt   = spl ?  12826U :  66455U;
+  rec->rodata_sz  = spl ? 105744U : 576816U;
+}
+
+static void
+test_prog_memo( void ) {
+  ulong const image_max = 576816UL;
+  ulong const slack     = 1UL<<16;
+  uchar * mem = aligned_alloc( 4096UL, fd_ulong_align_up( 4096UL+image_max+slack, 4096UL ) );
+  FD_TEST( mem );
+  for( ulong i=0UL; i<4096UL+image_max+slack; i++ ) mem[ i ] = (uchar)( i*31UL+(i>>9) );
+  fd_wksp_t * wksp = (fd_wksp_t *)mem; /* data_gaddr is relative to it */
+
+  static fd_progcache_rec_t rec[ 8 ];
+  static int const          kinds[ 8 ] = {
+    FD_EXEC_TOKEN_KIND_SPL, FD_EXEC_TOKEN_KIND_TOKEN2022, FD_EXEC_TOKEN_KIND_SPL, FD_EXEC_TOKEN_KIND_TOKEN2022,
+    FD_EXEC_TOKEN_KIND_SPL, FD_EXEC_TOKEN_KIND_TOKEN2022, FD_EXEC_TOKEN_KIND_SPL, FD_EXEC_TOKEN_KIND_TOKEN2022
+  };
+
+  /* Both programs with address, data and fork chosen so that they xor
+     to the same value */
+  prog_rec_init( rec+0, kinds[ 0 ], 4096UL, 7UL );
+  prog_rec_init( rec+1, kinds[ 1 ], 8192UL, 0UL );
+  rec[ 1 ].pair.xid = ((ulong)(rec+0)>>6) ^ rec[ 0 ].data_gaddr ^ rec[ 0 ].pair.xid ^ ((ulong)(rec+1)>>6) ^ rec[ 1 ].data_gaddr;
+  ulong h0 = prog_hash_cnt();
+  for( ulong i=0UL; i<10000UL; i++ ) FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+(i&1UL), kinds[ i&1UL ] )<0 );
+  FD_TEST( prog_hash_cnt()-h0==2UL );
+
+  /* Four records of the two programs that all go to one set */
+  for( ulong j=0UL; j<8UL; j++ ) {
+    prog_rec_init( rec+j, kinds[ j ], 4096UL+64UL*j, 1000UL );
+    while( fd_exec_conveyor_prog_memo_set( rec+j, kinds[ j ] )!=5UL ) rec[ j ].pair.xid++;
+  }
+  h0 = prog_hash_cnt();
+  for( ulong i=0UL; i<10000UL; i++ ) FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+(i&3UL), kinds[ i&3UL ] )<0 );
+  FD_TEST( prog_hash_cnt()-h0==4UL );
+
+  /* Records that come and go do not push out the two in use */
+  h0 = prog_hash_cnt();
+  for( ulong i=0UL; i<60UL; i++ ) {
+    FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 0 ] )<0 );
+    FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+1, kinds[ 1 ] )<0 );
+    FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+2UL+i%6UL, kinds[ 2UL+i%6UL ] )<0 );
+  }
+  ulong churn = prog_hash_cnt()-h0;
+  FD_TEST( churn>=56UL && churn<=60UL ); /* only the ones that come and go; two were there at the start */
+
+  /* An answer is not reused for a record that changed */
+  FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 0 ] )<0 );
+  h0 = prog_hash_cnt();
+  rec[ 0 ].deploy_slot++;            FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 0 ] )<0 ); FD_TEST( prog_hash_cnt()-h0==1UL );
+  rec[ 0 ].feature_slot++;           FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 0 ] )<0 ); FD_TEST( prog_hash_cnt()-h0==2UL );
+  mem[ rec[ 0 ].data_gaddr ] ^= 1U;  FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 0 ] )<0 ); FD_TEST( prog_hash_cnt()-h0==3UL );
+  /* and none is needed for one that cannot be the program asked for */
+  FD_TEST( fd_exec_conveyor_prog_kind( wksp, rec+0, kinds[ 1 ] )<0 ); FD_TEST( prog_hash_cnt()-h0==3UL );
+  free( mem );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1068,6 +1148,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "Running fd_subacct_mvcc 64B cache-line unit & negative tests..." ));
   test_subacct_mvcc_unit_and_negative();
+
+  FD_LOG_NOTICE(( "program images are hashed once" ));
+  test_prog_memo();
 
   FD_LOG_NOTICE(( "Running end-to-end conveyor, speculative revert, MVCC & SHA-256 guard tests..." ));
   test_end_to_end_runtime( mini );

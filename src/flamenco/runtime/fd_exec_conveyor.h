@@ -150,6 +150,7 @@ struct fd_exec_conveyor_stats {
   ulong token_fastpath_lifecycle_hits; /* SyncNative, CloseAccount and the three that create an account */
   ulong token_fastpath_fallbacks;
   ulong token_fastpath_verified;
+  ulong token_fastpath_prog_hashes; /* program images hashed to tell whether they are canonical */
 
   ulong spec_revert_batches;
   ulong spec_revert_candidates;
@@ -243,6 +244,21 @@ int
 fd_bpf_execute_vm_only( fd_exec_instr_ctx_t *            instr_ctx,
                         struct fd_progcache_rec const *  cache_entry,
                         uchar                            is_deprecated );
+
+/* fd_exec_conveyor_prog_kind returns expected_kind
+   (FD_EXEC_TOKEN_KIND_{SPL,TOKEN2022}) if the relocated image of rec is
+   that canonical program, and a negative value if not.  wksp is what
+   rec's data is relative to.  The image is hashed the first time the
+   calling thread asks and the answer remembered in a set associative
+   table; fd_exec_conveyor_prog_memo_set returns the set it goes to. */
+int
+fd_exec_conveyor_prog_kind( fd_wksp_t *                     wksp,
+                            struct fd_progcache_rec const * rec,
+                            int                             expected_kind );
+
+ulong
+fd_exec_conveyor_prog_memo_set( struct fd_progcache_rec const * rec,
+                                int                             expected_kind );
 
 /* Attempt a native Transfer or TransferChecked of the canonical SPL Token
    program, or a native TransferChecked of the canonical Token-2022
