@@ -229,9 +229,13 @@ fd_shmem_join( char const *               name,
     return NULL;
   }
 
-  /* Generate a random address that we are guaranteed to be able to map */
+  /* Generate a random address that we are guaranteed to be able to map.
+     A large region of normal pages is aligned to a huge page: on a tmpfs
+     mounted with huge=always the kernel only uses one where the address
+     and the offset in the file agree. */
   void * map_addr;
-  int    map_err = fd_shmem_private_map_rand( sz, page_sz, FD_SHMEM_JOIN_MODE_READ_ONLY, &map_addr );
+  ulong  map_align = fd_ulong_if( sz>=FD_SHMEM_HUGE_PAGE_SZ, fd_ulong_max( page_sz, FD_SHMEM_HUGE_PAGE_SZ ), page_sz );
+  int    map_err   = fd_shmem_private_map_rand( sz, map_align, FD_SHMEM_JOIN_MODE_READ_ONLY, &map_addr );
   if( FD_UNLIKELY( map_err ) ) {
     if( FD_UNLIKELY( close( fd ) ) ) {
       FD_LOG_WARNING(( "close(\"%s\") failed (%i-%s); attempting to continue", path, errno, fd_io_strerror( errno ) ));

@@ -35,9 +35,13 @@
 
    The capture is not in the repository.  Without --pack DIR (written by
    contrib/emberdancer-bench/pack_capture.py) the test does nothing.
-   Workspaces use normal pages below --shmem-path, which should be on a
-   tmpfs, and other files go below --work-dir.  Needs root for the
-   sandbox.  --threads runs the tiles as threads, without one. */
+   Workspaces go below --shmem-path, which should be on a tmpfs, and
+   other files below --work-dir.  Mount that tmpfs with huge=always to
+   measure anything: a validator's workspaces are huge pages that are in
+   memory from the start, and with 4 KiB pages allocated on first use the
+   page faults alone cost several microseconds per transaction.  The
+   test takes up to 12 GiB.  Needs root for the sandbox.  --threads runs
+   the tiles as threads, without one. */
 
 #include "../../firedancer/topology.h"
 #include "../../firedancer/config.h"
@@ -54,6 +58,7 @@
 #include "../../../discof/restore/utils/fd_ssload.h"
 #include "../../../discof/restore/utils/fd_ssmsg.h"
 #include "../../../flamenco/accdb/fd_accdb.h"
+#include "../../../flamenco/accdb/fd_accdb_private.h"
 #include "../../../flamenco/alpenglow/fd_block_marker_serde.h"
 #include "../../../flamenco/features/fd_features.h"
 #include "../../../flamenco/genesis/fd_genesis_create.h"
@@ -337,44 +342,96 @@ block_add_copy( block_t *       dst,
 
 /* Snapshot loader ****************************************************/
 
+/* Writes a batch of records to the database file and enters them into
+   the index. */
+static void
+accts_flush( fd_accdb_t *  accdb,
+             uchar const * buf,
+             ulong         buf_sz,
+             uchar const * pubkeys    [ static FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ],
+             ulong const   lamports   [ static FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ],
+             ulong const   data_lens  [ static FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ],
+             int const     executables[ static FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ],
+             ulong         cnt,
+             ulong         slot ) {
+  if( !cnt ) return;
+  ulong base = fd_accdb_snapshot_reserve_write( accdb, buf_sz, 0UL );
+  for( ulong done=0UL; done<buf_sz; ) {
+    long n = pwrite( FD_ACCDB_FD_RW, buf+done, buf_sz-done, (long)( base+done ) );
+    if( FD_UNLIKELY( n<=0L ) ) FD_LOG_ERR(( "pwrite(accounts) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+    done += (ulong)n;
+  }
+  ulong slots  [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong offs   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  uchar results[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  for( ulong i=0UL; i<cnt; i++ ) { slots[ i ] = slot; offs[ i ] = base+(ulong)( pubkeys[ i ]-buf ); }
+  ulong ignored, replaced, loaded, replaced_lamports, ignored_lamports;
+  FD_TEST( !fd_accdb_snapshot_write_batch( accdb, (fd_accdb_fork_id_t){ .val = USHORT_MAX }, cnt, pubkeys, slots, lamports, data_lens, executables, offs,
+                                           &ignored, &replaced, &loaded, &replaced_lamports, &ignored_lamports, results ) );
+  FD_TEST( loaded==cnt );
+}
+
+/* The accounts go straight to the database file, as snapin puts them
+   there, and the cache starts empty. */
 static void
 accts_load( fd_accdb_t *             accdb,
-            fd_accdb_fork_id_t       root,
             fd_stake_delegations_t * delegations,
             char const *             dir,
-            ulong                    end ) {
+            ulong                    end,
+            ulong                    slot ) {
   ulong         sz;
   uchar const * p0 = map_file( dir, "accts.bin", &sz );
   FD_TEST( end<=sz );
-  ulong cnt = 0UL;
+  ulong const   rec_max = sizeof(fd_accdb_disk_meta_t)+(10UL<<20);
+  ulong const   buf_max = 2UL*rec_max;
+  uchar *       buf     = malloc( buf_max );
+  FD_TEST( buf );
+  ulong         buf_sz  = 0UL;
+  uchar const * pubkeys    [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         lamports   [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         data_lens  [ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  int           executables[ FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX ];
+  ulong         n   = 0UL;
+  ulong         cnt = 0UL;
+  fd_accdb_snapshot_load_begin( accdb );
   for( uchar const * p=p0; p<p0+end; cnt++ ) {
-    ulong lamports   = FD_LOAD( ulong, p+64UL );
-    ulong executable = FD_LOAD( ulong, p+72UL );
-    ulong data_len   = FD_LOAD( ulong, p+80UL );
-    uchar const * data = p+88UL;
-    if( FD_LIKELY( lamports ) ) {
-      fd_acc_t acc = fd_accdb_write_one( accdb, root, p );
-      memcpy( acc.owner, p+32UL, 32UL );
-      fd_memcpy( acc.data, data, data_len );
-      acc.lamports   = lamports;
-      acc.executable = !!executable;
-      acc.data_len   = data_len;
-      acc.commit     = 1;
-      fd_accdb_unwrite_one( accdb, &acc );
+    ulong         lamps    = FD_LOAD( ulong, p+64UL );
+    ulong         data_len = FD_LOAD( ulong, p+80UL );
+    uchar const * data     = p+88UL;
+    if( FD_LIKELY( lamps ) ) {
+      ulong rec_sz = sizeof(fd_accdb_disk_meta_t)+data_len;
+      FD_TEST( rec_sz<=rec_max );
+      if( FD_UNLIKELY( n==FD_ACCDB_SNAPSHOT_WRITE_BATCH_MAX || buf_sz+rec_sz>buf_max ) ) {
+        accts_flush( accdb, buf, buf_sz, pubkeys, lamports, data_lens, executables, n, slot );
+        n = 0UL; buf_sz = 0UL;
+      }
+      fd_accdb_disk_meta_t meta = { .size = (uint)data_len };
+      memcpy( meta.pubkey, p,      32UL );
+      memcpy( meta.owner,  p+32UL, 32UL );
+      memcpy( buf+buf_sz, &meta, sizeof(meta) );
+      fd_memcpy( buf+buf_sz+sizeof(meta), data, data_len );
+      pubkeys    [ n ] = buf+buf_sz;
+      lamports   [ n ] = lamps;
+      data_lens  [ n ] = data_len;
+      executables[ n ] = !!FD_LOAD( ulong, p+72UL );
+      n++;
+      buf_sz += rec_sz;
 
       if( FD_UNLIKELY( !memcmp( p+32UL, fd_solana_stake_program_id.uc, 32UL ) ) ) {
         fd_stake_state_t const * s = fd_stake_state_view( data, data_len );
         if( s && s->stake_type==FD_STAKE_STATE_STAKE ) {
           fd_delegation_t const * d = &s->stake.stake.delegation;
           fd_stake_delegations_root_update( delegations, fd_type_pun_const( p ), &d->voter_pubkey, d->stake, d->activation_epoch,
-                                            d->deactivation_epoch, s->stake.stake.credits_observed, lamports, (uint)data_len );
+                                            d->deactivation_epoch, s->stake.stake.credits_observed, lamps, (uint)data_len );
         }
       }
     }
-    int busy = 0;
-    if( FD_UNLIKELY( !( cnt&63UL ) ) ) fd_accdb_background( accdb, &busy );
     p = data+data_len;
   }
+  accts_flush( accdb, buf, buf_sz, pubkeys, lamports, data_lens, executables, n, slot );
+  fd_accdb_snapshot_load_end( accdb );
+  if( FD_UNLIKELY( fdatasync( FD_ACCDB_FD_RW ) ) ) FD_LOG_ERR(( "fdatasync(accounts) failed (%i-%s)", errno, fd_io_strerror( errno ) )); /* not while blocks replay */
+  free( buf );
   munmap( (void *)p0, sz );
   FD_LOG_NOTICE(( "loaded %lu accounts, %lu MiB", cnt, end>>20 ));
 }
@@ -387,6 +444,22 @@ epoch_schedule_read( fd_accdb_t *          accdb,
   FD_TEST( acc.lamports && acc.data_len>=sizeof(fd_epoch_schedule_t) );
   memcpy( out, acc.data, sizeof(fd_epoch_schedule_t) );
   fd_accdb_unread_one( accdb, &acc );
+}
+
+/* Reads every account once, so that execution finds them in the cache as
+   in a validator that has been running for a while. */
+static void
+accts_cache( fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t root,
+             char const *       dir,
+             ulong              end ) {
+  ulong         sz;
+  uchar const * p0 = map_file( dir, "accts.bin", &sz );
+  for( uchar const * p=p0; p<p0+end; p+=88UL+FD_LOAD( ulong, p+80UL ) ) {
+    fd_acc_t acc = fd_accdb_read_one( accdb, root, p );
+    fd_accdb_unread_one( accdb, &acc );
+  }
+  munmap( (void *)p0, sz );
 }
 
 /* The capture lists active features without their activation slots. */
@@ -760,7 +833,8 @@ config_build( char const * work_dir,
               char const * vm_mode,
               char const * jit_lib,
               ulong        jit_cnt,
-              int          token_fastpath ) {
+              int          token_fastpath,
+              char const * jit_store ) {
   struct passwd const * pw = getpwuid( getuid() );
   char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
   static char toml[ 8192 ];
@@ -772,14 +846,14 @@ config_build( char const * work_dir,
     "[paths]\n    base = \"%s\"\n    identity_key = \"%s/identity.json\"\n"
     "[gossip]\n    entrypoints = [ \"127.0.0.1:8001\" ]\n" /* boot from a snapshot, not from genesis */
     "[layout]\n    affinity = \"f63\"\n    execrp_tile_count = %lu\n"
-    "[accounts]\n    max_accounts = 1000000\n    cache_size_gib = 4\n"
+    "[accounts]\n    max_accounts = 1000000\n    cache_size_gib = 7\n"
     "[runtime]\n    max_live_slots = 32\n    program_cache_size_mib = 1024\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = 128\n"
     "[tiles]\n    [tiles.gui]\n        enabled = false\n    [tiles.rpc]\n        enabled = false\n    [tiles.shred]\n        shred_cache_size_mib = 256\n"
     "[development]\n"
     "    [development.genesis]\n        max_file_size_mib = 1\n"
     "    [development.accdb]\n        partition_size_gib = 1\n"
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 512\n        token_cpi_fastpath = %s\n",
-    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false" ) );
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        jit_store_path = \"%s\"\n",
+    user, work_dir, work_dir, execrp_cnt, vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store ) );
   fd_config_file_t dflt = fd_config_file_default();
   fd_config_load( 0, (char const *)dflt.data, dflt.data_sz, NULL, NULL, 0UL, toml, len, "test_replay_multitile", config, 1 );
   fd_action_backtest.topo( config );
@@ -902,6 +976,7 @@ struct player {
   fd_wksp_t *            txn_mem;
   ulong                  txn_seq;
   ulong                  txn_lost;
+  ulong                  slot0; /* leave earlier slots out of the means below */
   FILE *                 txn_file;
   struct {
     ulong cnt;
@@ -978,11 +1053,20 @@ play_txns( player_t * pl ) {
     if( FD_UNLIKELY( sig!=REPLAY_SIG_TXN_EXECUTED ) ) continue;
     int timed = t->tick_commit_end!=LONG_MAX && t->tick_exec_start!=LONG_MAX;
     if( pl->txn_file ) {
-      fprintf( pl->txn_file, "%lu %lu %d %d %lu %ld %ld %ld %ld\n", t->slot, t->index_in_slot, t->txn_err, t->is_committable, t->exec_tile_idx,
+      /* The first program that is not the compute budget's */
+      fd_txn_t const *       txn  = TXN( t->txn );
+      fd_acct_addr_t const * keys = fd_txn_get_acct_addrs( txn, t->txn->payload );
+      uchar const *          prog = fd_solana_system_program_id.uc;
+      for( ulong i=0UL; i<txn->instr_cnt; i++ ) {
+        prog = keys[ txn->instr[ i ].program_id ].b;
+        if( memcmp( prog, fd_solana_compute_budget_program_id.uc, 32UL ) ) break;
+      }
+      FD_BASE58_ENCODE_32_BYTES( prog, prog_b58 );
+      fprintf( pl->txn_file, "%lu %lu %d %d %lu %ld %ld %ld %ld %s\n", t->slot, t->index_in_slot, t->txn_err, t->is_committable, t->exec_tile_idx,
                timed ? t->tick_load_start : 0L,                    timed ? t->tick_exec_start-t->tick_load_start : 0L,
-               timed ? t->tick_commit_start-t->tick_exec_start : 0L, timed ? t->tick_commit_end-t->tick_commit_start : 0L );
+               timed ? t->tick_commit_start-t->tick_exec_start : 0L, timed ? t->tick_commit_end-t->tick_commit_start : 0L, prog_b58 );
     }
-    if( FD_UNLIKELY( !timed ) ) continue;
+    if( FD_UNLIKELY( !timed || t->slot<pl->slot0 ) ) continue;
     pl->stage.cnt++;
     pl->stage.wait     += t->tick_exec_disp-t->tick_parsed;
     pl->stage.handover += ( t->tick_load_start-t->tick_exec_disp )+( t->tick_exec_done-t->tick_commit_end );
@@ -1065,11 +1149,13 @@ main( int     argc,
   char const * vm_mode  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--vm-mode",        NULL, "interp" );
   char const * jit_lib  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--jit-lib",        NULL, ""       );
   ulong        jit_cnt  = fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-tiles",      NULL, 1UL      );
+  char const * jit_store = fd_env_strip_cmdline_cstr( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
   int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
+  int          cached   = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
   int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
   char const * dup      = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
-  char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile and in ticks start, load, execute, commit of every transaction */
+  char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
   char const * cpu_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* this process, then accdb, replay, execrp..., jit */
   fd_boot( &argc, &argv );
 
@@ -1098,7 +1184,7 @@ main( int     argc,
     FD_TEST( blocks[ i ].parent_slot==rows[ i ].parent_slot );
   }
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store );
   fd_topo_t * topo = &config->topo;
   identity_write();
   initialize_accdb_fd            ( config );
@@ -1139,8 +1225,9 @@ main( int     argc,
   FD_TEST( bank && bank->idx==0UL );
   fd_stake_delegations_t * delegations = fd_banks_stake_delegations_root_query( banks );
   fd_stake_delegations_reset( delegations );
-  accts_load   ( accdb, accdb_root, delegations, pack, rows[ slot_cnt-1UL ].accts_end );
+  accts_load   ( accdb, delegations, pack, rows[ slot_cnt-1UL ].accts_end, bb->parent_slot );
   features_load( accdb, accdb_root, &bb->features );
+  if( cached ) accts_cache( accdb, accdb_root, pack, rows[ slot_cnt-1UL ].accts_end );
   epoch_schedule_read( accdb, accdb_root, &bank->f.epoch_schedule );
   fd_features_disable_all( &bank->f.features );
   fd_features_restore( &bank->f.features, accdb, accdb_root, bb->parent_slot, &bank->f.epoch_schedule );
@@ -1187,6 +1274,7 @@ main( int     argc,
   fd_topo_link_t const * txn_link = &topo->links[ fd_topo_find_link( topo, "replay_out", 0UL ) ];
   pl->txn_mcache = txn_link->mcache;
   pl->txn_mem    = topo->workspaces[ topo->objs[ txn_link->dcache_obj_id ].wksp_id ].wksp;
+  pl->slot0      = rows[ warm_cnt ].slot;
   if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
 
   pin( 0UL );
@@ -1291,11 +1379,28 @@ main( int     argc,
                     pl->stage.cnt, (double)pl->stage.wait*us, (double)pl->stage.handover*us, (double)pl->stage.load*us, (double)pl->stage.check*us,
                     (double)pl->stage.exec*us, (double)pl->stage.commit*us, pl->txn_lost ));
   }
+  FD_LOG_NOTICE(( "derived addresses: %lu from the tile's own table, %lu from the shared one, %lu computed",
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_REMEMBERED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_SHARED_OFF ),
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_PDA_DERIVED_OFF ) ));
+# define ACCDB_CLASSES( m ) tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF     )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+1UL )+ \
+                            tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+2UL )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+3UL )+ \
+                            tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+4UL )+tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+5UL ), \
+                            tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+6UL ),tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_##m##_OFF+7UL )
+  FD_LOG_NOTICE(( "accounts database, execrp tiles, accounts up to 128 KiB/1 MiB/10 MiB: missed %lu/%lu/%lu evicted dirty %lu/%lu/%lu; read %lu times %lu MiB %.1f ms, wrote %lu times %lu MiB %.1f ms, waited for a load %lu times, copied %lu MiB",
+                  ACCDB_CLASSES( CACHE_MISSED ), ACCDB_CLASSES( EVICTED ),
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_READ_OFF ),    tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_READ_BYTES_OFF    )>>20,
+                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_READ_DURATION_NANOS_OFF +FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_WRITTEN_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_WRITTEN_BYTES_OFF )>>20,
+                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_WRITE_DURATION_NANOS_OFF+FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_WAITED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_COPIED_BYTES_OFF )>>20 ));
+# undef ACCDB_CLASSES
   if( strcmp( vm_mode, "interp" ) ) {
     ulong const volatile * jit = fd_metrics_tile( topo->tiles[ fd_topo_find_tile( topo, "jit", 0UL ) ].metrics ); /* each jit tile reports the work of all */
     ulong compiled = jit[ FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF ]+jit[ FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF ];
-    FD_LOG_NOTICE(( "jit: %lu compiles, %lu rejected", compiled, jit[ FD_METRICS_COUNTER_JIT_REJECTED_OFF ] ));
-    FD_TEST( compiled );
+    ulong loaded   = jit[ FD_METRICS_COUNTER_JIT_STORE_LOADED_OFF ];
+    FD_LOG_NOTICE(( "jit: %lu compiles, %lu from the store, %lu rejected, %lu evicted, %lu MiB", compiled, loaded, jit[ FD_METRICS_COUNTER_JIT_REJECTED_OFF ],
+                    jit[ FD_METRICS_COUNTER_JIT_EVICTED_OFF ], jit[ FD_METRICS_GAUGE_JIT_CODE_USED_BYTES_OFF ]>>20 ));
+    FD_TEST( compiled || loaded );
   }
 
   if( threads ) { /* counted in the memory of the execution tiles */
