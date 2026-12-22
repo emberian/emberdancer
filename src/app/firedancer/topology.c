@@ -147,6 +147,19 @@ setup_topo_footer_cache( fd_topo_t *  topo,
 }
 
 fd_topo_obj_t *
+setup_topo_pda_cache( fd_topo_t *  topo,
+                      char const * wksp_name ) {
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "pda_cache", wksp_name );
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t * tile = &topo->tiles[ i ];
+    if( strcmp( tile->name, "execrp" ) && strcmp( tile->name, "execle" ) ) continue;
+    fd_topob_tile_uses( topo, tile, obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  }
+  FD_TEST( fd_pod_insert_ulong( topo->props, "pda_cache", obj->id ) );
+  return obj;
+}
+
+fd_topo_obj_t *
 setup_topo_execrp_result( fd_topo_t *  topo,
                           char const * wksp_name,
                           ulong        execrp_tile_cnt ) {
@@ -1204,6 +1217,9 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "accdb",  0UL ) ], progcache_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i   ) ], progcache_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], progcache_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+
+  fd_topob_wksp( topo, "pda_cache" );
+  setup_topo_pda_cache( topo, "pda_cache" );
 
   fd_topob_wksp( topo, "bpf_frames" );
   if( FD_UNLIKELY( jit_enabled ) ) setup_topo_jit( topo, config );

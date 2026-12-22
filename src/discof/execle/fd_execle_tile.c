@@ -16,6 +16,7 @@
 #include "../jit/fd_jit_tile.h"
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
+#include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
 #include <time.h>
 #include <linux/futex.h>
@@ -815,6 +816,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->rebate_microblock_cnt = 0UL;
   ctx->rebate_idle_loop_cnt  = 0UL;
   ctx->rebate_draining       = 0;
+
+  ulong pda_cache_obj_id = fd_pod_query_ulong( topo->props, "pda_cache", ULONG_MAX );
+  if( FD_LIKELY( pda_cache_obj_id!=ULONG_MAX ) ) FD_TEST( !fd_vm_pda_shared_attach( fd_topo_obj_laddr( topo, pda_cache_obj_id ) ) );
 
   FD_TEST( fd_progcache_join( ctx->progcache,
       fd_topo_obj_laddr( topo, tile->execle.progcache_obj_id ),

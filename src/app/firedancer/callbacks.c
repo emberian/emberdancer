@@ -6,6 +6,7 @@
 #include "../../flamenco/runtime/fd_txncache_shmem.h"
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/vm/fd_vm_jitcode.h"
+#include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
 #include "../../disco/shred/fd_rnonce_ss.h"
@@ -120,6 +121,31 @@ fd_topo_obj_callbacks_t fd_obj_cb_jitctl = {
   .footprint = jitctl_footprint,
   .align     = jitctl_align,
   .new       = jitctl_new,
+};
+
+static ulong
+pda_cache_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                 fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_vm_pda_shared_align();
+}
+
+static ulong
+pda_cache_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                     fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_vm_pda_shared_footprint();
+}
+
+static void
+pda_cache_new( fd_topo_t const *     topo,
+               fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_vm_pda_shared_new( fd_topo_obj_laddr( topo, obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_pda_cache = {
+  .name      = "pda_cache",
+  .footprint = pda_cache_footprint,
+  .align     = pda_cache_align,
+  .new       = pda_cache_new,
 };
 
 static ulong

@@ -12,8 +12,10 @@
    derive the same few addresses over and over (an associated token
    account is searched for on every swap that names one), so each thread
    remembers recent derivations in a direct-mapped table.  Behind these
-   tables is a larger one that all threads of the process share: what one
-   worker derived, the others need not.
+   tables is a larger one that is shared: what one worker derived, the
+   others need not.  It belongs to the process, or if one was attached
+   (fd_vm_pda_shared_attach) lies in shared memory, where the execution
+   tiles of a validator, each a process of its own, all find it.
 
    An entry holds its whole key: a lookup hits only on byte equality of
    the seed count, every seed length, every seed byte and the program
@@ -27,8 +29,9 @@
    atomics.  An entry of the shared table is guarded by a sequence
    number, odd while a writer is in it: a reader takes nothing from an
    entry whose number was odd or changed while it read, and a writer who
-   finds another one there gives up.  Nobody ever waits, and nothing is
-   allocated after startup. */
+   finds another one there gives up.  Nobody ever waits, not even for a
+   process that died inside an entry, nothing is allocated after startup
+   and no system call is made. */
 
 #define FD_VM_PDA_CACHE_LG_ENT_CNT     (11)
 #define FD_VM_PDA_CACHE_ENT_CNT        (1UL<<FD_VM_PDA_CACHE_LG_ENT_CNT)
@@ -63,11 +66,48 @@ struct __attribute__((aligned(64))) fd_vm_pda_shared_ent {
 };
 typedef struct fd_vm_pda_shared_ent fd_vm_pda_shared_ent_t;
 
-/* The hash of what each entry holds, kept apart so that a miss, the only
-   outcome for a wallet seen for the first time, reads one cache line and
-   not the entries.  Only a hint: the entry holds the key. */
-static ulong                  g_pda_shared_tag[ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ];
-static fd_vm_pda_shared_ent_t g_pda_shared    [ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ];
+#define FD_VM_PDA_SHARED_MAGIC (0xf17eda2ce7bda501UL)
+
+/* tag has the hash of what each entry holds, kept apart so that a miss,
+   the only outcome for a wallet seen for the first time, reads one cache
+   line and not the entries.  Only a hint: the entry holds the key.
+   There are no pointers in here, every process may map it elsewhere. */
+struct __attribute__((aligned(FD_VM_PDA_SHARED_ALIGN))) fd_vm_pda_shared {
+  ulong                  magic;
+  ulong                  tag[ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ] __attribute__((aligned(64)));
+  fd_vm_pda_shared_ent_t ent[ FD_VM_PDA_SHARED_SET_CNT ][ FD_VM_PDA_SHARED_WAY_CNT ];
+};
+typedef struct fd_vm_pda_shared fd_vm_pda_shared_t;
+
+static fd_vm_pda_shared_t   g_pda_shared_own;
+static fd_vm_pda_shared_t * g_pda_shared = &g_pda_shared_own;
+
+FD_FN_CONST ulong fd_vm_pda_shared_align    ( void ) { return FD_VM_PDA_SHARED_ALIGN;     }
+FD_FN_CONST ulong fd_vm_pda_shared_footprint( void ) { return sizeof(fd_vm_pda_shared_t); }
+
+void *
+fd_vm_pda_shared_new( void * mem ) {
+  if( FD_UNLIKELY( !mem || !fd_ulong_is_aligned( (ulong)mem, FD_VM_PDA_SHARED_ALIGN ) ) ) {
+    FD_LOG_WARNING(( "invalid mem" ));
+    return NULL;
+  }
+  fd_vm_pda_shared_t * shared = mem;
+  memset( shared, 0, sizeof(fd_vm_pda_shared_t) );
+  __atomic_store_n( &shared->magic, FD_VM_PDA_SHARED_MAGIC, __ATOMIC_RELEASE );
+  return mem;
+}
+
+int
+fd_vm_pda_shared_attach( void * mem ) {
+  fd_vm_pda_shared_t * shared = mem ? mem : &g_pda_shared_own;
+  if( FD_UNLIKELY( mem && ( !fd_ulong_is_aligned( (ulong)mem, FD_VM_PDA_SHARED_ALIGN ) ||
+                            __atomic_load_n( &shared->magic, __ATOMIC_ACQUIRE )!=FD_VM_PDA_SHARED_MAGIC ) ) ) {
+    FD_LOG_WARNING(( "not a table of derived addresses" ));
+    return -1;
+  }
+  FD_VOLATILE( g_pda_shared ) = shared;
+  return 0;
+}
 
 /* One counter slot per thread that has used the cache.  A slot is
    written by its thread only and never handed back, so the totals can
@@ -153,6 +193,16 @@ fd_vm_pda_cache_stat( void ) {
     t_pda_cache_stat = stat;
   }
   return stat;
+}
+
+void
+fd_vm_pda_cache_thread_stats( ulong * out_own_cnt,
+                              ulong * out_shared_cnt,
+                              ulong * out_miss_cnt ) {
+  fd_vm_pda_cache_stat_t const * stat = fd_vm_pda_cache_stat();
+  *out_own_cnt    = stat->hit_cnt-stat->shared_cnt;
+  *out_shared_cnt = stat->shared_cnt;
+  *out_miss_cnt   = stat->miss_cnt;
 }
 
 /* fd_vm_pda_cache_key fills key with the derivation inputs, sets *hash to
@@ -245,10 +295,11 @@ fd_vm_pda_shared_query( fd_vm_pda_cache_ent_t *       ent,
                         fd_vm_pda_cache_ent_t const * key,
                         ulong                         hash,
                         int                           is_find ) {
-  ulong set = fd_vm_pda_shared_set( hash );
+  fd_vm_pda_shared_t const * table = g_pda_shared;
+  ulong                      set   = fd_vm_pda_shared_set( hash );
   for( ulong way=0UL; way<FD_VM_PDA_SHARED_WAY_CNT; way++ ) {
-    if( FD_LIKELY( FD_VOLATILE_CONST( g_pda_shared_tag[ set ][ way ] )!=( hash|1UL ) ) ) continue;
-    fd_vm_pda_shared_ent_t const * shared = &g_pda_shared[ set ][ way ];
+    if( FD_LIKELY( FD_VOLATILE_CONST( table->tag[ set ][ way ] )!=( hash|1UL ) ) ) continue;
+    fd_vm_pda_shared_ent_t const * shared = &table->ent[ set ][ way ];
     ulong seq = __atomic_load_n( &shared->seq, __ATOMIC_ACQUIRE );
     if( FD_UNLIKELY( seq & 1UL ) ) continue;
     fd_vm_pda_cache_ent_t copy = shared->ent;
@@ -266,18 +317,19 @@ static void
 fd_vm_pda_shared_insert( fd_vm_pda_cache_ent_t const * ent,
                          ulong                         hash ) {
   static FD_TL ulong turn = 0UL;
+  fd_vm_pda_shared_t * table = g_pda_shared;
   ulong set = fd_vm_pda_shared_set( hash );
   ulong way = 0UL;
-  while( way<FD_VM_PDA_SHARED_WAY_CNT && FD_VOLATILE_CONST( g_pda_shared_tag[ set ][ way ] ) ) way++;
+  while( way<FD_VM_PDA_SHARED_WAY_CNT && FD_VOLATILE_CONST( table->tag[ set ][ way ] ) ) way++;
   if( way==FD_VM_PDA_SHARED_WAY_CNT ) way = turn++ % FD_VM_PDA_SHARED_WAY_CNT;
 
-  fd_vm_pda_shared_ent_t * shared = &g_pda_shared[ set ][ way ];
+  fd_vm_pda_shared_ent_t * shared = &table->ent[ set ][ way ];
   ulong seq = __atomic_load_n( &shared->seq, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( ( seq & 1UL ) || !__atomic_compare_exchange_n( &shared->seq, &seq, seq+1UL, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED ) ) ) return;
   __atomic_thread_fence( __ATOMIC_RELEASE );
   shared->ent = *ent;
   __atomic_store_n( &shared->seq, seq+2UL, __ATOMIC_RELEASE );
-  FD_VOLATILE( g_pda_shared_tag[ set ][ way ] ) = hash|1UL;
+  FD_VOLATILE( table->tag[ set ][ way ] ) = hash|1UL;
 }
 
 /* fd_vm_pda_cache_find returns 1 if ent, the thread's own slot for key,

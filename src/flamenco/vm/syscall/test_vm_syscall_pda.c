@@ -1,9 +1,13 @@
+#define _GNU_SOURCE
 #include "fd_vm_syscall_pda.c" /* for the shared table */
 #include "../test_vm_util.h"
 #include "../../../ballet/ed25519/fd_curve25519.h"
 
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* test_vm_syscall_pda checks sol_try_find_program_address and
    sol_create_program_address against a derivation written out here
@@ -617,6 +621,99 @@ test_shared_torn( void ) {
   FD_TEST( hit );
 }
 
+/* Execution tiles are processes: the table lies in shared memory that
+   each maps at an address of its own. */
+
+#define SHARED_PROC_CNT (6UL)
+
+static void
+proc_attach( int   fd,
+             ulong i ) {
+  ulong sz = fd_vm_pda_shared_footprint();
+  if( i ) FD_TEST( MAP_FAILED!=mmap( NULL, i*sz, PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0L ) ); /* moves the next one */
+  void * mem = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0L );
+  FD_TEST( mem!=MAP_FAILED );
+  FD_TEST( !fd_vm_pda_shared_attach( mem ) );
+}
+
+static void
+procs_wait( pid_t const * pid,
+            ulong         cnt ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
+    int status;
+    FD_TEST( waitpid( pid[ i ], &status, 0 )==pid[ i ] && WIFEXITED( status ) && !WEXITSTATUS( status ) );
+  }
+}
+
+static ulong
+derive_first( ulong cnt ) {
+  static fd_vm_t vm[1];
+  fd_sha256_t    _sha[1];
+  vm->sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  ulong own0, shared0, miss0, own1, shared1, miss1;
+  fd_vm_pda_cache_thread_stats( &own0, &shared0, &miss0 );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    shared_case_t const * c = &g_shared_pool[ i ];
+    void const * seeds[ 2 ] = { c->seed[ 0 ], c->seed[ 1 ] };
+    ulong        szs  [ 2 ] = { 32UL, 32UL };
+    fd_pubkey_t  out[1];
+    FD_TEST( fd_vm_derive_pda_memo( vm, &g_shared_prog, seeds, szs, 2UL, out )==( c->valid ? FD_VM_SUCCESS : FD_VM_SYSCALL_ERR_INVALID_PDA ) );
+    if( c->valid ) FD_TEST( !memcmp( out->uc, c->addr, 32UL ) );
+  }
+  fd_vm_pda_cache_thread_stats( &own1, &shared1, &miss1 );
+  FD_TEST( ( own1-own0 )+( shared1-shared0 )+( miss1-miss0 )==cnt );
+  return shared1-shared0;
+}
+
+static void
+test_shared_processes( void ) {
+  ulong sz = fd_vm_pda_shared_footprint();
+  int   fd = memfd_create( "pda", MFD_CLOEXEC );
+  FD_TEST( fd>=0 && !ftruncate( fd, (long)sz ) );
+  void * mem = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0L );
+  FD_TEST( mem!=MAP_FAILED );
+  FD_TEST(  fd_vm_pda_shared_attach( mem ) );             /* not formatted */
+  FD_TEST( !fd_vm_pda_shared_new( (uchar *)mem+64UL ) );  /* misaligned    */
+  FD_TEST(  fd_vm_pda_shared_new( mem )==mem );
+
+  /* What one process derives, the next one finds.  A process killed
+     inside an entry costs the others that entry and nothing else. */
+  ulong const cnt = 1000UL;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    pid_t pid = fork();
+    FD_TEST( pid>=0 );
+    if( !pid ) {
+      proc_attach( fd, i );
+      ulong found = derive_first( cnt );
+      if( i==0UL ) { FD_TEST( !found ); g_pda_shared->ent[ 0 ][ 0 ].seq |= 1UL; }
+      else           FD_TEST( found>cnt-cnt/50UL ); /* less a few that shared a set with two others */
+      _exit( 0 );
+    }
+    procs_wait( &pid, 1UL );
+  }
+  FD_TEST( ((fd_vm_pda_shared_t *)mem)->ent[ 0 ][ 0 ].seq & 1UL );
+
+  /* All at once */
+  pid_t pid[ SHARED_PROC_CNT ];
+  for( ulong i=0UL; i<SHARED_PROC_CNT; i++ ) {
+    pid[ i ] = fork();
+    FD_TEST( pid[ i ]>=0 );
+    if( !pid[ i ] ) {
+      proc_attach( fd, i );
+      shared_thread( (void *)( 100UL+i ) );
+      ulong own, shared, miss;
+      fd_vm_pda_cache_thread_stats( &own, &shared, &miss );
+      FD_TEST( shared>1000UL );
+      FD_TEST( torn_thread( (void *)( 100UL+i ) ) ); /* some results, all whole */
+      _exit( 0 );
+    }
+  }
+  procs_wait( pid, SHARED_PROC_CNT );
+
+  FD_TEST( !fd_vm_pda_shared_attach( NULL ) );
+  FD_TEST( !munmap( mem, sz ) && !close( fd ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -667,6 +764,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "threads sharing what they derive" ));
   test_shared( rng );
   test_shared_torn();
+  FD_LOG_NOTICE(( "processes sharing what they derive" ));
+  test_shared_processes();
   FD_LOG_NOTICE(( "create: random derivations, both outcomes, and no crosstalk with try_find" ));
   test_create( rng );
   FD_LOG_NOTICE(( "derivations avoided are counted exactly; cost of a search" ));

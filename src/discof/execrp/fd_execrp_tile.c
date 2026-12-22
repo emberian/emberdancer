@@ -15,6 +15,7 @@
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../flamenco/progcache/fd_progcache_user.h"
+#include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/log_collector/fd_log_collector_base.h"
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../flamenco/events/fd_event_runtime.h"
@@ -161,6 +162,12 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, VM_REGIME_DURATION_NANOS_SETUP_CPI,   runtime->metrics.cpi_setup_cum_ticks  );
   FD_MCNT_SET( EXECRP, VM_REGIME_DURATION_NANOS_COMMIT_CPI,  runtime->metrics.cpi_commit_cum_ticks );
   FD_MCNT_SET( EXECRP, VM_REGIME_DURATION_NANOS_INTERPRETER, exec_ticks                            );
+
+  ulong pda_own, pda_shared, pda_derived;
+  fd_vm_pda_cache_thread_stats( &pda_own, &pda_shared, &pda_derived );
+  FD_MCNT_SET( EXECRP, PDA_REMEMBERED, pda_own     );
+  FD_MCNT_SET( EXECRP, PDA_SHARED,     pda_shared  );
+  FD_MCNT_SET( EXECRP, PDA_DERIVED,    pda_derived );
 
   FD_MCNT_SET( EXECRP, CU_CONSUMED, runtime->metrics.cu_cum );
   FD_MCNT_SET( EXECRP, INSTRUCTION_EXECUTED,   runtime->metrics.instr_cum );
@@ -501,6 +508,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong result_obj_id = fd_pod_query_ulong( topo->props, "execrp_result", ULONG_MAX );
   FD_TEST( result_obj_id!=ULONG_MAX );
   ctx->result = (fd_execrp_result_t *)fd_topo_obj_laddr( topo, result_obj_id )+tile->kind_id;
+
+  ulong pda_cache_obj_id = fd_pod_query_ulong( topo->props, "pda_cache", ULONG_MAX );
+  if( FD_LIKELY( pda_cache_obj_id!=ULONG_MAX ) ) FD_TEST( !fd_vm_pda_shared_attach( fd_topo_obj_laddr( topo, pda_cache_obj_id ) ) );
 
   FD_TEST( fd_progcache_join( ctx->progcache, fd_topo_obj_laddr( topo, tile->execrp.progcache_obj_id ), pc_scratch, FD_PROGCACHE_SCRATCH_FOOTPRINT ) );
   FD_TEST( (ctx->bpf_frames = fd_bpf_frames_join( _bpf_frames, fd_topo_obj_laddr( topo, tile->execrp.bpf_frames_obj_id ) )) );

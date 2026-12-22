@@ -13379,6 +13379,12 @@ message MetricsExecrp {
   MetricsExecrpAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 70;
   // Duration of one write to the account database file
   MetricsExecrpAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 71;
+  // Program derived addresses found in the tile's own table
+  uint64 pda_remembered = 422871668;
+  // Program derived addresses found in the table all execution tiles share
+  uint64 pda_shared = 504649949;
+  // Program derived addresses computed, and then remembered in both tables
+  uint64 pda_derived = 395598095;
 }
 
 // Metrics of one votor tile instance, one row per sweep

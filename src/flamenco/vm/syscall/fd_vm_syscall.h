@@ -796,8 +796,8 @@ FD_VM_SYSCALL_DECL( sol_create_program_address );
 FD_VM_SYSCALL_DECL( sol_try_find_program_address );
 
 /* Both syscalls above answer repeated derivations from a memo cache, per
-   thread and behind that per process (see fd_vm_syscall_pda.c).  It changes no result, compute
-   unit count or error.  fd_vm_pda_cache_set_enabled overrides the
+   thread and behind that a shared one (see fd_vm_syscall_pda.c).  It
+   changes no result, compute unit count or error.  fd_vm_pda_cache_set_enabled overrides the
    EMBERDANCER_PDA_CACHE environment variable (cache on unless it is
    "0").  fd_vm_pda_cache_stats sums, over all threads, the cacheable
    calls answered from the cache, those computed, and (if out_skip_cnt
@@ -814,6 +814,30 @@ fd_vm_pda_cache_stats( ulong * out_hit_cnt,
                        ulong * out_miss_cnt,
                        ulong * out_skip_cnt,
                        ulong * out_shared_cnt );
+
+/* fd_vm_pda_cache_thread_stats gets the calling thread's calls answered
+   from its own table, answered from the shared one, and computed. */
+
+void
+fd_vm_pda_cache_thread_stats( ulong * out_own_cnt,
+                              ulong * out_shared_cnt,
+                              ulong * out_miss_cnt );
+
+/* The shared table can be in shared memory, for execution tiles that are
+   processes of their own.  Whoever can write to it decides which
+   addresses the others see, so map it only into tiles that are trusted
+   to execute transactions.  fd_vm_pda_shared_attach makes the calling
+   process use the table at mem, formatted by fd_vm_pda_shared_new, or
+   its own again if mem is NULL.  Call it before the process's threads
+   derive addresses.  Returns 0 on success and -1 if mem holds no table
+   (logged). */
+
+#define FD_VM_PDA_SHARED_ALIGN (4096UL)
+
+FD_FN_CONST ulong fd_vm_pda_shared_align    ( void );
+FD_FN_CONST ulong fd_vm_pda_shared_footprint( void );
+void *            fd_vm_pda_shared_new      ( void * mem );
+int               fd_vm_pda_shared_attach   ( void * mem );
 
 /* fd_vm_syscall_cpi **************************************************/
 

@@ -1392,6 +1392,9 @@
 | <span class="metrics-name">execrp_&#8203;vm_&#8203;regime_&#8203;duration_&#8203;nanos</span><br/>{vm_&#8203;regime="<span class="metrics-enum">commit_&#8203;cpi</span>"} | counter | Time in top-level BPF invocations, by phase, with CPI setup and commit split out; nested programs, including native CPIs, count as Interpreter; subset of TxnRegime Execute (VM commit (CPI)) |
 | <span class="metrics-name">execrp_&#8203;vm_&#8203;regime_&#8203;duration_&#8203;nanos</span><br/>{vm_&#8203;regime="<span class="metrics-enum">interpreter</span>"} | counter | Time in top-level BPF invocations, by phase, with CPI setup and commit split out; nested programs, including native CPIs, count as Interpreter; subset of TxnRegime Execute (VM interpreter execution) |
 | <span class="metrics-name">execrp_&#8203;cu_&#8203;consumed</span> | counter | Compute units consumed by executed transactions |
+| <span class="metrics-name">execrp_&#8203;pda_&#8203;remembered</span> | counter | Program derived addresses found in the tile's own table |
+| <span class="metrics-name">execrp_&#8203;pda_&#8203;shared</span> | counter | Program derived addresses found in the table all execution tiles share |
+| <span class="metrics-name">execrp_&#8203;pda_&#8203;derived</span> | counter | Program derived addresses computed, and then remembered in both tables |
 | <span class="metrics-name">execrp_&#8203;progcache_&#8203;looked_&#8203;up</span> | counter | Program cache lookups; equals Hit + Miss + lookups of invalid program accounts |
 | <span class="metrics-name">execrp_&#8203;progcache_&#8203;miss</span> | counter | Program cache misses, each followed by an insert or a spill |
 | <span class="metrics-name">execrp_&#8203;progcache_&#8203;waited</span> | counter | Program cache lookups that waited on another tile's in-flight load of the same program |

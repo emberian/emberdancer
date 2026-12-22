@@ -151,6 +151,9 @@ backtest_topo( config_t * config ) {
   fd_topo_obj_t * bpf_frames_obj = setup_topo_bpf_frames( topo, "bpf_frames", config->firedancer.runtime.bpf_shared_frames, config->firedancer.runtime.bpf_local_frames, execrp_tile_cnt );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], bpf_frames_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
 
+  fd_topob_wksp( topo, "pda_cache" );
+  setup_topo_pda_cache( topo, "pda_cache" );
+
   /**********************************************************************/
   /* Add the native code tiles to topo                                  */
   /**********************************************************************/

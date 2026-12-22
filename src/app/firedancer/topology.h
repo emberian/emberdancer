@@ -25,6 +25,12 @@ fd_topo_obj_t *
 setup_topo_footer_cache( fd_topo_t *  topo,
                          char const * wksp_name );
 
+/* setup_topo_pda_cache adds the table through which the execution tiles
+   share derived program addresses.  They must exist already. */
+fd_topo_obj_t *
+setup_topo_pda_cache( fd_topo_t *  topo,
+                      char const * wksp_name );
+
 fd_topo_obj_t *
 setup_topo_execrp_result( fd_topo_t *  topo,
                           char const * wksp_name,

@@ -1920,6 +1920,10 @@ deliberate exception with lint-allow="<rule id>")
 
     <counter name="CuConsumed" summary="Compute units consumed by executed transactions" />
 
+    <counter name="PdaRemembered" summary="Program derived addresses found in the tile's own table" />
+    <counter name="PdaShared" summary="Program derived addresses found in the table all execution tiles share" />
+    <counter name="PdaDerived" summary="Program derived addresses computed, and then remembered in both tables" />
+
     <counter name="ProgcacheLookedUp" summary="Program cache lookups; equals Hit + Miss + lookups of invalid program accounts" />
     <counter name="ProgcacheMiss" summary="Program cache misses, each followed by an insert or a spill" />
     <counter name="ProgcacheWaited" summary="Program cache lookups that waited on another tile's in-flight load of the same program" />
