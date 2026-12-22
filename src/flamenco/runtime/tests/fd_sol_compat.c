@@ -94,6 +94,10 @@ sol_compat_init( int log_level ) {
                           getenv( "EMBERDANCER_GPU" )!=NULL ||
                           getenv( "EMBERDANCER_GPU_FORCE" )!=NULL );
   ulong footprint = wide_wksp ? (36UL<<30) : (22UL<<30);
+  /* Pages are only backed once touched, but a kernel may refuse to
+     reserve more than the machine has. */
+  char const * wksp_gib = getenv( "EMBERDANCER_HARNESS_WKSP_GIB" );
+  if( wksp_gib && *wksp_gib ) footprint = strtoul( wksp_gib, NULL, 10 )<<30;
   ulong part_max  = fd_wksp_part_max_est( footprint, 64UL<<10 );
   ulong data_max  = fd_wksp_data_max_est( footprint, part_max );
   wksp = fd_wksp_demand_paged_new( "sol_compat", 42U, part_max, data_max );

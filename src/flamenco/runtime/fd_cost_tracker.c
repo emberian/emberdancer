@@ -454,3 +454,56 @@ fd_cost_tracker_try_add_cost( fd_cost_tracker_t * cost_tracker,
   fd_rwlock_unwrite( &cost_tracker_outer->lock );
   return FD_COST_TRACKER_SUCCESS;
 }
+
+uint
+fd_cost_tracker_cost_sum( fd_transaction_cost_t const * txn_cost ) {
+  return transaction_cost_sum( txn_cost );
+}
+
+int
+fd_cost_tracker_would_fit_costs( fd_cost_tracker_t const *   cost_tracker,
+                                 fd_pubkey_t const * const * accts,
+                                 ulong const *               costs,
+                                 ulong                       cnt,
+                                 ulong                       block_cost,
+                                 ulong                       allocated_sz ) {
+  cost_tracker_outer_t const * outer = fd_type_pun_const( cost_tracker );
+  account_cost_map_t const *   map   = fd_type_pun_const( outer+1UL );
+  account_cost_t const *       pool  = fd_type_pun_const( (void const *)((ulong)outer+outer->pool_offset) );
+  if( FD_UNLIKELY( fd_ulong_sat_add( cost_tracker->block_cost, block_cost )>cost_tracker->block_cost_limit ) ) return FD_COST_TRACKER_ERROR_WOULD_EXCEED_BLOCK_MAX_LIMIT;
+  if( FD_UNLIKELY( fd_ulong_sat_add( cost_tracker->allocated_accounts_data_size, allocated_sz )>cost_tracker->data_size_limit ) ) return FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_DATA_BLOCK_LIMIT;
+  if( FD_UNLIKELY( outer->accounts_used+cnt>FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT ) ) return FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_MAX_LIMIT;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    account_cost_t const * have = outer->accounts_used ? account_cost_map_ele_query_const( map, accts[ i ], NULL, pool ) : NULL;
+    if( FD_UNLIKELY( fd_ulong_sat_add( have ? have->cost : 0UL, costs[ i ] )>cost_tracker->account_cost_limit ) ) return FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_MAX_LIMIT;
+  }
+  return FD_COST_TRACKER_SUCCESS;
+}
+
+void
+fd_cost_tracker_add_costs( fd_cost_tracker_t *         cost_tracker,
+                           fd_pubkey_t const * const * accts,
+                           ulong const *               costs,
+                           ulong                       cnt,
+                           ulong                       block_cost,
+                           ulong                       allocated_sz ) {
+  cost_tracker_outer_t * outer = fd_type_pun( cost_tracker );
+  account_cost_map_t *   map   = fd_type_pun( outer+1UL );
+  account_cost_t *       pool  = fd_type_pun( (void*)((ulong)outer+outer->pool_offset) );
+  fd_rwlock_write( &outer->lock );
+  int fresh = !outer->accounts_used;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    account_cost_t * have = fresh ? NULL : account_cost_map_ele_query( map, accts[ i ], NULL, pool );
+    if( have ) {
+      have->cost = fd_uint_sat_add( have->cost, (uint)costs[ i ] );
+      continue;
+    }
+    account_cost_t * e = pool+outer->accounts_used++;
+    e->account = *accts[ i ];
+    e->cost    = (uint)costs[ i ];
+    account_cost_map_ele_insert( map, e, pool );
+  }
+  cost_tracker->block_cost                   += block_cost;
+  cost_tracker->allocated_accounts_data_size += allocated_sz;
+  fd_rwlock_unwrite( &outer->lock );
+}

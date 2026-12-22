@@ -763,6 +763,17 @@ fd_system_program_exec_upgrade_nonce_account( fd_exec_instr_ctx_t * ctx ) {
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
+int
+fd_txn_blockhash_is_recent( fd_bank_t *         bank,
+                            fd_txn_in_t const * txn_in ) {
+  fd_blockhash_queues_t *  bhqs  = fd_bank_blockhash_queues( bank );
+  fd_blockhashes_t const * queue = fd_blockhash_queues_query( bhqs, bank->blockhash_queues_fork_id );
+  fd_hash_t const *        hash  = (fd_hash_t const *)((uchar const *)txn_in->txn->payload + TXN( txn_in->txn )->recent_blockhash_off);
+  int recent = queue && fd_blockhashes_check_age( queue, hash, FD_SYSVAR_RECENT_HASHES_CAP );
+  fd_blockhash_queues_query_fini( bhqs );
+  return recent;
+}
+
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L140-L160 */
 /* The age of a transaction is valid under two conditions. The first is that
    the transactions blockhash is a recent blockhash (within 151) in the block

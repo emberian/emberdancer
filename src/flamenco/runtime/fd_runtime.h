@@ -449,6 +449,24 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
                                     fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out );
 
+/* fd_runtime_add_txn_totals adds processed transactions to the bank's
+   counts and fees.  Returns the number of transactions before.  Safe to
+   call from several threads. */
+
+struct fd_runtime_txn_totals {
+  ulong txn_cnt;
+  ulong failed_cnt;
+  ulong signature_cnt;
+  ulong execution_fees;
+  ulong priority_fees;
+  ulong compute_units;
+};
+typedef struct fd_runtime_txn_totals fd_runtime_txn_totals_t;
+
+ulong
+fd_runtime_add_txn_totals( fd_bank_t *                     bank,
+                           fd_runtime_txn_totals_t const * totals );
+
 /* fd_runtime_commit_txn commits the results of a transaction execution
    as represented by the fd_txn_out_t to the bank and the accounts
    database. */

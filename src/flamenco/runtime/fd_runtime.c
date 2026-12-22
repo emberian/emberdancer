@@ -1182,6 +1182,20 @@ fd_runtime_lthash_account( fd_runtime_t *      runtime,
   }
 }
 
+ulong
+fd_runtime_add_txn_totals( fd_bank_t *                     bank,
+                           fd_runtime_txn_totals_t const * t ) {
+  ulong before = FD_ATOMIC_FETCH_AND_ADD( &bank->f.txn_count, t->txn_cnt );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.execution_fees,           t->execution_fees );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.priority_fees,            t->priority_fees );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.signature_count,          t->signature_cnt );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.nonvote_txn_count,        t->txn_cnt );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.nonvote_failed_txn_count, t->failed_cnt );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.failed_txn_count,         t->failed_cnt );
+  FD_ATOMIC_FETCH_AND_ADD( &bank->f.total_compute_units_used, t->compute_units );
+  return before;
+}
+
 /* fd_runtime_commit_txn is a helper used by the transaction executor to
    finalize account changes back into the database.  It also handles
    txncache insertion and updates to the vote/stake cache.  TODO: This
@@ -1240,15 +1254,15 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
     if( FD_UNLIKELY( txn_out->details.tips ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, txn_out->details.tips );
   }
 
-  txn_out->details.commit_index_in_slot = FD_ATOMIC_FETCH_AND_ADD( &bank->f.txn_count, 1UL );
-  FD_ATOMIC_FETCH_AND_ADD( &bank->f.execution_fees,  txn_out->details.execution_fee );
-  FD_ATOMIC_FETCH_AND_ADD( &bank->f.priority_fees,   txn_out->details.priority_fee );
-  FD_ATOMIC_FETCH_AND_ADD( &bank->f.signature_count, txn_out->details.signature_count );
-  FD_ATOMIC_FETCH_AND_ADD( &bank->f.nonvote_txn_count, 1 );
-  if( FD_UNLIKELY( txn_out->err.txn_err ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.nonvote_failed_txn_count, 1 );
-
-  if( FD_UNLIKELY( txn_out->err.txn_err ) ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.failed_txn_count, 1 ); /* fees-only failures too, not just instruction errors */
-  FD_ATOMIC_FETCH_AND_ADD( &bank->f.total_compute_units_used, txn_out->details.compute_budget.compute_unit_limit-txn_out->details.compute_budget.compute_meter );
+  fd_runtime_txn_totals_t totals = {
+    .txn_cnt        = 1UL,
+    .failed_cnt     = (ulong)!!txn_out->err.txn_err, /* fees-only failures too, not just instruction errors */
+    .signature_cnt  = txn_out->details.signature_count,
+    .execution_fees = txn_out->details.execution_fee,
+    .priority_fees  = txn_out->details.priority_fee,
+    .compute_units  = txn_out->details.compute_budget.compute_unit_limit-txn_out->details.compute_budget.compute_meter,
+  };
+  txn_out->details.commit_index_in_slot = fd_runtime_add_txn_totals( bank, &totals );
 
   fd_cost_tracker_t * cost_tracker = fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
   int res = fd_cost_tracker_try_add_cost( cost_tracker, txn_out );

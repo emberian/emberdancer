@@ -3239,6 +3239,11 @@ fd_vm_trjitt_init( char const * lib_path,
   return err;
 }
 
+void *
+fd_vm_trjitt_lib_handle( void ) {
+  return g_trjitt.lib_loaded ? g_trjitt.dl_handle : NULL;
+}
+
 int
 fd_vm_trjitt_mode( void ) {
   return trjitt_mode();

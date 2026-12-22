@@ -139,6 +139,11 @@ fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms );
 int
 fd_vm_trjitt_mode( void );
 
+/* fd_vm_trjitt_lib_handle returns the dlopen handle of the JIT library,
+   which holds more than the JIT, or NULL if none is loaded. */
+void *
+fd_vm_trjitt_lib_handle( void );
+
 /* Snapshot runtime counters. */
 void
 fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out );

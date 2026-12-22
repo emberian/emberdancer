@@ -36,6 +36,13 @@ typedef int (* fd_exec_instr_fn_t)( fd_exec_instr_ctx_t * ctx );
 uchar
 fd_executor_pubkey_is_bpf_loader( fd_pubkey_t const * pubkey );
 
+/* fd_executor_txn_msg_hash is the hash by which the status cache knows
+   a transaction. */
+
+void
+fd_executor_txn_msg_hash( fd_txn_in_t const * txn_in,
+                          fd_hash_t *         out );
+
 int
 fd_executor_sanitize_txn_v1_config( fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out );

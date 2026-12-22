@@ -4,6 +4,7 @@
 #include "fd_exec_census.h"
 #include "fd_exec_credit.h"
 #include "fd_exec_conveyor.h"
+#include "fd_exec_fission.h"
 #include "fd_exec_opt_vault.h"
 #include "fd_exec_par_dag.h"
 #include "fd_exec_gpu.h"
@@ -2256,8 +2257,9 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   double t_exec0 = wave_now_ms();
   long   tsc0    = fd_tickcount();
 
-  /* A block dominated by a hot token or System account (shared vaults,
-     fee collectors) goes to the shared-vault engine, one dominated by
+  /* A block that is mostly one long chain is taken apart by the fission
+     engine.  One dominated by a hot token or System account (shared
+     vaults, fee collectors) goes to the shared-vault engine, one dominated by
      a single program-owned pool or slab to the conveyor.  Everything
      else runs on the DAG executor. */
   int   engine_all_comm = 1;
@@ -2267,7 +2269,10 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   ulong engine_vm_ticks = 0UL; /* reported through the runtime metrics below */
   if( !gpu_forced ) {
     double t_probe0 = wave_now_ms();
-    if( !fd_exec_credit_acct_cnt( pool->credit ) ) used_engine = fd_exec_opt_vault_try_execute_block(
+    if( FD_LIKELY( !pool->census ) ) used_engine = fd_exec_fission_try_execute_block(
+        pool, bank, txn_ptrs, txn_cnt, pool->txn_meta, dag->level_cnt, pool->summaries, &engine_all_comm );
+    if( used_engine ) engine_cpu_txns = txn_cnt;
+    if( !used_engine && !fd_exec_credit_acct_cnt( pool->credit ) ) used_engine = fd_exec_opt_vault_try_execute_block(
         pool, bank, txn_ptrs, txn_cnt, pool->txn_meta, pool->summaries,
         &engine_cpu_txns, &engine_arb, &engine_vm_ticks, &engine_all_comm );
     if( !used_engine ) {

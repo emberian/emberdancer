@@ -146,6 +146,37 @@ int
 fd_cost_tracker_try_add_cost( fd_cost_tracker_t * cost_tracker,
                               fd_txn_out_t *      txn_out );
 
+/* fd_cost_tracker_cost_sum returns the cost of a transaction as it
+   counts towards the limits. */
+
+uint
+fd_cost_tracker_cost_sum( fd_transaction_cost_t const * txn_cost );
+
+/* fd_cost_tracker_{would_fit,add}_costs deal with a set of transactions
+   at once.  costs[ i ] is the summed cost of those that write
+   accts[ i ].  The accounts are distinct and every transaction writes at
+   least one.  block_cost and allocated_sz are sums over all
+   transactions.  would_fit returns the error that one of the
+   transactions would meet if they were added one by one, whatever the
+   order.  add is only for a set that fits.  No one else may use the cost
+   tracker between the two. */
+
+int
+fd_cost_tracker_would_fit_costs( fd_cost_tracker_t const *   cost_tracker,
+                                 fd_pubkey_t const * const * accts,
+                                 ulong const *               costs,
+                                 ulong                       cnt,
+                                 ulong                       block_cost,
+                                 ulong                       allocated_sz );
+
+void
+fd_cost_tracker_add_costs( fd_cost_tracker_t *         cost_tracker,
+                           fd_pubkey_t const * const * accts,
+                           ulong const *               costs,
+                           ulong                       cnt,
+                           ulong                       block_cost,
+                           ulong                       allocated_sz );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_fd_cost_tracker_h */

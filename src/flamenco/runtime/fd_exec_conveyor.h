@@ -79,7 +79,7 @@ typedef struct fd_subacct_mvcc_tx_set fd_subacct_mvcc_tx_set_t;
    wants the lowest balance of a transaction sets it to the starting
    balance beforehand. */
 
-#define FD_EXEC_SPEC_BIND_MAX (8U)
+#define FD_EXEC_SPEC_BIND_MAX (128U) /* every account of a transaction */
 
 /* Identity of the sBPF program an instruction is about to run, as
    established against the loaded program's relocated image digest:
@@ -354,7 +354,8 @@ fd_exec_wave_pool_join_spec( fd_exec_wave_pool_t * pool );
    (FD_EXEC_WAVE_EXT_*).  dtor( ptr ) runs at pool destruction. */
 #define FD_EXEC_WAVE_EXT_CONVEYOR  (0U)
 #define FD_EXEC_WAVE_EXT_OPT_VAULT (1U)
-#define FD_EXEC_WAVE_EXT_CNT       (2U)
+#define FD_EXEC_WAVE_EXT_FISSION   (2U)
+#define FD_EXEC_WAVE_EXT_CNT       (3U)
 
 void *
 fd_exec_wave_pool_ext( fd_exec_wave_pool_t * pool,

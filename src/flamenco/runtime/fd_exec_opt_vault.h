@@ -120,7 +120,7 @@
 #include "fd_exec_wave.h"
 #include "fd_exec_conveyor.h"
 
-#define FD_OPT_VAULT_MAX_SHARED_ACCTS  (FD_EXEC_SPEC_BIND_MAX)
+#define FD_OPT_VAULT_MAX_SHARED_ACCTS  (8U) /* at most FD_EXEC_SPEC_BIND_MAX */
 #define FD_OPT_VAULT_MAX_WORKERS       (16U)
 #define FD_OPT_VAULT_MAX_ACCT_BYTES    (512UL)
 #define FD_OPT_VAULT_SPL_TOKEN_LEN     (165UL) /* token account without extensions */

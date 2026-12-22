@@ -588,6 +588,15 @@ fd_check_transaction_age( fd_bank_t *         bank,
                           fd_txn_in_t const * txn_in,
                           fd_txn_out_t *      txn_out );
 
+/* fd_txn_blockhash_is_recent returns 1 if the blockhash a transaction
+   names is recent enough to be executed in bank.  If it is not, the
+   transaction may still be valid with a durable nonce, which only
+   fd_check_transaction_age tells. */
+
+int
+fd_txn_blockhash_is_recent( fd_bank_t *         bank,
+                            fd_txn_in_t const * txn_in );
+
 /* `fd_get_system_account_kind()` determines whether an account is
    a normal system program account or a nonce account. Returns:
    - FD_SYSTEM_PROGRAM_NONCE_ACCOUNT_KIND_SYSTEM if the account is a

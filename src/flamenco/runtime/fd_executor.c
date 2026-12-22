@@ -327,6 +327,17 @@ fd_validate_fee_payer( fd_acc_t *        acc,
   );
 }
 
+/* https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/versions/mod.rs#L197-L205 */
+void
+fd_executor_txn_msg_hash( fd_txn_in_t const * txn_in,
+                          fd_hash_t *         out ) {
+  fd_blake3_t b3[1];
+  fd_blake3_init( b3 );
+  fd_blake3_append( b3, "solana-tx-message-v1", 20UL );
+  fd_blake3_append( b3, ((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->message_off), fd_txn_msg_sz( TXN( txn_in->txn ), (ulong)txn_in->txn->payload_sz ) );
+  fd_blake3_fini( b3, out );
+}
+
 static int
 fd_executor_check_status_cache( fd_txncache_t *     status_cache,
                                 fd_bank_t *         bank,
@@ -345,13 +356,7 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
     return FD_RUNTIME_EXECUTE_SUCCESS;
   }
 
-  /* Compute the blake3 hash of the transaction message
-     https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/versions/mod.rs#L197-L205 */
-  fd_blake3_t b3[1];
-  fd_blake3_init( b3 );
-  fd_blake3_append( b3, "solana-tx-message-v1", 20UL );
-  fd_blake3_append( b3, ((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->message_off), fd_txn_msg_sz( TXN( txn_in->txn ), (ulong)txn_in->txn->payload_sz ) );
-  fd_blake3_fini( b3, &txn_out->details.blake_txn_msg_hash );
+  fd_executor_txn_msg_hash( txn_in, &txn_out->details.blake_txn_msg_hash );
 
   fd_hash_t * blockhash = (fd_hash_t *)((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->recent_blockhash_off);
   int found = fd_txncache_query( status_cache, bank->txncache_fork_id, blockhash->uc, txn_out->details.blake_txn_msg_hash.uc );
