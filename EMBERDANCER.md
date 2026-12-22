@@ -22,8 +22,9 @@ machine load they were taken under; the machine was never quiet.
 | Block executor | `src/flamenco/runtime/fd_exec_wave.{h,c}` | Builds an account read/write conflict DAG for a block and executes it on a worker pool; program-cache prewarm; telescoped LtHash; signature lookahead |
 | Native code for sBPF | `src/flamenco/vm/fd_vm_jitcode.{h,c}`, `fd_vm_trjitt.{h,c}`, `src/discof/jit/` | `jit` tiles compile programs with an external JIT library and share the code with the execution tiles; see below |
 | Sealed-memfd compile service | `src/flamenco/vm/fd_vm_memfd.{h,c}` | An earlier way to get code into a sandbox. Needs system calls the execution tiles' policies forbid; unit tests only, superseded by the above |
-| Hot-account conveyor | `src/flamenco/runtime/fd_exec_conveyor.{h,c}` | Takes a block dominated by one writable account: speculative execution against a snapshot, 64-byte-line read/write tracking for slab accounts, direct SPL Token and Token-2022 transfers |
+| Hot-account conveyor | `src/flamenco/runtime/fd_exec_conveyor.{h,c}` | Takes a block dominated by one writable account: speculative execution against a snapshot, 64-byte-line read/write tracking for slab accounts, direct SPL Token and Token-2022 instructions |
 | Opt-vault | `src/flamenco/runtime/fd_exec_opt_vault.{h,c}` | Takes a block whose transactions share zero-net vaults or fee collectors and executes them optimistically, re-executing serially when a vault does not return to its start state |
+| Credits | `src/flamenco/runtime/fd_exec_credit.{h,c}`, `src/flamenco/vm/fd_vm_taint.{h,c}` | Lets the block executor run transactions side by side that pay into the same token account; see below |
 | GPU co-processor | `src/ballet/gpu/`, `src/flamenco/runtime/fd_exec_gpu.{h,c}`, `src/flamenco/vm/fd_vm_gpu.{h,c}` | Vulkan compute: batch Ed25519, LtHash, Reed-Solomon, and an sBPF interpreter shader |
 | ZK sidecar hooks | `src/flamenco/runtime/fd_zk_sidecar.{h,c}`, `contrib/zk-sidecar/` | Records per-slot account pre/post states for an external prover |
 
@@ -72,6 +73,31 @@ machine load they were taken under; the machine was never quiet.
 
 Before step 4 the block is offered to the opt-vault and conveyor
 engines, which take it whole only if one account dominates it.
+
+### Credits
+
+Two transactions that only pay into an account do not have to run one
+after the other. With `EMBERDANCER_OPT_VAULT=1` the conflict DAG treats
+such a use as a third access mode: credits do not conflict with each
+other and do with reads and writes. A creditor runs against a private
+copy of the account. What it did to the copy is checked byte for byte,
+and the sum of the credits goes to the account before anything else uses
+it.
+
+A transaction counts as a creditor only if every instruction that names
+the account is on a list: so far PumpSwap's three swap instructions, by
+the hash of the program, and its two protocol fee accounts.
+
+That list is an assumption about the program, and it is not proved for
+every path through it. PumpSwap loads the balance of the account it
+pays, and a program could act on it. `EMBERDANCER_VERIFY_CREDIT=1`
+checks each transaction that is executed: it runs the program in an
+interpreter that tracks where the balance goes and stops if it reaches a
+branch, an address, a log, another program or another account. The one
+use found, on 3,110 mainnet executions and every one in the stress
+blocks, is comparing the lamports with the rent-exempt minimum. More
+lamports cannot change its outcome, and accounts below the minimum are
+not treated this way.
 
 ## Native code in the validator
 
@@ -202,8 +228,10 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_JIT_CPUS` | unset | CPU list for JIT compile and lookahead threads |
 | `EMBERDANCER_SIGVERIFY` | 0 | Verify block signatures in the executor |
 | `EMBERDANCER_OOB_LTHASH` | 1 | Telescoped LtHash; 0 keeps in-band hashing (single worker only) |
-| `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines |
-| `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first |
+| `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines. The second also turns credits on |
+| `EMBERDANCER_VERIFY_CREDIT`, `EMBERDANCER_VERIFY_PDA_CACHE`, `EMBERDANCER_VERIFY_TOKEN_FASTPATH` | 0 | Check every credit, remembered address or direct token instruction against a full execution; a difference is fatal |
+| `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first. Without the Vulkan headers at build time the GPU path is left out, and all that says so is a warning that no GPU is available |
+| `EMBERDANCER_GPU_LTHASH` | 1 | 0 leaves the account hash to the workers while the GPU verifies signatures |
 
 `contrib/emberdancer-bench/README.md` documents the JIT variables and
 the benchmark tools.

@@ -2,134 +2,228 @@
 
 The captured mainnet blocks average 34M compute units in 685
 transactions, too little work to show what limits the execution engine.
-`contrib/emberdancer-bench/defi_gauntlet.py` builds three blocks that
-do, out of deployed programs and captured state, and replays them
-through the block harness (`fd_exec_wave_execute_block`).
+`contrib/emberdancer-bench/defi_gauntlet.py` builds blocks that do, out
+of deployed programs and captured state, and replays them through the
+block harness (`fd_exec_wave_execute_block`).
 
-| Block | Transactions | Units executed | Dependency depth | Widest wave |
+| Block | Transactions | Units executed | Longest dependency chain | Widest wave |
 |---|---:|---:|---:|---:|
-| serial | 2,048 and 8,192 | 164M and 657M | one per transaction | 1 |
+| serial | 8,192 | 657M | 8,192 | 1 |
 | lattice | 4,096 | 677M | 512 | 8 |
 | wide | 16,384 | 1,270M | 64 | 256 |
+| wide-wsol | 16,384 | 1,313M | 2,048, or 64 with credits | 8, or 256 with credits |
+| venues | 8,192 | 883M | 3,457 | 5 |
+
+- **serial**: every swap on one PumpSwap pool.
+- **lattice**: each transaction sells into one of 16 pools and buys from
+  another.
+- **wide**: 256 copies of a pool that share no writable account.
+- **wide-wsol**: 256 copies that stay quoted in wrapped SOL. As on
+  mainnet, they all pay protocol fees into the same eight pairs of token
+  accounts.
+- **venues**: each transaction sells on one venue and buys on another,
+  over 16 PumpSwap pools, 8 Orca Whirlpools and 8 Pump.fun curves. Every
+  fourth transaction is a quote update by the maker of the prop AMM
+  `dammHkt7`.
 
 ## Results
 
-Execution time only, best of three interleaved rounds. One Zen 5 core at
-a fixed 4.0 GHz, isolated from the scheduler, gcc 14.2 build. Other jobs kept the rest of the machine
-busy (load 46 to 56) on cores with a separate L3 cache. Best and worst
-round differ by at most 4%.
+### One worker
 
-| Block, 1 worker | Interpreter | Native code | Native code + direct token transfers |
+Execution time only, best of three interleaved rounds, native code and
+direct token instructions. One Zen 5 core at a fixed 4.0 GHz, isolated
+from the scheduler, gcc 14.2 build. Other jobs kept the rest of the
+machine busy (load 39 to 48) on cores with a separate L3 cache. The
+rounds differ by at most 3%.
+
+| Block | Before | Now |
+|---|---:|---:|
+| serial | 42.8 us/tx | **37.6** (26,600 tx/s, 0.47 ns per unit) |
+| lattice | 88.6 | **77.2** |
+| wide | 43.5 (earlier run) | **39.1** |
+| wide-wsol | | **38.7** |
+
+"Before" is commit `12b4635`. The interpreter takes 176 us per
+transaction on the serial block.
+
+**A hop on one contested pool costs 37.6 us.** That is the ceiling for a
+block in which everything swaps on one pool: 26,600 swaps/s. More
+workers do not help.
+
+### Wrapped SOL pools: width 8 to 256
+
+By account locks alone the shared fee accounts let 256 unrelated pools
+run eight at a time. With credits (see [EMBERDANCER.md](../EMBERDANCER.md))
+they no longer order anything:
+
+| wide-wsol | Locks alone | With credits |
+|---|---:|---:|
+| Longest chain, transactions | 2,048 | 64 |
+| Longest chain, measured | 92.6 ms of 650 | 5.1 ms of 630 |
+| Most any number of workers can gain | 7.0x | 123x |
+| Execution, 1 quiet core | 650.7 ms | 633.6 ms |
+| 2 | 334.8 ms | 328.2 ms |
+| 3 | 336.2 ms | **288.2 ms** (56,800 tx/s, 4.6 billion units/s) |
+
+Two cores cannot show the difference, since eight transactions are
+enough for them. With three, the compiler thread has no core of its own
+and rounds vary more (one took 1.9 s).
+
+There are no more quiet cores. On the busy machine of the GPU section
+below, locks alone keep execution on the floor set by the longest chain:
+335 and 504 ms with 8 workers against chains of 319 and 493, and 522 ms
+with 16 against 508. With credits the best run with 16 workers takes
+**123 ms** (133,600 tx/s, 10.7 billion units/s). Such runs range up to
+739 ms there, depending on what else the machine does.
+
+**On today's blocks it hardly matters.** Over the 200 captured slots
+2,766 transactions are creditors, and the sum of the longest chains goes
+from 34,433 transactions to 34,426. Pools and order books order those
+blocks, not fee accounts.
+
+### Four venues
+
+The venues block has a chain through 3,457 of its 8,192 transactions:
+the maker's updates all write the same order book, and swaps chain
+through the pools. One worker takes 561.8 ms, two take 513.5 ms, and no
+number of workers can take less than about 262 ms.
+
+### Signatures and account hash
+
+On the quiet cores, wide-wsol (16,384 signatures, 51,559 accounts
+changed), both spread over the workers:
+
+| | 1 worker | 2 | 3 |
 |---|---:|---:|---:|
-| serial, 2,048 | 177.5 us/tx | 52.9 | **44.4** |
-| serial, 8,192 | 176.1 us/tx | 49.7 | **41.9** (23,900 tx/s, 0.52 ns per unit) |
-| lattice, 4,096 | 362.8 us/tx | 105.1 | **88.2** |
-| wide, 16,384 | 176.1 us/tx | 50.6 | **43.5** |
+| Signatures | 276 ms | 146 ms | 100 ms |
+| Account hash | 64 ms | 35 ms | 26 ms |
+| Conflict DAG | 17 ms | 12 ms | 10 ms |
+| Execution | 634 ms | 328 ms | 288 ms |
+| **Whole block** | **1,003 ms** | **529 ms** | **436 ms** (37,500 tx/s, 3.0 billion units/s) |
 
-On up to three such cores (the machine has no more; load 100 to 113
-elsewhere during these runs, which vary by up to 17%):
+The GPU numbers are from another machine (i9-12900 without AVX-512,
+Radeon RX 6750 XT) that was busy with other work, load 10 to 67. Ranges
+over two to four rounds, ms:
 
-| Block, direct token transfers on | 1 worker | 2 | 3 |
-|---|---:|---:|---:|
-| lattice | 361 ms | 324 ms | 200 ms |
-| wide | 713 ms | 412 ms | 323 ms (50,700 tx/s, 3.9 billion units/s) |
+| Workers | Signatures, CPU | Signatures, GPU | Hash and finish, CPU | Hash and finish, GPU |
+|---|---:|---:|---:|---:|
+| 1 | 434 to 865 | **16 to 32** | 82 to 187 | **23 to 46** |
+| 3 | 187 to 283 | **20 to 26** | 35 to 62 | 25 to 54 |
+| 8 | 89 to 107 | **21 to 33** | **18 to 25** | 40 to 46 |
+| 16 | 61 to 84 | **17 to 26** | **15 to 20** | 25 to 52 |
 
-- **A hop on one contested pool costs 42 us.** That is the ceiling for a
-  block in which everything swaps on one pool: 23,900 swaps/s. More
-  workers do not help.
-- Native code is 3.5 times the interpreter, 4.2 times with direct token
-  transfers.
-- A direct transfer saves about 0.9 us over running the token program
-  natively; there are 8.3 of them per swap transaction.
-- The lattice's longest dependency chain takes 51 ms of its 361 ms, so
-  it cannot run more than 7.1 times faster than one worker however many
-  there are. For the wide block that bound is 135.
+- **Signatures belong on the GPU** at any worker count: 16,384 in about
+  25 ms.
+- **The account hash does not, from eight workers on.** The GPU itself
+  takes 3 ms, but collecting the accounts for it takes one thread 20 to
+  45 ms. `EMBERDANCER_GPU_LTHASH=0` leaves the hash to the workers.
+- The best whole blocks at 16 workers took 285 ms with the GPU and 290 ms
+  without (57,500 and 56,500 tx/s). With execution times that vary
+  threefold between rounds on that machine, this does not say which is
+  faster.
+- GPU runs give the same bank hash as all others.
+
+Earlier the GPU "did not engage". That library had been built without
+the Vulkan headers. A second trap: the harness warms up by running the
+block once, and the GPU verifier remembers the last block it verified, so
+the timed run would show 0.2 ms. The numbers above are with
+`EMBERDANCER_GPU_SIG_REUSE=0`.
 
 ### Where a hop goes
 
-Serial block, 8,192 transactions, native code and direct transfers, us
-per transaction:
+Serial block, us per transaction. Stages from the runtime's own timers:
 
-| Stage | us |
-|---|---:|
-| Load accounts | 2.9 |
-| Set up inner calls | 5.8 |
-| Commit inner calls | 0.4 |
-| Set up and commit the outer call | 0.6 |
-| Commit the transaction | 0.8 |
-| Programs and their system calls | about 31 |
+| Stage | Before | Now |
+|---|---:|---:|
+| Load accounts | 3.0 | 2.6 |
+| Set up inner calls | 6.0 | 2.7 |
+| Commit inner calls | 0.4 | 0.4 |
+| Set up and commit the outer call | 0.6 | 0.6 |
+| Commit the transaction | 0.8 | 0.8 |
+| Programs and their system calls | 32.0 | 30.4 |
 
-By a sampling profile of the whole process, compiled program code is
-roughly half of a hop. Most of the other half is the host: address
-derivation, inner calls, address translation, account acquisition. A
-faster compiler alone can at most about double this block.
-
-Outside execution, the serial block spends 138 ms on signatures, 30 ms
-on the account hash and 9 ms on the dependency graph, on one core.
-
-### Not measured
-
-- **More than three workers on quiet cores.** Runs with 4, 8 and 16
-  workers on the shared cores all gave the same result bit for bit, but
-  their times follow the other load (8 workers were no faster than 4).
-  The best of them, 16 workers on the wide block, took 410 ms, slower
-  than three quiet cores.
-- **The GPU account hash.** It did not engage on the test machine. The
-  account hash is 64 ms of the wide block's 1,082 ms on one core.
-
-## Direct token transfers
-
-`conveyor_try_token_fastpath_core` runs a transfer of the canonical SPL
-Token or Token-2022 program without the VM when its cost is a constant.
-Over 200 mainnet slots (169,870 token program calls, 86,180 of them
-transfers):
+What a sampling profile of the execution window alone shows (the
+sampling itself adds about 1 us):
 
 | | Before | Now |
 |---|---:|---:|
-| Transfers run directly | 17,827 | 77,629 |
-| of those, Token-2022 | 0 | 20,631 |
+| Compiled program code | 21.2 | 20.3 |
+| Addresses inner calls are signed for | 3.4 | 0.1 |
+| Addresses searched for (`try_find`) | 1.7 | 1.9 |
+| `sol_memcmp` and the lookup of what it compares | 1.7 | 1.3 |
+| Zeroing the stack and heap after a program | 1.6 | 1.7 |
+| Acquiring accounts | 1.0 | 0.9 |
+| Looking for the upgradeable loader | 0.7 | under 0.1 |
 
-What had kept them out:
+- **The addresses of signers were the largest single item.** The memo of
+  derived addresses existed but covered only the two system calls, not
+  the seeds an inner call is signed with.
+- The searches that remain are for each trader's own accounts. Every
+  trader here is new, so there is nothing to remember.
+- **Compiled code is now more than half of a hop.** What is left of the
+  host is spread thin; the next items, entering system calls (1.4 us)
+  and copying memory (0.6), are many small calls each.
 
-- **Wrapped SOL** was refused. It is the most common transfer there is
-  (25,520 of the `TransferChecked` calls). It costs 7 units more.
-- **A read-only mint** was refused for Token-2022, and that is every
-  ordinary transfer. The flag does not change the cost.
-- **A writable authority, or one with data** (a pool) was refused. A
-  writable authority costs one unit less; its data costs nothing.
-- **Mints with metadata**, nearly all Token-2022 mints in use, were
-  refused. The cost depends on the order of the extension types, not on
-  their size or contents.
+## Token instructions that run directly
 
-The other 83,690 token calls are not transfers: account creation, size
-queries, closing accounts. They still run in the VM, as do transfers
-under mints with a transfer fee or hook, multisig authorities and
-delegates that sign.
+`conveyor_try_token_fastpath_core` runs an instruction of the canonical
+SPL Token or Token-2022 program without the VM when its cost is a
+constant. Of the 169,870 token program calls in 200 mainnet slots:
+
+| | At first | `12b4635` | Now |
+|---|---:|---:|---:|
+| Transfers | 17,827 | 77,629 | 77,629 |
+| Account creation, sync and close | 0 | 0 | 72,051 |
+| Left to the VM | 152,043 | 92,241 | 20,190 |
+
+This does nothing for the swap blocks above, which make no such calls.
+
+Left to the VM on purpose:
+
+- **Transfers under a mint with a transfer fee.** Their cost depends on
+  the amount (3,916 to 3,945 units for one mint), so there is no
+  constant to charge.
+- Mints with a transfer hook and other rarer extensions, multisig
+  authorities, and anything that would fail.
+
+Found by checking against the program and not by reading about it:
+`SyncNative` computes the rent reserve from the current rent and
+replaces the one stored in the account.
 
 ## Checks
 
-- 200 of 200 signed mainnet bank hashes with direct transfers on, and
-  every one of the 77,629 also run in the VM with equal units, accounts
-  and logs. Block effects are byte-identical to a run without them.
-- `token_fastpath_fuzz.py`: 160,000 random transfers around the guards,
-  57,357 taken directly and all equal to the VM. A build with one cost
-  off by one, and a build without the delegate guard, both fail it.
-- Every gauntlet block gives one bank hash, one set of block effects and
-  one list of transaction results over interpreter, native code and
-  direct transfers, and over 1 to 16 workers. All 296,980 transfers in
-  them were also checked against the VM.
-- A native inner call that changes no account's size or permissions
-  leaves the caller's region table alone (since `ebb3332`).
-  `test_cpi_semantics` passes on native code and fails in a build where
-  a changed region is ignored.
+- **Mainnet**: 200 of 200 signed bank hashes with credits, remembered
+  addresses and direct token instructions all on and all verified. That
+  is 149,680 token instructions also run in the VM, 227,859 remembered
+  addresses derived again, and 3,110 program executions in which the
+  balance of a credited account was tracked. Block effects are
+  byte-identical to the interpreter's.
+- **Gauntlet**: every block gives one bank hash, one set of block effects
+  and one list of transaction results, with credits and without, over 1
+  to 16 workers.
+- **Credits, wrong on purpose**: with a pool's own vault on the list in
+  place of the fee account, the tracker reports the balance reaching 46
+  places, and without the tracker the check of the private copy stops the
+  run.
+- **Credits next to other uses** (`gen --disturb 5`): every fifth
+  transaction deposits into a fee account and syncs it, sends it a plain
+  transfer, reads it, or names an account in its place that was closed
+  and made into something larger. The last one stopped an earlier
+  version of the code.
+- `token_fastpath_fuzz.py`: 80,000 random instructions, 32,873 taken
+  directly, all equal to the VM.
+- `test_exec_par_dag` compares the DAG with every pair of conflicting
+  uses, credits included. `test_vm_taint` covers the tracker.
+
+What the credit list rests on is stated in
+[EMBERDANCER.md](../EMBERDANCER.md): the tracker vouches for the
+executions it saw, not for every path through the program.
 
 ## How the blocks are made
 
 Everything comes from a captured mainnet chain: programs, pools, mints,
 vaults, fee accounts, and one real buy and one real sell per pool as
-templates. The venue is PumpSwap, the most used one in the capture. A
-swap makes token transfers in both token programs, a fee program call
-and an event call to itself.
+templates.
 
 Changed from the capture:
 
@@ -137,10 +231,14 @@ Changed from the capture:
   carry a valid signature. Their token accounts copy the layout of the
   pool's vaults, and every address derived from the trader is derived
   again.
-- **Pools in the wide block** are 256 copies of one real pool under new
-  mints. On mainnet all pools quoted in wrapped SOL write to the same
-  eight protocol fee accounts, which would limit the block to width 8.
-  The new quote mint gives each copy its own. It is not wrapped SOL.
+- **Pools in the wide blocks** are 256 copies of one real pool under new
+  mints. In `wide` the quote mint is new as well, which gives each copy
+  fee accounts of its own. In `wide-wsol` it stays wrapped SOL, and each
+  copy gets its own coin creator.
+- **The prop AMM's maker** has new keys too, in the transactions and in
+  the program's accounts. Its updates are the captured ones, in order.
+  Swaps against that AMM are not in the block: takers reach it only from
+  inside routers, and the capture does not record inner instructions.
 - **Program-wide accounts are locked read-only.** Some captured
   clients lock them for writing, which the program does not need and
   which would put unrelated swaps in sequence.
@@ -150,25 +248,38 @@ Changed from the capture:
 Every sixth transaction asks for a price it cannot get and fails. The
 lattice sells into one pool and buys from another; each run of eight
 transactions pairs up all 16 pools, at distance 1, 2 or 3 in turn. All
-swaps are 1/200,000 of the pool, so reserves barely move.
+swaps are a small share of the pool, so reserves barely move.
 
 ## Reproduce
 
 ```bash
 G=contrib/emberdancer-bench/defi_gauntlet.py
-python3 $G gen --cap-dir $CAPTURE --out-dir world/a --topology serial  --txns 8192
-python3 $G gen --cap-dir $CAPTURE --out-dir world/b --topology lattice --txns 4096
-python3 $G gen --cap-dir $CAPTURE --out-dir world/c --topology wide    --txns 16384
+python3 $G gen --cap-dir $CAPTURE --out-dir world/a --topology serial    --txns 8192
+python3 $G gen --cap-dir $CAPTURE --out-dir world/b --topology lattice   --txns 4096
+python3 $G gen --cap-dir $CAPTURE --out-dir world/c --topology wide      --txns 16384
+python3 $G gen --cap-dir $CAPTURE --out-dir world/d --topology wide-wsol --txns 16384
+python3 $G gen --cap-dir $CAPTURE --out-dir world/e --topology venues    --txns 8192
 
-for c in interp jit jit-token jit-verify; do
-  python3 $G run --world world/a --so $SO --jit-lib $JIT --out-dir out/a --config $c \
-    --exec-cpus 2 --jit-cpus 1 EMBERDANCER_CONVEYOR=0
-done
-python3 $G report --stages out/a/*.json   # stops if any two runs disagree
+# one worker, serial block
+python3 $G run --world world/a --so $SO --jit-lib $JIT --out-dir out/a --config jit-token \
+  --exec-cpus 2 --jit-cpus 1 EMBERDANCER_CONVEYOR=0
+
+# credits off, on, and on with every check
+python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-token --name locks
+python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-token --name credits \
+  --workers 8 EMBERDANCER_OPT_VAULT=1
+python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-verify --workers 4 \
+  EMBERDANCER_OPT_VAULT=1 EMBERDANCER_VERIFY_CREDIT=1 EMBERDANCER_VERIFY_PDA_CACHE=1
+
+# signatures on the GPU, account hash on the workers
+python3 $G run --world world/d --so $SO --jit-lib $JIT --out-dir out/d --config jit-token --name gpu \
+  --workers 8 EMBERDANCER_OPT_VAULT=1 EMBERDANCER_GPU=1 EMBERDANCER_GPU_WAVE_MIN=4096 \
+  EMBERDANCER_GPU_LTHASH=0 EMBERDANCER_GPU_SIG_REUSE=0
+
+python3 $G report --stages out/d/*.json   # stops if any two runs disagree
 
 python3 contrib/emberdancer-bench/token_fastpath_fuzz.py --cap-dir $CAPTURE --so $SO --seed 1
 ```
 
 `gen` needs the Python package `cryptography`. The serial rows use the
-general executor (`EMBERDANCER_CONVEYOR=0`), which reports stage times;
-the engine that takes such blocks by default measured 43.5 us per hop.
+general executor (`EMBERDANCER_CONVEYOR=0`), which reports stage times.
