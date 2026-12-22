@@ -1,23 +1,26 @@
 # Emberdancer
 
 Emberdancer is a set of execution-layer additions on top of Firedancer.
-Everything here is experimental: it is exercised through the block
-harness (`libfd_exec_sol_compat.so`) and unit tests, not through a
-running validator.
+
+Three of them are wired into the validator's own tiles: the memo of
+program-derived addresses (on), native execution of sBPF programs and
+the direct SPL Token transfer (both off until configured, see
+`[development.emberdancer]` in `default.toml`). Everything else runs
+only in the block harness (`libfd_exec_sol_compat.so`) and in unit
+tests. Nothing here has run in a validator on a live network.
 
 This file says what exists, what was measured, and what is known to be
 wrong or unfinished. Numbers come from
-`contrib/emberdancer-bench/SPAN_BENCHMARK_REPORT.md` and
-`contrib/emberdancer-bench/SINGLE_POOL_REPORT.md`; both state the
-machine load they were taken under, and neither was taken on a quiet
-machine.
+`contrib/emberdancer-bench/SPAN_BENCHMARK_REPORT.md`, which states the
+machine load they were taken under; the machine was never quiet.
 
 ## Components
 
 | Component | Where | What it does |
 |---|---|---|
 | Block executor | `src/flamenco/runtime/fd_exec_wave.{h,c}` | Builds an account read/write conflict DAG for a block and executes it on a worker pool; program-cache prewarm; telescoped LtHash; signature lookahead |
-| JIT backend glue | `src/flamenco/vm/fd_vm_trjitt.{h,c}`, `fd_vm_memfd.{h,c}` | Loads an external sBPF-to-x86 JIT library at run time and tiers programs interpreter -> quick -> full compile in the background; sealed-memfd code mapping for sandboxed tiles |
+| Native code for sBPF | `src/flamenco/vm/fd_vm_jitcode.{h,c}`, `fd_vm_trjitt.{h,c}`, `src/discof/jit/` | `jit` tiles compile programs with an external JIT library and share the code with the execution tiles; see below |
+| Sealed-memfd compile service | `src/flamenco/vm/fd_vm_memfd.{h,c}` | An earlier way to get code into a sandbox. Needs system calls the execution tiles' policies forbid; unit tests only, superseded by the above |
 | Hot-account conveyor | `src/flamenco/runtime/fd_exec_conveyor.{h,c}` | Takes a block dominated by one writable account: speculative execution against a snapshot, 64-byte-line read/write tracking for slab accounts, native SPL Token transfer fast path |
 | Opt-vault | `src/flamenco/runtime/fd_exec_opt_vault.{h,c}` | Takes a block whose transactions share zero-net vaults or fee collectors and executes them optimistically, re-executing serially when a vault does not return to its start state |
 | GPU co-processor | `src/ballet/gpu/`, `src/flamenco/runtime/fd_exec_gpu.{h,c}`, `src/flamenco/vm/fd_vm_gpu.{h,c}` | Vulkan compute: batch Ed25519, LtHash, Reed-Solomon, and an sBPF interpreter shader |
@@ -37,8 +40,10 @@ machine.
    written), using the runtime's own writable-account predicate. Loader
    management transactions, lookup tables that do not resolve, and
    duplicate keys become serial barriers. About 2 us per transaction.
-3. Prewarms the program cache: top-level programs not seen in the last
-   64 blocks are pulled into the cache by all workers at once.
+3. Loads the block's top-level programs that were not seen in the last
+   64 blocks, next to execution: every worker but the first starts with
+   at most two of them, the rest are left to workers with nothing to
+   run. No transaction waits for a program it does not need.
 4. Executes. A transaction is runnable when every transaction it
    depends on has committed. A worker pops the lowest-index runnable
    transaction, executes and commits it without holding any shared
@@ -54,6 +59,43 @@ machine.
 
 Before step 4 the block is offered to the opt-vault and conveyor
 engines, which take it whole only if one account dominates it.
+
+## Native code in the validator
+
+An execution tile's sandbox forbids everything a compiler needs: files,
+threads, new mappings, executable memory. So it does not compile.
+
+- One or more `jit` tiles own the compiler library. They write machine
+  code into the `jitcode` workspace, which the execution tiles map
+  read-execute before they enter their sandbox. Nobody has a mapping
+  that is writable and executable. Programs are compiled once for all
+  tiles.
+- The state of a program's native code is one 32-bit word in its program
+  cache record. An execution tile that finds no code there queues a
+  request in shared memory and interprets. It makes no system call for
+  any of this and needs no change to its policy.
+- Programs get the quick compiler first and the optimizing one after 64
+  calls or 2,000,000 compute units.
+- Code is reclaimed only after every execution tile that could be
+  running it has left it (reader epochs in the `jitctl` workspace).
+- `jit_store_path` keeps compiled code across restarts, keyed by the
+  program, the compiler library's hash and the CPU's features.
+- The library's runtime starts a thread and opens files on first use.
+  The jit tile starts it before its sandbox and continues in a forked
+  child, which has neither. Its policy allows heap management, the store
+  file and nothing else.
+
+After each run the program's stack and heap must be zero again. Instead
+of scanning all of both, the glue bounds what can be dirty: they are open
+to stores only up to a limit that a store past it extends, and the depth
+of the program's calls is read off the native stack it ran on. This
+depends on how the library lays out call frames, which is checked when
+the library is loaded; if the check fails, everything is scanned.
+
+`test_vm_jitcode` covers the shared region with a stand-in compiler,
+including a race test. `test_sandbox_tile_exec --jit-lib <library>` runs
+a jit tile and an execution tile in separate processes under their real
+system call policies.
 
 ## What was measured
 
@@ -77,7 +119,7 @@ The three findings that matter:
   it and is the default now.
 - **Cold program loads (about 12 ms each) used to run serially inside
   the first transaction to touch a program**, on the dependency chain.
-  They now run before execution on all workers.
+  They now run next to execution, on workers other than the first.
 - **Mainnet blocks in this span admit only about 2.5 - 3x parallelism**
   from account conflicts. The executor's execute stage is within about
   10% of the longest dependency chain, 4 workers already reach it, and
@@ -104,28 +146,26 @@ Fixed in this pass:
 
 Measured and not fixed:
 
-- **JIT scratch re-zeroing: 3.3 us per native invocation, 14% of JIT VM
-  time.** After each native call the glue scans the 256 KiB stack and
-  the heap for dirty cache lines. A program may write anywhere in
-  either, so a bounded scan is unsound without the JIT reporting what
-  it wrote. The JIT host ABI needs write high-water marks for this.
-- **JIT code digests are computed once per thread per program** (0.24 s
-  at one worker over the span, 1.67 s summed over eight). A shared
-  digest memo would remove seven eighths of it.
 - **Tiered JIT can lose to the interpreter when everything is cold.** On
   the 32-block synthetic stress span a single worker with the JIT took
   8.4 s against the interpreter's 7.2 s.
 - **Finalize is 14% of an 8-worker slot** and runs serially with in-band
   LtHash (footer effects, sysvars, fees).
-- **Program prewarm is bounded by the slowest single program load** and
-  only covers top-level programs. Loading slot s+1's programs during
-  slot s would remove it from the slot's clock.
+- **Program prewarm covers only top-level programs.** Programs reached
+  through CPI still load inside the first transaction that needs them.
 - **Scheduler lock contention is visible at 8 workers on a busy
   machine** (2 - 7 s of worker time over 200 slots). It is not the
   bottleneck while the DAG is.
 
 Claims that did not survive measurement:
 
+- "Speculating past a single conflict shortens the critical path." Over
+  the 200 slots even perfect speculation, free of any checking or
+  re-execution cost, shortens it by 1.09x: 84% of the conflicts on it
+  are data the later transaction really reads
+  (`EMBERDANCER_EDGE_CENSUS=2`, interpreter times). With native code and
+  whole-account validation the ceiling is 1.21x. The executor does not
+  speculate on single conflicts.
 - "`fd_txn_out_t` (10 MiB) and the log collector (64 KiB) are cleared
   per transaction." They are not: `fd_runtime_new_txn_out` resets a few
   kilobytes of flags and `fd_log_collector_init` four fields.
@@ -134,7 +174,8 @@ Claims that did not survive measurement:
 
 ## Configuration
 
-Environment variables read by the block executor:
+The validator reads `[development.emberdancer]` in its TOML file and no
+environment variables. The block executor of the harness reads:
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -143,9 +184,8 @@ Environment variables read by the block executor:
 | `EMBERDANCER_JIT_CPUS` | unset | CPU list for JIT compile and lookahead threads |
 | `EMBERDANCER_SIGVERIFY` | 0 | Verify block signatures in the executor |
 | `EMBERDANCER_OOB_LTHASH` | 1 | Telescoped LtHash; 0 keeps in-band hashing (single worker only) |
-| `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1 | Offer dominated blocks to the speculative engines |
+| `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines |
 | `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first |
-| `EMBERDANCER_TRJITT_LIB`, `EMBERDANCER_VM_MODE` | unset, `tiered` | JIT library path and mode (`interp`, `tiered`, `quick`, `full`, ...) |
 
 `contrib/emberdancer-bench/README.md` documents the JIT variables and
 the benchmark tools.

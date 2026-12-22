@@ -60,8 +60,8 @@ STAGE_RE = re.compile(
     r"vm_commit_ms (?P<vm_commit_ms>[0-9.]+) cpi_setup_ms (?P<cpi_setup_ms>[0-9.]+) cpi_commit_ms (?P<cpi_commit_ms>[0-9.]+) "
     r"cpu_ms (?P<cpu_ms>[0-9.]+) pc_pull_ms (?P<pc_pull_ms>[0-9.]+) pc_load_ms (?P<pc_load_ms>[0-9.]+) "
     r"pc_miss (?P<pc_miss>\d+) pc_evict (?P<pc_evict>\d+) crit_ms (?P<crit_ms>[0-9.]+) serial_ms (?P<serial_ms>[0-9.]+) "
-    r"prewarm_ms (?P<prewarm_ms>[0-9.]+) prewarm_cnt (?P<prewarm_cnt>\d+) "
-    r"pc_spill (?P<pc_spill>\d+) pc_class_full (?P<pc_class_full>\d+) engine_probe_ms (?P<engine_probe_ms>[0-9.]+)"
+    r"prewarm_cum_ms (?P<prewarm_cum_ms>[0-9.]+) prewarm_cnt (?P<prewarm_cnt>\d+) "
+    r"pc_spill (?P<pc_spill>\d+) pc_class_full (?P<pc_class_full>\d+) engine_probe_ms (?P<engine_probe_ms>[0-9.]+) load_acct_ms (?P<load_acct_ms>[0-9.]+)"
 )
 RUNTIME_RE = re.compile(r"runtime (?P<rt_ns>\d+) tsc (?P<tsc>\d+)")
 VMTICKS_RE = re.compile(r"VM ticks (?P<vm_ticks>\d+) tx (?P<tx>\d+)")
@@ -446,7 +446,7 @@ def worker_main(args: argparse.Namespace) -> int:
             for k in (
                 "load_ms", "texec_ms", "commit_ms", "sched_ms", "idle_ms",
                 "vm_setup_ms", "vm_commit_ms", "cpi_setup_ms", "cpi_commit_ms", "cpu_ms",
-                "pc_pull_ms", "pc_load_ms", "crit_ms", "serial_ms", "prewarm_ms", "engine_probe_ms",
+                "pc_pull_ms", "pc_load_ms", "crit_ms", "serial_ms", "prewarm_cum_ms", "engine_probe_ms",
             )
         },
         "engine_slots": sum(r.get("stage", {}).get("engine", 0) for r in slot_records),

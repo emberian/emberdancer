@@ -81,27 +81,26 @@ def stage_sum(r: dict, key: str, skip: int, where: str = "stage") -> float:
 
 def wall_table(runs: list[tuple[str, dict]], skip: int) -> str:
     out = [
-        "| Configuration | sigverify | DAG build | program prewarm | execute | LtHash fold | finalize | sum |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Configuration | sigverify | DAG build | execute | LtHash fold | finalize | sum |",
+        "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for label, r in runs:
         sig = stage_sum(r, "sig_ms", skip, "wave")
         dag = stage_sum(r, "dag_ms", skip, "wave")
-        pw = stage_sum(r, "prewarm_ms", skip)
         ex = stage_sum(r, "exec_ms", skip, "wave")
         lt = stage_sum(r, "lt_ms", skip, "wave")
         fin = stage_sum(r, "fin_ms", skip, "wave")
         out.append(
-            f"| {label} | {sig:,.0f} | {dag:,.0f} | {pw:,.0f} | {ex:,.0f} | {lt:,.0f} | {fin:,.0f} | "
-            f"{sig + dag + pw + ex + lt + fin:,.0f} |"
+            f"| {label} | {sig:,.0f} | {dag:,.0f} | {ex:,.0f} | {lt:,.0f} | {fin:,.0f} | "
+            f"{sig + dag + ex + lt + fin:,.0f} |"
         )
     return "\n".join(out)
 
 
 def worker_table(runs: list[tuple[str, dict]], skip: int) -> str:
     out = [
-        "| Configuration | account load | execute | of which VM | of which program load | commit | scheduler | idle | on-CPU | serial | critical path | serial / critical |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Configuration | account load | execute | of which VM | of which program load | commit | scheduler | program prewarm | idle | on-CPU | serial | critical path | serial / critical |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for label, r in runs:
         load = stage_sum(r, "load_ms", skip)
@@ -110,15 +109,32 @@ def worker_table(runs: list[tuple[str, dict]], skip: int) -> str:
         pcl = stage_sum(r, "pc_load_ms", skip)
         com = stage_sum(r, "commit_ms", skip)
         sch = stage_sum(r, "sched_ms", skip)
+        pw = stage_sum(r, "prewarm_cum_ms", skip)
         idle = stage_sum(r, "idle_ms", skip)
         cpu = stage_sum(r, "cpu_ms", skip)
         ser = stage_sum(r, "serial_ms", skip)
         crit = stage_sum(r, "crit_ms", skip)
         ratio = f"{ser / crit:.2f}" if crit > 0 else "n/a"
         out.append(
-            f"| {label} | {load:,.0f} | {ex:,.0f} | {vm:,.0f} | {pcl:,.0f} | {com:,.0f} | {sch:,.0f} | "
+            f"| {label} | {load:,.0f} | {ex:,.0f} | {vm:,.0f} | {pcl:,.0f} | {com:,.0f} | {sch:,.0f} | {pw:,.0f} | "
             f"{idle:,.0f} | {cpu:,.0f} | {ser:,.0f} | {crit:,.0f} | {ratio} |"
         )
+    return "\n".join(out)
+
+
+def vm_table(runs: list[tuple[str, dict]], skip: int) -> str:
+    """What surrounds bytecode execution.  The CPI columns are spent
+    inside a caller's VM time, so they are part of the VM column."""
+    out = [
+        "| Configuration | VM | VM setup | VM commit | CPI setup (in VM) | CPI commit (in VM) | setup + commit, % of serial |",
+        "|---|---:|---:|---:|---:|---:|---:|",
+    ]
+    for label, r in runs:
+        vm = stage_sum(r, "vm_cpu_ms", skip, "wave")
+        parts = [stage_sum(r, k, skip) for k in ("vm_setup_ms", "vm_commit_ms", "cpi_setup_ms", "cpi_commit_ms")]
+        ser = stage_sum(r, "serial_ms", skip)
+        share = f"{100.0 * sum(parts) / ser:.1f}%" if ser > 0 else "n/a"
+        out.append(f"| {label} | {vm:,.0f} | " + " | ".join(f"{p:,.0f}" for p in parts) + f" | {share} |")
     return "\n".join(out)
 
 
@@ -145,6 +161,8 @@ def main() -> int:
     print(wall_table(runs, skip))
     print("\nWorker time while executing, summed over workers and slots (ms):\n")
     print(worker_table(runs, skip))
+    print("\nAround the VM, summed over workers and slots (ms):\n")
+    print(vm_table(runs, skip))
     return 0
 
 

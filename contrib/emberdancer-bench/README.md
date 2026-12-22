@@ -1,20 +1,51 @@
-# Emberdancer Zero-Stall 3-Tier `trjitt` VM Benchmark & Verification Suite
+# Native sBPF execution: benchmarks and verification
 
-This directory provides reproducible verification and performance benchmarks for `emberdancer`'s native `trjitt` VM integration (`src/flamenco/vm/fd_vm_trjitt.{h,c}`) against Firedancer's C interpreter across real Solana mainnet block captures (`evidence.tsv`).
+Tools that replay real Solana mainnet blocks through this tree with
+programs running natively or on the interpreter, and compare results.
 
-## Runtime Configuration (`fd_vm_trjitt`)
+## Runtime configuration
 
-`emberdancer` compiles cleanly with zero build-time dependency on Lean or `trjitt` and loads `libleansvm_jit.so` dynamically via `dlopen`:
+Nothing here has a build-time dependency on the JIT compiler library
+(`libleansvm_jit.so`).
 
-- `EMBERDANCER_TRJITT_LIB` (or `TRJITT_LIB`): Path to `libleansvm_jit.so`. When unset, `emberdancer` runs Firedancer's C interpreter (`fd_vm_exec_notrace_interp`).
+A validator is configured in its TOML file, section
+`[development.emberdancer]`: `jit` tiles load the library and share the
+code they produce with the execution tiles. It reads none of the
+variables below.
+
+The replay harness and the unit tests are configured by environment
+variables, read once when they start:
+
+- `EMBERDANCER_TRJITT_LIB` (or `TRJITT_LIB`): path of the library. Unset
+  means the interpreter.
 - `EMBERDANCER_VM_MODE`:
-  - `tiered` *(default when `EMBERDANCER_TRJITT_LIB` / `TRJITT_LIB` is set)*: **Zero-stall lock-free 3-tier execution**. Cold contracts enqueue a non-blocking compile hint onto background JIT worker threads (dropping hints without blocking if the queue is saturated) and execute immediately on `fd_vm_exec_notrace_interp` (`0.00 us` compile stall). Background threads compile hot contracts in `Quick` mode first (ordered by cumulative CU and call heat), publish atomically, and promote hot contracts (`>= 2,000,000` CU or `>= 64` calls) to `Full` in the background with quiescent-state RCU retirement.
-  - `quick` | `compact` | `lazy` | `full`: Synchronous compilation on first sight, cached lock-free thereafter.
-  - `interp`: Pure C interpreter.
-- `EMBERDANCER_JIT_WORKERS`: Background compiler driver thread count (default `2`).
-- `EMBERDANCER_JIT_CPUS`: Optional Linux CPU affinity list for background JIT and Lean task threads (e.g. `4-11,16-23`); automatically excludes the main execution CPU when unset.
-- `EMBERDANCER_TIER2_CU` / `EMBERDANCER_TIER2_CALLS`: Tier-1 (`Quick`) to Tier-2 (`Full`) promotion thresholds (defaults: `2000000` CU, `64` calls).
-- `EMBERDANCER_MAX_CPI_DEPTH` / `EMBERDANCER_MAX_CALL_DEPTH`: Dynamic protocol scaling limits for per-thread pre-zeroed scratch frames (default `64`, above SIMD-0268 depth `9`) and sBPF call depth (default `64`).
+  - `tiered` (default with a library): a program is interpreted until a
+    background thread has compiled it with the quick compiler, and
+    compiled again with the optimizing one after 64 calls or 2,000,000
+    compute units. The replay harness does this through the same shared
+    code region the validator's tiles use; unit tests keep the code
+    private to the process.
+  - `quick`, `compact`, `lazy`, `full`: compile in place on first use.
+    Unit tests and benchmarks only.
+  - `interp`: the interpreter.
+- `EMBERDANCER_JIT_WORKERS`: background compiler threads (default 3).
+- `EMBERDANCER_JIT_CPUS`: CPUs they may use, e.g. `4-11,16-23`.
+- `EMBERDANCER_JIT_POLICY` (replay harness): `quick` or `full` limits the
+  shared code region to one compiler.
+- `EMBERDANCER_JIT_STORE` (replay harness): file that keeps compiled code
+  between runs.
+- `EMBERDANCER_JIT_SCRATCH_CHECK=1`: after every native run, check that
+  clearing the program's stack and heap missed nothing. Aborts if it did.
+- `EMBERDANCER_VM_REPORT=1`: print call, compile and token transfer
+  counts at exit.
+- `EMBERDANCER_ACCT_PREFETCH=1|2|3` (default 0): prefetch the accounts of
+  a transaction about to become runnable, from the worker that releases
+  it (1), from idle workers (2), or both.
+- `EMBERDANCER_TXN_TRACE=1`, `EMBERDANCER_EDGE_CENSUS=1|2`: one line per
+  transaction, or per block on how much of its serialization is real
+  (`src/flamenco/runtime/fd_exec_census.h`).
+
+sBPF call depth is a protocol constant and cannot be configured.
 
 ## Building & Running Unit Tests
 
