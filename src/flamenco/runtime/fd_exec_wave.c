@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_wave.h"
+#include "fd_txncache.h"
 #include "fd_exec_census.h"
 #include "fd_exec_credit.h"
 #include "fd_exec_conveyor.h"
@@ -217,6 +218,8 @@ struct fd_wave_worker {
   fd_progcache_t        progcache[1];
   void *                bpf_join_mem;
   fd_bpf_frames_t *     bpf_frames;
+  void *                txncache_join_mem;
+  fd_txncache_t *       txncache; /* NULL if the pool has no status cache */
 
   fd_runtime_t *        runtime;
   fd_txn_out_t *        txn_out;
@@ -1086,7 +1089,6 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
   rt->log.capture_ctx        = NULL;
   rt->log.dump_proto_ctx     = NULL;
   rt->log.txn_dump_ctx       = NULL;
-  rt->status_cache           = NULL;
   rt->fuzz.enabled           = 1;
   rt->fuzz.reclaim_accounts  = 1;
   rt->sysvar_bank_seq        = 0UL;
@@ -1877,10 +1879,6 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   }
   if( n_workers > FD_WAVE_MAX_WORKERS ) n_workers = FD_WAVE_MAX_WORKERS;
 
-  /* The pool executes without duplicate-transaction checks.  A runtime
-     with a status cache belongs to a validator, which needs them. */
-  if( FD_UNLIKELY( main_runtime->status_cache ) ) FD_LOG_ERR(( "fd_exec_wave replays blocks in a harness; it does not check the status cache" ));
-
   fd_exec_wave_pool_t * pool = (fd_exec_wave_pool_t *)wave_aligned_zalloc( alignof(fd_exec_wave_pool_t), sizeof(fd_exec_wave_pool_t) );
   if( !pool ) return NULL;
 
@@ -1920,6 +1918,7 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   w0->pool      = pool;
   w0->accdb     = main_accdb;
   w0->runtime   = main_runtime;
+  w0->txncache  = main_runtime->status_cache;
   w0->txn_out   = (fd_txn_out_t *)wave_aligned_zalloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
   w0->log       = (fd_log_collector_t *)wave_aligned_zalloc( alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
   void * sha0   = wave_aligned_zalloc( fd_sha512_align(), fd_sha512_footprint() );
@@ -1948,8 +1947,8 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
     return NULL;
   }
 
-  /* Workers 1 .. n_workers-1 each get their own accdb, progcache and
-     bpf_frames join. */
+  /* Workers 1 .. n_workers-1 each get their own accdb, progcache,
+     bpf_frames and status cache join. */
   for( uint idx = 1U; idx < n_workers; idx++ ) {
     fd_wave_worker_t * w = &pool->workers[ idx ];
     w->worker_id = idx;
@@ -1982,6 +1981,15 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
     if( !w->bpf_frames ) {
       fd_exec_wave_pool_destroy( pool );
       return NULL;
+    }
+
+    if( w0->txncache ) {
+      w->txncache_join_mem = wave_aligned_zalloc( fd_txncache_align(), fd_txncache_dup_footprint( w0->txncache ) );
+      w->txncache          = w->txncache_join_mem ? fd_txncache_dup( w0->txncache, w->txncache_join_mem ) : NULL;
+      if( !w->txncache ) {
+        fd_exec_wave_pool_destroy( pool );
+        return NULL;
+      }
     }
 
     w->runtime->accdb                   = w->accdb;
@@ -2043,6 +2051,7 @@ fd_exec_wave_pool_destroy( fd_exec_wave_pool_t * pool ) {
     if( i > 0U ) {
       free( w->runtime );
       free( w->bpf_join_mem );
+      free( w->txncache_join_mem );
       free( w->pcache_scratch );
       free( w->accdb_join_mem );
     }
@@ -2153,6 +2162,10 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
 
   /* The caller is worker 0 for the duration of the block. */
   t_wave_dirty_tab = &pool->dirty_tabs[ 0 ];
+
+  /* The DAG workers and both block engines execute on these runtimes.
+     All of them check the same status cache, or none does. */
+  for( uint w = 0U; w < pool->num_workers; w++ ) pool->workers[ w ].runtime->status_cache = pool->workers[ w ].txncache;
 
   memset( &pool->last_stats, 0, sizeof(pool->last_stats) );
   pool->last_stats.slot              = bank->f.slot;

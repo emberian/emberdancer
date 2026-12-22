@@ -1250,9 +1250,10 @@ test_shared_fee_payer_depleted( env_t * env,
      transaction of the second wave of 8: against the wave snapshot
      (8 transactions of 105000 each gone) the wallet holds the amount
      with 100000 to spare; sequentially tx 8..11 have taken another
-     420000 and it does not. */
+     420000 and it does not.  (The amounts differ, in pairs that sum to
+     200000: the status cache rejects a copy.) */
   for( uint i = 0U; i < 24U; i++ ) {
-    specs[ i ] = spec_one( OP_TIP, K_TIP, 0, 100000UL );
+    specs[ i ] = spec_one( OP_TIP, K_TIP, 0, (i & 1U) ? 100000UL - i : 100001UL + i );
     specs[ i ].shared_payer = 1;
   }
   ulong const start = rent_min + 24UL*105000UL + 1000000UL;
@@ -1394,6 +1395,34 @@ test_random( env_t * env,
   FD_TEST( debit_total > 0UL && credit_total > 0UL );
 }
 
+/* Copies of a transaction whose only writable accounts are shared: the
+   wallet that pays the fee and the tip account.  Nothing conflicts, so
+   the engine must keep a copy out of the original's wave for the status
+   cache to see it.  The copies are next to the original, and a wave
+   later. */
+static void
+test_duplicates( env_t * env ) {
+  tx_spec_t specs[ 24 ];
+  for( uint i = 0U; i < 24U; i++ ) {
+    specs[ i ] = spec_one( OP_XFER, K_SRC, K_DST, 10UL + i );
+    specs[ i ].shared_payer = 1;
+    specs[ i ].own_auth     = 1;
+  }
+  tx_spec_t tip = spec_one( OP_TIP, K_TIP, 0, 77UL );
+  tip.shared_payer = 1;
+  specs[ 4 ] = specs[ 5 ] = specs[ 7 ] = specs[ 16 ] = tip;
+
+  fd_exec_wave_tx_summary_t ref[ 24 ];
+  fd_exec_opt_vault_stats_t st;
+  run_case( env, 1000UL, specs, 24U, 0UL, 10UL, 0UL, ref, &st );
+  for( uint i = 0U; i < 24U; i++ ) {
+    int const copy = ( i == 5U || i == 7U || i == 16U );
+    FD_TEST( ( ref[ i ].res == FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED ) == copy );
+    FD_TEST( ref[ i ].committable == (uchar)!copy );
+  }
+  FD_TEST( st.opt_blocks == 1UL && st.parallel_committed_txns >= 16UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1449,6 +1478,8 @@ main( int     argc,
   test_shared_fee_payer_depleted( env, rent_min );
   FD_LOG_NOTICE(( "a program forwarding a shared fee recipient to the System program" ));
   test_fee_forwarder( env );
+  FD_LOG_NOTICE(( "copies of a transaction paid by the shared wallet" ));
+  test_duplicates( env );
   FD_LOG_NOTICE(( "random blocks" ));
   test_random( env, seed_cnt, rent_min );
 

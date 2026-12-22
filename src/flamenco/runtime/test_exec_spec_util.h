@@ -375,6 +375,8 @@ build_signed_legacy_txn( fd_txn_p_t *        out_txn_p,
   build_signed_legacy_txn_multi( out_txn_p, payer, num_ro_unsigned, key_cnt, keys, blockhash, &ix, 1U, sha );
 }
 
+/* Executes txns[0..txn_cnt) one after the other on rt, with rt's status
+   cache if it has one. */
 FD_FN_UNUSED static void
 run_sequential_reference( fd_runtime_t *              rt,
                           fd_bank_t *                 bank,
@@ -387,7 +389,6 @@ run_sequential_reference( fd_runtime_t *              rt,
 
   rt->log.log_collector     = log;
   rt->log.enable_vm_tracing = 0;
-  rt->status_cache          = NULL;
   rt->fuzz.enabled          = 1;
   rt->fuzz.reclaim_accounts = 1;
   rt->sysvar_bank_seq       = 0UL;

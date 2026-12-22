@@ -30,9 +30,18 @@
      6. The block footer (fd_exec_wave_finalize_block): certificates and
         vote rewards on the worker pool, next to the sysvar updates.
 
-   It is a replay harness, not a validator component: it runs without
-   the status cache, so it does not reject duplicate transactions, and
-   pool creation refuses a runtime that has one. */
+   If the runtime it is created with has a status cache, the pool rejects
+   transactions that were already processed, in an ancestor block or
+   earlier in the same one.  The runtime looks a transaction up before it
+   executes and inserts it when it commits, so two copies in one block
+   must not run side by side.  They cannot: what identifies a transaction
+   is the hash of its message, the message names the fee payer, and
+   transactions with the same fee payer are ordered by the DAG.  An
+   engine that relaxes the order of fee payers has to keep copies apart
+   itself (see opt_vault_can_admit_to_wave).
+
+   The validator's own tiles do not use this executor: they run
+   transactions through fd_sched and the execrp tiles. */
 
 #include "fd_runtime.h"
 #include "fd_bank.h"
@@ -137,7 +146,9 @@ typedef struct fd_exec_wave_pool fd_exec_wave_pool_t;
 FD_PROTOTYPES_BEGIN
 
 /* Create a persistent multi-worker wave execution pool sharing the given
-   accdb_shmem, pcache_mem, and bpf_frames_shmem. */
+   accdb_shmem, pcache_mem, and bpf_frames_shmem.  main_runtime's
+   status_cache, which may be NULL, applies to every block the pool
+   executes; the bank's txncache_fork_id must be valid if it is set. */
 fd_exec_wave_pool_t *
 fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
                           int                accdb_fd,

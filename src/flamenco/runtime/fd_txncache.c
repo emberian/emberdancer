@@ -126,6 +126,17 @@ fd_txncache_join( void * ljoin ) {
   return tc;
 }
 
+FD_FN_PURE ulong
+fd_txncache_dup_footprint( fd_txncache_t const * tc ) {
+  return fd_txncache_footprint( tc->shmem->active_slots_max-FD_TXNCACHE_MAX_BLOCKHASH_DISTANCE );
+}
+
+fd_txncache_t *
+fd_txncache_dup( fd_txncache_t const * tc,
+                 void *                ljoin ) {
+  return fd_txncache_join( fd_txncache_new( ljoin, tc->shmem, tc->spill_fd ) );
+}
+
 /* lock_read and lock_write take the txncache lock, adding the time
    spent waiting to the lock wait metrics.  Uncontended acquisitions
    are not timed. */

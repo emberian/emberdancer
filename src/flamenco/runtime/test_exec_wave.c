@@ -135,6 +135,173 @@ test_wide_block( fd_svm_mini_t * mini,
   free( frames ); free( dst ); free( txns );
 }
 
+#define DUP_TXN_CNT (48UL)
+#define DUP_BLK_CNT (72UL)
+#define DUP_WORKERS (4U)
+
+/* A System transfer of lamports from payer to dst. */
+static void
+build_transfer( fd_txn_p_t *        out,
+                test_kp_t const *   payer,
+                fd_pubkey_t const * dst,
+                fd_hash_t const *   blockhash,
+                ulong               lamports,
+                fd_sha512_t *       sha ) {
+  fd_pubkey_t keys[ 3 ] = { payer->pub, *dst, fd_solana_system_program_id };
+  uchar       aidx[ 2 ] = { 0U, 1U };
+  uchar       data[ 12 ];
+  uint        tag = 2U; /* Transfer */
+  memcpy( data,   &tag,      4UL );
+  memcpy( data+4, &lamports, 8UL );
+  build_signed_legacy_txn( out, payer, 1U, 3U, keys, blockhash, 2U, 2U, aidx, data, (ushort)sizeof(data), sha );
+}
+
+static fd_exec_wave_pool_t *
+dup_pool_new( fd_svm_mini_t * mini,
+              void **         out_frames ) {
+  void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+  FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+  *out_frames = frames;
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames,
+      mini->runtime->accdb, mini->runtime, DUP_WORKERS );
+  FD_TEST( pool );
+  return pool;
+}
+
+/* Transactions that were already processed, in the same block and in an
+   ancestor.  With hot set they all pay into one account, which sends the
+   block to the conveyor, forced to run ahead speculatively. */
+static void
+test_duplicates( fd_svm_mini_t * mini,
+                 fd_sha512_t *   sha,
+                 ulong           root_slot,
+                 int             hot ) {
+  if( hot ) FD_TEST( !setenv( "EMBERDANCER_SPEC_REVERT", "1", 1 ) );
+  mini->runtime->status_cache = mini->txncache;
+
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->root_slot = root_slot;
+  params->slots_per_epoch = 4096UL; /* one epoch, so that every block has a leader */
+  ulong              root_idx  = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
+  fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
+  fd_accdb_t *       accdb     = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &root_bank->f.features );
+
+  static fd_txn_p_t txns[ DUP_TXN_CNT ];
+  fd_hash_t bh = root_bank->f.poh;
+  test_kp_t hot_kp;
+  make_kp( &hot_kp, "dup-hot", 0U, sha );
+  put_acct( accdb, root_fk, root_bank, &hot_kp.pub, &fd_solana_system_program_id, 1000000000UL, 0, NULL, 0UL );
+  for( ulong t=0UL; t<DUP_TXN_CNT; t++ ) {
+    test_kp_t payer, dst;
+    make_kp( &payer, "dup-payer", (uint)t, sha );
+    make_kp( &dst,   "dup-dst",   (uint)t, sha );
+    put_acct( accdb, root_fk, root_bank, &payer.pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
+    /* Every fifth asks for more than there is: it fails, pays its fee
+       and is as much processed as the others. */
+    build_transfer( &txns[ t ], &payer, hot ? &hot_kp.pub : &dst.pub, &bh, t%5UL==4UL ? 20000000000UL : 5000000UL+t, sha );
+  }
+
+  /* The block has every transaction once, and after it 24 copies.  Copy
+     k is of transaction 2k: right behind it for even k, near the end of
+     the block for odd k.  Every third has another signature on the same
+     message. */
+  static fd_txn_p_t blk   [ DUP_BLK_CNT ];
+  static uchar      is_dup[ DUP_BLK_CNT ];
+  ulong n = 0UL;
+  for( ulong t=0UL; t<DUP_TXN_CNT; t++ ) {
+    is_dup[ n ] = 0; blk[ n++ ] = txns[ t ];
+    if( t%4UL==0UL ) { is_dup[ n ] = 1; blk[ n++ ] = txns[ t ]; }
+  }
+  for( ulong t=2UL; t<DUP_TXN_CNT; t+=4UL ) { is_dup[ n ] = 1; blk[ n++ ] = txns[ t ]; }
+  FD_TEST( n==DUP_BLK_CNT );
+  ulong copy_cnt = 0UL;
+  for( ulong i=0UL; i<n; i++ ) {
+    if( is_dup[ i ] && !( copy_cnt++%3UL ) ) blk[ i ].payload[ TXN( &blk[ i ] )->signature_off+5UL ] ^= 0x40U;
+  }
+
+  static fd_exec_wave_tx_summary_t ref_sums [ DUP_BLK_CNT ];
+  static fd_exec_wave_tx_summary_t wave_sums[ DUP_BLK_CNT ];
+  ulong       ref_idx  = fd_svm_mini_attach_child( mini, root_idx, root_slot+1UL );
+  fd_bank_t * ref_bank = fd_svm_mini_bank( mini, ref_idx );
+  run_sequential_reference( mini->runtime, ref_bank, blk, n, ref_sums );
+  fd_lthash_value_t ref_lthash  = ref_bank->f.lthash;
+  ulong             ref_fees    = ref_bank->f.execution_fees;
+  ulong             ref_txn_cnt = ref_bank->f.txn_count;
+  FD_TEST( ref_txn_cnt==DUP_TXN_CNT );
+  ulong failed_cnt = 0UL;
+  for( ulong i=0UL; i<n; i++ ) {
+    if( is_dup[ i ] ) FD_TEST( !ref_sums[ i ].committable && ref_sums[ i ].res==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
+    else              FD_TEST(  ref_sums[ i ].committable && ref_sums[ i ].res!=FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
+    failed_cnt += (ulong)( !is_dup[ i ] && ref_sums[ i ].res );
+  }
+  FD_TEST( failed_cnt==DUP_TXN_CNT/5UL );
+  fd_svm_mini_cancel_fork( mini, ref_idx );
+
+  void *                frames;
+  fd_exec_wave_pool_t * pool = dup_pool_new( mini, &frames );
+  fd_exec_wave_stats_t  st[ 1 ];
+
+  /* Copies in the same block.  Repeated, as a race would not show every
+     time. */
+  for( ulong r=0UL; r<8UL; r++ ) {
+    ulong       idx  = fd_svm_mini_attach_child( mini, root_idx, root_slot+1UL );
+    fd_bank_t * bank = fd_svm_mini_bank( mini, idx );
+    FD_TEST( !fd_exec_wave_execute_block( pool, bank, blk, n, wave_sums, st ) );
+    FD_TEST( st->used_block_engine==hot );
+    for( ulong i=0UL; i<n; i++ ) {
+      if( FD_UNLIKELY( wave_sums[ i ].res!=ref_sums[ i ].res || wave_sums[ i ].committable!=ref_sums[ i ].committable ) ) {
+        FD_LOG_ERR(( "round %lu transaction %lu (copy %d): res %d committable %d, sequentially %d %d", r, i, (int)is_dup[ i ],
+                     wave_sums[ i ].res, (int)wave_sums[ i ].committable, ref_sums[ i ].res, (int)ref_sums[ i ].committable ));
+      }
+    }
+    FD_TEST( bank->f.txn_count==ref_txn_cnt && bank->f.execution_fees==ref_fees );
+    FD_TEST( !memcmp( &ref_lthash, &bank->f.lthash, sizeof(fd_lthash_value_t) ) );
+    fd_svm_mini_cancel_fork( mini, idx );
+  }
+
+  /* The parent block processes the first 32.  A child may not repeat
+     any of them, a block on another fork may. */
+  ulong parent_idx = fd_svm_mini_attach_child( mini, root_idx, root_slot+1UL );
+  FD_TEST( fd_exec_wave_execute_block( pool, fd_svm_mini_bank( mini, parent_idx ), txns, 32UL, wave_sums, st )==1 );
+  fd_svm_mini_freeze( mini, parent_idx );
+
+  static fd_txn_p_t next[ 24UL ];
+  for( ulong i=0UL; i<24UL; i++ ) next[ i ] = i%3UL==2UL ? txns[ i ] : txns[ 32UL + i/3UL*2UL + i%3UL ];
+  ulong child_idx = fd_svm_mini_attach_child( mini, parent_idx, root_slot+2UL );
+  FD_TEST( !fd_exec_wave_execute_block( pool, fd_svm_mini_bank( mini, child_idx ), next, 24UL, wave_sums, st ) );
+  FD_TEST( st->used_block_engine==hot );
+  for( ulong i=0UL; i<24UL; i++ ) {
+    FD_TEST( wave_sums[ i ].committable==(uchar)( i%3UL!=2UL ) );
+    FD_TEST( ( wave_sums[ i ].res==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED )==( i%3UL==2UL ) );
+  }
+  fd_svm_mini_cancel_fork( mini, child_idx );
+
+  ulong other_idx = fd_svm_mini_attach_child( mini, root_idx, root_slot+3UL );
+  FD_TEST( fd_exec_wave_execute_block( pool, fd_svm_mini_bank( mini, other_idx ), next, 24UL, wave_sums, st )==1 );
+  fd_svm_mini_cancel_fork( mini, other_idx );
+  fd_exec_wave_pool_destroy( pool );
+  free( frames );
+
+  /* It is the status cache that rejects them: without one, the same
+     block goes through and pays the fees of the copies too. */
+  mini->runtime->status_cache = NULL;
+  pool = dup_pool_new( mini, &frames );
+  ulong       idx  = fd_svm_mini_attach_child( mini, root_idx, root_slot+1UL );
+  fd_bank_t * bank = fd_svm_mini_bank( mini, idx );
+  FD_TEST( fd_exec_wave_execute_block( pool, bank, blk, n, wave_sums, st )==1 );
+  FD_TEST( bank->f.txn_count==DUP_BLK_CNT );
+  fd_exec_wave_pool_destroy( pool );
+  free( frames );
+
+  mini->runtime->status_cache = mini->txncache;
+  if( hot ) FD_TEST( !unsetenv( "EMBERDANCER_SPEC_REVERT" ) );
+  FD_LOG_INFO(( "%lu copies in a block of %lu and copies of an ancestor's transactions rejected (%s)", DUP_BLK_CNT-DUP_TXN_CNT, DUP_BLK_CNT, hot ? "conveyor" : "conflict DAG" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -146,7 +313,7 @@ main( int     argc,
 
   fd_svm_mini_limits_t limits[ 1 ];
   fd_svm_mini_limits_default( limits );
-  limits->accdb_joiner_cnt = 6UL;
+  limits->accdb_joiner_cnt = 12UL;
   limits->max_accounts     = 65536UL;
   limits->max_txn_per_slot = 1024UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
@@ -154,6 +321,11 @@ main( int     argc,
   fd_sha512_t _sha[ 1 ];
   fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
   test_wide_block( mini, sha );
+  FD_LOG_NOTICE(( "copies of processed transactions" ));
+  for( ulong r=0UL; r<8UL; r++ ) {
+    test_duplicates( mini, sha, 200UL+10UL*r, 0 );
+    test_duplicates( mini, sha, 300UL+10UL*r, 1 );
+  }
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

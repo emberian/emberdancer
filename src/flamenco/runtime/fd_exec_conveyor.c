@@ -1517,7 +1517,6 @@ conveyor_prepare_worker_rt( fd_runtime_t *       rt,
   rt->log.capture_ctx        = NULL;
   rt->log.dump_proto_ctx     = NULL;
   rt->log.txn_dump_ctx       = NULL;
-  rt->status_cache           = NULL;
   rt->fuzz.enabled           = 1;
   rt->fuzz.reclaim_accounts  = 1;
   rt->sysvar_bank_seq        = 0UL; /* a worker still holds the previous block's sysvars */

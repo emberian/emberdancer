@@ -171,6 +171,18 @@ fd_txncache_new( void *                ljoin,
 fd_txncache_t *
 fd_txncache_join( void * ljoin );
 
+/* fd_txncache_dup makes another join to the region that tc is joined to,
+   for a thread of the same process: joins keep their metrics without
+   synchronization, so threads should not share one.  ljoin points to
+   fd_txncache_dup_footprint( tc ) bytes aligned to fd_txncache_align(). */
+
+FD_FN_PURE ulong
+fd_txncache_dup_footprint( fd_txncache_t const * tc );
+
+fd_txncache_t *
+fd_txncache_dup( fd_txncache_t const * tc,
+                 void *                ljoin );
+
 void
 fd_txncache_reset( fd_txncache_t * tc );
 

@@ -606,7 +606,6 @@ opt_vault_prepare_worker_rt( fd_exec_wave_pool_t * pool,
   rt->log.capture_ctx          = NULL;
   rt->log.dump_proto_ctx       = NULL;
   rt->log.txn_dump_ctx         = NULL;
-  rt->status_cache             = NULL;
   rt->fuzz.enabled             = 1;
   rt->fuzz.reclaim_accounts    = 1;
 }
@@ -941,9 +940,22 @@ opt_vault_is_shared_key( fd_opt_vault_cohort_t const * cohort,
   return 0;
 }
 
-/* Can cand_tx join the wave batch[0..cur_k)?  It must not be a barrier
-   and must have no read/write conflict with the wave on any account
-   outside the shared set. */
+/* Do two transactions carry the same message?  The signatures may
+   differ: the status cache goes by the message. */
+static inline int
+opt_vault_same_msg( fd_txn_p_t const * a,
+                    fd_txn_p_t const * b ) {
+  fd_txn_t const * ta = TXN( a );
+  fd_txn_t const * tb = TXN( b );
+  ulong const      sz = fd_txn_msg_sz( ta, a->payload_sz );
+  return sz == fd_txn_msg_sz( tb, b->payload_sz ) && !memcmp( a->payload + ta->message_off, b->payload + tb->message_off, sz );
+}
+
+/* Can cand_tx join the wave batch[0..cur_k)?  It must not be a barrier,
+   must have no read/write conflict with the wave on any account outside
+   the shared set, and must not be a copy of a transaction in the wave:
+   if their fee payer is shared nothing else keeps the two apart, and
+   both would find the status cache without the other. */
 static int
 opt_vault_can_admit_to_wave( fd_opt_vault_cohort_t const * cohort,
                              uint const *                  batch,
@@ -961,6 +973,8 @@ opt_vault_can_admit_to_wave( fd_opt_vault_cohort_t const * cohort,
 
   for( uint b = 0U; b < cur_k; b++ ) {
     fd_exec_wave_txn_t const * bm = &cohort->txn_meta[ batch[ b ] ];
+    if( FD_UNLIKELY( c_sh[ 0 ] && fd_pubkey_eq( &cm->keys[ 0 ], &bm->keys[ 0 ] ) &&
+                     opt_vault_same_msg( &cohort->txns[ cand_tx ], &cohort->txns[ batch[ b ] ] ) ) ) return 0;
     for( ushort j = 0U; j < cm->acct_cnt; j++ ) {
       if( c_sh[ j ] ) continue;
       int const c_wr = (j == 0U) || (cm->is_writable[ j ] != 0U);
