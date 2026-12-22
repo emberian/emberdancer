@@ -7,6 +7,7 @@
 #include "../progcache/fd_progcache_rec.h"
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_runtime.h"
+#include "../runtime/fd_executor_err.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
@@ -341,6 +342,240 @@ test_cow_region0_and_syscall_account_growth( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_cow_region0_and_syscall_account_growth" ));
 }
 
+/* 3. Memory syscalls: native code, which answers most of them from its
+      region table, against the interpreter, which always runs the
+      syscall.  The program is one call, its operands are the initial
+      registers.  Result, budget, error, every byte of every account,
+      account sizes and the marks of written accounts have to agree. */
+
+#define MEM_ACCT_CNT (4UL)
+#define MEM_ACCT_SZ  (8192UL)
+
+struct mem_world {
+  uchar                   data[ MEM_ACCT_CNT ][ MEM_ACCT_SZ+16384UL ] __attribute__((aligned(16)));
+  uchar                   head[ 64 ] __attribute__((aligned(16)));
+  uchar                   touched[ MEM_ACCT_CNT ];
+  fd_acc_t                acc[ MEM_ACCT_CNT ];
+  fd_vm_acc_region_meta_t metas[ MEM_ACCT_CNT ];
+  fd_vm_input_region_t    regions[ MEM_ACCT_CNT+1UL ];
+};
+typedef struct mem_world mem_world_t;
+
+/* Offsets in the input region.  Account 0 starts where the header ends
+   and account 1 where account 0 ends; 2 may grow by 8 KiB, 3 is read
+   only.  Account 1 has not been written to yet. */
+static ulong const mem_off[ MEM_ACCT_CNT ] = { 64UL, 64UL+MEM_ACCT_SZ, 64UL+2UL*MEM_ACCT_SZ, 64UL+4UL*MEM_ACCT_SZ };
+
+static void
+mem_world_init( mem_world_t * w,
+                ulong         seed ) {
+  memset( w, 0, sizeof(mem_world_t) );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 0UL ) );
+  for( ulong i=0UL; i<sizeof(w->head); i++ ) w->head[ i ] = (uchar)fd_rng_uint_roll( rng, 3U );
+  w->regions[ 0 ] = (fd_vm_input_region_t){ .haddr = (ulong)w->head, .region_sz = 64U, .address_space_reserved = 64UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+  for( ulong a=0UL; a<MEM_ACCT_CNT; a++ ) {
+    /* few distinct values, so that comparisons often go far, except
+       where moves within account 2 are tested */
+    for( ulong i=0UL; i<MEM_ACCT_SZ; i++ ) w->data[ a ][ i ] = ( a==2UL && i<512UL ) ? fd_rng_uchar( rng ) : (uchar)( !fd_rng_uint_roll( rng, 512U ) );
+    w->acc    [ a ].data     = w->data[ a ];
+    w->acc    [ a ].data_len = MEM_ACCT_SZ;
+    w->touched[ a ]          = a!=1UL;
+    w->metas  [ a ].acc      = &w->acc[ a ];
+    w->metas  [ a ].touched  = &w->touched[ a ];
+    w->regions[ a+1UL ] = (fd_vm_input_region_t){
+      .vaddr_offset = mem_off[ a ], .haddr = (ulong)w->data[ a ], .region_sz = (uint)MEM_ACCT_SZ,
+      .address_space_reserved = a==2UL ? 2UL*MEM_ACCT_SZ : MEM_ACCT_SZ, .is_writable = a!=3UL, .acc_region_meta_idx = a };
+  }
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+struct mem_result {
+  int   err;
+  int   exec_err;
+  ulong r0;
+  ulong cu;
+};
+
+static struct mem_result
+mem_run( fd_exec_instr_ctx_t * instr_ctx,
+         mem_world_t *         w,
+         uint                  id,
+         ulong const           arg[ 4 ],
+         ulong                 cu,
+         int                   native ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  ulong prog[ 4 ] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 7U ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, id ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 1U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U ),
+  };
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x3000UL+id, 0x3UL, 30UL );
+  fd_txn_out_t * out = instr_ctx->txn_out;
+  out->details.accounts_resize_delta = 0L;
+  out->err.exec_err      = 0;
+  out->err.exec_err_kind = FD_EXECUTOR_ERR_KIND_NONE;
+  ulong regs[ FD_VM_REG_CNT ] = { 0UL, arg[ 0 ], arg[ 1 ], arg[ 2 ], arg[ 3 ] };
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, cu, (uchar const *)prog, sizeof(prog), prog, sizeof(prog)/8UL, 0UL, sizeof(prog),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, (uint)( MEM_ACCT_CNT+1UL ), w->metas, 0, 0, regs ) );
+  struct mem_result r;
+  r.err      = native ? fd_vm_exec_cached( vm, &rec ) : fd_vm_exec_notrace_interp( vm );
+  r.exec_err = out->err.exec_err;
+  r.r0       = vm->reg[ 0 ];
+  r.cu       = vm->cu;
+  return r;
+}
+
+/* direct: 1 if the region table has to do, 0 if it must not, -1 if the
+   caller does not know.  Seen only by EMBERDANCER_VERIFY_REGION_MEM. */
+static void
+mem_check( fd_exec_instr_ctx_t * instr_ctx,
+           ulong                 seed,
+           uint                  id,
+           ulong                 a,
+           ulong                 b,
+           ulong                 n,
+           ulong                 c,
+           ulong                 cu,
+           int                   direct ) {
+  static mem_world_t w[ 2 ];
+  mem_world_init( &w[ 0 ], seed );
+  mem_world_init( &w[ 1 ], seed );
+  ulong const arg[ 4 ] = { a, b, n, c };
+  fd_vm_trjitt_stats_t st0, st1;
+  struct mem_result want = mem_run( instr_ctx, &w[ 0 ], id, arg, cu, 0 );
+  fd_vm_trjitt_get_stats( &st0 );
+  struct mem_result got  = mem_run( instr_ctx, &w[ 1 ], id, arg, cu, 1 );
+  fd_vm_trjitt_get_stats( &st1 );
+  int same = want.err==got.err && want.exec_err==got.exec_err && want.cu==got.cu && ( want.err || want.r0==got.r0 ) &&
+             !memcmp( w[ 0 ].data, w[ 1 ].data, sizeof(w->data) ) && !memcmp( w[ 0 ].head, w[ 1 ].head, sizeof(w->head) ) &&
+             !memcmp( w[ 0 ].touched, w[ 1 ].touched, sizeof(w->touched) );
+  for( ulong i=0UL; i<MEM_ACCT_CNT; i++ ) same &= w[ 0 ].acc[ i ].data_len==w[ 1 ].acc[ i ].data_len && w[ 0 ].regions[ i+1UL ].region_sz==w[ 1 ].regions[ i+1UL ].region_sz;
+  if( FD_UNLIKELY( !same ) ) {
+    FD_LOG_ERR(( "syscall %08x( %lx, %lx, %lu, %lx ) budget %lu seed %lu: err %d and %d (%d and %d), r0 %lu and %lu, left %lu and %lu, or memory", id, a, b, n, c, cu, seed,
+                 want.err, got.err, want.exec_err, got.exec_err, want.r0, got.r0, want.cu, got.cu ));
+  }
+  char const * verify = getenv( "EMBERDANCER_VERIFY_REGION_MEM" );
+  if( direct>=0 && verify && !strcmp( verify, "1" ) && st1.native_calls>st0.native_calls ) {
+    if( FD_UNLIKELY( st1.mem_verified-st0.mem_verified!=(ulong)direct || st1.mem_refused-st0.mem_refused!=(ulong)!direct ) ) {
+      FD_LOG_ERR(( "syscall %08x( %lx, %lx, %lu, %lx ) budget %lu: answered from the region table: %lu, expected %d", id, a, b, n, c, cu, st1.mem_verified-st0.mem_verified, direct ));
+    }
+  }
+}
+
+static void
+test_memory_syscalls( fd_exec_instr_ctx_t * instr_ctx ) {
+  uint const ids[ 4 ] = { 0x717cc4a3U, 0x434371f8U, 0x3770fb22U, 0x5fdcde31U }; /* sol_mem{cpy,move,set,cmp}_ */
+  uint const cpy = ids[ 0 ], mov = ids[ 1 ], set = ids[ 2 ], cmp = ids[ 3 ];
+  ulong const I = FD_VM_MEM_MAP_INPUT_REGION_START, S = FD_VM_MEM_MAP_STACK_REGION_START, H = FD_VM_MEM_MAP_HEAP_REGION_START;
+  ulong const A0 = I+mem_off[ 0 ], A1 = I+mem_off[ 1 ], A2 = I+mem_off[ 2 ], A3 = I+mem_off[ 3 ];
+  ulong const E  = MEM_ACCT_SZ;
+  ulong const CU = 10000UL;
+
+  for( ulong k=0UL; k<4UL; k++ ) mem_check( instr_ctx, 1UL, ids[ k ], A0, A3, 32UL, A0+64UL, CU, -1 );
+  fd_vm_trjitt_wait_idle( 5000UL ); /* native from here on */
+
+# define T( id, a, b, n, c, cu, direct ) mem_check( instr_ctx, 1UL, (id), (a), (b), (n), (c), (cu), (direct) )
+
+  /* Nothing to do still costs the base price, wherever the operands
+     point.  The result of a comparison is written all the same. */
+  for( ulong k=0UL; k<3UL; k++ ) T( ids[ k ], 0UL, ULONG_MAX, 0UL, 0UL, CU, 1 );
+  T( cpy, A0, A0, 0UL, 0UL,     CU, 1 );
+  T( cmp, 0UL, ULONG_MAX, 0UL, A0+4UL, CU, 1 );
+  T( cmp, 0UL, 0UL,       0UL, A3,     CU, 0 );
+
+  /* Between accounts, header, stack, heap and program */
+  T( cpy, A0, A3, E,    0UL, CU, 1 );
+  T( cpy, S,  A3, 32UL, 0UL, CU, 1 );
+  T( cpy, A0, H,  32UL, 0UL, CU, 1 );
+  T( cpy, A0, 0UL, 32UL, 0UL, CU, 1 );     /* rodata of this version is at 0 */
+  T( cpy, A0, 1UL, 32UL, 0UL, CU, 0 );     /* and ends at 32                 */
+  T( cpy, 0UL, A0, 8UL,  0UL, CU, 0 );
+  T( set, I,  5UL, 64UL, 0UL, CU, 1 );
+  T( set, S+FD_VM_STACK_MAX-8UL, 5UL, 8UL, 0UL, CU, 1 );
+  T( set, S+FD_VM_STACK_MAX-8UL, 5UL, 9UL, 0UL, CU, 0 );
+  T( set, H+FD_VM_HEAP_DEFAULT-8UL, 5UL, 8UL, 0UL, CU, 1 );
+  T( set, H+FD_VM_HEAP_DEFAULT-8UL, 5UL, 9UL, 0UL, CU, 0 );
+  T( set, A0, 0x1ffUL, 100UL, 0UL, CU, 1 ); /* the low byte counts */
+
+  /* Overlap: an error for sol_memcpy_ alone */
+  T( cpy, A0+31UL, A0,      32UL, 0UL, CU, 0 );
+  T( cpy, A0,      A0+31UL, 32UL, 0UL, CU, 0 );
+  T( cpy, A0,      A0,      1UL,  0UL, CU, 0 );
+  T( cpy, A0+32UL, A0,      32UL, 0UL, CU, 1 );
+  T( cpy, A0,      A0+32UL, 32UL, 0UL, CU, 1 );
+  for( ulong n=1UL; n<=200UL; n++ ) {
+    T( mov, A2+1UL,   A2,         n, 0UL, CU, 1 );
+    T( mov, A2,       A2+1UL,     n, 0UL, CU, 1 );
+    T( mov, A2+n/2UL, A2,         n, 0UL, CU, 1 );
+    T( mov, A2,       A2+n/2UL,   n, 0UL, CU, 1 );
+  }
+  T( cpy, 0UL,       ULONG_MAX, 2UL,       0UL, CU, 0 );
+  T( cpy, ULONG_MAX, 0UL,       2UL,       0UL, CU, 0 );
+  T( cpy, A0,        A3,        ULONG_MAX, 0UL, ULONG_MAX>>1, 0 );
+
+  /* The price is max( 10, n/250 ), on top of 2 to get there and 2 to
+     leave.  One unit less than it is not enough. */
+  ulong const sizes[ 6 ] = { 1UL, 2499UL, 2500UL, 2749UL, 2750UL, 8000UL };
+  for( ulong i=0UL; i<6UL; i++ ) {
+    ulong n = sizes[ i ], price = fd_ulong_max( 10UL, n/250UL );
+    for( ulong k=0UL; k<4UL; k++ ) {
+      ulong c = A2+8UL;
+      T( ids[ k ], A0, A3, n, c, 2UL+price-1UL, 0 );
+      T( ids[ k ], A0, A3, n, c, 2UL+price,     1 );
+      T( ids[ k ], A0, A3, n, c, 2UL+price+1UL, 1 );
+      T( ids[ k ], A0, A3, n, c, 2UL+price+2UL, 1 );
+    }
+  }
+  T( cpy, A0, A0, 32UL, 0UL, 11UL, 0 ); /* the budget is looked at before the operands */
+
+  /* The first write to an account, reads of it, a read-only account */
+  T( set, A1, 1UL, 8UL,  0UL, CU, 0 );
+  T( cpy, A1, A0,  32UL, 0UL, CU, 0 );
+  T( cpy, A0, A1,  32UL, 0UL, CU, 1 );
+  T( cmp, A0, A3,  32UL, A1,  CU, 0 );
+  T( set, A3, 1UL, 8UL,  0UL, CU, 0 );
+  T( cmp, A0, A1,  32UL, A3,  CU, 0 );
+
+  /* Across the end of an account: into the next one, into the room to
+     grow, into nothing */
+  T( cpy, A0+E-16UL, A3, 32UL, 0UL, CU, 0 );
+  T( cpy, A2, A0+E-16UL, 32UL, 0UL, CU, 0 );
+  T( cpy, A0+E-32UL, A3, 32UL, 0UL, CU, 1 );
+  T( set, I+32UL, 1UL,   64UL, 0UL, CU, 0 );
+  T( set, A2+E-16UL, 1UL, 32UL, 0UL, CU, 0 );
+  T( set, A2+E,      1UL, 32UL, 0UL, CU, 0 );
+  T( cpy, A0, A2+E,       32UL, 0UL, CU, 0 );
+  T( cpy, A0, A3+E-31UL,  32UL, 0UL, CU, 0 );
+
+  /* Where the result of a comparison goes */
+  for( ulong o=0UL; o<8UL; o++ ) T( cmp, A0, A3, 100UL, A2+o, CU, !( o&3UL ) );
+  T( cmp, A0, A3, 100UL, A0+E-4UL, CU, 1 );
+  T( cmp, A0, A3, 100UL, A0+E-2UL, CU, 0 );
+  T( cmp, A0, A0, 100UL, A0,       CU, 1 ); /* over what was compared */
+  for( ulong seed=2UL; seed<200UL; seed++ ) mem_check( instr_ctx, seed, cmp, A0+seed, A3+seed/2UL, 9UL*seed, A2, CU, 1 );
+# undef T
+
+  /* Operands at and around the ends of everything */
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 42U, 0UL ) );
+  ulong const ends[ 12 ] = { I, A0, A1, A2, A2+E, A3, A3+E, S, S+FD_VM_STACK_MAX, H, H+FD_VM_HEAP_DEFAULT, 0UL };
+  for( ulong i=0UL; i<20000UL; i++ ) {
+    ulong v[ 3 ];
+    for( ulong k=0UL; k<3UL; k++ ) {
+      v[ k ] = ends[ fd_rng_ulong_roll( rng, 12UL ) ]+fd_rng_ulong_roll( rng, 200UL );
+      if( fd_rng_uint_roll( rng, 3U ) ) v[ k ] = ( k==1UL ? A3 : fd_rng_uint_roll( rng, 2U ) ? A0 : A2 )+4UL*fd_rng_ulong_roll( rng, MEM_ACCT_SZ/4UL );
+      else                              v[ k ] -= fd_rng_ulong_roll( rng, 200UL );
+    }
+    ulong n = fd_rng_uint_roll( rng, 8U ) ? fd_rng_ulong_roll( rng, 300UL ) : fd_rng_ulong_roll( rng, 9000UL );
+    ulong u = fd_rng_uint_roll( rng, 8U ) ? CU : fd_rng_ulong_roll( rng, 50UL );
+    mem_check( instr_ctx, i, ids[ fd_rng_uint_roll( rng, 4U ) ], v[ 0 ], v[ 1 ], n, v[ 2 ], u, -1 );
+  }
+  fd_rng_delete( fd_rng_leave( rng ) );
+  FD_LOG_NOTICE(( "PASS: test_memory_syscalls" ));
+}
+
 /* 3. Zero-Stall 3-Tier Promotion (Tier-0 Interp -> Tier-1 Quick -> Tier-2 Full)
       and Adversarial Cold-Burst Stress Test (1,024 distinct cold contracts). */
 static void
@@ -625,6 +860,7 @@ main( int     argc,
     }
   }
   test_cow_region0_and_syscall_account_growth( instr_ctx );
+  test_memory_syscalls( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

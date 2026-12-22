@@ -284,9 +284,10 @@ fd_solfuzz_runner_delete( fd_solfuzz_runner_t * runner ) {
       *js = fd_jit_harness_code( runner->jit )->stats;
       fprintf( stderr,
                "native calls %lu interp_tier0 %lu scratch_clean_ticks %lu scratch_bytes %lu store_extends %lu compiles (quick %lu full %lu reject %lu) "
-               "shared %lu store %lu stale %lu evictions %lu programs %lu bytes %lu\n",
+               "shared %lu store %lu stale %lu evictions %lu programs %lu bytes %lu memory syscalls (verified %lu, left to the VM %lu)\n",
                vs->native_calls, vs->tier0_interp_calls, vs->scratch_clean_ticks, vs->scratch_bytes, vs->store_extends, js->quick_compiles, js->full_compiles,
-               js->rejects, js->shared_hits, js->store_hits, js->stale_requests, js->evictions, js->entry_cnt, js->code_bytes );
+               js->rejects, js->shared_hits, js->store_hits, js->stale_requests, js->evictions, js->entry_cnt, js->code_bytes,
+               vs->mem_verified, vs->mem_refused );
     }
     fd_jit_harness_delete( runner->jit );
     runner->jit = NULL;

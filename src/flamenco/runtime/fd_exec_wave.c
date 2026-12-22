@@ -439,7 +439,7 @@ struct fd_exec_wave_pool {
 
   fd_exec_wave_stats_t        last_stats;
 
-  /* EMBERDANCER_EDGE_CENSUS: see fd_exec_census.h */
+  /* EMBERDANCER_EDGE_CENSUS, EMBERDANCER_WORKLOAD_CENSUS: see fd_exec_census.h */
   fd_exec_census_t *          census;
 
   fd_exec_credit_t *          credit;
@@ -1205,7 +1205,7 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
         .bundle        = { .is_bundle = 0 },
       };
       out->err.is_committable = 1;
-      if( FD_UNLIKELY( pool->census ) ) fd_exec_census_txn_begin( pool->census, tx, out );
+      if( FD_UNLIKELY( pool->census ) ) fd_exec_census_txn_begin( pool->census, w->worker_id, tx, out );
       if( FD_UNLIKELY( m->credit_sync | m->is_barrier ) ) fd_exec_credit_sync( pool->credit, rt, m );
       int const credits = m->credit_cnt && !m->is_barrier; /* what comes after a barrier is not told of its credits */
       if( FD_UNLIKELY( credits ) ) fd_exec_credit_txn_begin( pool->credit, w->worker_id, rt, m );
@@ -1897,7 +1897,12 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   pthread_cond_init ( &pool->prefetch.cv,   NULL );
 
   int census = (int)wave_env_ulong( "EMBERDANCER_EDGE_CENSUS", 0UL, 0UL, 2UL );
-  if( FD_UNLIKELY( census ) ) pool->census = fd_exec_census_new( census );
+  int workload = (int)wave_env_ulong( "EMBERDANCER_WORKLOAD_CENSUS", 0UL, 0UL, 1UL );
+  if( FD_UNLIKELY( census || workload ) ) {
+    char const * path = getenv( "EMBERDANCER_WORKLOAD_OUT" );
+    if( !path || !*path ) path = "workload_census.bin";
+    pool->census = fd_exec_census_new( fd_int_max( census, 1 ), workload ? path : NULL, n_workers );
+  }
 
   void * cache_mem = wave_aligned_zalloc( fd_footer_cache_align(), fd_footer_cache_footprint() );
   pool->footer_cache = cache_mem ? fd_footer_cache_join( fd_footer_cache_new( cache_mem ) ) : NULL;
@@ -2396,6 +2401,8 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
                bank->f.slot, txn_cnt, (double)r->serial / tsc_per_ms, (double)r->crit / tsc_per_ms, (double)r->crit_acct / tsc_per_ms,
                (double)r->crit_line / tsc_per_ms, (double)r->crit_data / tsc_per_ms,
                r->edge_cnt, r->edge_none, r->edge_none_failed, r->edge_disjoint, r->edge_lamports, r->edge_real );
+      fd_exec_census_write_block( pool->census, bank->f.slot, tsc_per_ms, txn_ptrs, pool->txn_meta, pool->summaries, pool->tx_ticks,
+                                  pool->succ_head, pool->edge_next, pool->edge_to );
     }
     pool->last_stats.crit_path_ms = (double)crit_ticks   / tsc_per_ms;
     pool->last_stats.serial_ms    = (double)serial_ticks / tsc_per_ms;

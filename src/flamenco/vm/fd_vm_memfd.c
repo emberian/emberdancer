@@ -1241,7 +1241,7 @@ memfd_syscall_trampoline( memfd_native_ctx_t * c ) {
 
   ulong const cu_before = (ulong)c->cu;
   v->cu = cu_before;
-  if( v->dump_syscall_to_pb ) {
+  if( v->dump_syscall_to_pb & FD_VM_SYSCALL_DUMP ) {
     memcpy( v->reg, c->regs, sizeof(c->regs) );
     fd_dump_vm_syscall_to_protobuf( v, s->name );
   } else {

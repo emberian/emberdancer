@@ -6,6 +6,7 @@
 #include "../../progcache/fd_progcache_user.h"
 #include "../../vm/fd_vm_gpu.h"
 #include "../fd_exec_conveyor.h"
+#include "../fd_exec_workload.h"
 #include "../fd_runtime_helpers.h"
 #include "../fd_executor.h"
 #include "../tests/fd_dump_pb.h"
@@ -446,7 +447,11 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   /* For dumping syscalls for seed corpora */
   int dump_syscall_to_pb = instr_ctx->runtime->log.dump_proto_ctx &&
                            instr_ctx->bank->f.slot>=instr_ctx->runtime->log.dump_proto_ctx->dump_proto_start_slot &&
-                           instr_ctx->runtime->log.dump_proto_ctx->dump_syscall_to_pb;
+                           instr_ctx->runtime->log.dump_proto_ctx->dump_syscall_to_pb ? FD_VM_SYSCALL_DUMP : 0;
+  if( FD_UNLIKELY( fd_exec_workload_tls ) ) {
+    fd_exec_workload_how( fd_exec_workload_tls, FD_EXEC_WORKLOAD_VM );
+    dump_syscall_to_pb |= FD_VM_SYSCALL_COUNT;
+  }
 
   /* Set up initial register values */
   ulong reg[ FD_VM_REG_CNT ] = { 0 };
@@ -683,6 +688,7 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
                 uchar                      is_deprecated ) {
   int fast_err = FD_EXECUTOR_INSTR_SUCCESS;
   if( fd_exec_conveyor_try_token_fastpath( instr_ctx, cache_entry, is_deprecated, &fast_err ) ) {
+    if( FD_UNLIKELY( fd_exec_workload_tls ) ) fd_exec_workload_how( fd_exec_workload_tls, FD_EXEC_WORKLOAD_DIRECT );
     return fast_err;
   }
   return fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );

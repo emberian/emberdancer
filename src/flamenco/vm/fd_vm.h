@@ -235,7 +235,9 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
   uchar is_deprecated;    /* Additional CPI checks if initialized by a deprecated loader */
   uchar segv_access_type;
-  int   dump_syscall_to_pb; /* If true, syscalls will be dumped to the specified output directory */
+  int   dump_syscall_to_pb; /* What to do with syscalls besides running them, bit-or of FD_VM_SYSCALL_* */
+# define FD_VM_SYSCALL_DUMP  (1) /* dump them to the specified output directory */
+# define FD_VM_SYSCALL_COUNT (2) /* report them to fd_exec_workload             */
 
   /* fd_vm_new zero-initializes up to this point only */
 

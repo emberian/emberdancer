@@ -3,6 +3,7 @@
 #include "fd_vm_trjitt.h"
 #include "fd_vm_taint.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
+#include "../runtime/fd_exec_workload.h"
 #include "../runtime/tests/fd_dump_pb.h"
 
 FD_TL void (*fd_vm_mvcc_tls_access_hook)( ulong haddr, ulong sz, uchar is_write ) = NULL;

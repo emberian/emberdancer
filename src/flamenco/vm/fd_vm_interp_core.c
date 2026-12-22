@@ -51,8 +51,9 @@
 
 # define INTERP_SYSCALL_EXEC_DUMP                  \
   /* Dumping for debugging purposes */                   \
-  if( FD_UNLIKELY( vm->dump_syscall_to_pb ) ) {          \
-    fd_dump_vm_syscall_to_protobuf( vm, syscall->name ); \
+  if( FD_UNLIKELY( vm->dump_syscall_to_pb ) ) {                                                              \
+    if( vm->dump_syscall_to_pb & FD_VM_SYSCALL_DUMP  ) fd_dump_vm_syscall_to_protobuf( vm, syscall->name ); \
+    if( vm->dump_syscall_to_pb & FD_VM_SYSCALL_COUNT ) fd_exec_workload_syscall_interp( syscall->key );     \
   }
 
 # define INTERP_SYSCALL_EXEC                                           \

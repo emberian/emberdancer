@@ -64,6 +64,8 @@ struct fd_vm_trjitt_stats {
   ulong digest_ticks;        /* fd_tickcount ticks spent hashing program code for the JIT cache key      */
   ulong scratch_bytes;       /* scratch bytes the re-zeroing looked at */
   ulong store_extends;       /* native stores past the part of the stack or heap open to them */
+  ulong mem_verified;        /* EMBERDANCER_VERIFY_REGION_MEM: memory syscalls run both ways and compared, */
+  ulong mem_refused;         /* and those that only the syscall itself could answer */
 };
 typedef struct fd_vm_trjitt_stats fd_vm_trjitt_stats_t;
 

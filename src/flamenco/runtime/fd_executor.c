@@ -1,6 +1,7 @@
 #include "fd_executor.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
+#include "fd_exec_workload.h"
 #include "fd_runtime.h"
 #include "fd_runtime_helpers.h"
 #include "fd_compute_budget_details.h"
@@ -1128,12 +1129,12 @@ fd_execute_instr_end( fd_exec_instr_ctx_t *   instr_ctx,
   return instr_exec_result;
 }
 
-int
-fd_execute_instr( fd_runtime_t *      runtime,
-                  fd_bank_t *         bank,
-                  fd_txn_in_t const * txn_in,
-                  fd_txn_out_t *      txn_out,
-                  fd_instr_info_t *   instr ) {
+static int
+execute_instr( fd_runtime_t *      runtime,
+               fd_bank_t *         bank,
+               fd_txn_in_t const * txn_in,
+               fd_txn_out_t *      txn_out,
+               fd_instr_info_t *   instr ) {
   if( FD_UNLIKELY( runtime->instr.stack_sz ) ) runtime->metrics.cpi_cum++;
   else                                         runtime->metrics.instr_cum++;
 
@@ -1224,6 +1225,22 @@ fd_execute_instr( fd_runtime_t *      runtime,
   }
 
   return fd_execute_instr_end( ctx, instr, instr_exec_result );
+}
+
+int
+fd_execute_instr( fd_runtime_t *      runtime,
+                  fd_bank_t *         bank,
+                  fd_txn_in_t const * txn_in,
+                  fd_txn_out_t *      txn_out,
+                  fd_instr_info_t *   instr ) {
+  fd_exec_workload_t * census = fd_exec_workload_tls;
+  if( FD_LIKELY( !census ) ) return execute_instr( runtime, bank, txn_in, txn_out, instr );
+
+  fd_compute_budget_details_t const * budget = &txn_out->details.compute_budget;
+  fd_exec_workload_instr_begin( census, &txn_out->accounts.keys[ instr->program_id ], !!runtime->instr.stack_sz, budget->compute_meter );
+  int err = execute_instr( runtime, bank, txn_in, txn_out, instr );
+  fd_exec_workload_instr_end( census, budget->compute_meter );
+  return err;
 }
 
 /* fd_executor_setup_accounts_for_txn_bundle is the bundle counterpart of

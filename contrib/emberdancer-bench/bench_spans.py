@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes as c
+import fcntl
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -36,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import struct
 import subprocess
 import sys
 import tempfile
@@ -159,6 +161,37 @@ def pct(sorted_vals: list[float], q: float) -> float:
     return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (idx - lo)
 
 
+class UserCounters:
+    """User-mode instructions and cycles of the calling thread between
+    start() and stop().  With one worker that is the thread that executes
+    the block; compiler and signature threads are not counted."""
+
+    def __init__(self) -> None:
+        self.libc = c.CDLL(None, use_errno=True)
+        self.fds = []
+        for config in (1, 0):  # PERF_COUNT_HW_INSTRUCTIONS, PERF_COUNT_HW_CPU_CYCLES
+            attr = bytearray(128)
+            struct.pack_into("<IIQ", attr, 0, 0, len(attr), config)
+            # disabled, exclude_kernel, exclude_hv
+            struct.pack_into("<Q", attr, 40, 1 | 1 << 5 | 1 << 6)
+            fd = self.libc.syscall(298, (c.c_ubyte * 128).from_buffer(attr), 0, -1, -1, 0)
+            if fd < 0:
+                raise OSError(c.get_errno(), "perf_event_open")
+            self.fds.append(fd)
+
+    def _ioctl(self, req: int) -> None:
+        for fd in self.fds:
+            fcntl.ioctl(fd, req, 0)
+
+    def start(self) -> None:
+        self._ioctl(0x2403)  # RESET
+        self._ioctl(0x2400)  # ENABLE
+
+    def stop(self) -> list[int]:
+        self._ioctl(0x2401)  # DISABLE
+        return [struct.unpack("<Q", os.read(fd, 8))[0] for fd in self.fds]
+
+
 def worker_main(args: argparse.Namespace) -> int:
     """In-process single-span worker (invoked as a clean subprocess per engine/mode)."""
     cap_dir = Path(args.cap_dir)
@@ -188,6 +221,8 @@ def worker_main(args: argparse.Namespace) -> int:
 
     def load_ctx(slot: int) -> bytearray:
         path = cap_dir / f"block-{slot}.blockctx"
+        if not path.is_file():
+            return bytearray(subprocess.check_output(["zstd", "-q", "-d", "-c", f"{path}.zst"]))
         buf = bytearray(path.stat().st_size)
         with open(path, "rb", buffering=0) as fh:
             view = memoryview(buf)
@@ -219,6 +254,7 @@ def worker_main(args: argparse.Namespace) -> int:
     saved_stderr = os.dup(2)
     os.dup2(stderr_fd, 2)
 
+    counters = UserCounters() if args.counters else None
     lib = c.CDLL(args.so)
     lib.sol_compat_init.argtypes = [c.c_int]
     lib.sol_compat_fini.argtypes = []
@@ -320,9 +356,12 @@ def worker_main(args: argparse.Namespace) -> int:
 
         in_arr = (c.c_ubyte * len(ctx_bytes)).from_buffer(ctx_bytes)
         osz = c.c_ulong(out_cap)
+        if counters:
+            counters.start()
         t0 = time.perf_counter()
         rc = lib.sol_compat_block_execute_v1(out_buf, c.byref(osz), in_arr, len(ctx_bytes))
         api_ms = (time.perf_counter() - t0) * 1e3
+        instructions, cycles = counters.stop() if counters else (0, 0)
         del in_arr, ctx_bytes
         if rc != 1:
             os.dup2(saved_stderr, 2)
@@ -351,6 +390,8 @@ def worker_main(args: argparse.Namespace) -> int:
                 "bank_hash": bank_hash_b58,
                 "effects_sha256": eff_sha,
                 "footer_ok": footer_ok,
+                "instructions_u": instructions,
+                "cycles_u": cycles,
             }
         )
 
@@ -423,6 +464,8 @@ def worker_main(args: argparse.Namespace) -> int:
         "span_wall_ms": span_wall_ms,
         "total_runtime_ms": sum(rts),
         "total_api_ms": sum(apis),
+        "instructions_u": sum(r["instructions_u"] for r in slot_records),
+        "cycles_u": sum(r["cycles_u"] for r in slot_records),
         "total_cu": sum(r["block_cost_cu"] for r in slot_records),
         "runtime_p50_ms": pct(rts, 0.50),
         "runtime_p95_ms": pct(rts, 0.95),
@@ -766,6 +809,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--synth-chain", action="store_true")
     ap.add_argument("--warm", action="store_true")
     ap.add_argument("--lookahead", action="store_true")
+    ap.add_argument("--counters", action="store_true", help="count user instructions and cycles of the calling thread in each block (Linux perf events; use one worker)")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--out-dir", default="span_results")
     ap.add_argument("--spans", default="span1_64,span1_200,span2_32,span3_stress32,span4_gpu_force")

@@ -1047,6 +1047,8 @@ def run_main(args):
            "--out-json", str(out / f"{name}.json")]
     if args.config != "interp" or args.warm:
         cmd.append("--warm")
+    if args.counters:
+        cmd.append("--counters")
     env["EMBERDANCER_TXN_TRACE"] = "1"  # printed after the block, outside every timer
     subprocess.run(cmd, env=env, timeout=args.timeout, check=True)
     add_trace(out / f"{name}.json", Path(env["TMPDIR"]), info, args)
@@ -1149,6 +1151,7 @@ def main():
     r.add_argument("--exec-cpus", default="")
     r.add_argument("--jit-cpus", default="")
     r.add_argument("--warm", action="store_true")
+    r.add_argument("--counters", action="store_true", help="user instructions and cycles, see bench_spans.py; one worker only")
     r.add_argument("--timeout", type=int, default=600)
     r.add_argument("env", nargs="*", help="extra NAME=VALUE for the harness")
     r.set_defaults(fn=run_main)
