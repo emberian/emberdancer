@@ -84,6 +84,34 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
    for at most that one write. */
 #define RECLAIM_LARGE_SZ (128UL<<10)
 
+/* Resident staging lines.  A commit copies the account from its staging
+   line to the line it is bound to, so when both are released they hold
+   the same data.  If this join is the next to write the account, as in
+   a chain of transactions on one pool, acquire can hand out that
+   staging line again and skip copying the account into it.
+
+   A join remembers the last RESIDENT_MAX such pairs with the seq of
+   both lines.  Nothing is reserved: the staging line is FREE, and
+   anyone may take it.  The bytes of a line only change after its seq
+   has (a FREE line is not written, and whoever takes one or rewrites a
+   bound one opens seq first), and seq never goes back except in
+   fd_accdb_reset.  So if both seqs are the ones remembered, both lines
+   still hold the data that was committed.
+
+   Accounts below RESIDENT_SZ_MIN are cheaper to copy. */
+#define RESIDENT_MAX    (8UL)
+#define RESIDENT_SZ_MIN (4096UL)
+
+struct resident {
+  uint  acc;          /* version committed, UINT_MAX if the entry is empty */
+  uint  cidx;         /* line it was bound to */
+  uint  staging;
+  ulong line_seq;
+  ulong staging_seq;
+  ulong data_len;
+};
+typedef struct resident resident_t;
+
 #define FD_ACCDB_ACQUIRE_STATE_IDLE    (0)
 #define FD_ACCDB_ACQUIRE_STATE_PHASE_A (1)
 #define FD_ACCDB_ACQUIRE_STATE_OPEN    (2)
@@ -150,6 +178,10 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   fd_accdb_ring_t * ring     [ FD_ACCDB_CACHE_CLASS_CNT ];
   uint              stash    [ FD_ACCDB_CACHE_CLASS_CNT ][ STASH_MAX ];
   ulong             stash_cnt[ FD_ACCDB_CACHE_CLASS_CNT ];
+
+  resident_t resident[ RESIDENT_MAX ];
+  ulong      resident_next;       /* entry to replace next */
+  ulong      resident_reset_cnt;  /* shmem->cache_reset_cnt the entries belong to */
 
   /* Entries in this join's hazard list (the bracket so far). */
   ulong hazard_cnt;
@@ -376,6 +408,10 @@ fd_accdb_new( void *              ljoin,
     accdb->stash_cnt[ c ] = 0UL;
   }
 
+  for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
+  accdb->resident_next      = 0UL;
+  accdb->resident_reset_cnt = shmem->cache_reset_cnt;
+
   accdb->largest_class_acct_max = fd_accdb_cache_largest_class_acct_max( shmem->acquire_acct_max );
 
   accdb->cred              = shmem->join_cred[ epoch_idx ].val;
@@ -491,6 +527,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
   }
 
   /* Cache state: every line FREE and empty */
+  FD_VOLATILE( shmem->cache_reset_cnt ) = shmem->cache_reset_cnt+1UL;
   fd_accdb_shmem_cache_alloc_reset( shmem );
 
   /* Epoch system: reset epoch and all slot values to idle, but
@@ -1542,6 +1579,74 @@ line_alloc( fd_accdb_t * accdb,
   }
 }
 
+/* resident_free frees staging line s after a commit that left the same
+   data_len bytes of data in line cidx, bound to acc, and remembers the
+   pair.  The hint goes to the far end of the stash, so that other
+   accounts take other staging lines first. */
+
+static void
+resident_free( fd_accdb_t * accdb,
+               uint         s,
+               uint         cidx,
+               uint         acc,
+               ulong        data_len ) {
+  if( FD_LIKELY( data_len<RESIDENT_SZ_MIN ) ) {
+    line_free( accdb, s );
+    return;
+  }
+
+  resident_t * r = NULL;
+  for( ulong k=0UL; k<RESIDENT_MAX; k++ ) {
+    resident_t * e = &accdb->resident[ k ];
+    if( e->acc==UINT_MAX || e->cidx==cidx || e->staging==s ) { r = e; break; }
+  }
+  if( FD_UNLIKELY( !r ) ) r = &accdb->resident[ accdb->resident_next++ % RESIDENT_MAX ];
+  r->acc         = acc;
+  r->cidx        = cidx;
+  r->staging     = s;
+  r->line_seq    = line_at( accdb, cidx )->seq;
+  r->staging_seq = line_at( accdb, s )->seq;
+  r->data_len    = data_len;
+
+  line_free( accdb, s );
+  uint * stash = accdb->stash[ FD_ACCDB_CACHE_CLASS_CNT-1UL ];
+  ulong  cnt   = accdb->stash_cnt[ FD_ACCDB_CACHE_CLASS_CNT-1UL ];
+  if( FD_LIKELY( cnt && stash[ cnt-1UL ]==s ) ) fd_swap( stash[ 0 ], stash[ cnt-1UL ] );
+}
+
+/* resident_take looks for a staging line that held version acc when it
+   was committed and takes it.  On success, *out_r is the pair if the
+   staging line still has that data, else NULL, and the line is ours
+   either way.  Returns INVAL if there is none to take. */
+
+static uint
+resident_take( fd_accdb_t *        accdb,
+               uint                acc,
+               resident_t const ** out_r ) {
+  *out_r = NULL;
+  for( ulong k=0UL; k<RESIDENT_MAX; k++ ) {
+    resident_t * r = &accdb->resident[ k ];
+    if( FD_LIKELY( r->acc!=acc ) ) continue;
+    r->acc = UINT_MAX;  /* used up: the caller is about to write the line */
+    fd_accdb_cache_line_t * l = line_at( accdb, r->staging );
+    if( FD_UNLIKELY( !line_grab( l ) ) ) return FD_ACCDB_ACC_CIDX_INVAL;
+
+    /* Its hint would be stale */
+    uint * stash = accdb->stash[ FD_ACCDB_CACHE_CLASS_CNT-1UL ];
+    ulong  cnt   = accdb->stash_cnt[ FD_ACCDB_CACHE_CLASS_CNT-1UL ];
+    for( ulong i=0UL; i<cnt; i++ ) {
+      if( stash[ i ]!=r->staging ) continue;
+      stash[ i ] = stash[ cnt-1UL ];
+      accdb->stash_cnt[ FD_ACCDB_CACHE_CLASS_CNT-1UL ] = cnt-1UL;
+      break;
+    }
+
+    if( FD_LIKELY( l->seq==( ( r->staging_seq+1UL )|1UL ) ) ) *out_r = r;  /* only our own take since */
+    return r->staging;
+  }
+  return FD_ACCDB_ACC_CIDX_INVAL;
+}
+
 /* Reservations.  Release keeps up to cred_max of a join's reserved
    lines as idle credits (all joins together hold at most half a class),
    and acquire spends those before the shared counter.  A failed
@@ -2557,9 +2662,23 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   //   Writers take a staging line.  This may evict, so do it before
   //   holding anything.
 
-  uint staging[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint               staging [ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  resident_t const * resident[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  if( FD_UNLIKELY( accdb->resident_reset_cnt!=FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt ) ) ) {
+    accdb->resident_reset_cnt = FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt );
+    for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
+  }
+  /* Resident lines first, before line_alloc hands them to another account */
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    if( FD_UNLIKELY( writable[ i ] ) ) staging[ i ] = line_alloc( accdb, FD_ACCDB_CACHE_CLASS_CNT-1UL );
+    staging [ i ] = FD_ACCDB_ACC_CIDX_INVAL;
+    resident[ i ] = NULL;
+    if( FD_UNLIKELY( writable[ i ] && acc[ i ]!=UINT_MAX &&
+                     FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size )>=RESIDENT_SZ_MIN ) ) {
+      staging[ i ] = resident_take( accdb, acc[ i ], &resident[ i ] );
+    }
+  }
+  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+    if( FD_UNLIKELY( writable[ i ] && staging[ i ]==FD_ACCDB_ACC_CIDX_INVAL ) ) staging[ i ] = line_alloc( accdb, FD_ACCDB_CACHE_CLASS_CNT-1UL );
   }
 
   // PHASE 4.
@@ -2724,13 +2843,19 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     out->prior_data       = (uchar *)( l+1UL );
     FD_TEST( out->data_len<=(10UL<<20) );
 
-    /* Data: readers use the line, writers a copy in their staging line */
+    /* Data: readers use the line, writers a copy in their staging line,
+       which may have it already */
     if( FD_LIKELY( !writable[ i ] ) ) {
       out->data = (uchar *)( l+1UL );
     } else {
+      resident_t const * r = resident[ i ];
       out->data = (uchar *)( line_at( accdb, staging[ i ] )+1UL );
-      fd_memcpy( out->data, l+1UL, out->data_len );
-      accdb->metrics->bytes_copied += out->data_len;
+      if( FD_UNLIKELY( r && r->cidx==c && r->line_seq==FD_VOLATILE_CONST( l->seq ) && r->data_len==out->data_len ) ) {
+        accdb->metrics->bytes_resident += out->data_len;
+      } else {
+        fd_memcpy( out->data, l+1UL, out->data_len );
+        accdb->metrics->bytes_copied += out->data_len;
+      }
     }
   }
 
@@ -2880,7 +3005,7 @@ release_inner( fd_accdb_t * accdb,
         fd_memcpy( L->owner, a->owner, 32UL );
         fd_memcpy( L+1UL, line_at( accdb, s )+1UL, a->data_len );
         line_seq_close( L );
-        line_free( accdb, s );
+        resident_free( accdb, s, og, a->_acc, a->data_len );
       } else {
         D = commit_dst( accdb, c, s );
         if( FD_UNLIKELY( D==FD_ACCDB_ACC_CIDX_INVAL ) ) {
@@ -2895,9 +3020,10 @@ release_inner( fd_accdb_t * accdb,
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
         fd_memcpy( Ld->owner, a->owner, 32UL );
-        if( D!=s ) { fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len ); line_free( accdb, s ); }
+        if( D!=s ) fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len );
         Ld->acc_idx = a->_acc;
         line_seq_close( Ld );
+        if( D!=s ) resident_free( accdb, s, D, a->_acc, a->data_len );
       }
       accdb->metrics->bytes_copied += a->data_len;
 
@@ -2923,7 +3049,7 @@ release_inner( fd_accdb_t * accdb,
     } else {
       Ld = line_at( accdb, D );
       fd_memcpy( Ld->owner, a->owner, 32UL );
-      if( D!=s ) { fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len ); line_free( accdb, s ); }
+      if( D!=s ) fd_memcpy( Ld+1UL, line_at( accdb, s )+1UL, a->data_len );
       accdb->metrics->bytes_copied += a->data_len;
     }
 
@@ -2939,6 +3065,7 @@ release_inner( fd_accdb_t * accdb,
     if( FD_LIKELY( Ld ) ) {
       Ld->acc_idx = acc_idx;
       line_seq_close( Ld );
+      if( D!=s ) resident_free( accdb, s, D, acc_idx, a->data_len );
       line_publish( Ld );
     }
 

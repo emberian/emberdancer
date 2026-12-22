@@ -3474,6 +3474,212 @@ test_largest_class_reservation( void ) {
   test_teardown( accdb, fd );
 }
 
+/* Resident staging: a join that writes the account it committed last
+   gets its data without a copy, and only while that is the account's
+   current data. */
+
+#define RESIDENT_TEST_SZ (100000UL)
+
+static fd_accdb_cache_line_t *
+test_staging_line( fd_acc_t const * acc ) {
+  return (fd_accdb_cache_line_t *)acc->data-1UL;
+}
+
+#define resident_open( accdb, fork, pk, resident, expect ) resident_open_( (accdb), (fork), (pk), (resident), (expect), __LINE__ )
+
+static fd_acc_t
+resident_open_( fd_accdb_t *       accdb,
+               fd_accdb_fork_id_t fork,
+               uchar const *      pk,
+               int                resident,
+               uchar              expect,
+               int                line ) {
+  ulong copied = fd_accdb_metrics( accdb )->bytes_copied;
+  ulong kept   = fd_accdb_metrics( accdb )->bytes_resident;
+  uchar const * pks[1] = { pk };
+  int           wr [1] = { 1 };
+  fd_acc_t      acc[1];
+  fd_accdb_acquire( accdb, fork, 1UL, pks, wr, acc );
+  FD_TEST( acc->data_len==RESIDENT_TEST_SZ );
+  copied = fd_accdb_metrics( accdb )->bytes_copied  -copied;
+  kept   = fd_accdb_metrics( accdb )->bytes_resident-kept;
+  if( FD_UNLIKELY( copied!=( resident ? 0UL : RESIDENT_TEST_SZ ) || kept!=( resident ? RESIDENT_TEST_SZ : 0UL ) ) ) {
+    FD_LOG_ERR(( "line %d: copied %lu bytes, kept %lu, expected resident=%d", line, copied, kept, resident ));
+  }
+  for( ulong i=0UL; i<RESIDENT_TEST_SZ; i++ ) FD_TEST( acc->data[ i ]==expect );
+  FD_TEST( !memcmp( acc->data, acc->prior_data, RESIDENT_TEST_SZ ) );
+  return acc[0];
+}
+
+static void
+resident_close( fd_accdb_t * accdb,
+                fd_acc_t     acc,
+                uchar        fill,
+                int          commit ) {
+  memset( acc.data, fill, RESIDENT_TEST_SZ );
+  acc.commit = commit;
+  fd_accdb_release( accdb, 1UL, &acc );
+}
+
+/* Cache budget for two joins that each acquire acct_max accounts */
+static ulong
+resident_cache_fp( ulong acct_max ) {
+  ulong fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) fp += 2UL*fd_accdb_cache_class_min_reserved( acct_max, c )*fd_accdb_cache_slot_sz[ c ];
+  return fp;
+}
+
+static void
+test_resident_staging( void ) {
+  int fd;
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  fd_accdb_t * b = test_join_writer( fd );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( a, root );
+  uchar pk [ 32 ] = { 0x71 };
+  uchar pk2[ 32 ] = { 0x72 };
+
+  /* Give a a few free staging lines, as after any transaction with that
+     many writable accounts.  With a single one, the next write of any
+     account would have to take it. */
+  uchar         keys[ 3 ][ 32 ];
+  uchar const * pks [ 3 ];
+  int           wr  [ 3 ] = { 1, 1, 1 };
+  fd_acc_t      accs[ 3 ];
+  for( ulong i=0UL; i<3UL; i++ ) { memset( keys[ i ], 0x80+(int)i, 32UL ); pks[ i ] = keys[ i ]; }
+  fd_accdb_acquire( a, f, 3UL, pks, wr, accs );
+  fd_accdb_release( a, 3UL, accs );
+
+  memset( big_data, 1, RESIDENT_TEST_SZ );
+  accdb_write( a, f, pk, 1UL, big_data, RESIDENT_TEST_SZ, owner2 );
+
+  /* A chain of commits, the first of which created the version */
+  resident_close( a, resident_open( a, f, pk, 1, 1 ), 2, 1 );
+  resident_close( a, resident_open( a, f, pk, 1, 2 ), 3, 1 );
+
+  /* Reads and writes of small accounts in between do not disturb it */
+  accdb_write( a, f, pk2, 1UL, big_data, 200UL, owner2 );
+  FD_TEST( accdb_read( a, f, pk, NULL, NULL, NULL, NULL ) );
+  resident_close( a, resident_open( a, f, pk, 1, 3 ), 4, 1 );
+
+  /* It survives into a child fork, where the commit makes a new version
+     and leaves the parent's alone.  A write to the parent's version
+     is one to another account as far as the pair is concerned. */
+  fd_accdb_fork_id_t g = fd_accdb_attach_child( a, f );
+  resident_close( a, resident_open( a, g, pk, 1, 4 ), 5, 1 );
+  resident_close( a, resident_open( a, f, pk, 0, 4 ), 0xDD, 0 );
+  resident_close( a, resident_open( a, g, pk, 1, 5 ), 6, 1 );
+
+  /* A discarded write leaves nothing behind */
+  resident_close( a, resident_open( a, g, pk, 1, 6 ), 0xDD, 0 );
+  resident_close( a, resident_open( a, g, pk, 0, 6 ), 7, 1 );
+
+  /* Another join commits in place: same line, new data */
+  resident_close( b, resident_open( b, g, pk, 0, 7 ), 8, 1 );
+  resident_close( a, resident_open( a, g, pk, 0, 8 ), 9, 1 );
+
+  /* Someone else takes the free staging line, writes it and frees it */
+  fd_acc_t acc = resident_open( a, g, pk, 1, 9 );
+  fd_accdb_cache_line_t * staging = test_staging_line( &acc );
+  resident_close( a, acc, 10, 1 );
+  FD_TEST( staging->state==FD_ACCDB_LINE_FREE );
+  staging->seq = ( staging->seq+1UL )|1UL;
+  memset( staging+1UL, 0xDD, RESIDENT_TEST_SZ );
+  resident_close( a, resident_open( a, g, pk, 0, 10 ), 11, 1 );
+
+  /* Someone else holds it */
+  acc     = resident_open( a, g, pk, 1, 11 );
+  staging = test_staging_line( &acc );
+  resident_close( a, acc, 12, 1 );
+  staging->state = FD_ACCDB_LINE_OWNED;
+  resident_close( a, resident_open( a, g, pk, 0, 12 ), 13, 1 );
+  staging->state = FD_ACCDB_LINE_FREE;
+
+  /* A reset restarts line seqs, so what b remembers from before one can
+     come true again with other data.  Arrange exactly that. */
+  ulong seq_l = 0UL, seq_s = 0UL;
+  fd_accdb_cache_line_t * line = NULL;
+  for( ulong r=0UL; r<2UL; r++ ) {
+    drain_background( a );
+    fd_accdb_reset( a );
+    drain_background( a );
+    root = fd_accdb_attach_child( a, SENTINEL );
+    f    = fd_accdb_attach_child( a, root );
+    memset( big_data, 20+(int)r, RESIDENT_TEST_SZ );
+    accdb_write( a, f, pk, 1UL, big_data, RESIDENT_TEST_SZ, owner2 );
+    fd_accdb_cache_line_t * l = test_find_line( fd_accdb_cache_class( RESIDENT_TEST_SZ ), owner2 );
+    if( !r ) {
+      acc     = resident_open( b, f, pk, 0, 20 );
+      staging = test_staging_line( &acc );
+      resident_close( b, acc, 30, 1 );
+      line  = l;
+      seq_l = line->seq;
+      seq_s = staging->seq;
+    } else {
+      FD_TEST( l==line && staging->state==FD_ACCDB_LINE_FREE );
+      line   ->seq = seq_l;
+      staging->seq = seq_s;
+      memset( staging+1UL, 0xDD, RESIDENT_TEST_SZ );
+      resident_close( b, resident_open( b, f, pk, 0, 21 ), 31, 1 );
+    }
+  }
+
+  free( b );
+  test_teardown( a, fd );
+}
+
+/* Random writers on two joins, against a model.  Sizes straddle the
+   class boundaries and the least size worth remembering; more accounts
+   than a join remembers, so entries get replaced. */
+
+static void
+test_resident_staging_random( void ) {
+# define N (12UL)
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, 1024UL, 64UL, 65536UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 7U, 0UL ) );
+  static ulong const szs[] = { 0UL, 165UL, 4095UL, 4096UL, 8192UL, 8193UL, 32768UL, 32769UL, 131072UL, 131073UL, 300000UL };
+  ulong sz[ N ] = {0}; uchar tag[ N ] = {0}; int live[ N ] = {0};
+  uchar keys[ N ][ 32 ];
+  for( ulong i=0UL; i<N; i++ ) memset( keys[ i ], 0x20+(int)i, 32UL );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  ulong forks = 0UL;
+  for( ulong r=0UL; r<10000UL; r++ ) {
+    if( FD_UNLIKELY( !fd_rng_ulong_roll( rng, 250UL ) && forks<40UL ) ) { f = fd_accdb_attach_child( j[ 0 ], f ); forks++; }
+    fd_accdb_t *  accdb = j[ !fd_rng_uint_roll( rng, 6U ) ];
+    uchar const * pks[ 3 ]; int wr[ 3 ]; ulong idx[ 3 ]; fd_acc_t acc[ 3 ];
+    ulong cnt = 1UL+fd_rng_ulong_roll( rng, 3UL );
+    ulong hot = fd_rng_ulong_roll( rng, 2UL ) ? 0UL : fd_rng_ulong_roll( rng, N );
+    for( ulong i=0UL; i<cnt; i++ ) { idx[ i ] = ( hot+i*3UL )%N; pks[ i ] = keys[ idx[ i ] ]; wr[ i ] = !!fd_rng_uint_roll( rng, 5U ); }
+    fd_accdb_acquire( accdb, f, cnt, pks, wr, acc );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      ulong n = idx[ i ];
+      FD_TEST( acc[ i ].data_len==( live[ n ] ? sz[ n ] : 0UL ) );
+      for( ulong k=0UL; k<acc[ i ].data_len; k++ ) FD_TEST( acc[ i ].data[ k ]==(uchar)( tag[ n ]+k*31UL ) );
+      if( !wr[ i ] ) continue;
+      int   commit = !!fd_rng_uint_roll( rng, 5U );
+      ulong nsz    = fd_rng_uint_roll( rng, 4U ) && live[ n ] ? sz[ n ] : szs[ fd_rng_ulong_roll( rng, sizeof(szs)/sizeof(szs[0]) ) ];
+      uchar ntag   = (uchar)fd_rng_uint( rng );
+      int   nlive  = !!fd_rng_uint_roll( rng, 40U );
+      for( ulong k=0UL; k<nsz; k++ ) acc[ i ].data[ k ] = (uchar)( ntag+k*31UL );
+      acc[ i ].data_len = nsz;
+      acc[ i ].lamports = (ulong)nlive;
+      acc[ i ].commit   = commit;
+      if( commit ) { sz[ n ] = nsz; tag[ n ] = ntag; live[ n ] = nlive; }
+    }
+    fd_accdb_release( accdb, cnt, acc );
+    if( !( r&63UL ) ) drain_background( j[ 0 ] );
+  }
+  FD_TEST( fd_accdb_metrics( j[ 0 ] )->bytes_resident && fd_accdb_metrics( j[ 1 ] )->bytes_resident );
+  FD_LOG_NOTICE(( "resident %lu MB, copied %lu MB", fd_accdb_metrics( j[ 0 ] )->bytes_resident>>20, fd_accdb_metrics( j[ 0 ] )->bytes_copied>>20 ));
+  fd_rng_delete( fd_rng_leave( rng ) );
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+# undef N
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3620,6 +3826,10 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_free_lists ..." ));
   test_free_lists();
+  FD_LOG_NOTICE(( "test_resident_staging ..." ));
+  test_resident_staging();
+  FD_LOG_NOTICE(( "test_resident_staging_random ..." ));
+  test_resident_staging_random();
   FD_LOG_NOTICE(( "test_free_lists_evict ..." ));
   test_free_lists_evict();
   FD_LOG_NOTICE(( "test_preevict_handoff ..." ));

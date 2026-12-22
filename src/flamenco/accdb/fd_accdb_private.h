@@ -769,6 +769,10 @@ struct fd_accdb_shmem_private {
     ulong head; /* bump alloc head */
   } delta;
 
+  /* Counts fd_accdb_reset calls.  A reset restarts line seqs, so what a
+     join remembers about seqs is void across one. */
+  ulong cache_reset_cnt;
+
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
 

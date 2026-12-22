@@ -66,6 +66,7 @@ struct fd_accdb_metrics {
   ulong      copy_ops;
 
   ulong      bytes_copied;
+  ulong      bytes_resident;  /* bytes a writable acquire did not have to copy */
 
   fd_histf_t disk_read_duration[1];
   fd_histf_t disk_write_duration[1];
