@@ -220,17 +220,18 @@ typedef struct fd_vm_trjitt_scratch fd_vm_trjitt_scratch_t;
 #define FD_TRJITT_STORE_OPEN    (32768UL)
 #define FD_TRJITT_STORE_STEP    (4096UL)
 
-/* How much of its stack and heap a program used lately, by the address
-   of its rodata.  A hint: a wrong one costs a callback, or zeroing more
+/* How much of its stack and heap a program used the last time it ran an
+   instruction of the same kind (the first byte of the data), by the
+   address of its rodata.  A hint: a wrong one costs a callback, or zeroing more
    than necessary. */
 struct fd_vm_trjitt_open_memo {
-  uchar const * rodata;
+  ulong         key;  /* trjitt_open_key */
   uint          stack_open;
   uint          heap_open;
 };
 typedef struct fd_vm_trjitt_open_memo fd_vm_trjitt_open_memo_t;
 
-#define FD_TRJITT_OPEN_MEMO_CNT (256UL) /* power of 2 */
+#define FD_TRJITT_OPEN_MEMO_CNT (1024UL) /* power of 2 */
 
 #define FD_TRJITT_DIGEST_MEMO_SETS (512U)
 #define FD_TRJITT_DIGEST_MEMO_MASK (FD_TRJITT_DIGEST_MEMO_SETS - 1U)
@@ -2299,28 +2300,34 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
  * violations, account growth, the first write to an account.
  * ============================================================================ */
 
-/* Finds the calling thread's memo of the program */
+/* The program and the kind of instruction v is about to run.  User
+   addresses are below 2^47. */
+static inline ulong
+trjitt_open_key( fd_vm_t const * v ) {
+  fd_instr_info_t const * instr = v->instr_ctx ? v->instr_ctx->instr : NULL;
+  return (ulong)v->rodata ^ ( ( instr && instr->data_sz ? (ulong)instr->data[ 0 ] + 1UL : 0UL )<<48 );
+}
+
+/* Finds the calling thread's memo for key */
 static inline fd_vm_trjitt_open_memo_t *
 trjitt_open_memo( fd_vm_trjitt_tls_t * tls,
-                  uchar const *        rodata ) {
-  fd_vm_trjitt_open_memo_t * m = &tls->open_memo[ fd_ulong_hash( (ulong)rodata ) & ( FD_TRJITT_OPEN_MEMO_CNT-1UL ) ];
-  if( FD_UNLIKELY( m->rodata != rodata ) ) {
-    m->rodata     = rodata;
+                  ulong                key ) {
+  fd_vm_trjitt_open_memo_t * m = &tls->open_memo[ fd_ulong_hash( key ) & ( FD_TRJITT_OPEN_MEMO_CNT-1UL ) ];
+  if( FD_UNLIKELY( m->key != key ) ) {
+    m->key        = key;
     m->stack_open = (uint)FD_TRJITT_STORE_OPEN;
     m->heap_open  = (uint)FD_TRJITT_STORE_OPEN;
   }
   return m;
 }
 
-/* What to open next time.  used is the end of what this run left
-   nonzero, opened what it extended the open part to, or 0.  Shrinks
-   slowly: programs do different things from call to call. */
+/* What to open next time: used is the end of what this run left nonzero,
+   opened what it extended the open part to, or 0.  A callback costs
+   about as much as looking at one step too many after every run. */
 static inline uint
-trjitt_open_next( uint  open,
-                  ulong used,
+trjitt_open_next( ulong used,
                   ulong opened ) {
-  uint need = (uint)fd_ulong_align_up( fd_ulong_max( used, opened ), FD_TRJITT_STORE_STEP );
-  return need >= open ? need : open - (uint)fd_ulong_align_up( ( open-need )/4U, FD_TRJITT_STORE_STEP );
+  return (uint)fd_ulong_align_up( fd_ulong_max( used, opened ), FD_TRJITT_STORE_STEP );
 }
 
 /* Marks stack or heap bytes below end as open to stores (see
@@ -2839,7 +2846,8 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 #else
   int  const bounded    = 0;
 #endif
-  fd_vm_trjitt_open_memo_t * memo = bounded ? trjitt_open_memo( tls, v->rodata ) : NULL;
+  ulong const open_key = trjitt_open_key( v );
+  fd_vm_trjitt_open_memo_t * memo = bounded ? trjitt_open_memo( tls, open_key ) : NULL;
   ulong const stack_open = bounded ? fd_ulong_min( memo->stack_open, stack_sz ) : stack_sz;
   ulong const heap_open  = bounded ? fd_ulong_min( memo->heap_open,  heap_sz  ) : heap_sz;
   if( FD_LIKELY( bounded ) ) {
@@ -2983,11 +2991,11 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 #endif
     ulong stack_used = trjitt_clean_zero_aligned( sc->stack, stack_dirty );
     ulong heap_used  = trjitt_clean_zero_aligned( sc->heap,  heap_dirty  );
-    if( FD_LIKELY( bounded && memo->rodata == v->rodata ) ) { /* a program it invoked may have taken the entry */
+    if( FD_LIKELY( bounded && memo->key == open_key ) ) { /* a program it invoked may have taken the entry */
       ulong stack_ext = fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] );
       ulong heap_ext  = fd_ulong_max( inv.ctx.heap_wlen,  v->region_st_sz[ FD_VM_HEAP_REGION  ] );
-      memo->stack_open = trjitt_open_next( (uint)stack_open, stack_used, stack_ext > stack_open ? stack_ext : 0UL );
-      memo->heap_open  = trjitt_open_next( (uint)heap_open,  heap_used,  heap_ext  > heap_open  ? heap_ext  : 0UL );
+      memo->stack_open = trjitt_open_next( stack_used, stack_ext > stack_open ? stack_ext : 0UL );
+      memo->heap_open  = trjitt_open_next( heap_used,  heap_ext  > heap_open  ? heap_ext  : 0UL );
     }
     tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
     tls->stat_scratch_bytes       += stack_dirty + heap_dirty;
