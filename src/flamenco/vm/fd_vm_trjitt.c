@@ -206,6 +206,14 @@ typedef struct fd_vm_trjitt_scratch fd_vm_trjitt_scratch_t;
 #define FD_TRJITT_JSTACK_LIB_SZ (8UL<<20)
 #define FD_TRJITT_JSTACK_WINDOW (8192UL)
 
+/* What a run left there is looked for from the top down.  Every guest
+   call leaves a return address at most 112 bytes below the one before,
+   and a stub that runs later, at a smaller depth, can cover some of them
+   with registers that are zero, but not more than about 200 bytes under
+   a return address of its own.  So the first GAP bytes that are zero are
+   below all of it.  A single zero word shows nothing. */
+#define FD_TRJITT_JSTACK_GAP    (512UL)
+
 /* Stack and heap bytes open to stores when a program starts, unless an
    earlier run says otherwise (see trjitt_open_memo), and the step in
    which that changes. */
@@ -2010,30 +2018,23 @@ trjitt_exec_prog( TrjittNativeCtx * ctx ) {
   inv->prog_rc = g_trjitt.fn_exec( inv->prog, ctx );
 }
 
-/* Bytes written below top, the upper end of a native stack.  Zeroes them
-   again.  ULONG_MAX if they may reach past the window. */
+/* Bytes written below top, the upper end of a native stack (aligned to
+   64 bytes).  Zeroes them again.  Looks no further down than the first
+   gap bytes that are zero, a multiple of 256; with the whole window as
+   gap, it finds the lowest byte whatever wrote it.  ULONG_MAX if they
+   may reach past the window. */
 static ulong
-trjitt_jstack_used( uchar * top ) {
-  uchar * lo = top - FD_TRJITT_JSTACK_WINDOW;
-#if defined(__AVX512F__)
-  for( ; lo < top; lo += 256UL ) {
-    __m512i const * v = (__m512i const *)lo;
-    __m512i vor = _mm512_or_si512( _mm512_or_si512( _mm512_load_si512( v     ), _mm512_load_si512( v + 1 ) ),
-                                   _mm512_or_si512( _mm512_load_si512( v + 2 ), _mm512_load_si512( v + 3 ) ) );
-    if( _mm512_test_epi64_mask( vor, vor ) ) break;
+trjitt_jstack_used( uchar * top,
+                    ulong   gap ) {
+  ulong line = 0UL; /* from the lowest chunk that is not zero up to top */
+  for( ulong at = 256UL; at <= FD_TRJITT_JSTACK_WINDOW && at - line <= gap; at += 256UL ) {
+    ulong const * w   = (ulong const *)( top - at );
+    ulong         any = 0UL;
+    for( ulong k = 0UL; k < 32UL; k++ ) any |= w[ k ];
+    if( any ) line = at;
   }
-#elif defined(__AVX2__)
-  for( ; lo < top; lo += 128UL ) {
-    __m256i const * v = (__m256i const *)lo;
-    __m256i vor = _mm256_or_si256( _mm256_or_si256( _mm256_load_si256( v     ), _mm256_load_si256( v + 1 ) ),
-                                   _mm256_or_si256( _mm256_load_si256( v + 2 ), _mm256_load_si256( v + 3 ) ) );
-    if( !_mm256_testz_si256( vor, vor ) ) break;
-  }
-#endif
-  ulong const * p = (ulong const *)lo;
-  while( p < (ulong const *)top && !( p[0] | p[1] | p[2] | p[3] | p[4] | p[5] | p[6] | p[7] ) ) p += 8;
-  if( p == (ulong const *)top ) return 0UL;
-  ulong line = (ulong)( top - (uchar const *)p );
+  if( FD_UNLIKELY( !line ) ) return 0UL;
+  ulong const * p = (ulong const *)( top - line );
   while( !*p ) p++;
   ulong used = (ulong)( top - (uchar const *)p );
   memset( top - line, 0, line );
@@ -2141,16 +2142,20 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
 /* Native code looks up an address by trying the entry region_guess names
    for its 8 KiB page (modulo 512 pages) and searches only if the access
    is not inside that entry; it then writes what it found.  Any content
-   is safe.  This fills in the pages of a new table.  Where entries share
-   a page, the one that starts there first is kept: a program reads an
-   account's header before its data. */
+   is safe.  This fills in the first pages of every entry of a new table:
+   more would cost large accounts more than the searches it saves, and
+   take words from other accounts.  Where entries share a page, the one
+   that starts there first is kept: a program reads an account's header
+   before its data. */
+#define FD_TRJITT_GUESS_PAGES (2UL)
+
 static inline void
 trjitt_guess_regions( TrjittNativeCtx * c ) {
   TrjittExtRegion const * r = c->ext_regions_ptr;
   for( ulong i=c->ext_regions_count; i-- > 0UL; ) {
     if( FD_UNLIKELY( !r[ i ].len ) ) continue;
     ulong at  = r[ i ].vm_addr >> 13;
-    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + 511UL );
+    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + FD_TRJITT_GUESS_PAGES - 1UL );
     for( ; at<=end; at++ ) c->region_guess[ at & 511UL ] = (uint)i;
   }
 }
@@ -2359,12 +2364,20 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
     if( FD_UNLIKELY( !cnt ) ) return NULL;
     TrjittExtRegion const * r = &inv->regions[ *hint ];
     if( FD_UNLIKELY( va < r->vm_addr || va - r->vm_addr >= r->len ) ) {
-      /* The last region that starts at or below va */
-      uint at = 0U;
-      for( uint n = cnt; n > 1U; ) {
-        uint half = n >> 1;
-        at  = inv->regions[ at + half ].vm_addr <= va ? at + half : at;
-        n  -= half;
+      /* What native code last found there (see trjitt_guess_regions).
+         It names an entry of the published table, not of inv->regions. */
+      uint                    at = 0U;
+      ulong                   g  = c->region_guess[ (va >> 13) & 511UL ];
+      TrjittExtRegion const * e  = g < c->ext_regions_count ? c->ext_regions_ptr + g : NULL;
+      if( FD_LIKELY( e && va - e->vm_addr < e->len && e->region_index < cnt ) ) {
+        at = e->region_index;
+      } else {
+        /* The last region that starts at or below va */
+        for( uint n = cnt; n > 1U; ) {
+          uint half = n >> 1;
+          at  = inv->regions[ at + half ].vm_addr <= va ? at + half : at;
+          n  -= half;
+        }
       }
       r     = &inv->regions[ at ];
       *hint = at;
@@ -2951,12 +2964,16 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     ulong heap_dirty  = heap_sz;
 #if defined(__x86_64__)
     if( FD_LIKELY( bounded ) ) {
-      ulong used   = trjitt_jstack_used( sc->jstack + sc->jstack_sz );
+      /* The library's own C frames can have larger holes */
+      uchar * jtop = sc->jstack + sc->jstack_sz;
+      ulong   used = trjitt_jstack_used( jtop, direct_fn ? FD_TRJITT_JSTACK_GAP : FD_TRJITT_JSTACK_WINDOW );
       ulong frames = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
       stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
       stack_dirty = fd_ulong_min( stack_dirty, stack_sz );
       heap_dirty  = fd_ulong_max( inv.ctx.heap_wlen, v->region_st_sz[ FD_VM_HEAP_REGION ] );
       if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+        ulong jstack_at = trjitt_find_nonzero( jtop - FD_TRJITT_JSTACK_WINDOW, 0UL, FD_TRJITT_JSTACK_WINDOW );
+        if( FD_UNLIKELY( jstack_at < FD_TRJITT_JSTACK_WINDOW ) ) FD_LOG_CRIT(( "native stack written %lu bytes down, %lu found", FD_TRJITT_JSTACK_WINDOW - jstack_at, used ));
         ulong stack_at = trjitt_find_nonzero( sc->stack, stack_dirty, stack_sz );
         ulong heap_at  = trjitt_find_nonzero( sc->heap,  heap_dirty,  heap_sz  );
         if( FD_UNLIKELY( stack_at < stack_sz ) ) FD_LOG_CRIT(( "stack byte %lu dirty, bound %lu (%lu frames)", stack_at, stack_dirty, frames ));
@@ -3521,7 +3538,7 @@ trjitt_probe_frames( uint32_t flags0,
       inv.ctx.regs[ 1 ] = n;
       inv.prog          = h;
       trjitt_call_on_stack( fn ? fn : trjitt_exec_prog, &inv.ctx, top );
-      used[ variant ][ n ] = trjitt_jstack_used( top );
+      used[ variant ][ n ] = trjitt_jstack_used( top, FD_TRJITT_JSTACK_WINDOW );
       ok = !inv.prog_rc && inv.ctx.exit_code == TRJITT_HOST_EXIT_OK &&
            ( !i || ( used[ variant ][ n ] != ULONG_MAX && ( !n || used[ variant ][ n ] >= used[ variant ][ n-1UL ] ) ) );
     }
