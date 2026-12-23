@@ -206,10 +206,13 @@ What it does not do:
   find little: a router's transactions almost never take the same way
   twice (0.1% for the largest), and all other programs together could
   shorten the critical path by 3%.
-- A path that derives an address holds only for the seeds it was recorded
-  with. So swaps on PumpSwap, Pump.fun and Meteora are on paths when the
-  same wallet comes back to the same pool. Transactions that create,
-  resize or close an account are not recorded.
+- Transactions that create, resize or close an account are not recorded.
+  A path does hold for other wallets than the one it was recorded from: it
+  derives addresses when it runs, and neither the order of a message's
+  accounts nor its compute budget instructions matter. (In the runs of the
+  table above it held only for the seeds it was recorded with. On the same
+  200 slots, on a busy server, 24,382 to 32,729 transactions are on paths
+  since, and 28 to 18,549 were with the library before, run in turn.)
 - If the maker's program changes how it works, the first blocks after
   that are as slow as without the engine.
 - One chain runs at a time. Another that is ready meanwhile is executed
