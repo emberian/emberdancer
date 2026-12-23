@@ -155,15 +155,11 @@ splits it.
   is used only once it has reproduced what the runtime did with the same
   transaction, byte for byte. One in 1,024 transactions on a path is
   executed by the runtime as well, and a path that differs is dropped.
-- Before that, trjitt's certificate checker looks at the path. If it
-  accepts, a theorem says that the path does what the programs do on every
-  state its guards let through (`certifyFissionTape_sound`). That takes
-  another 80 ms on the recording thread. Of 72 paths recorded in the 200
-  slots 59 are proved. The checker does not follow inner calls; such a path
-  is used under the tests above, or with
-  `TRJITT_FISSION_STRICT_LEAN_CERT=1` not at all. Paths come into use later:
-  a replay of the 200 slots at full speed has 21,700 transactions on them
-  instead of 22,400. `TRJITT_FISSION_LEAN_CERT=0` leaves the check out.
+- Before that, trjitt's certificate checker looks at the path, the calls
+  its programs make included. A theorem says that a path it accepts does
+  what the programs do on every state the path's guards let through
+  (`certifyFissionTape_sound`). A path it does not accept is not kept. The
+  check takes about 60 ms on the recording thread.
 - Paths name the programs they go through by content. After an upgrade
   none of the old ones fits. They are all recorded anew when the epoch,
   the feature set or the rent change.
