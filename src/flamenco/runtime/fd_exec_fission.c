@@ -401,7 +401,7 @@ struct fission_prog {
   void *      prog;
   int         state;
   uint        want;    /* in shared memory: chains that stopped because it was not loaded yet */
-  fission_image_t image; /* in shared memory, under its lock: an account that held these bytes */
+  fission_image_t image; /* under the lock: an account that held these bytes */
   ulong       block;   /* the last block that named it */
 };
 typedef struct fission_prog fission_prog_t;
@@ -695,9 +695,21 @@ fission_prog_query( fission_t *             f,
   pthread_mutex_lock( &f->lock );
   for( ulong i=0UL; i<f->prog_cnt && !p; i++ ) if( fd_pubkey_eq( &f->prog[ i ].key, key ) ) p = &f->prog[ i ];
   uchar const * have = p && p->elf_sz==elf_sz ? p->elf : NULL;
+  /* The same version of the account holds the same bytes.  A program can
+     be 10 MiB, and chains ask for each of theirs again. */
+  int same = have && fission_image_eq( &p->image, image );
   if( FD_LIKELY( have ) ) p->block = f->block;
   pthread_mutex_unlock( &f->lock );
-  if( FD_LIKELY( have && !memcmp( have, elf, elf_sz ) ) ) return p;
+  if( FD_LIKELY( same ) ) {
+    if( FD_UNLIKELY( g_fission_mode==FD_EXEC_FISSION_VERIFY && memcmp( have, elf, elf_sz ) ) ) FD_LOG_ERR(( "fd_exec_fission: slot %lu: a program is taken for another one", f->bank->f.slot ));
+    return p;
+  }
+  if( FD_LIKELY( have && !memcmp( have, elf, elf_sz ) ) ) {
+    pthread_mutex_lock( &f->lock );
+    if( FD_LIKELY( p->elf==have && image->known ) ) p->image = *image;
+    pthread_mutex_unlock( &f->lock );
+    return p;
+  }
 
   uchar * copy = malloc( fd_ulong_max( elf_sz, 1UL ) );
   if( FD_UNLIKELY( !copy ) ) return NULL;
@@ -720,6 +732,7 @@ fission_prog_query( fission_t *             f,
     p->key    = *key;
     p->elf    = copy;
     p->elf_sz = elf_sz;
+    p->image  = *image;
     p->prog   = NULL;
     p->state  = FISSION_PROG_QUEUED;
     p->block  = f->block;
