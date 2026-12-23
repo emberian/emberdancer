@@ -97,6 +97,8 @@ fd_jit_harness_new( char const *                lib_path,
   h->code_rw = rw;
   h->code_rx = rx;
   h->ctl     = ctl;
+  char const * sample = getenv( "EMBERDANCER_JIT_SAMPLE" ); /* interpret one call in so many to lay code out by what runs */
+  if( sample && *sample ) h->ctl->sample = fd_cstr_to_uint( sample );
   if( store_path && *store_path ) h->store = fd_vm_jitcode_store_open( store_path, h->compiler->id, 4UL<<30 );
 
   for( uint i=0U; i<threads; i++ ) {

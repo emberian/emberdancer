@@ -34,6 +34,10 @@ variables, read once when they start:
   shared code region to one compiler.
 - `EMBERDANCER_JIT_STORE` (replay harness): file that keeps compiled code
   between runs.
+- `EMBERDANCER_JIT_SAMPLE=N` (replay harness): interpret one call in N to
+  see which blocks a program runs and lay its code out by that (default 64,
+  0: never). To learn before a timed run, replay earlier blocks with 1 into
+  the store, then time with 0.
 - `EMBERDANCER_JIT_SCRATCH_CHECK=1`: after every native run, check that
   clearing the program's stack and heap missed nothing. Aborts if it did.
 - `EMBERDANCER_VM_REPORT=1`: print call, compile and token transfer

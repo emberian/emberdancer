@@ -75,6 +75,12 @@ FD_PROTOTYPES_BEGIN
 int
 fd_vm_exec_notrace_interp( fd_vm_t * vm );
 
+/* The same, and lists the starts of the blocks it enters in run->start.
+   A call of another program from inside vm must not end up here again. */
+int
+fd_vm_exec_blocks_interp( fd_vm_t *             vm,
+                          fd_vm_jitcode_run_t * run );
+
 /* Execute vm without a progcache record (used by fd_vm_exec_notrace and
    standalone VM unit tests). Hashes bytecode + configuration on lookup when
    trjitt is active, or delegates to fd_vm_exec_notrace_interp. */

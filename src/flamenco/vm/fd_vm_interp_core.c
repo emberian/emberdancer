@@ -111,6 +111,7 @@
 
 # define INTERP_BRANCH_END                                     \
     pc++;                                                      \
+    INTERP_BLOCK_ENTER;                                        \
     pc_bias          = pc;                                     \
     block_text_limit = fd_ulong_min( text_cnt, pc+cu+cu+1UL ); \
     INTERP_NEXT
@@ -176,6 +177,12 @@
    inline TLB (slot 4 caches the active MRU input sub-region via
    region_voff[4] and pre-biased region_haddr[4] = haddr - voff);
    non-NULL haddr is guaranteed on the fast path. */
+
+# ifdef FD_VM_INTERP_BLOCKS_ENABLED
+# define INTERP_BLOCK_ENTER fd_vm_block_enter( run, pc )
+# else
+# define INTERP_BLOCK_ENTER do {} while(0)
+# endif
 
 # ifdef FD_VM_INTERP_MVCC_TRACKING_ENABLED
 # define INTERP_MVCC_TRACK( region, haddr, sz, is_wr ) \
@@ -243,6 +250,7 @@
 # define INTERP_JMP(opcode, cond) \
   INTERP_BRANCH_BEGIN(opcode) if( cond ) { pc += INS_OFF; __asm__(""); } INTERP_BRANCH_END
 
+  INTERP_BLOCK_ENTER;
   goto interp_exec;
 interp_exec:
   if( FD_UNLIKELY( pc>=block_text_limit ) ) goto sigtext_or_sigcost;
@@ -633,6 +641,7 @@ interp_halt:
 # undef INTERP_STACK_PUSH
 # undef INTERP_FAULT
 # undef INTERP_BRANCH_END
+# undef INTERP_BLOCK_ENTER
 # undef INTERP_BRANCH_BEGIN
 # undef INTERP_LDDW_EXTRA
 # undef INTERP_INSTR_END

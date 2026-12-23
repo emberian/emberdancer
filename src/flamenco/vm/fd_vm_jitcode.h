@@ -36,6 +36,13 @@
    boundary) share one directory entry, found by a SHA-256 over
    everything the compiler is given.
 
+   Layout: which blocks of a program run decides where they go in its
+   native code.  Executors run a few calls of a program in the
+   interpreter, note the blocks they enter and pass the list on.  The
+   compiler collects these lists per program and compiles the program
+   again with the usual blocks of each kind of instruction together.
+   The lists are hints: code compiled from any of them does the same.
+
    Reclamation: executors bracket every lookup and the native call it
    leads to with fd_vm_jitcode_enter / leave.  A compiler that evicts an
    entry or replaces its code first makes it unreachable (new generation
@@ -52,6 +59,22 @@
 
 #define FD_VM_JITCODE_TIER_QUICK (1U)
 #define FD_VM_JITCODE_TIER_FULL  (2U)
+#define FD_VM_JITCODE_PROFILE    (3U)  /* in the store: a block profile, no code */
+
+/* Runs a layout is made from: a first one early, a second one from more
+   kinds of instruction.  Before the first, one call in ctl->sample is
+   interpreted, between them one in SAMPLE_RARE times as many.  An
+   interpreted call takes several times as long as a native one, so the
+   default costs a program a few percent until its first layout and next
+   to nothing after it. */
+#define FD_VM_JITCODE_LAYOUT_RUNS_0  (32U)
+#define FD_VM_JITCODE_LAYOUT_RUNS_1  (128U)
+#define FD_VM_JITCODE_SAMPLE_DEFAULT (64U)
+#define FD_VM_JITCODE_SAMPLE_RARE    (8U)
+
+#define FD_VM_JITCODE_RUN_BLOCK_MAX (2032UL)
+#define FD_VM_JITCODE_RUN_DEPTH     (32UL)
+#define FD_VM_JITCODE_SVC_MAX       (4UL)
 
 /* What the compiler does with a program: compile it Quick on first
    sight and Full once it is hot, or always one of the two. */
@@ -93,6 +116,7 @@ struct fd_vm_jitcode_stats {
   ulong rejects;
   ulong shared_hits;     /* requests served by code another record already had */
   ulong store_hits;      /* programs taken from the on-disk store             */
+  ulong layouts;         /* programs compiled again, laid out by a profile    */
   ulong stale_requests;  /* the record was recycled before or while compiling  */
   ulong evictions;
   ulong code_bytes;      /* machine code live in the region */
@@ -141,13 +165,34 @@ struct __attribute__((aligned(128))) fd_vm_jitcode_ring {
 };
 typedef struct fd_vm_jitcode_ring fd_vm_jitcode_ring_t;
 
+/* The blocks one interpreted call entered, each once, in the order of
+   first entry. */
+struct __attribute__((aligned(128))) fd_vm_jitcode_run {
+  ulong seq;
+  uint  rec_idx;      /* these three as in fd_vm_jitcode_req_t */
+  uint  native;
+  uint  syscall_set;
+  uint  kind;         /* first byte of the instruction data, 256 without data */
+  uint  cnt;
+  uint  start[ FD_VM_JITCODE_RUN_BLOCK_MAX ];
+};
+typedef struct fd_vm_jitcode_run fd_vm_jitcode_run_t;
+
+struct __attribute__((aligned(128))) fd_vm_jitcode_run_ring {
+  ulong               head __attribute__((aligned(128)));
+  ulong               tail __attribute__((aligned(128)));
+  fd_vm_jitcode_run_t run[ FD_VM_JITCODE_RUN_DEPTH ];
+};
+typedef struct fd_vm_jitcode_run_ring fd_vm_jitcode_run_ring_t;
+
 struct fd_vm_jitcode_heat {
   uint  calls;
   uint  ref;          /* used since the eviction clock last passed */
   uint  promo;        /* a Full compile was requested              */
-  uint  _pad;
+  uint  sample;       /* interpret one call in so many, 0: none    */
   ulong cu;
-  ulong _pad1;
+  uint  sampled;      /* calls counted for sample                  */
+  uint  _pad;
 };
 typedef struct fd_vm_jitcode_heat fd_vm_jitcode_heat_t;
 
@@ -164,6 +209,10 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   fd_vm_jitcode_reader_t reader[ FD_VM_JITCODE_READER_MAX ];
   fd_vm_jitcode_ring_t   ring[ 2 ]; /* 0: first compile, 1: promotion */
   fd_vm_jitcode_heat_t   heat[ FD_VM_JITCODE_ENTRY_MAX ];
+  uint                   svc_cnt;   /* compilers that collect runs */
+  uint                   sample;    /* interpret one call in so many to see its blocks, 0: none.  Set
+                                       it after fd_vm_jitcode_ctl_new and before compilers join. */
+  fd_vm_jitcode_run_ring_t runs[ FD_VM_JITCODE_SVC_MAX ]; /* a program's runs all go to one of them */
 };
 typedef struct fd_vm_jitcode_ctl fd_vm_jitcode_ctl_t;
 
@@ -230,6 +279,28 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t *     exec,
                    ulong                      idx,
                    ulong                      cu );
 
+/* fd_vm_jitcode_sample returns 1 if this call of the program at idx
+   should be interpreted to see which blocks it enters. */
+static inline int
+fd_vm_jitcode_sample( fd_vm_jitcode_exec_t * exec,
+                      ulong                  idx ) {
+  fd_vm_jitcode_heat_t * h     = &exec->ctl->heat[ idx ];
+  uint                   every = __atomic_load_n( &h->sample, __ATOMIC_RELAXED );
+  if( FD_LIKELY( !every ) ) return 0;
+  return !( __atomic_fetch_add( &h->sampled, 1U, __ATOMIC_RELAXED ) % every );
+}
+
+/* fd_vm_jitcode_run_push hands run, with kind, cnt and start filled in,
+   to the compiler that collects runs of the program at idx.  Dropped if
+   its queue is full. */
+void
+fd_vm_jitcode_run_push( fd_vm_jitcode_exec_t *      exec,
+                        fd_progcache_rec_t const *  rec,
+                        ulong                       rec_idx,
+                        uint                        syscall_set,
+                        ulong                       idx,
+                        fd_vm_jitcode_run_t const * run );
+
 /* Compiler side ******************************************************/
 
 /* A program as the compiler sees it. */
@@ -242,6 +313,8 @@ struct fd_vm_jitcode_prog {
   uint          syscall_set;
   uint const *  func_pairs;      /* (key, pc) of every call target, sbpf_version<3 */
   ulong         func_pairs_cnt;
+  uint const *  order;           /* starts of the blocks to place first, a hint */
+  ulong         order_cnt;
 };
 typedef struct fd_vm_jitcode_prog fd_vm_jitcode_prog_t;
 
@@ -251,6 +324,15 @@ typedef struct fd_vm_jitcode_prog fd_vm_jitcode_prog_t;
 struct fd_vm_jitcode_compiler {
   void * (* compile)( void * ctx, fd_vm_jitcode_prog_t const * prog, uint tier, uchar const ** code, ulong * code_sz );
   void   (* free   )( void * ctx, void * handle );
+  /* Block profiles.  All NULL: the compiler has none and no calls are
+     sampled.  As trjitt_profile_* in trjitt_host.h. */
+  void * (* profile_new    )( void );
+  void   (* profile_free   )( void * profile );
+  int    (* profile_add_run)( void * profile, uint kind, uint const * start, uint cnt );
+  uint   (* profile_runs   )( void const * profile );
+  long   (* profile_order  )( void const * profile, uint * out, ulong cap );
+  ulong  (* profile_write  )( void const * profile, uint * out, ulong cap );
+  void * (* profile_read   )( uint const * in, ulong cnt );
   void *    ctx;
   uint      frame_base; /* see fd_vm_jitcode_t */
   uint      frame_sz;
@@ -260,7 +342,8 @@ typedef struct fd_vm_jitcode_compiler fd_vm_jitcode_compiler_t;
 
 /* On-disk store of compiled code, so that a restart does not compile
    again.  A log of (key, tier, code) records, valid for one compiler id
-   and discarded when that changes. */
+   and discarded when that changes.  Block profiles are kept in the same
+   log and outlive a change of the compiler. */
 struct fd_vm_jitcode_store;
 typedef struct fd_vm_jitcode_store fd_vm_jitcode_store_t;
 
@@ -292,6 +375,10 @@ struct fd_vm_jitcode_svc {
   uchar *                          code_buf; /* code read from the store */
   ulong                            code_buf_sz;
   ulong                            poll_cnt;
+  ulong                            run_ring; /* this compiler's, ULONG_MAX if it collects no runs */
+  struct fd_vm_jitcode_prof *      prof;     /* by directory index */
+  uint *                           order;
+  ulong                            order_max;
 };
 typedef struct fd_vm_jitcode_svc fd_vm_jitcode_svc_t;
 
@@ -317,7 +404,7 @@ ulong
 fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc );
 
 /* fd_vm_jitcode_svc_poll serves at most one request, first compiles
-   before promotions except for every eighth.  Returns 1 if it served one, 0 if there was none. */
+   before promotions except for every eighth, and new layouts last.  Returns 1 if it served one, 0 if there was none. */
 int
 fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc );
 

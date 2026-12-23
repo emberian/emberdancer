@@ -91,6 +91,10 @@ fd_vm_jitcode_ctl_new( void * mem ) {
   for( ulong r=0UL; r<2UL; r++ ) {
     for( ulong i=0UL; i<FD_VM_JITCODE_RING_DEPTH; i++ ) ctl->ring[ r ].req[ i ].seq = i;
   }
+  for( ulong r=0UL; r<FD_VM_JITCODE_SVC_MAX; r++ ) {
+    for( ulong i=0UL; i<FD_VM_JITCODE_RUN_DEPTH; i++ ) ctl->runs[ r ].run[ i ].seq = i;
+  }
+  ctl->sample = FD_VM_JITCODE_SAMPLE_DEFAULT;
   __atomic_store_n( &ctl->magic, FD_VM_JITCODE_CTL_MAGIC, __ATOMIC_RELEASE );
   return mem;
 }
@@ -257,6 +261,35 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t *     exec,
   }
 }
 
+void
+fd_vm_jitcode_run_push( fd_vm_jitcode_exec_t *      exec,
+                        fd_progcache_rec_t const *  rec,
+                        ulong                       rec_idx,
+                        uint                        syscall_set,
+                        ulong                       idx,
+                        fd_vm_jitcode_run_t const * run ) {
+  fd_vm_jitcode_ctl_t * ctl = exec->ctl;
+  ulong cnt = fd_ulong_min( __atomic_load_n( &ctl->svc_cnt, __ATOMIC_ACQUIRE ), FD_VM_JITCODE_SVC_MAX );
+  if( FD_UNLIKELY( !cnt || !run->cnt ) ) return;
+  fd_vm_jitcode_run_ring_t * ring = &ctl->runs[ idx%cnt ];
+  ulong pos = __atomic_load_n( &ring->tail, __ATOMIC_RELAXED );
+  fd_vm_jitcode_run_t * r;
+  for(;;) {
+    r = &ring->run[ pos % FD_VM_JITCODE_RUN_DEPTH ];
+    long diff = (long)( __atomic_load_n( &r->seq, __ATOMIC_ACQUIRE )-pos );
+    if( FD_UNLIKELY( diff<0L ) ) return;
+    if( diff ) { pos = __atomic_load_n( &ring->tail, __ATOMIC_RELAXED ); continue; }
+    if( __atomic_compare_exchange_n( &ring->tail, &pos, pos+1UL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) break;
+  }
+  r->rec_idx     = (uint)rec_idx;
+  r->native      = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
+  r->syscall_set = syscall_set;
+  r->kind        = run->kind;
+  r->cnt         = run->cnt;
+  memcpy( r->start, run->start, (ulong)run->cnt*sizeof(uint) );
+  __atomic_store_n( &r->seq, pos+1UL, __ATOMIC_RELEASE );
+}
+
 /* Compiler side: code pages ******************************************/
 
 static inline ulong *
@@ -389,6 +422,14 @@ code_place( fd_vm_jitcode_t *     code,
 
 /* Compiler side: requests ********************************************/
 
+/* What a compiler knows about the blocks of the program at a directory
+   index.  gen tells whether it is still the same program. */
+struct fd_vm_jitcode_prof {
+  void * profile;
+  uint   gen;
+  uint   laid; /* runs behind the layout of the current code */
+};
+
 fd_vm_jitcode_svc_t *
 fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
                         fd_vm_jitcode_t *                code,
@@ -402,12 +443,23 @@ fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
   }
   code->frame_base = compiler->frame_base;
   __atomic_store_n( &code->frame_sz, compiler->frame_sz, __ATOMIC_RELEASE );
-  *svc = (fd_vm_jitcode_svc_t){ .code=code, .ctl=ctl, .progcache=progcache, .compiler=compiler, .store=store };
+  *svc = (fd_vm_jitcode_svc_t){ .code=code, .ctl=ctl, .progcache=progcache, .compiler=compiler, .store=store, .run_ring=ULONG_MAX };
+  if( compiler->profile_new && code->policy!=FD_VM_JITCODE_POLICY_QUICK ) {
+    svc->prof = calloc( FD_VM_JITCODE_ENTRY_MAX, sizeof(struct fd_vm_jitcode_prof) );
+    if( FD_UNLIKELY( !svc->prof ) ) return svc; /* compiles without layouts */
+    uint cnt = __atomic_load_n( &ctl->svc_cnt, __ATOMIC_RELAXED );
+    while( cnt<FD_VM_JITCODE_SVC_MAX ) {
+      if( __atomic_compare_exchange_n( &ctl->svc_cnt, &cnt, cnt+1U, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) { svc->run_ring = cnt; break; }
+    }
+  }
   return svc;
 }
 
 void
 fd_vm_jitcode_svc_fini( fd_vm_jitcode_svc_t * svc ) {
+  if( svc->prof ) for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) svc->compiler->profile_free( svc->prof[ i ].profile );
+  free( svc->prof );
+  free( svc->order );
   free( svc->buf );
   free( svc->code_buf );
   memset( svc, 0, sizeof(fd_vm_jitcode_svc_t) );
@@ -584,39 +636,129 @@ store_get( fd_vm_jitcode_svc_t * svc,
            uchar const **        code,
            ulong *               code_sz );
 
-static void
-store_put( fd_vm_jitcode_store_t *      store,
-           fd_vm_jitcode_prog_t const * prog,
-           uchar const                  key[ static 32 ],
-           uint                         tier,
-           uchar const *                code,
-           ulong                        code_sz );
 
-/* Machine code for prog from the store or the compiler.  *out_handle is
-   non-NULL if it must be freed. */
+static void
+store_put_blob( fd_vm_jitcode_store_t *      store,
+                fd_vm_jitcode_prog_t const * prog,
+                uchar const                  key[ static 32 ],
+                uint                         tier,
+                void const *                 blob,
+                ulong                        blob_sz,
+                uint                         laid,
+                int                          again );
+
+static uint
+store_laid( fd_vm_jitcode_store_t const * store,
+            uchar const                   key[ static 32 ] );
+
+/* The profile kept for the program with this key, NULL if none. */
+static void *
+profile_get( fd_vm_jitcode_svc_t * svc,
+             uchar const           key[ static 32 ] ) {
+  uchar const * src;
+  ulong         sz;
+  if( !svc->prof || !store_get( svc, key, FD_VM_JITCODE_PROFILE, &src, &sz ) ) return NULL;
+  /* A record's code starts 104 bytes into an aligned buffer */
+  return svc->compiler->profile_read( (uint const *)fd_type_pun_const( src ), sz/sizeof(uint) );
+}
+
+/* Points prog->order at the layout profile asks for. */
+static void
+profile_apply( fd_vm_jitcode_svc_t *  svc,
+               fd_vm_jitcode_prog_t * prog,
+               void const *           profile ) {
+  prog->order     = NULL;
+  prog->order_cnt = 0UL;
+  if( !profile ) return;
+  long cnt = svc->compiler->profile_order( profile, svc->order, svc->order_max );
+  if( FD_UNLIKELY( cnt>(long)svc->order_max ) ) {
+    uint * order = realloc( svc->order, (ulong)cnt*sizeof(uint) );
+    if( FD_UNLIKELY( !order ) ) return;
+    svc->order     = order;
+    svc->order_max = (ulong)cnt;
+    cnt = svc->compiler->profile_order( profile, svc->order, svc->order_max );
+  }
+  if( FD_UNLIKELY( cnt<=0L ) ) return;
+  prog->order     = svc->order;
+  prog->order_cnt = (ulong)cnt;
+}
+
+/* The next layout needs this many runs, 0 if there is none to come. */
+static inline uint
+layout_next( uint laid ) {
+  return laid<FD_VM_JITCODE_LAYOUT_RUNS_0 ? FD_VM_JITCODE_LAYOUT_RUNS_0 :
+         laid<FD_VM_JITCODE_LAYOUT_RUNS_1 ? FD_VM_JITCODE_LAYOUT_RUNS_1 : 0U;
+}
+
+/* Takes profile, or NULL, as what is known about the program of entry e,
+   whose code is laid out for all of its runs, and sets how often
+   executors sample it.  Entries that other compilers collect runs for
+   are only given a rate. */
+static void
+prof_set( fd_vm_jitcode_svc_t *         svc,
+          fd_vm_jitcode_entry_t const * e,
+          uint                          gen,
+          void *                        profile ) {
+  if( !svc->prof ) return;
+  ulong idx  = (ulong)( e-svc->code->entry );
+  uint  laid = profile ? svc->compiler->profile_runs( profile ) : 0U;
+  struct fd_vm_jitcode_prof * p = &svc->prof[ idx ];
+  if( FD_LIKELY( p->profile!=profile ) ) svc->compiler->profile_free( p->profile );
+  *p = (struct fd_vm_jitcode_prof){ .profile=profile, .gen=gen, .laid=laid };
+  uint sample = !layout_next( laid ) ? 0U : laid<FD_VM_JITCODE_LAYOUT_RUNS_0 ? svc->ctl->sample : FD_VM_JITCODE_SAMPLE_RARE*svc->ctl->sample;
+  __atomic_store_n( &svc->ctl->heat[ idx ].sample, sample, __ATOMIC_RELAXED );
+}
+
+/* Whether stored Full code is worth replacing now that runs of the
+   program were seen. */
+static inline int
+layout_stale( fd_vm_jitcode_store_t const * store,
+              uchar const                   key[ static 32 ],
+              uint                          runs ) {
+  return runs>=4U && runs>=2U*store_laid( store, key );
+}
+
+/* Keeps profile for the program with this key. */
+static void
+profile_put( fd_vm_jitcode_svc_t *        svc,
+             fd_vm_jitcode_prog_t const * prog,
+             uchar const                  key[ static 32 ],
+             void const *                 profile ) {
+  ulong  cnt  = svc->compiler->profile_write( profile, NULL, 0UL );
+  uint * blob = malloc( cnt*sizeof(uint) );
+  if( FD_UNLIKELY( !blob ) ) return;
+  svc->compiler->profile_write( profile, blob, cnt );
+  store_put_blob( svc->store, prog, key, FD_VM_JITCODE_PROFILE, blob, cnt*sizeof(uint), 0U, 1 );
+  free( blob );
+}
+
+/* Machine code for prog, laid out by runs runs, from the store or the
+   compiler.  *out_handle is non-NULL if it must be freed. */
 static int
 obtain( fd_vm_jitcode_svc_t *        svc,
         fd_vm_jitcode_prog_t const * prog,
+        uint                         runs,
         uchar const                  key[ static 32 ],
         uint                         tier,
         uchar const **               out_code,
         ulong *                      out_sz,
         void **                      out_handle ) {
   *out_handle = NULL;
-  if( store_get( svc, key, tier, out_code, out_sz ) ) {
+  int stale = svc->store && tier==FD_VM_JITCODE_TIER_FULL && layout_stale( svc->store, key, runs );
+  if( !stale && store_get( svc, key, tier, out_code, out_sz ) ) {
     __atomic_fetch_add( &svc->code->stats.store_hits, 1UL, __ATOMIC_RELAXED );
     return 1;
   }
   void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
   if( FD_UNLIKELY( !h ) ) return 0;
   __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );
-  if( svc->store ) store_put( svc->store, prog, key, tier, *out_code, *out_sz );
+  if( svc->store ) store_put_blob( svc->store, prog, key, tier, *out_code, *out_sz, tier==FD_VM_JITCODE_TIER_FULL ? runs : 0U, stale );
   *out_handle = h;
   return 1;
 }
 
-/* Replaces the Quick code of live entry e by Full code.  Caller holds
-   the lock. */
+/* Replaces the code of live entry e by Full code.  Caller holds the
+   lock. */
 static void
 dir_promote( fd_vm_jitcode_t *       code,
              fd_vm_jitcode_ctl_t *   ctl,
@@ -679,20 +821,25 @@ serve_first( fd_vm_jitcode_svc_t *       svc,
 
   uchar const * src;
   ulong         sz;
-  void *        handle = NULL;
-  uint          tier   = code->policy==FD_VM_JITCODE_POLICY_FULL ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+  void *        handle  = NULL;
+  uint          tier    = code->policy==FD_VM_JITCODE_POLICY_FULL ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+  void *        profile = profile_get( svc, key ); /* read before the code: both use one buffer */
+  uint          runs    = profile ? svc->compiler->profile_runs( profile ) : 0U;
+  profile_apply( svc, prog, profile );
   int           ok;
-  if( code->policy==FD_VM_JITCODE_POLICY_TIERED && store_get( svc, key, FD_VM_JITCODE_TIER_FULL, &src, &sz ) ) {
+  if( code->policy==FD_VM_JITCODE_POLICY_TIERED && !( svc->store && layout_stale( svc->store, key, runs ) ) &&
+      store_get( svc, key, FD_VM_JITCODE_TIER_FULL, &src, &sz ) ) {
     /* Full code from an earlier run beats compiling Quick now */
     __atomic_fetch_add( &code->stats.store_hits, 1UL, __ATOMIC_RELAXED );
     tier = FD_VM_JITCODE_TIER_FULL;
     ok   = 1;
   } else {
-    ok = obtain( svc, prog, key, tier, &src, &sz, &handle );
+    ok = obtain( svc, prog, runs, key, tier, &src, &sz, &handle );
   }
   if( FD_UNLIKELY( !ok ) ) {
     __atomic_fetch_add( &code->stats.rejects, 1UL, __ATOMIC_RELAXED );
     answer( svc, req, FD_VM_JITCODE_NATIVE_REJECTED );
+    if( profile ) svc->compiler->profile_free( profile );
     return;
   }
 
@@ -701,10 +848,13 @@ serve_first( fd_vm_jitcode_svc_t *       svc,
   if( FD_UNLIKELY( e ) ) {
     answer_shared( svc, req, e );
     if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
+    if( profile ) svc->compiler->profile_free( profile );
     return;
   }
   e = dir_insert( code, svc->ctl, prog, key, tier, src, sz );
   uint native = e ? native_ready( (ulong)( e-code->entry ), e->gen ) : FD_VM_JITCODE_NATIVE_REJECTED;
+  if( FD_LIKELY( e ) ) prof_set( svc, e, e->gen, profile );
+  else if( profile )   svc->compiler->profile_free( profile );
   fd_rwlock_unwrite( &code->lock );
   if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
   answer( svc, req, native );
@@ -731,7 +881,11 @@ serve_promotion( fd_vm_jitcode_svc_t *       svc,
   uchar const * src;
   ulong         sz;
   void *        handle;
-  if( FD_UNLIKELY( !obtain( svc, prog, key, FD_VM_JITCODE_TIER_FULL, &src, &sz, &handle ) ) ) return; /* stays Quick; promo stays set */
+  struct fd_vm_jitcode_prof * p = svc->prof ? &svc->prof[ idx ] : NULL;
+  void const * profile = p && p->gen==gen ? p->profile : NULL;
+  uint         runs    = profile ? svc->compiler->profile_runs( profile ) : 0U;
+  profile_apply( svc, prog, profile );
+  if( FD_UNLIKELY( !obtain( svc, prog, runs, key, FD_VM_JITCODE_TIER_FULL, &src, &sz, &handle ) ) ) return; /* stays Quick; promo stays set */
 
   fd_rwlock_write( &code->lock );
   if( FD_LIKELY( e->live && e->gen==gen && e->tier==FD_VM_JITCODE_TIER_QUICK && !memcmp( e->key, key, 32UL ) ) ) {
@@ -741,6 +895,91 @@ serve_promotion( fd_vm_jitcode_svc_t *       svc,
   if( handle ) svc->compiler->free( svc->compiler->ctx, handle );
 }
 
+/* Compiles the program at idx again, laid out by its profile, and keeps
+   both the code and the profile. */
+static void
+serve_layout( fd_vm_jitcode_svc_t *       svc,
+              fd_vm_jitcode_req_t const * req ) {
+  fd_vm_jitcode_t *           code = svc->code;
+  ulong                       idx  = req->native & IDX_MASK;
+  uint                        gen  = ( req->native & ~FD_VM_JITCODE_NATIVE_TAG ) >> FD_VM_JITCODE_IDX_BITS;
+  fd_vm_jitcode_entry_t *     e    = &code->entry[ idx ];
+  struct fd_vm_jitcode_prof * p    = &svc->prof[ idx ];
+  fd_vm_jitcode_prog_t        prog[1];
+  if( FD_UNLIKELY( !snapshot( svc, req, prog ) ) ) return; /* the next run asks again */
+  uchar key[ 32 ];
+  prog_key( prog, key );
+  profile_apply( svc, prog, p->profile );
+
+  uchar const * src;
+  ulong         sz;
+  void * handle = svc->compiler->compile( svc->compiler->ctx, prog, FD_VM_JITCODE_TIER_FULL, &src, &sz );
+  if( FD_UNLIKELY( !handle ) ) {
+    __atomic_store_n( &svc->ctl->heat[ idx ].sample, 0U, __ATOMIC_RELAXED );
+    return;
+  }
+  __atomic_fetch_add( &code->stats.layouts, 1UL, __ATOMIC_RELAXED );
+
+  fd_rwlock_write( &code->lock );
+  int mine = e->live && e->gen==gen && !memcmp( e->key, key, 32UL );
+  if( FD_LIKELY( mine ) ) {
+    dir_promote( code, svc->ctl, e, src, sz );
+    prof_set( svc, e, gen, p->profile );
+  }
+  fd_rwlock_unwrite( &code->lock );
+
+  if( FD_LIKELY( mine && svc->store ) ) {
+    store_put_blob( svc->store, prog, key, FD_VM_JITCODE_TIER_FULL, src, sz, p->laid, 1 );
+    profile_put( svc, prog, key, p->profile );
+  }
+  svc->compiler->free( svc->compiler->ctx, handle );
+}
+
+/* Keeps the profile of a program that is far from its first layout, for
+   the next start. */
+static void
+serve_save( fd_vm_jitcode_svc_t *       svc,
+            fd_vm_jitcode_req_t const * req ) {
+  fd_vm_jitcode_prog_t prog[1];
+  uchar                key[ 32 ];
+  if( FD_UNLIKELY( !snapshot( svc, req, prog ) ) ) return;
+  prog_key( prog, key );
+  profile_put( svc, prog, key, svc->prof[ req->native & IDX_MASK ].profile );
+}
+
+/* Adds one run to its program's profile.  Returns 0 if there was none. */
+static int
+serve_run( fd_vm_jitcode_svc_t * svc ) {
+  if( svc->run_ring==ULONG_MAX ) return 0;
+  fd_vm_jitcode_run_ring_t * ring = &svc->ctl->runs[ svc->run_ring ];
+  ulong                      pos  = ring->head; /* one consumer */
+  fd_vm_jitcode_run_t *      r    = &ring->run[ pos % FD_VM_JITCODE_RUN_DEPTH ];
+  if( __atomic_load_n( &r->seq, __ATOMIC_ACQUIRE )!=pos+1UL ) return 0;
+
+  fd_vm_jitcode_req_t req[1] = {{ .rec_idx=r->rec_idx, .native=r->native, .syscall_set=r->syscall_set }};
+  uint runs = 0U, next = 0U;
+  if( FD_LIKELY( ( req->native & FD_VM_JITCODE_NATIVE_TAG )==FD_VM_JITCODE_NATIVE_READY && r->cnt<=FD_VM_JITCODE_RUN_BLOCK_MAX ) ) {
+    ulong idx = req->native & IDX_MASK;
+    uint  gen = ( req->native & ~FD_VM_JITCODE_NATIVE_TAG ) >> FD_VM_JITCODE_IDX_BITS;
+    struct fd_vm_jitcode_prof * p = &svc->prof[ idx ];
+    if( FD_UNLIKELY( p->gen!=gen || !p->profile ) ) { /* another program had this entry, or this is its first run */
+      if( p->gen!=gen ) p->laid = 0U;
+      svc->compiler->profile_free( p->profile );
+      p->profile = svc->compiler->profile_new();
+      p->gen     = gen;
+    }
+    if( FD_LIKELY( p->profile && !svc->compiler->profile_add_run( p->profile, r->kind, r->start, r->cnt ) ) ) {
+      runs = svc->compiler->profile_runs( p->profile );
+      next = layout_next( p->laid );
+    }
+  }
+  __atomic_store_n( &r->seq, pos+FD_VM_JITCODE_RUN_DEPTH, __ATOMIC_RELEASE );
+  ring->head = pos+1UL;
+  if( FD_UNLIKELY( next && runs>=next ) )                       serve_layout( svc, req );
+  else if( svc->store && runs>=4U && fd_ulong_is_pow2( (ulong)runs ) ) serve_save  ( svc, req );
+  return 1;
+}
+
 int
 fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
   fd_vm_jitcode_req_t req[1];
@@ -748,7 +987,7 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
   if( FD_UNLIKELY( ++svc->poll_cnt%8UL==0UL ) && ring_pop( &svc->ctl->ring[ 1 ], req ) ) { serve_promotion( svc, req ); return 1; }
   if( ring_pop( &svc->ctl->ring[ 0 ], req ) ) { serve_first    ( svc, req ); return 1; }
   if( ring_pop( &svc->ctl->ring[ 1 ], req ) ) { serve_promotion( svc, req ); return 1; }
-  return 0;
+  return serve_run( svc );
 }
 
 /* On-disk store ******************************************************/
@@ -772,7 +1011,7 @@ struct store_rec {
   uint  entry_pc;
   uint  sbpf_version;
   uint  syscall_set;
-  uint  pad;
+  uint  laid;     /* runs behind the layout of Full code */
   uchar hash[ 32 ]; /* SHA-256 of the 72 bytes above, then the code */
 };
 
@@ -783,6 +1022,7 @@ struct store_idx {
   uchar key[ 32 ];
   uint  tier;
   uint  code_sz;
+  uint  laid;
   ulong off; /* of the store_rec */
 };
 
@@ -847,6 +1087,7 @@ store_idx_add( fd_vm_jitcode_store_t *  store,
   memcpy( i->key, rec->key, 32UL );
   i->tier    = rec->tier;
   i->code_sz = rec->code_sz;
+  i->laid    = rec->laid;
   i->off     = off;
   return 1;
 }
@@ -855,10 +1096,50 @@ static struct store_idx const *
 store_query( fd_vm_jitcode_store_t const * store,
              uchar const                   key[ static 32 ],
              uint                          tier ) {
-  for( ulong i=0UL; i<store->idx_cnt; i++ ) {
+  for( ulong i=store->idx_cnt; i--; ) { /* the newest one counts */
     if( FD_UNLIKELY( store->idx[ i ].tier==tier && !memcmp( store->idx[ i ].key, key, 32UL ) ) ) return &store->idx[ i ];
   }
   return NULL;
+}
+
+static uint
+store_laid( fd_vm_jitcode_store_t const * store,
+            uchar const                   key[ static 32 ] ) {
+  struct store_idx const * i = store_query( store, key, FD_VM_JITCODE_TIER_FULL );
+  return i ? i->laid : 0U;
+}
+
+/* Reads the good profile records among the file's file_sz bytes, which
+   another compiler wrote.  Returns the number of bytes at *out, to be
+   freed. */
+static ulong
+store_salvage_profiles( int      fd,
+                        ulong    file_sz,
+                        uchar ** out ) {
+  uchar * buf = NULL;
+  ulong   sz  = 0UL, max = 0UL;
+  for( ulong off=sizeof(struct store_hdr); file_sz-off>=sizeof(struct store_rec); ) {
+    struct store_rec rec[1];
+    if( FD_UNLIKELY( !pread_all( fd, rec, sizeof(struct store_rec), off ) || rec->magic!=STORE_REC_MAGIC || !rec->code_sz ||
+                     (ulong)rec->code_sz>file_sz-off-sizeof(struct store_rec) ) ) break;
+    ulong tot = sizeof(struct store_rec)+(ulong)rec->code_sz;
+    if( rec->tier==FD_VM_JITCODE_PROFILE ) {
+      if( sz+tot>max ) {
+        ulong   nmax = fd_ulong_max( sz+tot, 2UL*max );
+        uchar * nbuf = realloc( buf, nmax );
+        if( FD_UNLIKELY( !nbuf ) ) break;
+        buf = nbuf;
+        max = nmax;
+      }
+      uchar hash[ 32 ];
+      if( FD_UNLIKELY( !pread_all( fd, buf+sz, tot, off ) ) ) break;
+      store_rec_hash( rec, buf+sz+sizeof(struct store_rec), hash );
+      if( FD_LIKELY( !memcmp( hash, rec->hash, 32UL ) ) ) sz += tot;
+    }
+    off += tot;
+  }
+  *out = buf;
+  return sz;
 }
 
 fd_vm_jitcode_store_t *
@@ -892,15 +1173,20 @@ fd_vm_jitcode_store_open( char const * path,
   int valid = file_sz>=sizeof(struct store_hdr) && pread_all( fd, hdr, sizeof(struct store_hdr), 0UL ) &&
               hdr->magic==STORE_MAGIC && !memcmp( hdr->compiler_id, compiler_id, 32UL );
   if( !valid ) {
+    uchar * profiles    = NULL;
+    ulong   profiles_sz = file_sz>=sizeof(struct store_hdr) && hdr->magic==STORE_MAGIC ? store_salvage_profiles( fd, file_sz, &profiles ) : 0UL;
     memset( hdr, 0, sizeof(struct store_hdr) );
     hdr->magic = STORE_MAGIC;
     memcpy( hdr->compiler_id, compiler_id, 32UL );
-    if( FD_UNLIKELY( ftruncate( fd, 0L ) || !pwrite_all( fd, hdr, sizeof(struct store_hdr), 0UL ) ) ) {
+    int ok = !ftruncate( fd, 0L ) && pwrite_all( fd, hdr, sizeof(struct store_hdr), 0UL ) &&
+             pwrite_all( fd, profiles, profiles_sz, sizeof(struct store_hdr) );
+    free( profiles );
+    if( FD_UNLIKELY( !ok ) ) {
       FD_LOG_WARNING(( "initializing %s failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
       fd_vm_jitcode_store_close( store );
       return NULL;
     }
-    file_sz = sizeof(struct store_hdr);
+    file_sz = sizeof(struct store_hdr)+profiles_sz;
   }
 
   /* Index the records.  Code is hashed when it is used, not here. */
@@ -980,12 +1266,17 @@ fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
   ulong cnt = 0UL;
   for( ulong k=0UL; k<store->idx_cnt; k++ ) {
     struct store_idx const * i = &store->idx[ k ];
+    if( i->tier==FD_VM_JITCODE_PROFILE || store_query( store, i->key, i->tier )!=i ) continue;
     if( i->tier!=want ) {
       /* Quick code only if policy tiers and there is nothing better */
       if( code->policy!=FD_VM_JITCODE_POLICY_TIERED || store_query( store, i->key, FD_VM_JITCODE_TIER_FULL ) ) continue;
     }
-    struct store_rec const * rec = store_read( svc, i );
-    if( FD_UNLIKELY( !rec ) ) continue;
+    void *                   profile = profile_get( svc, i->key ); /* read before the code: both use one buffer */
+    /* Code laid out for much less than is known by now is compiled again
+       when the program first runs. */
+    int                      stale   = profile && layout_stale( store, i->key, svc->compiler->profile_runs( profile ) );
+    struct store_rec const * rec     = stale ? NULL : store_read( svc, i );
+    if( FD_UNLIKELY( !rec ) ) { if( profile ) svc->compiler->profile_free( profile ); continue; }
     fd_vm_jitcode_prog_t prog[1] = {{ .text_sz=8UL*(ulong)rec->text_cnt, .text_off=rec->text_off, .entry_pc=rec->entry_pc,
                                       .sbpf_version=rec->sbpf_version,   .syscall_set=rec->syscall_set }};
     uchar const * src      = (uchar const *)( rec+1 );
@@ -1001,28 +1292,37 @@ fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
         e = dir_insert( code, svc->ctl, prog, i->key, i->tier, src, sz );
         if( FD_LIKELY( e ) ) {
           svc->ctl->heat[ e-code->entry ].ref = 0U; /* not used yet: evict it before what is */
+          prof_set( svc, e, e->gen, profile );
+          profile = NULL;
           cnt++;
         }
       } else if( e->tier==FD_VM_JITCODE_TIER_QUICK && i->tier==FD_VM_JITCODE_TIER_FULL ) { /* from another tile's store */
         dir_promote( code, svc->ctl, e, src, sz );
+        prof_set( svc, e, e->gen, profile );
+        profile = NULL;
         cnt++;
       }
     }
     fd_rwlock_unwrite( &code->lock );
+    if( profile ) svc->compiler->profile_free( profile );
   }
   __atomic_fetch_add( &code->stats.store_hits, cnt, __ATOMIC_RELAXED );
   return cnt;
 }
 
+/* Appends a record.  A second one for the same key and tier replaces
+   the first, and is only written if again is set. */
 static void
-store_put( fd_vm_jitcode_store_t *      store,
-           fd_vm_jitcode_prog_t const * prog,
-           uchar const                  key[ static 32 ],
-           uint                         tier,
-           uchar const *                code,
-           ulong                        code_sz ) {
-  if( FD_UNLIKELY( code_sz>UINT_MAX || store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) return;
-  if( FD_UNLIKELY( store_query( store, key, tier ) ) ) return;
+store_put_blob( fd_vm_jitcode_store_t *      store,
+                fd_vm_jitcode_prog_t const * prog,
+                uchar const                  key[ static 32 ],
+                uint                         tier,
+                void const *                 code,
+                ulong                        code_sz,
+                uint                         laid,
+                int                          again ) {
+  if( FD_UNLIKELY( !code_sz || code_sz>UINT_MAX || store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) return;
+  if( FD_UNLIKELY( !again && store_query( store, key, tier ) ) ) return;
   struct store_rec rec[1];
   memset( rec, 0, sizeof(struct store_rec) );
   rec->magic   = STORE_REC_MAGIC;
@@ -1034,6 +1334,7 @@ store_put( fd_vm_jitcode_store_t *      store,
   rec->entry_pc     = (uint)prog->entry_pc;
   rec->sbpf_version = (uint)prog->sbpf_version;
   rec->syscall_set  = prog->syscall_set;
+  rec->laid         = laid;
   store_rec_hash( rec, code, rec->hash );
   /* Code first: a crash in between leaves no valid record header */
   if( FD_UNLIKELY( !pwrite_all( store->fd, code, code_sz, store->sz+sizeof(struct store_rec) ) ||

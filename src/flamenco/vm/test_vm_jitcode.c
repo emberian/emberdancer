@@ -22,6 +22,8 @@
 static fd_progcache_join_t g_pc[1];
 static uchar *             g_data;
 static ulong               g_compile_cnt;
+static ulong               g_order_cnt;  /* order the last compile was given */
+static uint                g_order[ 8 ];
 static int                 g_reject;     /* compiler refuses everything */
 
 static ulong
@@ -42,6 +44,8 @@ fake_compile( void * ctx, fd_vm_jitcode_prog_t const * prog, uint tier, uchar co
   __atomic_fetch_add( &g_compile_cnt, 1UL, __ATOMIC_RELAXED );
   if( g_reject ) return NULL;
   FD_TEST( prog->text_sz==8UL*TEXT_CNT );
+  g_order_cnt = prog->order_cnt;
+  for( ulong i=0UL; i<fd_ulong_min( g_order_cnt, 8UL ); i++ ) g_order[ i ] = prog->order[ i ];
   ulong   pat = pattern( FD_LOAD( ulong, prog->text ), tier );
   ulong   cnt = pattern_words( pat );
   ulong * w   = malloc( 8UL*cnt );
@@ -59,6 +63,51 @@ fake_free( void * ctx, void * handle ) {
 }
 
 static fd_vm_jitcode_compiler_t g_compiler = { .compile=fake_compile, .free=fake_free, .id={ 1 } };
+
+/* A profile that keeps the number of runs and the blocks of the last */
+typedef struct { uint runs, kind, cnt, start[ 8 ]; } fake_profile_t;
+
+static void * fake_profile_new ( void )     { return calloc( 1UL, sizeof(fake_profile_t) ); }
+static void   fake_profile_free( void * p ) { free( p ); }
+static uint   fake_profile_runs( void const * p ) { return ((fake_profile_t const *)p)->runs; }
+
+static int
+fake_profile_add_run( void * _p, uint kind, uint const * start, uint cnt ) {
+  fake_profile_t * p = _p;
+  FD_TEST( cnt<=8U );
+  p->runs++;
+  p->kind = kind;
+  p->cnt  = cnt;
+  memcpy( p->start, start, cnt*sizeof(uint) );
+  return 0;
+}
+
+static long
+fake_profile_order( void const * _p, uint * out, ulong cap ) {
+  fake_profile_t const * p = _p;
+  if( cap>=p->cnt ) memcpy( out, p->start, p->cnt*sizeof(uint) );
+  return (long)p->cnt;
+}
+
+static ulong
+fake_profile_write( void const * p, uint * out, ulong cap ) {
+  if( cap>=sizeof(fake_profile_t)/4UL ) memcpy( out, p, sizeof(fake_profile_t) );
+  return sizeof(fake_profile_t)/4UL;
+}
+
+static void *
+fake_profile_read( uint const * in, ulong cnt ) {
+  if( cnt!=sizeof(fake_profile_t)/4UL ) return NULL;
+  void * p = fake_profile_new();
+  return p ? memcpy( p, in, sizeof(fake_profile_t) ) : NULL;
+}
+
+static fd_vm_jitcode_compiler_t g_profiler = {
+  .compile = fake_compile, .free = fake_free,
+  .profile_new   = fake_profile_new,   .profile_free  = fake_profile_free,  .profile_add_run = fake_profile_add_run,
+  .profile_runs  = fake_profile_runs,  .profile_order = fake_profile_order, .profile_write   = fake_profile_write,
+  .profile_read  = fake_profile_read
+};
 
 /* Makes record idx hold program id, as a fresh load does.  Returns with
    the record read-locked. */
@@ -121,10 +170,11 @@ typedef struct {
 } env_t;
 
 static void
-env_new( env_t *                 env,
-         ulong                   pages,
-         uint                    policy,
-         fd_vm_jitcode_store_t * store ) {
+env_new_with( env_t *                          env,
+              ulong                            pages,
+              uint                             policy,
+              fd_vm_jitcode_store_t *          store,
+              fd_vm_jitcode_compiler_t const * compiler ) {
   memset( env, 0, sizeof(env_t) );
   ulong sz = pages*FD_VM_JITCODE_PAGE_SZ;
   env->code_footprint = fd_vm_jitcode_footprint( sz );
@@ -133,8 +183,16 @@ env_new( env_t *                 env,
   FD_TEST( env->code!=MAP_FAILED && env->ctl!=MAP_FAILED );
   FD_TEST( !fd_vm_jitcode_exec_join( env->exec, env->code, env->ctl ) ); /* not formatted yet */
   FD_TEST( fd_vm_jitcode_new( env->code, sz, policy ) && fd_vm_jitcode_ctl_new( env->ctl ) );
-  FD_TEST( fd_vm_jitcode_svc_init( env->svc, env->code, env->ctl, g_pc, &g_compiler, store ) );
+  FD_TEST( fd_vm_jitcode_svc_init( env->svc, env->code, env->ctl, g_pc, compiler, store ) );
   FD_TEST( fd_vm_jitcode_exec_join( env->exec, env->code, env->ctl ) );
+}
+
+static void
+env_new( env_t *                 env,
+         ulong                   pages,
+         uint                    policy,
+         fd_vm_jitcode_store_t * store ) {
+  env_new_with( env, pages, policy, store, &g_compiler );
 }
 
 static void
@@ -388,6 +446,136 @@ test_store( void ) {
   FD_TEST( !close( fd ) && !unlink( path ) && !rmdir( dir ) );
 }
 
+/* Calls the program in rec cnt times, passing on the blocks of those that
+   are to be sampled.  Returns how many were. */
+static ulong
+call_sampled( env_t *              env,
+              fd_progcache_rec_t * rec,
+              ulong                cnt,
+              uint                 kind ) {
+  static fd_vm_jitcode_run_t run[1];
+  ulong rec_idx = (ulong)( rec-g_pc->rec.ele ), sampled = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong idx;
+    fd_vm_jitcode_enter( env->exec );
+    FD_TEST( fd_vm_jitcode_lookup( env->exec, rec, rec_idx, 7U, &idx ) );
+    if( fd_vm_jitcode_sample( env->exec, idx ) ) {
+      sampled++;
+      run->kind = kind; run->cnt = 3U; run->start[ 0 ] = 9U; run->start[ 1 ] = 4U; run->start[ 2 ] = kind;
+      fd_vm_jitcode_run_push( env->exec, rec, rec_idx, 7U, idx, run );
+    }
+    fd_vm_jitcode_leave( env->exec );
+    while( fd_vm_jitcode_svc_poll( env->svc ) ) {}
+  }
+  return sampled;
+}
+
+/* A program is compiled again once enough of its calls were seen, with
+   their blocks first, and the blocks outlive the compiler. */
+static void
+test_layout( void ) {
+  char dir[] = "/tmp/test_vm_jitcode.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  char path[ 64 ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/store", dir ) );
+  uchar id1[ 32 ] = { 1 }, id2[ 32 ] = { 2 };
+  ulong const often = FD_VM_JITCODE_SAMPLE_DEFAULT, rare = FD_VM_JITCODE_SAMPLE_RARE*often, runs0 = FD_VM_JITCODE_LAYOUT_RUNS_0, runs1 = FD_VM_JITCODE_LAYOUT_RUNS_1;
+
+  /* Without profiles nothing is sampled */
+  env_t env[1];
+  env_new( env, 64UL, FD_VM_JITCODE_POLICY_FULL, NULL );
+  fd_progcache_rec_t * rec = rec_load( 5UL, 77UL );
+  FD_TEST( !lookup_check( env->exec, rec, 77UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( call_sampled( env, rec, 100UL, 1U )==0UL );
+  rec_unload( rec );
+  env_delete( env );
+
+  fd_vm_jitcode_store_t * store = fd_vm_jitcode_store_open( path, id1, 1UL<<24 );
+  FD_TEST( store );
+  env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+  rec = rec_load( 5UL, 77UL );
+  ulong c0 = g_compile_cnt;
+  FD_TEST( !lookup_check( env->exec, rec, 77UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( g_compile_cnt==c0+1UL && g_order_cnt==0UL );
+  /* one short of a layout, then the layout, then the rare rate */
+  FD_TEST( call_sampled( env, rec, often*( runs0-1UL ), 1U )==runs0-1UL && g_compile_cnt==c0+1UL );
+  FD_TEST( call_sampled( env, rec, 1UL, 2U )==1UL && g_compile_cnt==c0+2UL );
+  FD_TEST( g_order_cnt==3UL && g_order[ 0 ]==9U && g_order[ 1 ]==4U && g_order[ 2 ]==2U );
+  FD_TEST( ((fd_vm_jitcode_t *)env->code)->stats.layouts==1UL );
+  FD_TEST( lookup_check( env->exec, rec, 77UL, 1UL )==FD_VM_JITCODE_TIER_FULL );
+  ulong sampled = call_sampled( env, rec, 4UL*rare, 2U );
+  FD_TEST( sampled>=3UL && sampled<=5UL && g_compile_cnt==c0+2UL );
+  /* the second layout is the last */
+  call_sampled( env, rec, rare*( runs1-runs0 ), 3U );
+  FD_TEST( g_compile_cnt==c0+3UL && g_order[ 2 ]==3U );
+  FD_TEST( call_sampled( env, rec, 4UL*rare, 4U )==0UL );
+  /* another program in the same record starts from nothing */
+  rec_unload( rec );
+  rec = rec_load( 5UL, 78UL );
+  FD_TEST( !lookup_check( env->exec, rec, 78UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( g_compile_cnt==c0+4UL && g_order_cnt==0UL && call_sampled( env, rec, often, 1U )==1UL );
+  rec_unload( rec );
+  env_delete( env );
+  /* code; the profile after 4, 8 and 16 runs; code and profile after 32;
+     the profile after 64; code and profile after 128; the other program */
+  FD_TEST( fd_vm_jitcode_store_cnt( store )==10UL );
+  fd_vm_jitcode_store_close( store );
+
+  /* A restart finds the laid out code and samples no more, whether it is
+     placed at the start or asked for */
+  for( int preload=0; preload<2; preload++ ) {
+    store = fd_vm_jitcode_store_open( path, id1, 1UL<<24 );
+    env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+    if( preload ) FD_TEST( fd_vm_jitcode_svc_preload( env->svc )==2UL );
+    rec = rec_load( 5UL, 77UL );
+    FD_TEST( !lookup_check( env->exec, rec, 77UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+    FD_TEST( g_compile_cnt==c0+4UL && call_sampled( env, rec, 2UL*rare, 1U )==0UL );
+    rec_unload( rec );
+    env_delete( env );
+    fd_vm_jitcode_store_close( store );
+  }
+
+  /* Another compiler starts from the profile, not from the code */
+  store = fd_vm_jitcode_store_open( path, id2, 1UL<<24 );
+  FD_TEST( store && fd_vm_jitcode_store_cnt( store )==6UL );
+  env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+  rec = rec_load( 5UL, 77UL );
+  g_order_cnt = 0UL;
+  FD_TEST( !lookup_check( env->exec, rec, 77UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( g_compile_cnt==c0+5UL && g_order_cnt==3UL && g_order[ 2 ]==3U && call_sampled( env, rec, 2UL*rare, 1U )==0UL );
+  rec_unload( rec );
+
+  /* What was learned about a program that did not get to a layout is not
+     lost: the next start compiles it by that instead of taking the code. */
+  rec = rec_load( 5UL, 79UL );
+  FD_TEST( !lookup_check( env->exec, rec, 79UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( g_order_cnt==0UL && call_sampled( env, rec, 5UL*often, 6U )==5UL && g_compile_cnt==c0+6UL );
+  rec_unload( rec );
+  env_delete( env );
+  fd_vm_jitcode_store_close( store );
+  for( int preload=0; preload<2; preload++ ) {
+    store = fd_vm_jitcode_store_open( path, id2, 1UL<<24 );
+    env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+    if( preload ) FD_TEST( fd_vm_jitcode_svc_preload( env->svc )==2UL );
+    rec = rec_load( 5UL, 79UL );
+    FD_TEST( !lookup_check( env->exec, rec, 79UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+    FD_TEST( g_compile_cnt==c0+7UL && g_order_cnt==3UL && g_order[ 2 ]==6U ); /* once, then it is in the store */
+    rec_unload( rec );
+    env_delete( env );
+    fd_vm_jitcode_store_close( store );
+  }
+
+  /* Sampling can be off */
+  env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, NULL, &g_profiler );
+  ((fd_vm_jitcode_ctl_t *)env->ctl)->sample = 0U;
+  rec = rec_load( 5UL, 80UL );
+  FD_TEST( !lookup_check( env->exec, rec, 80UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( call_sampled( env, rec, 4UL*often, 1U )==0UL );
+  rec_unload( rec );
+  env_delete( env );
+  FD_TEST( !unlink( path ) && !rmdir( dir ) );
+}
+
 /* Two compilers with a store each.  After a restart the region holds
    what either compiled, in the best tier either has, whichever of them a
    request goes to. */
@@ -475,6 +663,7 @@ main( int     argc,
   test_queue_full();
   test_store();
   test_preload();
+  test_layout();
   test_race( race_ms*1000000L );
 
   FD_LOG_NOTICE(( "pass" ));

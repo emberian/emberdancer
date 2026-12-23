@@ -26,6 +26,47 @@ fd_vm_exec_notrace_interp( fd_vm_t * vm ) {
   return err;
 }
 
+/* Slots of the blocks a run has entered, by hash.  Half full at most. */
+#define BLOCK_SEEN_CNT (4096UL)
+FD_STATIC_ASSERT( BLOCK_SEEN_CNT>=2UL*FD_VM_JITCODE_RUN_BLOCK_MAX, block_seen );
+static FD_TL ushort block_seen[ BLOCK_SEEN_CNT ]; /* index in run->start, plus one */
+
+static inline ulong
+fd_vm_block_slot( ulong pc ) { return ( pc*0x9e3779b97f4a7c15UL )>>52; }
+
+static inline void
+fd_vm_block_enter( fd_vm_jitcode_run_t * run,
+                   ulong                 pc ) {
+  ulong h = fd_vm_block_slot( pc );
+  while( block_seen[ h ] ) {
+    if( FD_LIKELY( run->start[ block_seen[ h ]-1UL ]==(uint)pc ) ) return;
+    h = ( h+1UL )&( BLOCK_SEEN_CNT-1UL );
+  }
+  if( FD_UNLIKELY( run->cnt>=FD_VM_JITCODE_RUN_BLOCK_MAX ) ) return;
+  run->start[ run->cnt++ ] = (uint)pc;
+  block_seen[ h ] = (ushort)run->cnt;
+}
+
+int
+fd_vm_exec_blocks_interp( fd_vm_t *             vm,
+                          fd_vm_jitcode_run_t * run ) {
+
+# undef FD_VM_INTERP_EXE_TRACING_ENABLED
+# define FD_VM_INTERP_BLOCKS_ENABLED 1
+
+  ulong const * FD_RESTRICT text = vm->text;
+
+  int err = FD_VM_SUCCESS;
+  fd_memset( block_seen, 0, sizeof(block_seen) );
+  run->cnt = 0U;
+
+# include "fd_vm_interp_core.c"
+
+# undef FD_VM_INTERP_BLOCKS_ENABLED
+
+  return err;
+}
+
 static int
 fd_vm_exec_taint( fd_vm_t * vm ) {
 

@@ -89,7 +89,7 @@ typedef struct TrjittHostConfig {
   uint32_t stack_frame_size;
   uint32_t enable_stack_frame_gaps;
   uint32_t flags;
-  uint64_t reserved;
+  struct { uint32_t const * starts; uint64_t count; } const * order; /* blocks to place first, or NULL */
 } TrjittHostConfig;
 
 typedef struct TrjittNativeCtx TrjittNativeCtx;
@@ -263,6 +263,8 @@ struct fd_vm_trjitt_tls {
   fd_vm_trjitt_scratch_t **   frames;        /* independent per-depth frames */
   fd_vm_jitcode_exec_t        jitcode[1];    /* reader slot in the shared code region, if attached */
   int                         jitcode_state; /* 0: not joined yet, 1: joined, -1: no slot left   */
+  int                         run_busy;      /* a sampled call is on the stack, and run is its   */
+  fd_vm_jitcode_run_t         run[1];
   struct fd_vm_trjitt_tls *   rcu_next;      /* append-only global intrusive list for RCU */
   struct fd_vm_trjitt_tls *   free_next;     /* recycled TLS pool link on thread exit */
 
@@ -976,7 +978,7 @@ trjitt_compile_from_snapshot( fd_vm_trjitt_entry_t * e,
     .stack_frame_size        = (uint32_t)FD_VM_STACK_FRAME_SZ,
     .enable_stack_frame_gaps = 0U,
     .flags                   = cfg_flags,
-    .reserved                = 0UL,
+    .order                   = NULL,
   };
 
   TrjittHostProgram * prog = NULL;
@@ -3247,6 +3249,19 @@ trjitt_exec_shared( fd_vm_t *                  v,
     TRJITT_COUNT( tls, stat_tier0_interp_calls );
     return fd_vm_exec_notrace_interp( v );
   }
+  if( FD_UNLIKELY( fd_vm_jitcode_sample( jc, idx ) && !tls->run_busy ) ) {
+    /* Calls from inside this one, by CPI, run as usual */
+    fd_vm_jitcode_run_t *  run   = tls->run;
+    fd_instr_info_t const * instr = v->instr_ctx->instr;
+    run->kind     = instr && instr->data_sz ? (uint)instr->data[ 0 ] : 256U;
+    tls->run_busy = 1;
+    int err = fd_vm_exec_blocks_interp( v, run );
+    tls->run_busy = 0;
+    fd_vm_jitcode_run_push( jc, rec, rec_idx, v->syscall_set, idx, run );
+    fd_vm_jitcode_leave( jc );
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
+    return err;
+  }
   trjitt_fn_t fn;
   memcpy( &fn, &entry, sizeof(fn) );
   ulong const cu0 = v->cu;
@@ -3307,6 +3322,7 @@ fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
 static TrjittHostProgram *
 trjitt_compile_prog( fd_vm_jitcode_prog_t const * prog,
                      uint32_t                     flags ) {
+  __typeof__( *((TrjittHostConfig *)NULL)->order ) order = { .starts = prog->order, .count = prog->order_cnt };
   uint keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
   uint key_cnt = 0U;
   for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
@@ -3318,6 +3334,7 @@ trjitt_compile_prog( fd_vm_jitcode_prog_t const * prog,
     .max_call_depth   = (uint32_t)FD_VM_MAX_CALL_DEPTH,
     .stack_frame_size = (uint32_t)FD_VM_STACK_FRAME_SZ,
     .flags            = flags,
+    .order            = prog->order_cnt ? &order : NULL,
   };
   TrjittHostProgram * out = NULL;
   int64_t rc = g_trjitt.fn_compile_reg( prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
@@ -3582,6 +3599,16 @@ fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
   out->compile = trjitt_compiler_compile;
   out->free    = trjitt_compiler_free;
   out->ctx     = NULL;
+  void * lib      = g_trjitt.dl_handle;
+  int    profiles =
+    trjitt_load_sym( &out->profile_new, sizeof(out->profile_new), lib, "trjitt_profile_new" ) &&
+    trjitt_load_sym( &out->profile_free, sizeof(out->profile_free), lib, "trjitt_profile_free" ) &&
+    trjitt_load_sym( &out->profile_add_run, sizeof(out->profile_add_run), lib, "trjitt_profile_add_run" ) &&
+    trjitt_load_sym( &out->profile_runs, sizeof(out->profile_runs), lib, "trjitt_profile_runs" ) &&
+    trjitt_load_sym( &out->profile_order, sizeof(out->profile_order), lib, "trjitt_profile_order" ) &&
+    trjitt_load_sym( &out->profile_write, sizeof(out->profile_write), lib, "trjitt_profile_write" ) &&
+    trjitt_load_sym( &out->profile_read, sizeof(out->profile_read), lib, "trjitt_profile_read" );
+  if( FD_UNLIKELY( !profiles ) ) out->profile_new = NULL; /* a library that lays code out in program order only */
   return out;
 }
 
