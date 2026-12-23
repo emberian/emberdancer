@@ -573,7 +573,7 @@ fission_abi( void ) {
 static ulong
 fission_path_abi( void ) {
   ulong const size[] = { sizeof(path_acct_t), sizeof(path_outcome_t), sizeof(path_stats_t), sizeof(sim_tx_t), sizeof(sim_ix_t), sizeof(sim_clock_t), sizeof(sim_options_t) };
-  ulong h = 3UL; /* version */
+  ulong h = 4UL; /* version */
   for( ulong i=0UL; i<sizeof(size)/sizeof(ulong); i++ ) h = (h^size[ i ])*0x100000001B3UL;
   return h;
 }
@@ -2485,16 +2485,20 @@ chain_recorder_drain( fission_chains_t * c ) {
 
 /* ---- planning ---- */
 
+/* The library looks a transaction up without its compute budget
+   instructions and whatever order its accounts are in, so neither those
+   instructions nor the number of accounts make another kind. */
 static ulong
 chain_instr_key( ulong               seed,
                  fd_txn_p_t const *  tp,
                  fd_pubkey_t const * keys,
                  ulong               acct_cnt ) {
   fd_txn_t const * txn = TXN( tp );
-  ulong h = fd_hash( seed, &(ulong[2]){ acct_cnt, txn->instr_cnt }, 16UL );
+  ulong h = seed;
   for( ulong i=0UL; i<txn->instr_cnt; i++ ) {
     fd_txn_instr_t const * in = &txn->instr[ i ];
     if( FD_UNLIKELY( in->program_id>=acct_cnt ) ) return 0UL;
+    if( fd_pubkey_eq( &keys[ in->program_id ], &fd_solana_compute_budget_program_id ) ) continue;
     ulong op = 0UL;
     memcpy( &op, tp->payload+in->data_off, fd_ulong_min( in->data_sz, 1UL ) );
     h = fd_hash( h^((ulong)in->data_sz<<16)^((ulong)in->acct_cnt<<8)^op, &keys[ in->program_id ], sizeof(fd_pubkey_t) );
