@@ -186,6 +186,8 @@ typedef struct {
   ulong n_recorded, n_published, n_given_up, n_dropped, record_ns;
   ulong ops;
   ulong windows;
+  ulong certified_by_lean; /* recorded paths proved to do what the programs do */
+  ulong certify_ns;        /* part of record_ns */
 } path_stats_t;
 
 /* Where a store that several processes share lies */
@@ -3350,10 +3352,10 @@ fd_exec_fission_end_block( fd_exec_wave_pool_t * pool ) {
   g_fission_stats.paths     = st->n_published-st->n_dropped;
   g_fission_stats.record_ns = st->record_ns;
   if( FD_UNLIKELY( g_fission_report ) ) {
-    fprintf( stderr, "fission_chains slot %lu txns %lu chains %lu held %lu full %lu run_ms %.3f paths %lu structures %lu recorded %lu given_up %lu dropped %lu record_ms %.3f "
+    fprintf( stderr, "fission_chains slot %lu txns %lu chains %lu held %lu full %lu run_ms %.3f paths %lu structures %lu recorded %lu certified %lu given_up %lu dropped %lu record_ms %.3f certify_ms %.3f "
                      "prepare_ms %.3f load_ms %.3f path_ms %.3f full_ms %.3f settle_ms %.3f store_ms %.3f\n",
              f->bank->f.slot, f->txn_cnt, c->chain_cnt, c->block_held, c->block_full, (double)c->block_ns/1e6,
-             st->n_paths, st->n_structures, st->n_recorded, st->n_given_up, st->n_dropped, (double)st->record_ns/1e6,
+             st->n_paths, st->n_structures, st->n_recorded, st->certified_by_lean, st->n_given_up, st->n_dropped, (double)st->record_ns/1e6, (double)st->certify_ns/1e6,
              (double)c->stage_ns[ 0 ]/1e6, (double)c->stage_ns[ 1 ]/1e6, (double)c->stage_ns[ 2 ]/1e6, (double)c->stage_ns[ 3 ]/1e6, (double)c->stage_ns[ 4 ]/1e6, (double)c->stage_ns[ 5 ]/1e6 );
   }
   c->chain_cnt = 0UL;
