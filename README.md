@@ -171,11 +171,11 @@ This engine runs in the block harness and not in the validator's tiles. Kept pat
 
 ## 3. Why Mainnet Behaves This Way (200-Slot Word-Level Census)
 
-Instrumenting all `136,961` mainnet transactions and `34,433` critical-path dependency edges ([`docs/MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)) exposed four facts that drove every optimization above:
+Instrumenting all `136,961` mainnet transactions and the `34,433` transactions (`34,233` dependency edges) on the 200 per-slot critical paths ([`docs/MAINNET_WORKLOAD_200SLOT.md`](docs/MAINNET_WORKLOAD_200SLOT.md)) exposed four facts that drove every optimization above:
 
 1. **Mainnet blocks are `190` hops deep, not wide**: Writable-account locks cap natural transaction-level parallelism at **`2.5×–3.0×`**, which is why upstream gains only 3% from going from `4` tiles (`11.23 s`) to `8` (`10.94 s`).
-2. **One proprietary AMM (`dammHkt7jm…`) is `43.3%` of all chain CUs and `86.4%` of longest-chain hops (`76%` by time)**: Across `26,219` transactions (`213,602` calls), consecutive updates write into rotating `~4 KiB` slots of a `516 KiB` ring buffer — carrying **only three 8-byte words** (one maker sequence counter + two ring cursors) and the fee payer's lamport balance from one transaction to the next.
-3. **`96.5%` (`7,588 / 7,862`) of hot AMM pool edges carry zero pool bytes read by the successor**: Almost all hot-pool serialization on Raydium/CPMM pools comes from reverting or no-op arbitrage probes that write-lock the pool, inspect reserves, and exit without mutating pool state.
+2. **One proprietary AMM (`dammHkt7jm…`) is `43.3%` of all chain CUs, `70.3%` of longest-by-count chain hops (`86.4%` of their time), and `83.9%` of longest-by-time hops (`75.8%` of time)**: Across `26,219` transactions (`213,602` calls), consecutive updates write into rotating `~4 KiB` slots of a `516 KiB` ring buffer — carrying **only three 8-byte words** (one maker sequence counter + two ring cursors) and the fee payer's lamport balance from one transaction to the next.
+3. **`96.5%` (`7,588 / 7,862`) of hot AMM pool edges carry zero pool data bytes read by the successor**: Only `274` edges pass changed pool data to the next transaction; `3,881` change nothing visible at all and `3,707` touch only lamports, size, or owner (mostly reverting or no-op arbitrage probes that write-lock the pool and inspect reserves).
 4. **Outside `dammHkt7jm`, runtime overhead clusters in three places**: `180,685` `sol_try_find_program_address` derivations, `169,870` SPL Token / Token-2022 CPIs, and `22.8M` memory syscalls (`sol_memcpy_` / `sol_memcmp_` / `sol_memset_`) + post-call `256 KiB` stack/heap zero-fills.
 
 ---
