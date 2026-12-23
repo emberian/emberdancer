@@ -34,7 +34,7 @@
 #endif
 
 /* ============================================================================
- * Self-contained Trjitt Host C ABI declarations (matching trjitt_host.h 0x118)
+ * Self-contained Trjitt Host C ABI declarations (matching trjitt_host.h 0x918)
  * Loaded dynamically via dlopen so emberdancer compiles cleanly without Lean.
  * ============================================================================ */
 
@@ -123,9 +123,10 @@ struct TrjittNativeCtx {
   uint32_t                 fault_kind;         /* 0x104 */
   TrjittExtRegion const *  ext_regions_ptr;    /* 0x108 */
   uint64_t                 ext_regions_count;  /* 0x110 */
+  uint32_t                 region_guess[ 512 ]; /* 0x118: entry to try first, by address: see trjitt_guess_regions */
 };
 
-FD_STATIC_ASSERT( sizeof(TrjittNativeCtx)==0x118UL, trjitt_ctx_size );
+FD_STATIC_ASSERT( sizeof(TrjittNativeCtx)==0x918UL, trjitt_ctx_size );
 FD_STATIC_ASSERT( offsetof(TrjittNativeCtx, syscall_trampoline)==0xB0UL, trjitt_ctx_tramp );
 FD_STATIC_ASSERT( offsetof(TrjittNativeCtx, fault_kind)==0x104UL, trjitt_ctx_fault_kind );
 FD_STATIC_ASSERT( offsetof(TrjittNativeCtx, ext_regions_ptr)==0x108UL, trjitt_ctx_ext_ptr );
@@ -1927,7 +1928,7 @@ typedef struct fd_vm_trjitt_inv fd_vm_trjitt_inv_t;
 FD_STATIC_ASSERT( offsetof(fd_vm_trjitt_inv_t, ctx)==0UL, inv_ctx_at_offset_0 );
 
 #if defined(__x86_64__)
-#define FD_TRJITT_HOST_SP_OFF (0x118)
+#define FD_TRJITT_HOST_SP_OFF (0x918)
 FD_STATIC_ASSERT( offsetof(fd_vm_trjitt_inv_t, host_sp)==FD_TRJITT_HOST_SP_OFF, inv_host_sp );
 
 /* trjitt_call_on_stack( fn, ctx, top ) calls fn( ctx ) with the stack
@@ -2137,6 +2138,23 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
   return n;
 }
 
+/* Native code looks up an address by trying the entry region_guess names
+   for its 8 KiB page (modulo 512 pages) and searches only if the access
+   is not inside that entry; it then writes what it found.  Any content
+   is safe.  This fills in the pages of a new table.  Where entries share
+   a page, the one that starts there first is kept: a program reads an
+   account's header before its data. */
+static inline void
+trjitt_guess_regions( TrjittNativeCtx * c ) {
+  TrjittExtRegion const * r = c->ext_regions_ptr;
+  for( ulong i=c->ext_regions_count; i-- > 0UL; ) {
+    if( FD_UNLIKELY( !r[ i ].len ) ) continue;
+    ulong at  = r[ i ].vm_addr >> 13;
+    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + 511UL );
+    for( ; at<=end; at++ ) c->region_guess[ at & 511UL ] = (uint)i;
+  }
+}
+
 /* Points native code at the region table: inv->regions, or a copy of it
    that has accounts of which some chunks can be stored to in pieces */
 static void
@@ -2177,12 +2195,14 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
     if( FD_LIKELY( inv->has_split ) ) {
       c->ext_regions_ptr   = inv->split;
       c->ext_regions_count = cnt;
+      trjitt_guess_regions( c );
       return;
     }
   }
 
   c->ext_regions_count = lead ? (uint64_t)n + lead : (uint64_t)( n > skip ? n - skip : 0U );
   c->ext_regions_ptr   = c->ext_regions_count ? inv->regions + skip - lead : NULL;
+  trjitt_guess_regions( c );
 }
 
 static void

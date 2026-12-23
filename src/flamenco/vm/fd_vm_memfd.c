@@ -38,7 +38,7 @@
 #define FD_VM_MEMFD_MAX_REG_CNT (65536UL)
 
 /* ============================================================================
- * Minimal Self-Contained Trjitt Host C ABI (0x118 = 280B TrjittNativeCtx)
+ * Minimal Self-Contained Trjitt Host C ABI (0x918 = 2328B TrjittNativeCtx)
  * ============================================================================ */
 
 #define MEMFD_TRJITT_EXIT_OK              (0U)
@@ -118,9 +118,10 @@ struct memfd_native_ctx {
   uint32_t                   fault_kind;         /* 0x104 */
   memfd_ext_region_t const * ext_regions_ptr;    /* 0x108 */
   uint64_t                   ext_regions_count;  /* 0x110 */
+  uint32_t                   region_guess[ 512 ]; /* 0x118: only guesses, learned by the lookup */
 };
 
-FD_STATIC_ASSERT( sizeof(memfd_native_ctx_t) == 0x118UL, memfd_ctx_size_check );
+FD_STATIC_ASSERT( sizeof(memfd_native_ctx_t) == 0x918UL, memfd_ctx_size_check );
 
 typedef struct TrjittHostProgram memfd_host_prog_t;
 typedef uint64_t       (*fn_memfd_ctx_size_t)( void );
