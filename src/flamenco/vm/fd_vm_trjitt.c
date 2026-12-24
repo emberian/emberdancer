@@ -504,6 +504,7 @@ struct fd_vm_trjitt_global {
   int                           exec_cpu;
   int                           scratch_check; /* EMBERDANCER_JIT_SCRATCH_CHECK: verify that the re-zeroing missed nothing */
   int                           mem_check;     /* EMBERDANCER_VERIFY_REGION_MEM: see trjitt_mem_verify */
+  FILE *                        layout_log;    /* EMBERDANCER_LAYOUT_LOG: see trjitt_log_layout */
   uint                          frame_base;    /* fd_vm_jitcode_t::frame_{base,sz} of the library in this process */
   uint                          frame_sz;
   ulong                         max_cpi_depth;
@@ -1310,6 +1311,11 @@ trjitt_init_once( void ) {
 
   g_trjitt.scratch_check         = (int)trjitt_env_ulong( "EMBERDANCER_JIT_SCRATCH_CHECK", 0UL, 0UL, 1UL );
   g_trjitt.mem_check             = (int)trjitt_env_ulong( "EMBERDANCER_VERIFY_REGION_MEM", 0UL, 0UL, 1UL );
+  char const * layout_log = getenv( "EMBERDANCER_LAYOUT_LOG" );
+  if( FD_UNLIKELY( layout_log && *layout_log ) ) {
+    g_trjitt.layout_log = fopen( layout_log, "w" );
+    if( FD_UNLIKELY( !g_trjitt.layout_log ) ) FD_LOG_ERR(( "EMBERDANCER_LAYOUT_LOG: cannot write %s", layout_log ));
+  }
   g_trjitt.max_cpi_depth         = trjitt_env_ulong( "EMBERDANCER_MAX_CPI_DEPTH",  64UL, 9UL, 1024UL );
   g_trjitt.tier2_cu_threshold    = trjitt_env_ulong( "EMBERDANCER_TIER2_CU",       2000000UL, 1UL, ULONG_MAX );
   g_trjitt.tier2_calls_threshold = trjitt_env_ulong( "EMBERDANCER_TIER2_CALLS",    64UL, 1UL, ULONG_MAX );
@@ -2166,6 +2172,45 @@ trjitt_guess_regions( TrjittNativeCtx * c,
   }
 }
 
+/* Writes what native code is told about memory as a line of numbers in
+   hex: the context, the flat regions, the accounts as the VM has them,
+   and the region table.  The compiler library has a proved check for
+   these lines (tests/HostLayout.lean there): its theorems about compiled
+   programs hold of every run whose tables pass, and in which no store
+   and no memory system call makes an account longer (a line that starts
+   with G). */
+static __attribute__((noinline,cold)) void
+trjitt_log_layout( fd_vm_trjitt_inv_t const * inv ) {
+  TrjittNativeCtx const * c     = &inv->ctx;
+  fd_vm_t const *         v     = inv->vm;
+  FILE *                  f     = g_trjitt.layout_log;
+  uint                    n     = v->input_mem_regions_cnt;
+  uint                    first = inv->region0_in_ext ? 0U : 1U; /* region 0 is the flat input region, or an account like the others */
+  uint                    lead  = inv->bounded ? FD_TRJITT_REGION_LEAD : 0U;
+  flockfile( f );
+  fprintf( f, "T %lx %lx", (ulong)c, (ulong)c->halt_pc );
+  fprintf( f, " %lx %lx %lx",     (ulong)c->rodata_vaddr, (ulong)c->rodata_ptr, (ulong)c->rodata_len );
+  fprintf( f, " %lx %lx %lx %lx", (ulong)c->stack_ptr, (ulong)c->stack_wptr, (ulong)c->stack_len, (ulong)c->stack_wlen );
+  fprintf( f, " %lx %lx %lx %lx", (ulong)c->heap_ptr,  (ulong)c->heap_wptr,  (ulong)c->heap_len,  (ulong)c->heap_wlen  );
+  fprintf( f, " %lx %lx %lx %lx", (ulong)c->input_ptr, (ulong)c->input_wptr, (ulong)c->input_len, (ulong)c->input_wlen );
+  fprintf( f, " %x", n && !inv->region0_in_ext ? (uint)!!v->input_mem_regions[ 0 ].is_writable : 1U );
+  fprintf( f, " A %x", n > first ? n - first : 0U );
+  for( uint j = first; j < n; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    fprintf( f, " %lx %lx %x %lx", FD_VM_MEM_MAP_INPUT_REGION_START + r->vaddr_offset, (ulong)r->region_sz, (uint)!!r->is_writable, (ulong)r->haddr );
+  }
+  fprintf( f, " E %lx %lx", (ulong)c->ext_regions_ptr, (ulong)c->ext_regions_count );
+  for( ulong i = 0UL; i < c->ext_regions_count; i++ ) {
+    TrjittExtRegion const * r = &c->ext_regions_ptr[ i ];
+    fprintf( f, " %lx %lx %lx %x ", (ulong)r->vm_addr, (ulong)r->len, (ulong)r->host_ptr, r->flags );
+    if(      i < lead                 ) fputs( i ? "h" : "s", f );
+    else if( r->region_index < first  ) fputs( "i", f );
+    else                                fprintf( f, "%x", r->region_index - first );
+  }
+  fputc( '\n', f );
+  funlockfile( f );
+}
+
 /* Points native code at the region table: inv->regions, or a copy of it
    that has accounts of which some chunks can be stored to in pieces */
 static void
@@ -2515,6 +2560,7 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
   if( FD_UNLIKELY( !( c->fault_kind == TRJITT_FAULT_NONE && inv->mem_direct && trjitt_is_mem_syscall( c->syscall_id ) &&
                       trjitt_mem_syscall( inv ) ) ) ) {
     rc = trjitt_callback_slow( c );
+    if( FD_UNLIKELY( g_trjitt.layout_log && !c->exit_code ) ) trjitt_log_layout( inv );
   }
   /* Native code has the lengths of the store views in its frame.  A
      memory syscall may have opened more (trjitt_mem_at), also one that
@@ -2562,6 +2608,13 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
         ulong off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset;
         if( FD_TRJITT_SPLIT ) fd_accdb_acc_own_range( acc, off, fd_ulong_min( (ulong)c->fault_len + FD_TRJITT_ACCESS_OVER, (ulong)v->input_mem_regions[ j ].region_sz - off ) );
         else                  fd_accdb_acc_own( acc );
+      }
+    }
+    if( FD_UNLIKELY( g_trjitt.layout_log ) ) {
+      /* The store made the account longer: a run that those theorems do not speak of */
+      uint j = v->input_cur_idx;
+      if( v->input_mem_regions[ j ].region_sz != inv->regions[ j ].len ) {
+        fprintf( g_trjitt.layout_log, "G %lx store %lx %lx\n", (ulong)c, (ulong)inv->regions[ j ].len, (ulong)v->input_mem_regions[ j ].region_sz );
       }
     }
     trjitt_refresh_one_region( inv, v->input_cur_idx );
@@ -2643,6 +2696,9 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
                               : 0L;
   if( FD_UNLIKELY( resize_after != resize_before || fd_accdb_own_cnt != own_before ) ) {
     /* An account grew, or its data moved to where it can be written */
+    if( FD_UNLIKELY( g_trjitt.layout_log && resize_after != resize_before ) ) {
+      fprintf( g_trjitt.layout_log, "G %lx call %x %lx\n", (ulong)c, sys_id, (ulong)( resize_after - resize_before ) );
+    }
     trjitt_refresh_all_regions( inv );
     return 0;
   }
@@ -2918,6 +2974,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
 
   trjitt_refresh_all_regions( &inv );
+  if( FD_UNLIKELY( g_trjitt.layout_log ) ) trjitt_log_layout( &inv );
 
   /* Direct unchecked native entry dispatch when all buffers lie inside LA48 (< 2^47),
      bypassing trjitt_host_exec's duplicate O(N) ext_regions validation scan! */

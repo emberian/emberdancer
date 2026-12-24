@@ -398,7 +398,10 @@ address to the same place, so that a load over the end of a piece finds
 an entry that holds all of it. A store goes by the last entry that
 starts at or below its address. The compiler library proves that lookup
 for such tables on x86-64 and on ARM64 (`OverlapRegionLookup.lean`), but
-its theorems about whole programs assume entries that do not overlap. A
+its theorems about whole programs hold of such tables, and of a stack
+and heap that are open to stores only in part (`Text.tx_runs`,
+`HostGlue.lean`). `EMBERDANCER_LAYOUT_LOG` writes down every table, for
+the library's proved check of them (`tests/HostLayout.lean`). A
 library that looks stores up in another way is refused when it is
 loaded (`trjitt_probe_overlap`).
 
@@ -826,6 +829,7 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_TOKEN_FASTPATH` | 0 | `proved`: run directly the SPL Token transfers whose effect and units are proved in Lean against the bytecode (`trjitt_token.h`), and nothing else. `1`: also what is written in C by hand and tested against the VM, that is Token-2022, creating, syncing and closing token accounts, and transfers whose authority is a token account. In the validator `token_cpi_fastpath` is the first and `token_cpi_fastpath_unproved` adds the second |
 | `EMBERDANCER_VERIFY_CREDIT`, `EMBERDANCER_VERIFY_PDA_CACHE`, `EMBERDANCER_VERIFY_TOKEN_FASTPATH` | 0 | Check every credit, remembered address or direct token instruction against a full execution; a difference is fatal |
 | `EMBERDANCER_VERIFY_REGION_MEM` | 0 | Run every memory system call through its own code as well; a difference is fatal |
+| `EMBERDANCER_LAYOUT_LOG` | unset | File for the memory layout of every run of native code, at its start and after every callback but the memory system calls that are answered on the spot: a line of numbers each, which `tests/HostLayout.lean` of the compiler library checks against what its theorems ask of a host. Slow, and large: a block can take gigabytes |
 | `EMBERDANCER_WORKLOAD_CENSUS`, `EMBERDANCER_WORKLOAD_OUT` | 0, `workload_census.bin` | Record what every program and transaction did, for `contrib/emberdancer-bench/workload_census.py`. Turns fission off |
 | `EMBERDANCER_GPU`, `EMBERDANCER_GPU_FORCE`, `EMBERDANCER_GPU_WAVE_MIN` | 0, 0, 128 | GPU co-processing; forced mode sends every sBPF candidate to the GPU first. Without the Vulkan headers at build time the GPU path is left out, and all that says so is a warning that no GPU is available |
 | `EMBERDANCER_GPU_LTHASH` | 1 | 0 leaves the account hash to the workers while the GPU verifies signatures |
