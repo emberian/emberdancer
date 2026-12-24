@@ -238,7 +238,9 @@ program nor anything it would have called is run.
   `sol_get_stack_height` tells programs, and the CPI guard of Token-2022
   acts on it.
 - A trace comes from an execution by the runtime, is proved by trjitt's
-  checker to do what the programs do (`certifySubtrace_sound`), and is used
+  checker to do what the programs do (`certifySubtrace_sound`), runs as
+  machine code that is proved to do what the trace says (`x64_paths_run`,
+  `arm64_paths_run`; a trace without such code is not kept), and is used
   only once it gave the runtime's accounts, units, return data and number
   of calls. One in 1,024 calls on a trace is executed by the runtime as
   well, and then the runtime's outcome counts.

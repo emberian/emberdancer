@@ -168,6 +168,8 @@ typedef struct {
   ulong windows;
   ulong n_unproved;        /* of those given up, not proved to do what the programs do */
   ulong certify_ns;        /* part of record_ns */
+  ulong n_no_code;         /* of those given up, without code that is proved to do what they do */
+  ulong code_ns;           /* part of record_ns */
 } path_stats_t;
 
 /* One instruction or inner call on a synthesized trace */
