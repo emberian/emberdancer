@@ -573,7 +573,7 @@ in the test.
 
 ### Chains on kept paths in the tiles
 
-`[development.emberdancer.kept_paths]` brings
+`kept_paths = true` in `[development.emberdancer]` brings
 [chains](#chains-in-mainnet-blocks) into the tiles. Replay's dispatcher
 finds transactions that wait for nothing but each other and sends up to
 128 of them to one execution tile. That tile executes them on its own

@@ -1,12 +1,14 @@
 # Emberdancer Native Zero-Stall 3-Tier `trjitt` VM — Verification & Benchmark Report
 
+> **An old report, kept as it was on 21 December 2026.** It measures the test harness, where compiler threads run inside the process and `tiered` is the default once a library is given. The validator's default is the interpreter (`vm_mode = "interp"` in `default.toml`), and its programs are compiled in `jit` tiles, which this report does not describe: see [EMBERDANCER.md](../../EMBERDANCER.md#native-code-in-the-validator). The replay of 200 slots is in the [README](../../README.md).
+
 ## 1. Architecture Summary (`src/flamenco/vm/fd_vm_trjitt.{h,c}`)
 
 `emberdancer` integrates the verified `trjitt` sBPF native backend directly into `fd_flamenco` (`fd_vm_exec_cached` / `fd_vm_exec_notrace`) via runtime `dlopen` (`EMBERDANCER_TRJITT_LIB` / `TRJITT_LIB`), building cleanly with zero compile-time dependency on Lean and defaulting to Firedancer's C interpreter (`fd_vm_exec_notrace_interp`) when no JIT library is configured.
 
 Four core runtime improvements eliminate both cold-start compile stalls and warm per-invocation memory/syscall overhead:
 
-1. **Zero-Stall Lock-Free 3-Tier Execution (`EMBERDANCER_VM_MODE=tiered`, Production Default):**
+1. **Zero-Stall Lock-Free 3-Tier Execution (`EMBERDANCER_VM_MODE=tiered`, the harness's default):**
    - Open-addressed lock-free program table keyed by `(prog_pubkey, deploy_slot, feature_slot, text_tag, text_sz, text_off, entry_pc, sbpf_version, syscall_set, max_call_depth)`.
    - **Cold Tier-0 Path (`0.00 ms` compile stall):** On first sight of an uncompiled contract, `fd_vm_trjitt` captures a self-contained bytecode & call-registry snapshot, performs a strictly non-blocking `pthread_mutex_trylock` push onto a bounded background compile queue (dropping the hint immediately without waiting if contended or saturated under an adversarial compile-bomb burst), and immediately executes `fd_vm_exec_notrace_interp(vm)`.
    - **Heat-Ordered Background Tier-1 (`Quick`) -> Tier-2 (`Full`) Promotion:** Background JIT worker threads pin themselves off the validator execution core before initializing the Lean task pool (reserving Worker 0 as an instant-response `Quick` fast lane and pinning round-robin across isolated cores when `isolcpus=domain` disables SMP load balancing). Workers pop the highest-heat pending `Quick` job (`cum_cu + call_cnt * 8192`) and publish `active_prog` atomically (`__ATOMIC_RELEASE`). Once a contract accumulates `>= 2,000,000` CU or `>= 64` calls, a non-blocking promotion job upgrades it to `Full` in the background and reclaims the superseded `Quick` W^X mapping after a lock-free TLS quiescent-state RCU grace period.
@@ -45,7 +47,7 @@ All Firedancer VM unit test suites and all `17` real Solana mainnet captures pas
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Stock Firedancer (`dc59571` `interp`) | 276.10 | 201.59 | 227.10 | **156.90** | 202.15 | **101.27** | 1.583 | 0.880 | 0.00 |
 | Previous Prototype Hook (`quick`) | 6,432.49 | 6,358.13 | 166.06 | **95.70** | 79.21 | **39.68** | 1.294 | 0.635 | 187.02 |
-| `emberdancer` (`tiered` zero-stall default) | **283.62** | **208.59** | **159.01** | **88.72** | **66.31** | **33.22** | *(bg)* | *(bg)* | 197.92 |
+| `emberdancer` (`tiered`, the harness's default) | **283.62** | **208.59** | **159.01** | **88.72** | **66.31** | **33.22** | *(bg)* | *(bg)* | 197.92 |
 | `emberdancer` (`quick`) | 6,430.02 | 6,356.25 | 159.52 | **89.20** | 66.46 | **33.29** | **1.196** | **0.608** | 187.02 |
 | `emberdancer` (`full`) | 11,657.79 | 11,583.21 | 159.69 | **89.10** | 66.69 | **33.41** | **1.190** | **0.609** | 248.34 |
 | `emberdancer` (`compact`) | 2,296.49 | 2,221.66 | 170.03 | **99.47** | 85.05 | **42.61** | 1.309 | 0.648 | 92.98 |
