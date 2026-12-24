@@ -1022,6 +1022,41 @@ tile_metric( char const * name,
   return sum;
 }
 
+/* A line per tile and counter: tile, name, value, and unit "ms" for
+   what is counted in ticks.  Of a histogram the sum. */
+static void
+metrics_write_all( FILE *                    f,
+                   fd_topo_tile_t const *    tile,
+                   fd_metrics_meta_t const * meta,
+                   ulong                     cnt,
+                   double                    ns_per_tick ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong off = meta[ i ].offset + ( meta[ i ].type==FD_METRICS_TYPE_HISTOGRAM ? FD_HISTF_BUCKET_CNT : 0UL );
+    ulong v   = FD_VOLATILE_CONST( fd_metrics_tile( tile->metrics )[ off ] );
+    int   ms  = meta[ i ].converter==FD_METRICS_CONVERTER_NANOSECONDS;
+    fprintf( f, "%s:%lu %s%s%s ", tile->name, tile->kind_id, meta[ i ].name, meta[ i ].enum_variant ? "." : "", meta[ i ].enum_variant ? meta[ i ].enum_variant : "" );
+    if( ms ) fprintf( f, "%.3f ms\n", (double)v*ns_per_tick/1e6 );
+    else     fprintf( f, "%lu\n", v );
+  }
+}
+
+static void
+metrics_dump( char const * path,
+              double       ns_per_tick ) {
+  FILE * f = fopen( path, "w" );
+  FD_TEST( f );
+  fd_topo_t * topo = &config->topo;
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    fd_topo_tile_t const * tile = &topo->tiles[ i ];
+    if( !tile_wanted( tile ) ) continue;
+    metrics_write_all( f, tile, FD_METRICS_ALL, FD_METRICS_ALL_TOTAL, ns_per_tick );
+    if( !strcmp( tile->name, "replay" ) ) metrics_write_all( f, tile, FD_METRICS_REPLAY, FD_METRICS_REPLAY_TOTAL, ns_per_tick );
+    if( !strcmp( tile->name, "execrp" ) ) metrics_write_all( f, tile, FD_METRICS_EXECRP, FD_METRICS_EXECRP_TOTAL, ns_per_tick );
+    if( !strcmp( tile->name, "accdb"  ) ) metrics_write_all( f, tile, FD_METRICS_ACCDB,  FD_METRICS_ACCDB_TOTAL,  ns_per_tick );
+  }
+  FD_TEST( !fclose( f ) );
+}
+
 /* Time that the tiles called name have spent on frags, in ticks */
 static ulong
 tile_work( char const * name ) {
@@ -1059,6 +1094,27 @@ native_check( void ) {
 
 /* Replay *************************************************************/
 
+/* A line of --timeline-out, all times in ticks of the CPU's counter.
+   Kind 0, a transaction: slot, index, execution tile and tile that
+   checked its signatures, error, compute units, then parsed, signatures
+   handed out, checked, handed out, done, load, check, execute, commit,
+   committed.  LONG_MAX: did not get there.  Kind 1, what the scheduler
+   had to wait for: slot, state, begin and end.  Kind 2, a block: slot,
+   when this process knew that it is done, and the five times of
+   fd_replay_slot_completed_t in nanoseconds. */
+
+struct timeline {
+  uint  kind;
+  uint  idx;
+  ulong slot;
+  uint  tile;
+  uint  sig_tile;
+  int   err;
+  uint  units;
+  long  t[ 10 ];
+};
+typedef struct timeline timeline_t;
+
 struct player {
   out_link_t      repair[ 1 ];
   fd_store_t *    store;
@@ -1072,6 +1128,7 @@ struct player {
   ulong                  txn_lost;
   ulong                  slot0; /* leave earlier slots out of the means below */
   FILE *                 txn_file;
+  FILE *                 timeline; /* records of timeline_t */
   struct {
     ulong cnt;
     long  wait;     /* parsed until handed to a tile */
@@ -1140,11 +1197,26 @@ play_txns( player_t * pl ) {
     FD_COMPILER_MFENCE();
     ulong sig = m->sig;
     static fd_replay_txn_executed_t t[ 1 ];
+    static fd_replay_slot_states_t st[ 1 ];
     if( FD_LIKELY( sig==REPLAY_SIG_TXN_EXECUTED ) ) memcpy( t, fd_chunk_to_laddr_const( pl->txn_mem, m->chunk ), sizeof(*t) );
+    if( FD_UNLIKELY( sig==REPLAY_SIG_SLOT_STATES && pl->timeline ) ) memcpy( st, fd_chunk_to_laddr_const( pl->txn_mem, m->chunk ), sizeof(*st) );
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( fd_frag_meta_seq_query( m )!=pl->txn_seq ) ) continue;
     pl->txn_seq = fd_seq_inc( pl->txn_seq, 1UL );
+    if( FD_UNLIKELY( sig==REPLAY_SIG_SLOT_STATES && pl->timeline ) ) {
+      for( ulong i=0UL; i<fd_ulong_min( st->cnt, FD_SCHED_SLOT_STATE_MAX ); i++ ) {
+        timeline_t l = { .kind = 1U, .idx = (uint)st->states[ i ].state, .slot = st->states[ i ].slot, .t = { st->states[ i ].start_tick, st->states[ i ].end_tick } };
+        FD_TEST( 1UL==fwrite( &l, sizeof(l), 1UL, pl->timeline ) );
+      }
+    }
     if( FD_UNLIKELY( sig!=REPLAY_SIG_TXN_EXECUTED ) ) continue;
+    if( pl->timeline ) {
+      timeline_t l = { .kind = 0U, .idx = (uint)t->index_in_slot, .slot = t->slot, .tile = (uint)t->exec_tile_idx, .sig_tile = (uint)t->sigverify_exec_tile_idx,
+                       .err = t->txn_err, .units = t->compute_units_consumed,
+                       .t = { t->tick_parsed, t->tick_sigverify_disp, t->tick_sigverify_done, t->tick_exec_disp, t->tick_exec_done,
+                              t->tick_load_start, t->tick_check_start, t->tick_exec_start, t->tick_commit_start, t->tick_commit_end } };
+      FD_TEST( 1UL==fwrite( &l, sizeof(l), 1UL, pl->timeline ) );
+    }
     int timed = t->tick_commit_end!=LONG_MAX && t->tick_exec_start!=LONG_MAX;
     if( pl->txn_file ) {
       /* The first program that is not the compute budget's */
@@ -1254,6 +1326,8 @@ main( int     argc,
   int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
   char const * dup      = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
   char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
+  char const * line_out = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
+  char const * met_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
   char const * cpu_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* this process, then accdb, replay, execrp..., jit */
   fd_boot( &argc, &argv );
 
@@ -1381,6 +1455,7 @@ main( int     argc,
   pl->txn_mem    = topo->workspaces[ topo->objs[ txn_link->dcache_obj_id ].wksp_id ].wksp;
   pl->slot0      = rows[ warm_cnt ].slot;
   if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
+  if( line_out ) FD_TEST( (pl->timeline=fopen( line_out, "w" )) && !setvbuf( pl->timeline, NULL, _IOFBF, 4UL<<20 ) );
 
   pin( 0UL );
   tiles_start( threads, sandbox );
@@ -1462,6 +1537,11 @@ main( int     argc,
 #endif
     if( done>=warm_cnt ) txn_cnt += rows[ done ].txn_cnt;
     t1 = fd_log_wallclock();
+    if( pl->timeline ) {
+      timeline_t l = { .kind = 2U, .slot = msg->slot, .t = { fd_tickcount(), msg->first_fec_set_received_nanos, msg->preparation_begin_nanos, msg->first_transaction_scheduled_nanos,
+                                                              msg->last_transaction_finished_nanos, msg->completion_time_nanos, t1 } };
+      FD_TEST( 1UL==fwrite( &l, sizeof(l), 1UL, pl->timeline ) );
+    }
   }
   fd_hash_t all;
   fd_sha256_fini( sha, all.uc );
@@ -1524,6 +1604,8 @@ main( int     argc,
   else                                    FD_LOG_NOTICE (( "execution tiles waited at most %.1f ms for their CPUs", delay_ms ));
   play_txns( pl );
   if( pl->txn_file ) FD_TEST( !fclose( pl->txn_file ) );
+  if( pl->timeline ) FD_TEST( !fclose( pl->timeline ) );
+  if( met_out ) metrics_dump( met_out, ns_per_tick );
   if( pl->stage.cnt ) {
     double us = ns_per_tick/1e3/(double)pl->stage.cnt;
     FD_LOG_NOTICE(( "mean us of %lu transactions: wait %.1f handover %.1f load %.1f check %.1f exec %.1f commit %.1f (%lu messages missed)",
