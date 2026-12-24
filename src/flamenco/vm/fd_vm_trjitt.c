@@ -2508,12 +2508,21 @@ trjitt_callback_slow( TrjittNativeCtx * c );
 /* What native code calls: a syscall, or a store that needs the host. */
 static __attribute__((used)) int64_t
 trjitt_syscall_callback( TrjittNativeCtx * c ) {
-  fd_vm_trjitt_inv_t * inv = (fd_vm_trjitt_inv_t *)c;
+  fd_vm_trjitt_inv_t * inv  = (fd_vm_trjitt_inv_t *)c;
+  ulong const          open = c->stack_wlen + c->heap_wlen; /* either only grows */
+  int64_t              rc   = 0L;
   /* A store fault leaves the syscall_id of the syscall before it */
-  if( FD_LIKELY( c->fault_kind == TRJITT_FAULT_NONE && inv->mem_direct && trjitt_is_mem_syscall( c->syscall_id ) ) ) {
-    if( FD_LIKELY( trjitt_mem_syscall( inv ) ) ) return 0L;
+  if( FD_UNLIKELY( !( c->fault_kind == TRJITT_FAULT_NONE && inv->mem_direct && trjitt_is_mem_syscall( c->syscall_id ) &&
+                      trjitt_mem_syscall( inv ) ) ) ) {
+    rc = trjitt_callback_slow( c );
   }
-  return trjitt_callback_slow( c );
+  /* Native code has the lengths of the store views in its frame.  A
+     memory syscall may have opened more (trjitt_mem_at), also one that
+     then went the slow way: native code has to read them again. */
+  if( FD_UNLIKELY( c->stack_wlen + c->heap_wlen != open && c->fault_kind == TRJITT_HOST_REGIONS_UNCHANGED ) ) {
+    c->fault_kind = TRJITT_FAULT_NONE;
+  }
+  return rc;
 }
 
 static int64_t
