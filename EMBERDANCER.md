@@ -289,9 +289,12 @@ each of the others calls the glue. Whoever writes an account and does
 not say where (`fd_accdb_acc_own`), or grows it, gets the whole account
 copied. In the pieces, entries of the table overlap, always mapping an
 address to the same place, so that a load over the end of a piece finds
-an entry that holds all of it. The compiler library's proofs about that
-lookup assume entries that do not overlap, so they do not cover these
-tables. The tests below do.
+an entry that holds all of it. A store goes by the last entry that
+starts at or below its address. The compiler library proves that lookup
+for such tables on x86-64 and on ARM64 (`OverlapRegionLookup.lean`), but
+its theorems about whole programs assume entries that do not overlap. A
+library that looks stores up in another way is refused when it is
+loaded (`trjitt_probe_overlap`).
 
 After each run the program's stack and heap must be zero again. Instead
 of scanning all of both, the glue bounds what can be dirty: they are open

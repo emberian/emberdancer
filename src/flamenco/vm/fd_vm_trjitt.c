@@ -1902,16 +1902,11 @@ trjitt_synthetic_key( fd_vm_t const * v,
 #define FD_TRJITT_SPLIT_MAX (256U)
 
 /* Whether accounts may be in pieces, which overlap (trjitt_split_region).
-   The x86-64 lookup takes the last entry that starts at or below an
-   address.  The ARM64 one retries a store that called the host with the
-   first entry that holds it, which can be one that cannot be stored to:
-   the store would fail.  There the first store opens all of an account. */
+   Native code must serve a store by the last entry that starts at or
+   below its address: trjitt_probe_overlap refuses a library that does
+   not.  With 0, the first store opens all of an account. */
 #ifndef FD_TRJITT_SPLIT
-#if defined(__x86_64__)
 #define FD_TRJITT_SPLIT 1
-#else
-#define FD_TRJITT_SPLIT 0
-#endif
 #endif
 
 struct fd_vm_trjitt_inv {
@@ -3426,8 +3421,6 @@ trjitt_compiler_free( void * ctx,
   g_trjitt.fn_free( (TrjittHostProgram *)handle );
 }
 
-#if defined(__x86_64__)
-
 /* Checks of a compiler library when it is loaded, by running small
    programs.  What they cover is not visible in the library's interface
    and differs between versions of it. */
@@ -3511,6 +3504,69 @@ trjitt_probe_growth( fd_vm_jitcode_compiler_t const * compiler ) {
   return ok;
 }
 
+static TrjittExtRegion g_probe_pieces[ 3 ];
+
+static int64_t
+trjitt_probe_overlap_callback( TrjittNativeCtx * ctx ) {
+  g_probe_callbacks++;
+  ctx->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+  return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+}
+
+/* An account of three chunks whose middle one is marked, in the pieces
+   of trjitt_split_region.  A store to the marked chunk lies in the entry
+   before it too, which sends stores to the host.  It must go through
+   without a callback, and loads across both ends of the chunk must find
+   an entry.  Libraries for ARM64 exist that take the first entry that
+   holds a store, with which a valid transaction fails.  Returns 1 if the
+   library does it right. */
+static int
+trjitt_probe_overlap( fd_vm_jitcode_compiler_t const * compiler ) {
+  static uchar data[ 3UL*4096UL ] __attribute__((aligned(16)));
+  uchar * stack = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
+  int     ok    = !!stack;
+  for( uint variant = 0U; ok && variant < 8U; variant++ ) {
+    uint  const tier = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+    int   const v3   = !!(variant & 2U);
+    short const off  = (short)( (variant & 4U) ? 8177-4096 : 0 ); /* the last store no byte of which is in the third entry, or the first */
+    ulong const text[ 7 ] = {
+      INS( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 77 ),
+      INS( FD_SBPF_OP_STXDW,     1, 2, off, 0 ),
+      INS( FD_SBPF_OP_LDXDW,     0, 1, off, 0 ),
+      INS( FD_SBPF_OP_LDXDW,     3, 1, -4, 0 ),
+      INS( FD_SBPF_OP_LDXDW,     4, 1, 4092, 0 ),
+      INS( FD_SBPF_OP_ADD64_REG, 0, 4, 0, 0 ),
+      INS( FD_SBPF_OP_EXIT,      0, 0, 0, 0 ),
+    };
+    fd_vm_jitcode_prog_t p = { .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = v3 ? 3UL : 0UL };
+    uchar const *       code;
+    ulong               code_sz;
+    TrjittHostProgram * h = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+    if( FD_UNLIKELY( !h ) ) { ok = 0; break; }
+    memset( data, 0, sizeof(data) );
+    data[ 8192 ] = 1; /* the fifth byte of the load across the end */
+    ulong const at      = FD_VM_MEM_MAP_INPUT_REGION_START;
+    g_probe_callbacks   = 0U;
+    g_probe_pieces[ 0 ] = (TrjittExtRegion){ .vm_addr = at,        .len = 12288UL, .host_ptr = data,        .flags = TRJITT_EXT_REGION_COW      };
+    g_probe_pieces[ 1 ] = (TrjittExtRegion){ .vm_addr = at+4096UL, .len = 4096UL,  .host_ptr = data+4096UL, .flags = TRJITT_EXT_REGION_WRITABLE };
+    g_probe_pieces[ 2 ] = (TrjittExtRegion){ .vm_addr = at+8185UL, .len = 4103UL,  .host_ptr = data+8185UL, .flags = TRJITT_EXT_REGION_COW      };
+    TrjittNativeCtx ctx;
+    trjitt_probe_ctx( &ctx, &p, stack );
+    ctx.regs[ 1 ]          = at+4096UL;
+    ctx.syscall_trampoline = trjitt_probe_overlap_callback;
+    ctx.ext_regions_ptr    = g_probe_pieces;
+    ctx.ext_regions_count  = 3UL;
+    int64_t rc = g_trjitt.fn_exec( h, &ctx );
+    ok = rc == TRJITT_HOST_EXIT_OK && ctx.regs[ 0 ] == 77UL + (1UL<<32) && !g_probe_callbacks && data[ 4096+off ] == 77U;
+    if( FD_UNLIKELY( !ok ) ) FD_LOG_WARNING(( "the JIT library does not support accounts in overlapping pieces (variant %u: exit %ld, %u callbacks); it is too old", variant, (long)rc, g_probe_callbacks ));
+    g_trjitt.fn_free( h );
+  }
+  if( stack ) trjitt_munmap_la48( stack, FD_VM_STACK_MAX );
+  return ok;
+}
+
+#if defined(__x86_64__)
+
 /* Measures what a call between guest functions leaves on the native
    stack, by running a program that calls itself n times, directly or
    through a register, for various n, compiled with each of the two flags.
@@ -3587,9 +3643,9 @@ trjitt_probe_frames( uint32_t flags0,
   return 1;
 }
 
-#undef INS
-
 #endif
+
+#undef INS
 
 int
 fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
@@ -3604,8 +3660,9 @@ fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
     if( FD_UNLIKELY( !h ) ) return 0;
     compiler->free( compiler->ctx, h );
   }
-#if defined(__x86_64__)
   if( FD_UNLIKELY( !trjitt_probe_growth( compiler ) ) ) return 0;
+  if( FD_UNLIKELY( FD_TRJITT_SPLIT && !trjitt_probe_overlap( compiler ) ) ) return 0;
+#if defined(__x86_64__)
   uint base, sz;
   if( FD_LIKELY( trjitt_probe_frames( TRJITT_HOST_FLAG_QUICK, 0U, &base, &sz ) ) ) {
     compiler->frame_base = base;
