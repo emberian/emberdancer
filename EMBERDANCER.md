@@ -87,7 +87,8 @@ machine load they were taken under; the machine was never quiet.
 Before step 4 the block is offered to three engines, each of which takes
 it whole or not at all: fission, if the block is mostly one long chain,
 then opt-vault and the conveyor, if one account dominates it. With one
-worker the last two are not asked.
+worker the last two are not asked. No gain of these two on mainnet blocks
+has been measured, and the validator's tiles have neither.
 
 ### Fission
 

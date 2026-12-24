@@ -2148,13 +2148,17 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
    more would cost large accounts more than the searches it saves, and
    take words from other accounts.  Where entries share a page, the one
    that starts there first is kept: a program reads an account's header
-   before its data. */
+   before its data.  The first skip entries, the whole stack and heap,
+   are left out: stack, heap and input all start at a multiple of 512
+   pages, so they would take the words of the first accounts, and native
+   code only looks there for a store to a part that is not open yet. */
 #define FD_TRJITT_GUESS_PAGES (2UL)
 
 static inline void
-trjitt_guess_regions( TrjittNativeCtx * c ) {
+trjitt_guess_regions( TrjittNativeCtx * c,
+                      ulong             skip ) {
   TrjittExtRegion const * r = c->ext_regions_ptr;
-  for( ulong i=c->ext_regions_count; i-- > 0UL; ) {
+  for( ulong i=c->ext_regions_count; i-- > skip; ) {
     if( FD_UNLIKELY( !r[ i ].len ) ) continue;
     ulong at  = r[ i ].vm_addr >> 13;
     ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + FD_TRJITT_GUESS_PAGES - 1UL );
@@ -2202,14 +2206,14 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
     if( FD_LIKELY( inv->has_split ) ) {
       c->ext_regions_ptr   = inv->split;
       c->ext_regions_count = cnt;
-      trjitt_guess_regions( c );
+      trjitt_guess_regions( c, lead );
       return;
     }
   }
 
   c->ext_regions_count = lead ? (uint64_t)n + lead : (uint64_t)( n > skip ? n - skip : 0U );
   c->ext_regions_ptr   = c->ext_regions_count ? inv->regions + skip - lead : NULL;
-  trjitt_guess_regions( c );
+  trjitt_guess_regions( c, lead );
 }
 
 static void

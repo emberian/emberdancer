@@ -1,9 +1,14 @@
 #ifndef HEADER_fd_src_flamenco_runtime_fd_exec_conveyor_h
 #define HEADER_fd_src_flamenco_runtime_fd_exec_conveyor_h
 
-/* fd_exec_conveyor eliminates the three false serializations that bottleneck
-   validator block execution when thousands of transactions contend on a
-   single hot pool, vault, or orderbook/bin-array slab account:
+/* fd_exec_conveyor takes a block in which thousands of transactions contend
+   on a single hot pool, vault, or orderbook/bin-array slab account, in the
+   block executor with more than one worker.  The validator's tiles do not
+   use it, only the token instructions that are also in this file.  Nobody
+   has measured that it makes mainnet blocks faster: over 200 slots perfect
+   speculation past single conflicts would shorten the critical path 1.09
+   times (EMBERDANCER.md, claims that did not survive
+   measurement).  What it does:
 
      1. L1-Pinned Hot-Account Conveyor & State-Affinity Chain Handoff:
         Pins single-account dependency chains onto a dedicated L1-resident
