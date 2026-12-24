@@ -293,6 +293,25 @@ conveyor_calculate_heap_cost( ulong heap_size,
   return fd_ulong_sat_mul( fd_ulong_sat_sub( heap_size / kib_pages, 1UL ), heap_cost );
 }
 
+/* Says once per process and upgrade that a token program is not the
+   binary the direct instructions are for.  Whoever holds the upgrade
+   authority decides when that happens, and all it does here is to make
+   token instructions as slow as any other. */
+static void
+conveyor_warn_prog( struct fd_progcache_rec const * rec,
+                    int                             kind ) {
+  static ulong warned[ 2 ]; /* deploy_slot+1 of the latest one */
+  if( FD_UNLIKELY( !rec || !rec->data_gaddr ) ) return; /* not loaded */
+  ulong * w   = &warned[ kind==FD_TOKEN_KIND_TOKEN2022 ];
+  ulong   now = rec->deploy_slot+1UL;
+  ulong   old = __atomic_load_n( w, __ATOMIC_RELAXED );
+  if( FD_LIKELY( old>=now ) ) return;
+  if( FD_UNLIKELY( !__atomic_compare_exchange_n( w, &old, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED ) ) ) return;
+  FD_LOG_WARNING(( "%s, deployed in slot %lu, is not the binary that token_cpi_fastpath knows (%u instructions, %u bytes): "
+                   "its instructions run in the VM, with the same result but slower, until a build knows the new one",
+                   kind==FD_TOKEN_KIND_TOKEN2022 ? "Token-2022" : "SPL Token", rec->deploy_slot, rec->text_cnt, rec->rodata_sz ));
+}
+
 ulong
 fd_exec_conveyor_prog_memo_set( struct fd_progcache_rec const * rec,
                                 int                             expected_kind ) {
@@ -1231,6 +1250,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
   /* Cryptographic relocated-rodata SHA-256 verification against canonical ELF */
   int prog_kind = fd_exec_conveyor_prog_kind( instr_ctx->runtime->progcache->join->data_base, cache_entry, expected_kind );
   if( FD_UNLIKELY( prog_kind <= 0 ) ) {
+    conveyor_warn_prog( cache_entry, expected_kind );
     __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
     return 0;
   }

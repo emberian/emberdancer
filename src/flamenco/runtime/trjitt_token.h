@@ -22,8 +22,10 @@
  *
  * This is `transfer_instr` and `checked_instr` in `Trjitt/Decompile/VerifiedTokenFastPath.lean`,
  * proved against the program's bytecode. The caller answers for the rest:
- *   - the program is the one of `certify` there: `corpus/mainnet/spl_token.so`, sha256 8190d3f7...
- *     (f48cbea7... once relocated into a zeroed image of its read-only sections);
+ *   - the program is the one of `certify` there: `corpus/mainnet/spl_token.so`, sha256
+ *     8190d3f7ceb6cb7a7a8d8924bff89f9f611e15ce1f806f2b6237f3311a98f697,
+ *     and once relocated into a zeroed image of its read-only sections
+ *     f48cbea7f483a2e251ca2adc0ec726ffa6d9acac692b4bf4723e163dd92a14e9 (tests/TokenCertificate.lean);
  *   - no two of the accounts are the same, and none is executable;
  *   - at least as many compute units are left as the answer says. With fewer, run the program;
  *   - flags, lengths and pointers are those of the accounts, and the words do not change meanwhile.

@@ -2522,6 +2522,9 @@ telemetry = true
         # only to the known program binary and to transfers signed by the
         # owner of the account.  That the effect and the compute units are
         # those of the program is proved in Lean against its bytecode.
+        # After an upgrade of the program they run in the VM again, which
+        # is logged once, until a build comes with the new binary's hash
+        # and with the proof checked against it.
         token_cpi_fastpath = false
 
         # With token_cpi_fastpath, also run directly what is written in C
