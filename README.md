@@ -4,11 +4,11 @@
 
 1. **[`trjitt`](https://github.com/emberian/trjitt) Multi-Tier Native sBPF JIT** — a Lean 4 sBPF-to-x86-64/ARM64 compiler running across dedicated `jit` tiles (`W^X` shared memory, zero relaxation of `execrp` seccomp or `RLIMIT_NOFILE=0`),
 2. **Contract-Agnostic Symbolic-Digest `PoolFission` & Kept Paths** — recording dataflow + branch guards directly from sBPF bytecode so dependent single-pool and market-maker transaction chains collapse to `0.13–4 µs` critical sections,
-3. **Priced Native C Token / Token-2022 & Shared Lock-Free PDA Tables** — executing `96.6%` of mainnet SPL Token and Token-2022 calls in C (`54 CU/TLV` linear cost law) and sharing `32,768` seqlock-guarded PDA derivations across tile processes,
+3. **Proved SPL Token Transfers & Shared Lock-Free PDA Tables** — `token_cpi_fastpath` runs transfers signed by the owner without the VM, by a kernel proved in Lean against the deployed bytecode: `34%` of the `169,870` token calls in 200 mainnet slots. (Hand-written C, which is tested and not proved, takes that to `96.6%`; it is a setting of its own and off.) `32,768` seqlock-guarded PDA derivations are shared across tile processes,
 4. **Vulkan GPU Co-Processors** — bit-exact GPU `BLAKE3 + LtHash`, `Ed25519` batch verification, Reed–Solomon `32:32` shred coding, and counterfactual AMM bulk quoting.
 
 > [!NOTE]
-> Research software: every run below reproduces **200 / 200 signed Alpenglow mainnet bank hashes** under the unchanged `execrp` seccomp policy, and has not yet been operated as a live consensus-voting mainnet node. Except for shared PDA caching and ready-link polling, new execution paths are opt-in under `[development.emberdancer]`.
+> Research software: every run below reproduces **200 / 200 signed Alpenglow mainnet bank hashes** under the unchanged `execrp` seccomp policy, and has not yet been operated as a live consensus-voting mainnet node. Native code, traces and direct token instructions are opt-in under `[development.emberdancer]`: without a section of that name every program runs on the interpreter. What is always on, and has no setting: the shared PDA table, ready-link polling, copying of large accounts by the chunk, remembered account hashes and the hash trees of large accounts, and the tables of keys that sign often. The bank hash and signature verdicts depend on the last four.
 
 ---
 
@@ -16,11 +16,13 @@
 
 "Upstream" is the unmodified validator code of [Firedancer `dc59571`](https://github.com/firedancer-io/firedancer/commit/dc59571f2a551cd31aefda6e087f857188fcc730), the commit this fork is based on, built and run beside it on the same machine.
 
+**What the replay rows are.** They were measured on 22 December 2026 at `2838408`. The programs had been compiled in an earlier replay of the same slots, and three `jit` tiles had cores of their own beside the execution tiles. The token programs ran in the hand-written C (`--token-fastpath 1`), in which wrong compute units for some unusual accounts were found and fixed a day later (`3289ff3`). The rows with kept paths ran on paths that had been compared with the runtime and not proved. Since `008f529` only proved paths are kept, and since `94e87e8` they run as proved machine code, which is slower than what these rows used. Nothing here has been timed since.
+
 | Workload | Upstream `dc59571` | emberdancer | Speedup | Throughput / Notes |
 |---|---:|---:|---:|---|
-| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.94 s`<br>*(`67 ms` p50/slot)* | **`2.35 s`**<br>*(`9.3 ms` p50/slot)* | **`4.7×`** *(same 8 tiles)*<br>**`12.1×`** *(vs. 1 upstream tile)* | **`58,300 tx/s` · `2.9 GCU/s`** *(upstream: `12,500` · `0.62`)*<br>**`34×` live chain speed** *(all sigs + BLS + PoH on clock)* |
-| **200 Mainnet Slots — 4 Execution Tiles** | `11.23 s`<br>*(`67 ms` p50/slot)* | **`3.14 s`**<br>*(`14 ms` p50/slot)* | **`3.6×`** *(same 4 tiles)* | **`43,700 tx/s` · `2.2 GCU/s`** *(upstream: `12,200` · `0.61`)* |
-| **200 Mainnet Slots — 1 Execution Tile** | `28.41 s`<br>*(`142 ms` p50/slot)* | **`10.42 s`**<br>*(`47 ms` p50/slot)* | **`2.7×`** *(same 1 tile)* | **`13,100 tx/s` · `0.66 GCU/s`** *(upstream: `4,800` · `0.24`)* |
+| **200 Mainnet Slots — 8 Execution Tiles**<br>*(136,961 txns · 6.83B CU · 80.0s chain time)* | `10.94 s`<br>*(`67 ms` p50/slot)* | **`3.38 s`**<br>*(`17 ms` p50/slot)* | **`3.2×`** *(same 8 tiles)*<br>**`8.4×`** *(vs. 1 upstream tile)* | **`40,600 tx/s`** *(upstream: `12,500`)*, all sigs + BLS + PoH on clock<br>With kept paths, not yet proved then: `2.35 s`, `4.7×` |
+| **200 Mainnet Slots — 4 Execution Tiles** | `11.23 s`<br>*(`67 ms` p50/slot)* | **`3.70 s`** | **`3.0×`** *(same 4 tiles)* | With kept paths, not yet proved then: `3.14 s`, `3.6×` |
+| **200 Mainnet Slots — 1 Execution Tile** | `28.41 s`<br>*(`142 ms` p50/slot)* | **`11.92 s`** | **`2.4×`** *(same 1 tile)* | With kept paths, not yet proved then: `10.42 s`, `2.7×` |
 | **1 Contested AMM Pool — 16,384 Swaps**<br>*(7-CPI PumpSwap, block harness, execution only)* | `4,870 swaps/s`<br>*(stuck on 1 core)* | **`23,400 swaps/s`** *(1 core, in order)*<br>**`282,000 swaps/s`** *(8 cores, fission)* | **`4.8×`** *(native code)*<br>**`58×`** *(pool fission)* | Only `0.13 µs/swap` has to stay in order |
 | **sBPF Programs Alone, 5 DeFi Venues**<br>*(2,407 mainnet invocations, 1 core)* | `97.1 ms`<br>*(`0.22 GCU/s`)* | **`39.3 ms`**<br>*(`0.55 GCU/s`)* | **`2.5×`** | `2.3×` to `3.0×` by venue, see 2A |
 
@@ -32,7 +34,7 @@
 
 **Method**: one 16-vCPU AMD EPYC Genoa server, tiles pinned, workspaces on 2 MiB pages, accounts in the cache at the start. Medians `[min – max]` of 5 runs per row, all from one series with emberdancer at `2838408`, configurations taken in turn. A run counted only if all other processes together used less than 10% of one CPU while it ran; the server's own services take 6 to 7%. **Every run, upstream's included, reproduced 200 / 200 signed Alpenglow bank hashes.** The same test program runs in both trees; [`upstream_baseline.sh`](contrib/emberdancer-bench/upstream_baseline.sh) sets up upstream's and lists the three changes that needs, none of them in code that executes blocks.
 
-| Execution tiles | Upstream `dc59571` | emberdancer, first boot<br>*(nothing compiled)* | emberdancer, warm<br>*(stored native code)* | + kept paths |
+| Execution tiles | Upstream `dc59571` | emberdancer, first boot<br>*(nothing compiled)* | emberdancer, warm<br>*(stored native code)* | + kept paths<br>*(before they were proved)* |
 |---:|---:|---:|---:|---:|
 | 1 | `28.41 s` `[28.20 – 28.63]` | `13.28 s` `[13.15 – 13.66]` · **`2.1×`** | `11.92 s` `[11.80 – 12.20]` · **`2.4×`** | `10.42 s` `[10.08 – 10.45]` · **`2.7×`** |
 | 4 | `11.23 s` `[11.19 – 11.28]` | `5.04 s` `[4.72 – 5.12]` · **`2.2×`** | `3.70 s` `[3.65 – 3.79]` · **`3.0×`** | `3.14 s` `[3.03 – 3.24]` · **`3.6×`** |
@@ -53,7 +55,7 @@ Steps 3 to 7 each add one thing to the step before, at 8 tiles.
 | 4 | **+ C Token / Token-2022** | `9.85 s` | `60 ms` | `13,900 tx/s` | `2.88×` | `1.11×` | **Nothing measurable** while programs are interpreted: the ranges overlap |
 | 5 | **+ `trjitt`, first boot** | `4.31 s` | `18 ms` | `31,800 tx/s` | `6.59×` | **`2.54×`** | Compiles some 130 programs while they are being replayed |
 | 6 | **+ Stored native code (warm)** | `3.38 s` | `17 ms` | `40,600 tx/s` | `8.41×` | **`3.24×`** | Loads `1.01 GiB` of native code before slot 1 |
-| 7 | **+ Kept-Path Subchain Fission** | **`2.35 s`** | **`9.3 ms`** | **`58,300 tx/s`** | **`12.1×`** | **`4.66×`** | Runs dependent chains as one unit |
+| 7 | **+ Kept-Path Subchain Fission**, before paths were proved | **`2.35 s`** | **`9.3 ms`** | **`58,300 tx/s`** | **`12.1×`** | **`4.66×`** | Runs dependent chains as one unit |
 
 Step 7 was `2.75 s` when it was first measured against upstream. Four changes since, each measured in runs taken in turn with the build before it. The series are from different hours on a shared server, so they do not line up exactly:
 
@@ -189,7 +191,7 @@ Firedancer's `execrp` sandbox forbids `open`, `mmap`, `mprotect`, threads, and `
 - **Instant Warm Restarts (`jit_store_path`)**: Every `jit` tile preloads stored machine code (keyed by `(elf_sha256, compiler_hash, cpu_features)`) into the shared `1.5 GiB` RX arena before slot 1 so the programs of an earlier run start hot (`1.01 GiB`).
 - **Code Laid Out by Use**: One call in 64 of a new program is interpreted to see which blocks it enters. After 32 such calls, and again after 128, the `jit` tile compiles the program again with the usual blocks of each kind of instruction together. The lists are only hints ([proved harmless for any content](https://github.com/emberian/trjitt/blob/main/docs/block-order.md)), and they are kept in the `jit_store_path` file across restarts and compiler changes.
 - **Region-Table Memory Syscalls & Dirty-Watermark Stack/Heap Reset**: `sol_memcpy_`, `sol_memmove_`, `sol_memset_`, and `sol_memcmp_` resolve directly against `trjitt`'s region table without host address walks, and post-call zeroing clears only up to the program's high-water store mark and native call-frame depth (**`298 KB → 59 KB` cleared per call**).
-- **Formal Verification Scope**: Lean 4 kernel proofs in [`trjitt`](https://github.com/emberian/trjitt) cover sBPF verification/lifting, IR optimizer passes (`Quick`, `Full`, loop superblocks, `SlotSpec` partial evaluation, 8-lane AVX-512 block semantics), and x86-64/ARM64 instruction & slice simulations (whole-program `VerifiedTarget` composition is actively closing; ELF relocation parity has kernel proofs; C FFI glue in this repo is differentially tested).
+- **Formal Verification Scope**: For every program the verifier accepts, the x86-64 and ARM64 images that `trjitt` makes with `Quick` and `Full` are proved to return what its reference interpreter returns, on published models of the two processors. [What is proved and what is not](https://github.com/emberian/trjitt#proofs-and-their-limits). Not proved: the C in this repository around the code (tested against the interpreter), and `trjitt`'s lazy and compact compilers, which the tiles do not use.
 
 ### 2. Kept-Path Subchain Fission (`fd_exec_fission` + `TrjittPathStore`)
 ```text
@@ -211,7 +213,7 @@ Firedancer's `execrp` sandbox forbids `open`, `mmap`, `mprotect`, threads, and `
 
 ## 5. Build, Configure & Reproduce
 
-Requires Linux `x86_64` (GCC 14+, kernel 4.18+; 2 MiB `tmpfs` hugepages recommended for benchmarks).
+Requires Linux `x86_64` (GCC 14+ or clang, kernel 4.18+; 2 MiB `tmpfs` hugepages recommended for benchmarks). GCC 15.2.0, which Ubuntu 26.04 installs, [miscompiles](https://gcc.gnu.org/bugzilla/show_bug.cgi?id=123002) and the build refuses it: use `make -j CC=clang`.
 
 ```bash
 # 1. Build emberdancer (validator + firedancer-dev test binaries)
@@ -242,6 +244,7 @@ Enable in your validator TOML ([`src/app/firedancer/config/default.toml`](src/ap
 To reproduce the 200-slot multi-tile benchmark. The capture is not in this repository; [`pack_capture.py`](contrib/emberdancer-bench/pack_capture.py) describes the input. The test needs root for the sandbox, up to 12 GiB of memory, and a `tmpfs` mounted with `huge=always` that has an empty directory `.normal` in it:
 
 ```bash
+make -j unit-test && make run-jit-test TRJITT=/path/to/libleansvm_jit.so   # the tests of native code; fails if any is skipped
 make -j test_replay_multitile
 sudo "$(make --silent objdir)/unit-test/test_replay_multitile" \
     --pack /path/to/mainnet-200slot-pack \
@@ -250,6 +253,8 @@ sudo "$(make --silent objdir)/unit-test/test_replay_multitile" \
     --vm-mode tiered --jit-lib /path/to/libleansvm_jit.so \
     --jit-store /path/to/jit.store --token-fastpath 1 --paths 1
 ```
+
+`--token-fastpath 1` is the hand-written C of the published rows; `--token-fastpath 2` is what `token_cpi_fastpath = true` runs.
 
 The first run fills the store, the second is warm. Upstream, for comparison:
 

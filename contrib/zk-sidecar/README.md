@@ -1,9 +1,10 @@
 # Emberdancer Zero-Stall ZK Witness Sidecar (`fd_zk_sidecar`)
 
 `src/flamenco/runtime/fd_zk_sidecar.{h,c}` exports compact, consensus-verified slot witness
-packets from live Emberdancer execution into the persistent warm `slot-receipt stream` prover
-and Partial-Execution ZK (`SPL Token` / `Token-2022`) conservation engine without stalling the
-validator replay path.
+packets from blocks that the block harness replays into the persistent warm `slot-receipt stream`
+prover and Partial-Execution ZK (`SPL Token` / `Token-2022`) conservation engine. A running
+validator does not feed it: its tiles do not join the journal (see 1. below). In the harness the
+export does not wait on the prover.
 
 ## Architecture
 

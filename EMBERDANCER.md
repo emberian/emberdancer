@@ -6,9 +6,16 @@ Four of them are wired into the validator's own tiles: the memo of
 program-derived addresses (on), native execution of sBPF programs,
 direct SPL Token and Token-2022 instructions, and chains of dependent
 transactions on kept paths (all three off until configured, see
-`[development.emberdancer]` in `default.toml`). Everything else runs
-only in the block harness (`libfd_exec_sol_compat.so`) and in unit
-tests. Nothing here has run in a validator on a live network.
+`[development.emberdancer]` in `default.toml`). Four smaller changes to
+the execution tiles are always on and have no setting: remembered account
+hashes (`lthash_memo`), hash trees of large accounts (`lthash_trees`),
+tables of keys that sign often (`signer_cache`), and copying large
+accounts by the chunk. A wrong entry in one of them would be a wrong bank
+hash or a wrong verdict on a signature. Everything else is switched on
+only in the block harness (`libfd_exec_sol_compat.so`) and in unit tests;
+some of its hooks are compiled into the validator's code for signatures
+and commits all the same, behind checks that are off there. Nothing here
+has run in a validator on a live network.
 
 This file says what exists, what was measured, and what is known to be
 wrong or unfinished. Numbers come from
