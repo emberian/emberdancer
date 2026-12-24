@@ -2320,8 +2320,16 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="StoreLoaded" summary="Compile requests answered with code from the on-disk store" />
     <counter name="StoreRefused" summary="Compiled programs and block profiles the on-disk store did not take, because it is full or cannot be written, by all jit tiles" />
     <counter name="RequestSuperseded" summary="Compile requests whose program cache record was reused before the answer" />
-    <counter name="RequestDropped" summary="Compile requests execution tiles dropped because the queue was full" />
+    <counter name="RequestDropped" summary="Calls of a program without native code that found no place left among the programs that wait for it" />
+    <counter name="LayoutApplied" summary="Programs whose first native code was laid out by the blocks their interpreted calls had entered" />
+    <counter name="SecondCompiled" summary="Programs compiled a second time to lay them out by the blocks that run" />
+    <counter name="NotedCallDropped" summary="Interpreted calls whose blocks were noted and overwritten before a jit tile compiled the program" />
+    <counter name="CallInterpreted" summary="Program calls execution tiles interpreted because there was no native code yet" />
+    <counter name="ComputeUnitInterpreted" summary="Compute units of these calls, without those of the programs they called" />
+    <counter name="CallSampled" summary="Program calls execution tiles interpreted although there was native code, to note the blocks they enter" />
+    <counter name="ComputeUnitSampled" summary="Compute units of these calls, without those of the programs they called" />
     <counter name="Evicted" summary="Programs evicted from the native code region" />
+    <gauge name="ProgramPending" summary="Programs without native code that wait for it, or have not run enough to be compiled" />
     <gauge name="ProgramUsed" summary="Programs in the native code region" />
     <gauge name="ProgramCapacity" summary="Programs the native code region has directory entries for" />
     <gauge name="CodeUsedBytes" summary="Bytes of the native code region in use" />

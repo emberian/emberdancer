@@ -701,6 +701,7 @@ test_under_tile_policy( char const *         lib_path,
 
 #define SHARED_PROG_CNT (64UL)
 #define SHARED_ROUNDS   (400UL)
+#define SHARED_LOOPS    (500UL) /* enough compute units for a second compile within a few hundred rounds */
 #define SHARED_VAL_SZ   (16384UL)
 #define SHARED_CODE_SZ  (64UL<<20)
 
@@ -886,12 +887,14 @@ shared_exec_tile( int report_fd ) {
   uchar was_native[ SHARED_PROG_CNT ] = {0};
   ulong late = 0UL;
   while( late<SHARED_ROUNDS/2UL ) {
-    int compiled = __atomic_load_n( &g_sh.code_rx->stats.full_compiles, __ATOMIC_ACQUIRE )>=SHARED_PROG_CNT;
+    ulong settled = 0UL;
+    for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) settled += __atomic_load_n( &g_sh.ctl->heat[ i ].settled, __ATOMIC_ACQUIRE );
+    int   compiled = settled>=SHARED_PROG_CNT;
     for( ulong i=0UL; i<SHARED_PROG_CNT; i++ ) {
       fd_vm_trjitt_stats_t st0, st1;
       run_result_t         res;
       fd_vm_trjitt_get_stats( &st0 );
-      if( !shared_run( i, 20UL+i, 1, &res ) || !result_eq( &res, &g_sh.prog[ i ].ref ) ) rep->mismatches++;
+      if( !shared_run( i, SHARED_LOOPS+i, 1, &res ) || !result_eq( &res, &g_sh.prog[ i ].ref ) ) rep->mismatches++;
       fd_vm_trjitt_get_stats( &st1 );
       ulong native = st1.native_calls-st0.native_calls;
       rep->total_calls++;
@@ -908,8 +911,8 @@ shared_exec_tile( int report_fd ) {
   for(;;) { struct timespec ts = { .tv_sec = 1 }; clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL ); }
 }
 
-/* sample: 0, or one call in so many of a new program is interpreted to
-   see which blocks it enters (fd_vm_jitcode.h). */
+/* sample: 0, or programs are laid out by the blocks that run, and one
+   call in so many is interpreted for that (fd_vm_jitcode.h). */
 static void
 test_shared_code_between_tiles( char const * lib_path,
                                 uint         sample ) {
@@ -935,7 +938,7 @@ test_shared_code_between_tiles( char const * lib_path,
 
   for( ulong i=0UL; i<SHARED_PROG_CNT; i++ ) {
     shared_build( i );
-    FD_TEST( shared_run( i, 20UL+i, 0, &g_sh.prog[ i ].ref ) );
+    FD_TEST( shared_run( i, SHARED_LOOPS+i, 0, &g_sh.prog[ i ].ref ) );
     if( FD_UNLIKELY( g_sh.prog[ i ].ref.err!=FD_VM_SUCCESS ) ) FD_LOG_ERR(( "program %lu fails on the interpreter (%d)", i, g_sh.prog[ i ].ref.err ));
   }
 
@@ -967,14 +970,18 @@ test_shared_code_between_tiles( char const * lib_path,
   shared_report_t const *       rep = g_sh.rep;
   fd_vm_jitcode_stats_t const * st  = &g_sh.code_rw->stats;
   FD_LOG_NOTICE(( "shared code between two sandboxed tiles: %lu of %lu calls native (%.1f%%), %.1f%% once all were compiled; "
-                  "%lu quick and %lu full compiles for %lu programs; no forbidden system call",
+                  "%lu compiles, %lu of them a second one, for %lu programs; no forbidden system call",
                   rep->native_calls, rep->total_calls, 100.0*(double)rep->native_calls/(double)rep->total_calls,
-                  100.0*(double)rep->native_late/(double)rep->total_late, st->quick_compiles, st->full_compiles, SHARED_PROG_CNT ));
+                  100.0*(double)rep->native_late/(double)rep->total_late, st->quick_compiles, st->layouts, SHARED_PROG_CNT ));
   FD_TEST( !rep->mismatches );
   FD_TEST( rep->total_late );
   if( !sample ) FD_TEST( !rep->back && rep->native_late==rep->total_late );
-  else          FD_TEST( rep->back && ( rep->total_late-rep->native_late )*sample<=rep->total_late+SHARED_PROG_CNT*sample );
-  FD_TEST( st->quick_compiles==SHARED_PROG_CNT && st->full_compiles==SHARED_PROG_CNT && !st->rejects );
+  /* A second compile is for those that were compiled after a few calls,
+     and only these are interpreted again: how many depends on how fast
+     the compiler is here */
+  else          FD_TEST( !!rep->back==!!st->layouts && rep->total_late-rep->native_late<=SHARED_PROG_CNT );
+  FD_TEST( st->quick_compiles==SHARED_PROG_CNT+st->layouts && st->layouts<=( sample ? SHARED_PROG_CNT : 0UL ) );
+  FD_TEST( st->laid_first==( sample ? SHARED_PROG_CNT : 0UL ) && !st->full_compiles && !st->rejects );
 }
 
 int

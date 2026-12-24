@@ -2330,8 +2330,16 @@
 | <span class="metrics-name">jit_&#8203;store_&#8203;loaded</span> | counter | Compile requests answered with code from the on-disk store |
 | <span class="metrics-name">jit_&#8203;store_&#8203;refused</span> | counter | Compiled programs and block profiles the on-disk store did not take, because it is full or cannot be written, by all jit tiles |
 | <span class="metrics-name">jit_&#8203;request_&#8203;superseded</span> | counter | Compile requests whose program cache record was reused before the answer |
-| <span class="metrics-name">jit_&#8203;request_&#8203;dropped</span> | counter | Compile requests execution tiles dropped because the queue was full |
+| <span class="metrics-name">jit_&#8203;request_&#8203;dropped</span> | counter | Calls of a program without native code that found no place left among the programs that wait for it |
+| <span class="metrics-name">jit_&#8203;layout_&#8203;applied</span> | counter | Programs whose first native code was laid out by the blocks their interpreted calls had entered |
+| <span class="metrics-name">jit_&#8203;second_&#8203;compiled</span> | counter | Programs compiled a second time to lay them out by the blocks that run |
+| <span class="metrics-name">jit_&#8203;noted_&#8203;call_&#8203;dropped</span> | counter | Interpreted calls whose blocks were noted and overwritten before a jit tile compiled the program |
+| <span class="metrics-name">jit_&#8203;call_&#8203;interpreted</span> | counter | Program calls execution tiles interpreted because there was no native code yet |
+| <span class="metrics-name">jit_&#8203;compute_&#8203;unit_&#8203;interpreted</span> | counter | Compute units of these calls, without those of the programs they called |
+| <span class="metrics-name">jit_&#8203;call_&#8203;sampled</span> | counter | Program calls execution tiles interpreted although there was native code, to note the blocks they enter |
+| <span class="metrics-name">jit_&#8203;compute_&#8203;unit_&#8203;sampled</span> | counter | Compute units of these calls, without those of the programs they called |
 | <span class="metrics-name">jit_&#8203;evicted</span> | counter | Programs evicted from the native code region |
+| <span class="metrics-name">jit_&#8203;program_&#8203;pending</span> | gauge | Programs without native code that wait for it, or have not run enough to be compiled |
 | <span class="metrics-name">jit_&#8203;program_&#8203;used</span> | gauge | Programs in the native code region |
 | <span class="metrics-name">jit_&#8203;program_&#8203;capacity</span> | gauge | Programs the native code region has directory entries for |
 | <span class="metrics-name">jit_&#8203;code_&#8203;used_&#8203;bytes</span> | gauge | Bytes of the native code region in use |

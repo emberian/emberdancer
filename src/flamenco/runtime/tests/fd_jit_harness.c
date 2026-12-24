@@ -26,7 +26,6 @@ struct fd_jit_harness {
   uint                     thread_cnt;
   uint                     svc_next;
   int                      stop;
-  int                      busy;
   int                      pinned;
   cpu_set_t                cpus;
 };
@@ -37,10 +36,7 @@ service_main( void * _h ) {
   fd_vm_jitcode_svc_t * svc = &h->svc[ __atomic_fetch_add( &h->svc_next, 1U, __ATOMIC_RELAXED ) ];
   if( h->pinned ) (void)sched_setaffinity( 0, sizeof(cpu_set_t), &h->cpus );
   while( !__atomic_load_n( &h->stop, __ATOMIC_ACQUIRE ) ) {
-    __atomic_fetch_add( &h->busy, 1, __ATOMIC_SEQ_CST );
-    int did = fd_vm_jitcode_svc_poll( svc );
-    __atomic_fetch_sub( &h->busy, 1, __ATOMIC_SEQ_CST );
-    if( !did ) {
+    if( !fd_vm_jitcode_svc_poll( svc ) ) {
       struct timespec ts = { .tv_nsec = 50000L };
       nanosleep( &ts, NULL );
     }
@@ -130,11 +126,9 @@ fd_jit_harness_code( fd_jit_harness_t const * h ) {
 void
 fd_jit_harness_wait_idle( fd_jit_harness_t * h ) {
   for(;;) {
-    int queued = 0;
-    for( ulong r=0UL; r<2UL; r++ ) {
-      queued |= __atomic_load_n( &h->ctl->ring[ r ].head, __ATOMIC_SEQ_CST )!=__atomic_load_n( &h->ctl->ring[ r ].tail, __ATOMIC_SEQ_CST );
-    }
-    if( !queued && !__atomic_load_n( &h->busy, __ATOMIC_SEQ_CST ) ) return;
+    int idle = 1;
+    for( uint i=0U; i<h->thread_cnt; i++ ) idle &= fd_vm_jitcode_svc_idle( &h->svc[ i ] );
+    if( idle ) return;
     struct timespec ts = { .tv_nsec = 100000L };
     nanosleep( &ts, NULL );
   }

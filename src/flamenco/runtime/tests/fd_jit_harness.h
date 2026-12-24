@@ -34,7 +34,8 @@ fd_jit_harness_delete( fd_jit_harness_t * h );
 fd_vm_jitcode_t const *
 fd_jit_harness_code( fd_jit_harness_t const * h );
 
-/* Waits until no request is queued or being served. */
+/* Waits until the compilers have nothing to do.  Programs that have not
+   run enough to be worth a compile do not count. */
 void
 fd_jit_harness_wait_idle( fd_jit_harness_t * h );
 

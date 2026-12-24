@@ -1649,6 +1649,11 @@ main( int     argc,
     ulong loaded   = jit[ FD_METRICS_COUNTER_JIT_STORE_LOADED_OFF ];
     FD_LOG_NOTICE(( "jit: %lu compiles, %lu from the store, %lu rejected, %lu evicted, %lu MiB", compiled, loaded, jit[ FD_METRICS_COUNTER_JIT_REJECTED_OFF ],
                     jit[ FD_METRICS_COUNTER_JIT_EVICTED_OFF ], jit[ FD_METRICS_GAUGE_JIT_CODE_USED_BYTES_OFF ]>>20 ));
+    FD_LOG_NOTICE(( "jit: %lu programs laid out by the calls before their first compile, %lu compiled a second time, %lu noted calls lost, %lu programs pending; "
+                    "interpreted %lu calls of %.1f million units without native code, %lu of %.1f million to note their blocks",
+                    jit[ FD_METRICS_COUNTER_JIT_LAYOUT_APPLIED_OFF ], jit[ FD_METRICS_COUNTER_JIT_SECOND_COMPILED_OFF ], jit[ FD_METRICS_COUNTER_JIT_NOTED_CALL_DROPPED_OFF ],
+                    jit[ FD_METRICS_GAUGE_JIT_PROGRAM_PENDING_OFF ], jit[ FD_METRICS_COUNTER_JIT_CALL_INTERPRETED_OFF ], (double)jit[ FD_METRICS_COUNTER_JIT_COMPUTE_UNIT_INTERPRETED_OFF ]/1e6,
+                    jit[ FD_METRICS_COUNTER_JIT_CALL_SAMPLED_OFF ], (double)jit[ FD_METRICS_COUNTER_JIT_COMPUTE_UNIT_SAMPLED_OFF ]/1e6 ));
     FD_TEST( compiled || loaded );
     native_check();
   }

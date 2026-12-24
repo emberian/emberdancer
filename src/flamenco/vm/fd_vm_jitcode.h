@@ -11,22 +11,31 @@
             before they enter their sandbox and never write it.  No
             process has a mapping that is both writable and executable.
 
-     ctl    Compile requests, reader epochs and usage counters.  Mapped
-            read-write by everyone.
+     ctl    Programs that wait for native code, the blocks their calls
+            entered, reader epochs and usage counters.  Mapped read-write
+            by everyone.
 
    A program's native code hangs off its program cache record: the
    record's native word (fd_progcache_rec_t::native) holds one of
 
      0         nothing requested yet
-     PENDING   a compile request is queued or running
+     PENDING   the program waits for native code: place in ctl->want
      READY     directory index and generation of the code
      REJECTED  the compiler does not take this program
 
    so a lookup costs one load from the record an executor already holds
-   and one from the directory.  An executor that finds no code queues a
-   request without blocking and interprets.  Everything an executor does
-   here is loads, stores and atomics on memory mapped at start: it makes
-   no system calls, opens no files and does not load the compiler.
+   and one from the directory.  An executor that finds no code gives the
+   program a place among those that wait, without blocking, and
+   interprets.  Everything an executor does here is loads, stores and
+   atomics on memory mapped at start: it makes no system calls, opens no
+   files and does not load the compiler.
+
+   What is compiled, and when: an executor leaves the compute units it
+   interpreted with the program.  A compiler takes the program with the
+   most units per instruction, as what a compile saves goes with the one
+   and what it costs with the other.  A program with fewer than
+   FIRST_CU units per instruction is not compiled.  Units are a
+   program's own, without those of programs it calls.
 
    The compiler snapshots the program under the record's read lock,
    compiles without holding it, and publishes with a compare-and-swap of
@@ -37,11 +46,13 @@
    everything the compiler is given.
 
    Layout: which blocks of a program run decides where they go in its
-   native code.  Executors run a few calls of a program in the
-   interpreter, note the blocks they enter and pass the list on.  The
-   compiler collects these lists per program and compiles the program
-   again with the usual blocks of each kind of instruction together.
-   The lists are hints: code compiled from any of them does the same.
+   native code.  Executors note the blocks that the calls of a waiting
+   program enter, so its first native code is laid out by them.  A
+   program that was compiled before it had LAYOUT_RUNS_MIN such calls is
+   compiled a second time, once it has run LAYOUT_CU units per
+   instruction: from then on one call in ctl->sample is interpreted,
+   until there are LAYOUT_RUNS of them.  The blocks are hints: code
+   compiled from any of them does the same.
 
    Reclamation: executors bracket every lookup and the native call it
    leads to with fd_vm_jitcode_enter / leave.  A compiler that evicts an
@@ -54,30 +65,37 @@
 
 #define FD_VM_JITCODE_ENTRY_MAX  (8192UL)
 #define FD_VM_JITCODE_READER_MAX (128UL)
-#define FD_VM_JITCODE_RING_DEPTH (1024UL)  /* per priority */
+#define FD_VM_JITCODE_WANT_BITS  (12)
+#define FD_VM_JITCODE_WANT_MAX   (1UL<<FD_VM_JITCODE_WANT_BITS) /* programs waiting for their first compile */
 #define FD_VM_JITCODE_PAGE_SZ    (4096UL)
 
 #define FD_VM_JITCODE_TIER_QUICK (1U)
 #define FD_VM_JITCODE_TIER_FULL  (2U)
 #define FD_VM_JITCODE_PROFILE    (3U)  /* in the store: a block profile, no code */
 
-/* Runs a layout is made from: a first one early, a second one from more
-   kinds of instruction.  Before the first, one call in ctl->sample is
-   interpreted, between them one in SAMPLE_RARE times as many.  An
-   interpreted call takes several times as long as a native one, so the
-   default costs a program a few percent until its first layout and next
-   to nothing after it. */
-#define FD_VM_JITCODE_LAYOUT_RUNS_0  (32U)
-#define FD_VM_JITCODE_LAYOUT_RUNS_1  (128U)
-#define FD_VM_JITCODE_SAMPLE_DEFAULT (64U)
-#define FD_VM_JITCODE_SAMPLE_RARE    (8U)
+/* Compute units per instruction of a program (FD_VM_JITCODE_COST) that
+   make a compile worth its time.  Measured over an hour of mainnet: an
+   interpreted unit takes 4 ns more than a native one, code laid out by
+   what runs saves 0.27 ns per unit over code that is not, and compiling
+   takes 5 us per instruction.  FIRST_CU is far below the point where a
+   compile takes less time than it saves, because executors hold up the
+   replay and compilers do not. */
+#define FD_VM_JITCODE_FIRST_CU    (10UL)
+#define FD_VM_JITCODE_LAYOUT_CU   (2000UL)
+#define FD_VM_JITCODE_FIRST_GAIN  (16UL)  /* of a first compile, per unit, over that of a layout */
+#define FD_VM_JITCODE_COST( text_cnt ) ((ulong)(text_cnt)+100UL)
+
+#define FD_VM_JITCODE_WANT_RUNS       (64U) /* calls of a waiting program whose blocks are noted */
+#define FD_VM_JITCODE_LAYOUT_RUNS_MIN (16U) /* a layout by this many calls is kept */
+#define FD_VM_JITCODE_LAYOUT_RUNS     (32U) /* calls sampled for a second compile  */
+#define FD_VM_JITCODE_SAMPLE_DEFAULT  (16U)
 
 #define FD_VM_JITCODE_RUN_BLOCK_MAX (2032UL)
-#define FD_VM_JITCODE_RUN_DEPTH     (32UL)
-#define FD_VM_JITCODE_SVC_MAX       (4UL)
+#define FD_VM_JITCODE_RUN_POOL_SZ   (1UL<<25)
 
-/* What the compiler does with a program: compile it Quick on first
-   sight and Full once it is hot, or always one of the two. */
+/* What the compiler does with a program: compile it Quick and lay it
+   out by the blocks that run, the same with Full, or compile it Quick
+   once in the order of the program. */
 #define FD_VM_JITCODE_POLICY_TIERED (0U)
 #define FD_VM_JITCODE_POLICY_QUICK  (1U)
 #define FD_VM_JITCODE_POLICY_FULL   (2U)
@@ -118,7 +136,9 @@ struct fd_vm_jitcode_stats {
   ulong store_hits;      /* programs taken from the on-disk store             */
   ulong store_refused;   /* records the on-disk store did not take: it is full
                             or cannot be written                              */
-  ulong layouts;         /* programs compiled again, laid out by a profile    */
+  ulong laid_first;      /* first compiles laid out by the calls before them  */
+  ulong layouts;         /* programs compiled again to lay them out           */
+  ulong runs_lost;       /* noted calls overwritten before a compiler came    */
   ulong stale_requests;  /* the record was recycled before or while compiling  */
   ulong evictions;
   ulong code_bytes;      /* machine code live in the region */
@@ -151,50 +171,49 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode {
 };
 typedef struct fd_vm_jitcode fd_vm_jitcode_t;
 
-struct __attribute__((aligned(64))) fd_vm_jitcode_req {
-  ulong seq;
-  uint  rec_idx;
-  uint  native;       /* the record's native word when the request was made */
-  uint  syscall_set;
-};
-typedef struct fd_vm_jitcode_req fd_vm_jitcode_req_t;
-
-/* Bounded multi-producer multi-consumer queue */
-struct __attribute__((aligned(128))) fd_vm_jitcode_ring {
-  ulong               head __attribute__((aligned(128)));
-  ulong               tail __attribute__((aligned(128)));
-  fd_vm_jitcode_req_t req[ FD_VM_JITCODE_RING_DEPTH ] __attribute__((aligned(128)));
-};
-typedef struct fd_vm_jitcode_ring fd_vm_jitcode_ring_t;
-
 /* The blocks one interpreted call entered, each once, in the order of
    first entry. */
-struct __attribute__((aligned(128))) fd_vm_jitcode_run {
-  ulong seq;
-  uint  rec_idx;      /* these three as in fd_vm_jitcode_req_t */
-  uint  native;
-  uint  syscall_set;
+struct fd_vm_jitcode_run {
+  ulong pos;          /* where in the pool this is: pos modulo its size */
+  ulong prev;         /* pos of the program's run before this one, ULONG_MAX: none */
+  uint  native;       /* the record's native word when the call was made */
   uint  kind;         /* first byte of the instruction data, 256 without data */
   uint  cnt;
-  uint  start[ FD_VM_JITCODE_RUN_BLOCK_MAX ];
+  uint  start[ FD_VM_JITCODE_RUN_BLOCK_MAX ]; /* the first cnt are stored */
 };
 typedef struct fd_vm_jitcode_run fd_vm_jitcode_run_t;
 
-struct __attribute__((aligned(128))) fd_vm_jitcode_run_ring {
-  ulong               head __attribute__((aligned(128)));
-  ulong               tail __attribute__((aligned(128)));
-  fd_vm_jitcode_run_t run[ FD_VM_JITCODE_RUN_DEPTH ];
-};
-typedef struct fd_vm_jitcode_run_ring fd_vm_jitcode_run_ring_t;
+/* fd_vm_jitcode_need_t::state */
+#define FD_VM_JITCODE_NEED_FREE    (0U)
+#define FD_VM_JITCODE_NEED_FILLING (1U)
+#define FD_VM_JITCODE_NEED_NEW     (2U) /* first compile: there may be code already    */
+#define FD_VM_JITCODE_NEED_WAITING (3U) /* for a compiler, once it has units enough    */
+#define FD_VM_JITCODE_NEED_TAKEN   (4U) /* a compiler has it                           */
 
-struct fd_vm_jitcode_heat {
-  uint  calls;
-  uint  ref;          /* used since the eviction clock last passed */
-  uint  promo;        /* a Full compile was requested              */
-  uint  sample;       /* interpret one call in so many, 0: none    */
-  ulong cu;
-  uint  sampled;      /* calls counted for sample                  */
-  uint  _pad;
+/* What a compiler needs to choose a program and to compile it. */
+struct fd_vm_jitcode_need {
+  uint  state;
+  uint  native;       /* the record's native word when the request was made */
+  uint  rec_idx;
+  uint  syscall_set;
+  uint  text_cnt;
+  uint  runs;         /* noted, or about to be */
+  ulong run_head;     /* pos of the last one, ULONG_MAX: none */
+  ulong cu;           /* interpreted while waiting, or run natively since the first compile */
+};
+typedef struct fd_vm_jitcode_need fd_vm_jitcode_need_t;
+
+struct __attribute__((aligned(64))) fd_vm_jitcode_want {
+  fd_vm_jitcode_need_t need;
+};
+typedef struct fd_vm_jitcode_want fd_vm_jitcode_want_t;
+
+struct __attribute__((aligned(64))) fd_vm_jitcode_heat {
+  fd_vm_jitcode_need_t need;    /* of a second compile */
+  uint                 ref;     /* used since the eviction clock last passed */
+  uint                 settled; /* no second compile will come */
+  uint                 sample;  /* interpret one call in so many, 0: none */
+  uint                 sampled; /* calls counted for sample */
 };
 typedef struct fd_vm_jitcode_heat fd_vm_jitcode_heat_t;
 
@@ -206,15 +225,24 @@ typedef struct fd_vm_jitcode_reader fd_vm_jitcode_reader_t;
 struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   ulong                  magic;
   uint                   reader_cnt;
+  uint                   learn;     /* compilers lay code out: note blocks */
+  uint                   sample;    /* interpret one call in so many for a second compile, 0: note no blocks at
+                                       all.  Set it after fd_vm_jitcode_ctl_new and before compilers join. */
   uint                   req_id  __attribute__((aligned(128)));
+  uint                   want_cnt;  /* places taken */
+  uint                   want_high; /* places at or above were never taken */
+  uint                   layout_cnt; /* programs that wait for a second compile */
+  ulong                  need_seq;  /* bumped when a compiler may find more to do than before */
   ulong                  drop_cnt;
+  ulong                  interp_calls;  /* without native code */
+  ulong                  interp_cu;
+  ulong                  sampled_calls; /* interpreted although there was code */
+  ulong                  sampled_cu;
   fd_vm_jitcode_reader_t reader[ FD_VM_JITCODE_READER_MAX ];
-  fd_vm_jitcode_ring_t   ring[ 2 ]; /* 0: first compile, 1: promotion */
+  fd_vm_jitcode_want_t   want[ FD_VM_JITCODE_WANT_MAX ];
   fd_vm_jitcode_heat_t   heat[ FD_VM_JITCODE_ENTRY_MAX ];
-  uint                   svc_cnt;   /* compilers that collect runs */
-  uint                   sample;    /* interpret one call in so many to see its blocks, 0: none.  Set
-                                       it after fd_vm_jitcode_ctl_new and before compilers join. */
-  fd_vm_jitcode_run_ring_t runs[ FD_VM_JITCODE_SVC_MAX ]; /* a program's runs all go to one of them */
+  ulong                  run_pos __attribute__((aligned(128))); /* end of what was ever handed out of the pool */
+  uchar                  run_pool[ FD_VM_JITCODE_RUN_POOL_SZ ] __attribute__((aligned(128)));
 };
 typedef struct fd_vm_jitcode_ctl fd_vm_jitcode_ctl_t;
 
@@ -260,10 +288,11 @@ fd_vm_jitcode_leave( fd_vm_jitcode_exec_t * exec ) {
 }
 
 /* fd_vm_jitcode_lookup returns the native entry point of rec's program,
-   or NULL if it has none yet, in which case a compile was requested if
-   none was pending.  The caller holds rec's read lock and is inside a
-   bracket, which it leaves after the native call returns.  *out_idx is
-   the directory index, for fd_vm_jitcode_ran. */
+   or NULL if it has none yet.  The caller holds rec's read lock and is
+   inside a bracket, which it leaves after the native call returns.
+   *out_idx is the directory index, for fd_vm_jitcode_ran, or without
+   code the program's place among those that wait, for
+   fd_vm_jitcode_interpreted, ULONG_MAX if it has none. */
 void const *
 fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
                       fd_progcache_rec_t *   rec,
@@ -271,15 +300,46 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
                       uint                   syscall_set,
                       ulong *                out_idx );
 
-/* fd_vm_jitcode_ran accounts a native call of cu compute units and
-   requests a Full compile once a Quick program is hot. */
+/* fd_vm_jitcode_peek returns where the native code of rec's program
+   begins, or NULL if it has none.  It needs no bracket, so the code may
+   be gone or replaced at any time: the address is only good to be
+   prefetched. */
+static inline uchar const *
+fd_vm_jitcode_peek( fd_vm_jitcode_t const *    code,
+                    fd_progcache_rec_t const * rec ) {
+  uint native = __atomic_load_n( &rec->native, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( ( native & FD_VM_JITCODE_NATIVE_TAG )!=FD_VM_JITCODE_NATIVE_READY ) ) return NULL;
+  ulong off = __atomic_load_n( &code->entry[ native & ( (1U<<FD_VM_JITCODE_IDX_BITS)-1U ) ].code_off, __ATOMIC_RELAXED );
+  return off ? (uchar const *)code + off : NULL;
+}
+
+/* fd_vm_jitcode_ran accounts a native call of cu compute units, without
+   those of the programs it called. */
 void
-fd_vm_jitcode_ran( fd_vm_jitcode_exec_t *     exec,
-                   fd_progcache_rec_t const * rec,
-                   ulong                      rec_idx,
-                   uint                       syscall_set,
-                   ulong                      idx,
-                   ulong                      cu );
+fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
+                   ulong                  idx,
+                   ulong                  cu );
+
+/* fd_vm_jitcode_interpreted accounts a call of cu compute units, without
+   those of the programs it called, that was interpreted because the
+   program at place want (from fd_vm_jitcode_lookup, may be ULONG_MAX)
+   had no code. */
+void
+fd_vm_jitcode_interpreted( fd_vm_jitcode_exec_t *     exec,
+                           fd_progcache_rec_t const * rec,
+                           ulong                      want,
+                           ulong                      cu );
+
+/* fd_vm_jitcode_want_noted returns 1 if the blocks of this call of the
+   waiting program at place want should be noted. */
+static inline int
+fd_vm_jitcode_want_noted( fd_vm_jitcode_exec_t * exec,
+                          ulong                  want ) {
+  if( want==ULONG_MAX || !exec->ctl->learn ) return 0;
+  uint * runs = &exec->ctl->want[ want ].need.runs;
+  if( __atomic_load_n( runs, __ATOMIC_RELAXED )>=FD_VM_JITCODE_WANT_RUNS ) return 0;
+  return __atomic_fetch_add( runs, 1U, __ATOMIC_RELAXED )<FD_VM_JITCODE_WANT_RUNS;
+}
 
 /* fd_vm_jitcode_sample returns 1 if this call of the program at idx
    should be interpreted to see which blocks it enters. */
@@ -292,16 +352,25 @@ fd_vm_jitcode_sample( fd_vm_jitcode_exec_t * exec,
   return !( __atomic_fetch_add( &h->sampled, 1U, __ATOMIC_RELAXED ) % every );
 }
 
-/* fd_vm_jitcode_run_push hands run, with kind, cnt and start filled in,
-   to the compiler that collects runs of the program at idx.  Dropped if
-   its queue is full. */
+/* fd_vm_jitcode_want_run leaves run, with kind, cnt and start filled in,
+   with the waiting program at place want.  fd_vm_jitcode_sampled does so
+   with the program at directory index idx, for a call of cu units that
+   fd_vm_jitcode_sample picked, and asks for the second compile once
+   there are enough. */
 void
-fd_vm_jitcode_run_push( fd_vm_jitcode_exec_t *      exec,
-                        fd_progcache_rec_t const *  rec,
-                        ulong                       rec_idx,
-                        uint                        syscall_set,
-                        ulong                       idx,
-                        fd_vm_jitcode_run_t const * run );
+fd_vm_jitcode_want_run( fd_vm_jitcode_exec_t *     exec,
+                        fd_progcache_rec_t const * rec,
+                        ulong                      want,
+                        fd_vm_jitcode_run_t *      run );
+
+void
+fd_vm_jitcode_sampled( fd_vm_jitcode_exec_t *     exec,
+                       fd_progcache_rec_t const * rec,
+                       ulong                      rec_idx,
+                       uint                       syscall_set,
+                       ulong                      idx,
+                       ulong                      cu,
+                       fd_vm_jitcode_run_t *      run );
 
 /* Compiler side ******************************************************/
 
@@ -380,9 +449,8 @@ struct fd_vm_jitcode_svc {
   ulong                            buf_sz;
   uchar *                          code_buf; /* code read from the store */
   ulong                            code_buf_sz;
-  ulong                            poll_cnt;
-  ulong                            run_ring; /* this compiler's, ULONG_MAX if it collects no runs */
-  struct fd_vm_jitcode_prof *      prof;     /* by directory index */
+  ulong                            seen;     /* need_seq when there was last nothing to do */
+  fd_vm_jitcode_run_t *            run;      /* NULL: this compiler lays nothing out */
   uint *                           order;
   ulong                            order_max;
 };
@@ -400,19 +468,27 @@ void
 fd_vm_jitcode_svc_fini( fd_vm_jitcode_svc_t * svc );
 
 /* fd_vm_jitcode_svc_preload places the code in svc's store into the
-   region, best tier first where there are two, until the region is three
+   region, as far as it is of the kind this policy makes, until the region is three
    quarters full.  Call it once, before serving requests.  Every compiler
    writes a store of its own and requests go to any of them, so this is
    also how one compiler gets at what another one compiled in an earlier
    run.  Only needs pread64.  Returns the number of programs placed or
-   upgraded. */
+   replaced by code with a better layout. */
 ulong
 fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc );
 
-/* fd_vm_jitcode_svc_poll serves at most one request, first compiles
-   before promotions except for every eighth, and new layouts last.  Returns 1 if it served one, 0 if there was none. */
+/* fd_vm_jitcode_svc_poll does one thing if there is any to do and
+   returns 1, or returns 0: it answers a new request for which there is
+   code, or else compiles the program that wins most by it. */
 int
 fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc );
+
+/* fd_vm_jitcode_svc_idle returns 1 if this compiler has found nothing to
+   do and nothing has come since.  Any thread may ask. */
+static inline int
+fd_vm_jitcode_svc_idle( fd_vm_jitcode_svc_t const * svc ) {
+  return __atomic_load_n( &svc->seen, __ATOMIC_ACQUIRE )==__atomic_load_n( &svc->ctl->need_seq, __ATOMIC_ACQUIRE );
+}
 
 FD_PROTOTYPES_END
 

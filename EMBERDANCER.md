@@ -356,11 +356,21 @@ threads, new mappings, executable memory. So it does not compile.
   that is writable and executable. Programs are compiled once for all
   tiles.
 - The state of a program's native code is one 32-bit word in its program
-  cache record. An execution tile that finds no code there queues a
-  request in shared memory and interprets. It makes no system call for
-  any of this and needs no change to its policy.
-- Programs get the quick compiler first and the optimizing one after 64
-  calls or 2,000,000 compute units.
+  cache record. An execution tile that finds no code there gives the
+  program a place in a table in shared memory, interprets, and leaves
+  the compute units with it. It makes no system call for any of this and
+  needs no change to its policy.
+- A free jit tile takes the program with the most units per instruction.
+  One with fewer than 10 is not compiled: over an hour of mainnet that
+  was four in ten.
+- The execution tiles note which blocks the first 64 of those calls
+  enter, and the program is compiled with these blocks together. Only a
+  program that was compiled before it had 16 such calls is compiled a
+  second time, once it has run 2,000 units per instruction; for that,
+  32 of its calls are interpreted. Both compiles are by the quick
+  compiler: in the same hour, code of the optimizing one took 1.01 times
+  as long for the same programs, and code laid out by what runs 0.90
+  times as long as other code.
 - Code is reclaimed only after every execution tile that could be
   running it has left it (reader epochs in the `jitctl` workspace).
 - `jit_store_path` keeps compiled code across restarts, keyed by the
@@ -368,9 +378,9 @@ threads, new mappings, executable memory. So it does not compile.
   tile writes a file of its own and places all of its code in the shared
   region before the first request, so what one tile compiled serves all
   of them after a restart, however requests are spread then. The file is a
-  log: compiling a program again, for the optimizing compiler or for a
-  learned layout, adds a record. A start copies the newest records to a
-  new file when a quarter of the old one has been replaced. A full store
+  log: compiling a program again adds a record. A start copies the
+  newest records to a new file when a quarter of the old one has been
+  replaced. A full store
   takes nothing more; `jit_store_refused` counts that.
 - The library's runtime starts a thread and opens files on first use.
   The jit tile starts it before its sandbox and continues in a forked

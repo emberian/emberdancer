@@ -273,7 +273,8 @@ struct fd_vm_trjitt_tls {
   fd_vm_trjitt_scratch_t **   frames;        /* independent per-depth frames */
   fd_vm_jitcode_exec_t        jitcode[1];    /* reader slot in the shared code region, if attached */
   int                         jitcode_state; /* 0: not joined yet, 1: joined, -1: no slot left   */
-  int                         run_busy;      /* a sampled call is on the stack, and run is its   */
+  int                         run_busy;      /* a call whose blocks are noted is on the stack, and run is its */
+  ulong                       callee_cu;     /* units of the programs that the current one has called */
   fd_vm_jitcode_run_t         run[1];
   struct fd_vm_trjitt_tls *   rcu_next;      /* append-only global intrusive list for RCU */
   struct fd_vm_trjitt_tls *   free_next;     /* recycled TLS pool link on thread exit */
@@ -3346,6 +3347,32 @@ trjitt_join_shared( fd_vm_trjitt_tls_t * tls ) {
   return tls->jitcode_state > 0;
 }
 
+/* Interprets a call and notes the blocks it enters in tls->run */
+static int
+trjitt_exec_noted( fd_vm_t *            v,
+                   fd_vm_trjitt_tls_t * tls ) {
+  fd_instr_info_t const * instr = v->instr_ctx->instr;
+  tls->run->kind = instr && instr->data_sz ? (uint)instr->data[ 0 ] : 256U;
+  tls->run_busy  = 1; /* calls from inside this one, by CPI, are not noted */
+  int err = fd_vm_exec_blocks_interp( v, tls->run );
+  tls->run_busy  = 0;
+  return err;
+}
+
+/* Compute units of a call that began with cu0, without those of the
+   programs it called.  Its caller's callees now include it: outer is
+   what they had used before. */
+static inline ulong
+trjitt_own_cu( fd_vm_t const *      v,
+               fd_vm_trjitt_tls_t * tls,
+               ulong                cu0,
+               ulong                outer ) {
+  ulong cu  = cu0 - fd_ulong_min( cu0, v->cu );
+  ulong own = cu  - fd_ulong_min( cu, tls->callee_cu );
+  tls->callee_cu = outer + cu;
+  return own;
+}
+
 /* Runs a program from the shared code region, or interprets it if it
    has no native code there yet. */
 static int
@@ -3363,33 +3390,37 @@ trjitt_exec_shared( fd_vm_t *                  v,
     return fd_vm_exec_notrace_interp( v );
   }
 
-  fd_vm_jitcode_exec_t * jc = tls->jitcode;
+  fd_vm_jitcode_exec_t * jc    = tls->jitcode;
+  ulong const            cu0   = v->cu;
+  ulong const            outer = tls->callee_cu;
   ulong                  idx;
+  int                    err;
+  tls->callee_cu = 0UL;
   fd_vm_jitcode_enter( jc );
   void const * entry = fd_vm_jitcode_lookup( jc, pc->rec.ele + rec_idx, rec_idx, v->syscall_set, &idx );
   if( FD_UNLIKELY( !entry ) ) {
     fd_vm_jitcode_leave( jc );
     TRJITT_COUNT( tls, stat_tier0_interp_calls );
-    return fd_vm_exec_notrace_interp( v );
+    if( !tls->run_busy && fd_vm_jitcode_want_noted( jc, idx ) ) {
+      err = trjitt_exec_noted( v, tls );
+      fd_vm_jitcode_want_run( jc, rec, idx, tls->run );
+    } else {
+      err = fd_vm_exec_notrace_interp( v );
+    }
+    fd_vm_jitcode_interpreted( jc, rec, idx, trjitt_own_cu( v, tls, cu0, outer ) );
+    return err;
   }
   if( FD_UNLIKELY( fd_vm_jitcode_sample( jc, idx ) && !tls->run_busy ) ) {
-    /* Calls from inside this one, by CPI, run as usual */
-    fd_vm_jitcode_run_t *  run   = tls->run;
-    fd_instr_info_t const * instr = v->instr_ctx->instr;
-    run->kind     = instr && instr->data_sz ? (uint)instr->data[ 0 ] : 256U;
-    tls->run_busy = 1;
-    int err = fd_vm_exec_blocks_interp( v, run );
-    tls->run_busy = 0;
-    fd_vm_jitcode_run_push( jc, rec, rec_idx, v->syscall_set, idx, run );
+    err = trjitt_exec_noted( v, tls );
+    fd_vm_jitcode_sampled( jc, rec, rec_idx, v->syscall_set, idx, trjitt_own_cu( v, tls, cu0, outer ), tls->run );
     fd_vm_jitcode_leave( jc );
     TRJITT_COUNT( tls, stat_tier0_interp_calls );
     return err;
   }
   trjitt_fn_t fn;
   memcpy( &fn, &entry, sizeof(fn) );
-  ulong const cu0 = v->cu;
-  int err = trjitt_exec_native_prog( v, NULL, fn, tls );
-  fd_vm_jitcode_ran( jc, rec, rec_idx, v->syscall_set, idx, cu0 - fd_ulong_min( cu0, v->cu ) );
+  err = trjitt_exec_native_prog( v, NULL, fn, tls );
+  fd_vm_jitcode_ran( jc, idx, trjitt_own_cu( v, tls, cu0, outer ) );
   fd_vm_jitcode_leave( jc );
   return err;
 }

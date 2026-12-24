@@ -2487,10 +2487,11 @@ telemetry = true
         #
         # The other modes add jit tiles, which compile programs to
         # native code and share it with all execution tiles.  Programs
-        # that are not compiled yet are interpreted.  "quick" uses the
-        # fast compiler, "full" the optimizing one, and "tiered" the
-        # fast one first and then the optimizing one for programs that
-        # are used a lot.
+        # that are not compiled yet are interpreted, and those that run
+        # too little to be worth it are not compiled.  "tiered" uses the
+        # fast compiler and places the blocks of a program that run
+        # close together, "full" does so with the optimizing compiler,
+        # and "quick" uses the fast one and leaves blocks in place.
         vm_mode = "interp"
 
         # Number of jit tiles.  More shorten the time after a start until
@@ -2510,9 +2511,9 @@ telemetry = true
         # tile appends its index to the name, and loads its file for all
         # of them before the first program runs.  Empty disables it.  The
         # contents are executed: the file must not be writable by other
-        # users.  A program that is compiled again is added again, up to
-        # four times; a start drops all but the newest, for which it needs
-        # room for a second file.  When jit_store_size_mib is reached
+        # users.  A program that is compiled a second time is added again;
+        # a start drops all but the newest, for which it needs room for a
+        # second file.  When jit_store_size_mib is reached
         # nothing more is kept, which is logged and counted in the metric
         # jit_store_refused.
         jit_store_path = ""
