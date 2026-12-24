@@ -1,6 +1,8 @@
-# Emberdancer Next-Wall Production Systems: Sealed-`memfd` Zero-IPI JIT, GPU Reed–Solomon Turbine FEC, DDR5 Sequential Delta-WAL & Cross-Vendor GPU Portability
+# Experiments: a sealed-`memfd` compile service, Reed–Solomon on a GPU, a sequential write-ahead log, and GPU portability
 
-This document details four production systems upgrades in Emberdancer closing the execution sandbox, Turbine shred erasure coding, AccountsDB random-I/O persistence, and cross-vendor GPU portability walls:
+**None of this runs in the validator.** Each part is called by its own tests and by nothing else, except that the GPU code for hashes and signatures (4) is also used by the block harness. The compile service (1) needs system calls that the execution tiles' policies forbid, and has been replaced by the `jit` tiles ([EMBERDANCER.md](../EMBERDANCER.md)). The erasure coder (2) has no tile that calls it, and with the copies to and from the card it is slower than eight CPU threads. The log (3) is not wired in, and its numbers are of a first version of its format.
+
+The four experiments:
 
 1. **Out-of-Process Sealed-`memfd_create` Zero-IPI JIT Service** (`src/flamenco/vm/fd_vm_memfd.{h,c}`, `src/flamenco/vm/test_vm_memfd.c`)
 2. **Vulkan GPU Reed–Solomon `GF(2^8)` Solana Turbine Shred Erasure Coder** (`src/ballet/gpu/reedsol_turbine.comp`, `src/ballet/gpu/fd_gpu_reedsol.{h,c}`, `src/ballet/gpu/test_gpu_reedsol.c`)
@@ -112,14 +114,14 @@ Measured on 24-thread Intel Core i9-12900 (`Linux`, system load `13.18` during c
 ### 5.2. GPU Reed–Solomon `GF(2^8)` Solana Turbine Shred FEC (`test_gpu_reedsol`)
 Measured on `AMD Radeon RX 6750 XT` (`RDNA 2`, `12 GB`, Mesa RADV, Vulkan 1.3, Resizable BAR active) vs. 1-thread and 8-thread `Intel Core i9-12900` (`GFNI` + `AVX2` `fd_reedsol`, load `19.07`), across `1,228 B` Solana Turbine shreds (`median` of 11 runs; `Eq. Solana TPS` uses canonical `250 B` average serialized transaction size across `K` data shreds per FEC set):
 
-| Workload (`1,228 B` shreds) | FEC Sets (`Shreds`) | CPU `1T` (`GFNI`) | CPU `8T` (`GFNI`) | GPU BAR-Resident | GPU Full Host->VRAM+DMA | GPU BAR Throughput | GPU BAR Shreds/s (`Eq. Solana TPS`) | GPU Full Throughput (`Eq. TPS`) |
+| Workload (`1,228 B` shreds) | FEC Sets (`Shreds`) | CPU `1T` (`GFNI`) | CPU `8T` (`GFNI`) | GPU BAR-Resident | GPU Full Host->VRAM+DMA | GPU BAR Throughput | GPU BAR Shreds/s | GPU Full Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`32:32` Encode** | `256` (`16,384`) | `2.155 ms` (`74.69 Gbps`) | `1.018 ms` (`158.07 Gbps`) | **`0.526 ms`** | `7.382 ms` | **`305.87 Gbps`** (`4.10x` vs 1T, `1.94x` vs 8T) | **`31.13M/s` (`76.47M TPS`)** | `21.80 Gbps` (`5.45M TPS`) |
-| **`32:32` Encode** | `1,024` (`65,536`) | `19.562 ms` (`32.91 Gbps`) | `5.374 ms` (`119.80 Gbps`) | **`1.390 ms`** | `38.255 ms` | **`463.20 Gbps`** (`14.07x` vs 1T, `3.87x` vs 8T) | **`47.15M/s` (`115.80M TPS`)** | `16.83 Gbps` (`4.21M TPS`) |
-| **`64:64` Encode** | `256` (`32,768`) | `13.491 ms` (`23.86 Gbps`) | `3.080 ms` (`104.52 Gbps`) | **`0.921 ms`** | `16.603 ms` | **`349.44 Gbps`** (`14.64x` vs 1T, `3.34x` vs 8T) | **`35.57M/s` (`87.36M TPS`)** | `19.39 Gbps` (`4.85M TPS`) |
-| **`32:32` Recover** (`32` erasures/set) | `256` (`16,384`) | `3.830 ms` (`42.03 Gbps`) | `1.623 ms` (`99.18 Gbps`) | **`1.392 ms`** | `10.398 ms` | **`115.64 Gbps`** (`2.75x` vs 1T, `1.17x` vs 8T) | **`11.77M/s` (`28.91M TPS`)** | `15.48 Gbps` (`3.87M TPS`) |
-| **`32:32` Recover** (`32` erasures/set) | `1,024` (`65,536`) | `21.064 ms` (`30.56 Gbps`) | `6.587 ms` (`97.75 Gbps`) | **`4.455 ms`** | `46.767 ms` | **`144.52 Gbps`** (`4.73x` vs 1T, `1.48x` vs 8T) | **`14.71M/s` (`36.13M TPS`)** | `13.77 Gbps` (`3.44M TPS`) |
-| **`64:64` Recover** (`64` erasures/set) | `256` (`32,768`) | `14.962 ms` (`21.52 Gbps`) | `5.724 ms` (`56.23 Gbps`) | **`2.496 ms`** | `20.211 ms` | **`128.98 Gbps`** (`5.99x` vs 1T, `2.29x` vs 8T) | **`13.13M/s` (`32.25M TPS`)** | `15.93 Gbps` (`3.98M TPS`) |
+| **`32:32` Encode** | `256` (`16,384`) | `2.155 ms` (`74.69 Gbps`) | `1.018 ms` (`158.07 Gbps`) | **`0.526 ms`** | `7.382 ms` | **`305.87 Gbps`** (`4.10x` vs 1T, `1.94x` vs 8T) | **`31.13M/s`** | `21.80 Gbps` |
+| **`32:32` Encode** | `1,024` (`65,536`) | `19.562 ms` (`32.91 Gbps`) | `5.374 ms` (`119.80 Gbps`) | **`1.390 ms`** | `38.255 ms` | **`463.20 Gbps`** (`14.07x` vs 1T, `3.87x` vs 8T) | **`47.15M/s`** | `16.83 Gbps` |
+| **`64:64` Encode** | `256` (`32,768`) | `13.491 ms` (`23.86 Gbps`) | `3.080 ms` (`104.52 Gbps`) | **`0.921 ms`** | `16.603 ms` | **`349.44 Gbps`** (`14.64x` vs 1T, `3.34x` vs 8T) | **`35.57M/s`** | `19.39 Gbps` |
+| **`32:32` Recover** (`32` erasures/set) | `256` (`16,384`) | `3.830 ms` (`42.03 Gbps`) | `1.623 ms` (`99.18 Gbps`) | **`1.392 ms`** | `10.398 ms` | **`115.64 Gbps`** (`2.75x` vs 1T, `1.17x` vs 8T) | **`11.77M/s`** | `15.48 Gbps` |
+| **`32:32` Recover** (`32` erasures/set) | `1,024` (`65,536`) | `21.064 ms` (`30.56 Gbps`) | `6.587 ms` (`97.75 Gbps`) | **`4.455 ms`** | `46.767 ms` | **`144.52 Gbps`** (`4.73x` vs 1T, `1.48x` vs 8T) | **`14.71M/s`** | `13.77 Gbps` |
+| **`64:64` Recover** (`64` erasures/set) | `256` (`32,768`) | `14.962 ms` (`21.52 Gbps`) | `5.724 ms` (`56.23 Gbps`) | **`2.496 ms`** | `20.211 ms` | **`128.98 Gbps`** (`5.99x` vs 1T, `2.29x` vs 8T) | **`13.13M/s`** | `15.93 Gbps` |
 
 Differential parity: **30 / 30 suites (`Wave32`, `HOST_CACHED` staging DMA, and hardware `Wave64`) 100.000% bit-for-bit identical** to `fd_reedsol` across `32:32`, `64:64`, variable `1:1 .. 67:67`, non-aligned `67 B` & `1,203 B` shred tails, `FD_REEDSOL_ERR_PARTIAL`, and 1-bit tail-corrupted parity `FD_REEDSOL_ERR_CORRUPT`.
 

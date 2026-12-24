@@ -5,7 +5,7 @@
 1. **[`trjitt`](https://github.com/emberian/trjitt) Multi-Tier Native sBPF JIT** — a Lean 4 sBPF-to-x86-64/ARM64 compiler running across dedicated `jit` tiles (`W^X` shared memory, zero relaxation of `execrp` seccomp or `RLIMIT_NOFILE=0`),
 2. **Contract-Agnostic Symbolic-Digest `PoolFission` & Kept Paths** — recording dataflow + branch guards directly from sBPF bytecode so dependent single-pool and market-maker transaction chains collapse to `0.13–4 µs` critical sections,
 3. **Proved SPL Token Transfers & Shared Lock-Free PDA Tables** — `token_cpi_fastpath` runs transfers signed by the owner without the VM, by a kernel proved in Lean against the deployed bytecode: `34%` of the `169,870` token calls in 200 mainnet slots. (Hand-written C, which is tested and not proved, takes that to `96.6%`; it is a setting of its own and off.) `32,768` seqlock-guarded PDA derivations are shared across tile processes,
-4. **Vulkan GPU Co-Processors** — bit-exact GPU `BLAKE3 + LtHash`, `Ed25519` batch verification, Reed–Solomon `32:32` shred coding, and counterfactual AMM bulk quoting.
+4. **Vulkan GPU Co-Processors, in the block harness** — no validator tile uses a GPU. Bit-exact GPU `BLAKE3 + LtHash`, `Ed25519` batch verification, Reed–Solomon `32:32` shred coding, and counterfactual AMM bulk quoting.
 
 > [!NOTE]
 > Research software: every run below reproduces **200 / 200 signed Alpenglow mainnet bank hashes** under the unchanged `execrp` seccomp policy, and has not yet been operated as a live consensus-voting mainnet node. Native code, traces and direct token instructions are opt-in under `[development.emberdancer]`: without a section of that name every program runs on the interpreter. What is always on, and has no setting: the shared PDA table, ready-link polling, copying of large accounts by the chunk, remembered account hashes and the hash trees of large accounts, and the tables of keys that sign often. The bank hash and signature verdicts depend on the last four.
@@ -163,7 +163,7 @@ This engine runs in the block harness and not in the validator's tiles. Kept pat
 
 ### C. Vulkan GPU Validator Co-Processors (Bit-Exact vs. Firedancer CPU)
 
-| Primitive | RX 6750 XT (Device-Resident) | RX 6750 XT (incl. PCIe Copy) | vs. 8-Thread CPU (i9-12900) | When It Wins in Full Replay |
+| Primitive | RX 6750 XT (Device-Resident) | RX 6750 XT (incl. PCIe Copy) | vs. 8-Thread CPU (i9-12900) | When It Wins in the Block Harness |
 |---|---:|---:|---:|---|
 | **`BLAKE3 + LtHash`** *(165 B accounts)* | **`44.4 M accounts/s`** | `12.2 M accounts/s` | **`16.2×`** | Wins at `1–4` CPU workers; above `8` workers CPU account-gather dominates |
 | **`Ed25519` Batch Verify** | **`1.17 M sigs/s`** | **`1.13 M sigs/s`** | **`3.0×`** | Wins at every worker count on this CPU, which has no AVX-512. With AVX-512 one core verifies about `130,000/s`, so eight come close to the GPU |
