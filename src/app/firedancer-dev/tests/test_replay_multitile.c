@@ -909,8 +909,8 @@ config_build( char const * work_dir,
 #else
   ulong sect_len;
   FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n",
-    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n",
+    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
   len += sect_len;
 #endif
   fd_config_file_t dflt = fd_config_file_default();

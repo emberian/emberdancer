@@ -373,6 +373,7 @@ struct fd_config {
       char  jit_store_path[ PATH_MAX ];
       ulong jit_store_size_mib;
       int   token_cpi_fastpath;
+      int   token_cpi_fastpath_unproved;
       int   kept_paths;
       int   kept_paths_verify;
     } emberdancer;

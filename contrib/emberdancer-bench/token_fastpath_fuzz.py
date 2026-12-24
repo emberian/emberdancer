@@ -389,6 +389,7 @@ COVERED += [(p, OPS[9], n + i + o) for p, i in (("spl", ""), ("t22", ""), ("t22"
 COVERED += [("ext", "TransferChecked", d, k) for d in ("", "delegate") for k in ("", "fee", "no fee", "fee at maximum", "fee short", "fee older")]
 COVERED += [("ext", "Burn", "", ""), ("ext", "Burn", "delegate", ""), ("ext", "FreezeAccount", "", ""), ("ext", "ThawAccount", "", "")]
 COVERED += [("ext", OPS[9], "", ""), ("ext", OPS[9], "", "close authority")] + [("ext", OPS[t], "", n) for t in (18, 21) for n in (0, 1, 2, 3)]
+PROVED = [("spl", t, n, d, z) for t in (3, 12) for n in ("", "native") for d in ("", "delegate") for z in ("", "zero")]
 REFUSED = ("paused", "hook", "memo", "guard", "wide", "nowhere to withhold", "withheld overflow", "withheld", "size of a multisig", "no delegate",
            "non-transferable", "starts frozen")
 
@@ -419,10 +420,13 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--lifecycle", type=float, default=0.25, help="share of account creations, syncs and closes on captured mints")
     ap.add_argument("--extensions", type=float, default=0.5, help="share of instructions over made up extension lists")
+    ap.add_argument("--proved", action="store_true", help="the mode that runs only what is proved, which must leave every other class to the VM")
     ap.add_argument("--last", help="keep the case being run in this file, to look at after an abort")
     args = ap.parse_args()
 
     os.environ["EMBERDANCER_VERIFY_TOKEN_FASTPATH"] = "1"
+    os.environ["EMBERDANCER_TOKEN_FASTPATH"] = "proved" if args.proved else "1"
+    covered = PROVED if args.proved else COVERED
     if args.base and os.path.exists(args.base):
         with open(args.base, "rb") as fh:
             base = pickle.load(fh)
@@ -473,13 +477,13 @@ def main():
     print(f"seed {args.seed}: {args.cases} instructions, {ok} succeed in the VM, {sum(accepted.values())} accepted by the native path "
           f"and equal; results {digest.hexdigest()[:16]}")
     for k in sorted(ran, key=str):
-        if accepted[k] or k in COVERED:
+        if accepted[k] or k in covered:
             print(f"  {k}: {accepted[k]} of {ran[k]}")
     print("  left to the VM as they must be:", ", ".join(f"{k} {refused[k]}" for k in REFUSED))
-    missing = [k for k in COVERED if not accepted[k]] + [k for k in REFUSED if not refused[k]]
+    missing = [k for k in covered if not accepted[k]] + [k for k in REFUSED if not refused[k]]
     if missing:
         sys.exit(f"never seen: {missing}")
-    unexpected = [k for k in accepted if accepted[k] and k[0] == "spl" and k not in COVERED and k[1] not in (3, 12)]
+    unexpected = [k for k in accepted if accepted[k] and k not in covered and (args.proved or k[0] == "spl" and k[1] not in (3, 12))]
     if unexpected:
         sys.exit(f"accepted outside the documented set: {unexpected}")
 

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_exec_conveyor.h"
 #include "fd_accdb_svm.h"
+#include "trjitt_token.h"
 #include "fd_borrowed_account.h"
 #include "fd_exec_gpu.h"
 #include "fd_executor.h"
@@ -64,7 +65,7 @@ static uchar const g_canonical_token_2022_reloc_sha256[ 32 ] = {
   0x6fU,0xecU,0x08U,0x5bU,0x7fU,0x28U,0x95U,0x83U
 };
 
-static int g_token_fastpath_cfg = -1; /* -1 = defer to env (default 0), 0 = off, 1 = on */
+static int g_token_fastpath_cfg = -1; /* FD_EXEC_TOKEN_FASTPATH_*, -1 = defer to env (default 0) */
 static int g_strict_vm_cpi_cfg  = -1;
 static int g_verify_fastpath_cfg = -1;
 
@@ -82,11 +83,11 @@ static fd_exec_conveyor_stats_t g_conveyor_stats;
    came first would let two validators charge the same transaction
    differently.
 
-   spl_token.so has a short path for transfers of a nonzero amount
-   between three (four with a mint) different accounts, and a general one
-   for the rest, which also accepts one account more than it needs. */
-#define FD_SPL_CU_TRANSFER         ( 76UL)
-#define FD_SPL_CU_TRANSFER_CHECKED (105UL)
+   Transfers of SPL Token between different accounts, signed by the
+   owner, are the exception: trjitt_token.h decides about them and says
+   what they cost, and that is proved in Lean against the bytecode of
+   spl_token.so.  In the mode FD_EXEC_TOKEN_FASTPATH_PROVED they are all
+   that runs directly. */
 
 /* spl_token_2022.so finds an extension by walking the list from the
    start, at a fixed cost per entry it passes.  So the cost of an
@@ -133,7 +134,10 @@ conveyor_init_once( void ) {
 
   g_env_strict_vm_cpi   = conveyor_env_bool( "EMBERDANCER_STRICT_VM_CPI",         0 );
   g_env_verify_fastpath = conveyor_env_bool( "EMBERDANCER_VERIFY_TOKEN_FASTPATH", 0 );
-  g_env_token_fastpath  = conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH",        g_env_verify_fastpath );
+  char const * mode     = getenv( "EMBERDANCER_TOKEN_FASTPATH" );
+  g_env_token_fastpath  = mode && !strcasecmp( mode, "proved" ) ? FD_EXEC_TOKEN_FASTPATH_PROVED
+                        : conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH", g_env_verify_fastpath ) ? FD_EXEC_TOKEN_FASTPATH_ALL
+                        : FD_EXEC_TOKEN_FASTPATH_OFF;
 }
 
 static inline void
@@ -142,9 +146,10 @@ conveyor_ensure_init( void ) {
 }
 
 void
-fd_exec_conveyor_set_token_fastpath( int enabled ) {
+fd_exec_conveyor_set_token_fastpath( int mode ) {
+  FD_TEST( mode==FD_EXEC_TOKEN_FASTPATH_OFF || mode==FD_EXEC_TOKEN_FASTPATH_ALL || mode==FD_EXEC_TOKEN_FASTPATH_PROVED );
   conveyor_ensure_init();
-  __atomic_store_n( &g_token_fastpath_cfg, enabled ? 1 : 0, __ATOMIC_RELEASE );
+  __atomic_store_n( &g_token_fastpath_cfg, mode, __ATOMIC_RELEASE );
 }
 
 int
@@ -152,15 +157,14 @@ fd_exec_conveyor_get_token_fastpath( void ) {
   conveyor_ensure_init();
   int strict = __atomic_load_n( &g_strict_vm_cpi_cfg, __ATOMIC_ACQUIRE );
   if( strict < 0 ) strict = g_env_strict_vm_cpi;
-  if( strict ) return 0;
+  if( strict ) return FD_EXEC_TOKEN_FASTPATH_OFF;
+
+  int cfg = __atomic_load_n( &g_token_fastpath_cfg, __ATOMIC_ACQUIRE );
+  if( cfg < 0 ) cfg = g_env_token_fastpath;
 
   int verify = __atomic_load_n( &g_verify_fastpath_cfg, __ATOMIC_ACQUIRE );
   if( verify < 0 ) verify = g_env_verify_fastpath;
-  if( verify ) return 1;
-
-  int cfg = __atomic_load_n( &g_token_fastpath_cfg, __ATOMIC_ACQUIRE );
-  if( cfg >= 0 ) return cfg;
-  return g_env_token_fastpath;
+  return verify && cfg==FD_EXEC_TOKEN_FASTPATH_OFF ? FD_EXEC_TOKEN_FASTPATH_ALL : cfg;
 }
 
 void
@@ -199,6 +203,7 @@ fd_exec_conveyor_get_stats( fd_exec_conveyor_stats_t * out ) {
   out->conveyor_pinned_txns       = __atomic_load_n( &g_conveyor_stats.conveyor_pinned_txns,       __ATOMIC_RELAXED );
   out->l1_affinity_handoffs       = __atomic_load_n( &g_conveyor_stats.l1_affinity_handoffs,       __ATOMIC_RELAXED );
   out->token_fastpath_spl_hits    = __atomic_load_n( &g_conveyor_stats.token_fastpath_spl_hits,    __ATOMIC_RELAXED );
+  out->token_fastpath_proved      = __atomic_load_n( &g_conveyor_stats.token_fastpath_proved,      __ATOMIC_RELAXED );
   out->token_fastpath_lifecycle_hits = __atomic_load_n( &g_conveyor_stats.token_fastpath_lifecycle_hits, __ATOMIC_RELAXED );
   out->token_fastpath_t22_hits    = __atomic_load_n( &g_conveyor_stats.token_fastpath_t22_hits,    __ATOMIC_RELAXED );
   out->token_fastpath_fallbacks   = __atomic_load_n( &g_conveyor_stats.token_fastpath_fallbacks,   __ATOMIC_RELAXED );
@@ -859,12 +864,14 @@ static int
 conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
                                   uchar                           is_deprecated,
                                   int                             prog_kind,
+                                  int                             proved_only,
                                   int *                           out_instr_err ) {
   fd_instr_info_t const * instr   = instr_ctx->instr;
   fd_txn_out_t *          txn_out = instr_ctx->txn_out;
 
   if( FD_UNLIKELY( is_deprecated || !instr->data_sz ) ) return 0;
   uchar const tag = instr->data[ 0 ];
+  if( proved_only && ( prog_kind!=FD_TOKEN_KIND_SPL || ( tag!=3U && tag!=12U ) ) ) return 0;
   if( tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U ) return conveyor_try_token_lifecycle( instr_ctx, prog_kind, out_instr_err );
   if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 8U || tag == 10U || tag == 11U ) ) return conveyor_try_t22_burn_thaw( instr_ctx, out_instr_err );
   if( FD_UNLIKELY( instr->data_sz < 9U ) ) return 0;
@@ -894,6 +901,8 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   ushort const t_mint = (tag == 12U) ? instr->accounts[ mint_idx ].index_in_transaction : USHORT_MAX;
   if( FD_UNLIKELY( t_src == t_dst || t_mint == t_src || t_mint == t_dst || t_mint == t_auth ) ) return 0;
   int const auth_dup = t_auth == t_src || t_auth == t_dst;
+  int const proved   = prog_kind==FD_TOKEN_KIND_SPL && !auth_dup && !extra; /* what trjitt_token.h knows */
+  if( proved_only && !proved ) return 0;
   if( FD_UNLIKELY( auth_dup && prog_kind != FD_TOKEN_KIND_SPL ) ) return 0;
   int extra_dup = 0;
   if( extra ) {
@@ -946,44 +955,48 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
 
   /* ---- Case 1: canonical SPL Token ---- */
   if( prog_kind == FD_TOKEN_KIND_SPL ) {
-    if( FD_UNLIKELY( src_len != 165UL || dst_len != 165UL || auth_len == 355UL ) ) return 0;
-    if( FD_UNLIKELY( src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
+    if( FD_UNLIKELY( src_len != 165UL || dst_len != 165UL ) ) return 0;
+    uint const  src_native = src_data[ 109 ]==1U;
+    ulong const src_amt    = FD_LOAD( ulong, src_data + 64UL );
+    ulong const dst_amt    = FD_LOAD( ulong, dst_data + 64UL );
+    ulong       vm_cus     = 0UL;
 
-    /* A delegate that is, or shares a word with, the authority costs a
-       different amount. */
-    uint const src_delegate = FD_LOAD( uint, src_data +  72UL );
-    uint const src_native   = FD_LOAD( uint, src_data + 109UL );
-    if( FD_UNLIKELY( src_delegate > 1U || src_native > 1U || src_native != FD_LOAD( uint, dst_data + 109UL ) ) ) return 0;
-    if( FD_UNLIKELY( src_delegate && conveyor_key_near( src_data + 76UL, auth_acc->pubkey ) ) ) return 0;
-    if( src_native && FD_UNLIKELY( src_b.acc->lamports < amount || dst_b.acc->lamports + amount < amount ) ) return 0;
-
-    ulong src_amt = 0UL, dst_amt = 0UL;
-    memcpy( &src_amt, src_data + 64UL, 8UL );
-    memcpy( &dst_amt, dst_data + 64UL, 8UL );
-    if( FD_UNLIKELY( src_amt < amount ) ) return 0;
-
-    if( FD_UNLIKELY( memcmp( src_data + 32UL, auth_acc->pubkey, 32UL ) != 0 ) ) return 0;
-
-    ulong vm_cus = 0UL;
-    if( tag == 3U ) {
-      if( FD_UNLIKELY( memcmp( src_data, dst_data, 32UL ) != 0 ) ) return 0;
-    } else {
-      uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
-      ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
-      if( FD_UNLIKELY( mint_len != 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) {
-        return 0;
+    if( proved ) {
+      /* No two accounts are the same and none is executable, by the
+         checks above; the program is the known one. */
+      TrjittTokenAccount t[ 4 ];
+      fd_acc_t const *   a[ 4 ] = { src_b.acc, mint_b.acc, dst_b.acc, auth_acc };
+      if( tag==3U ) { a[ 1 ] = dst_b.acc; a[ 2 ] = auth_acc; }
+      for( ushort i=0U; i<req_accts; i++ ) {
+        t[ i ] = (TrjittTokenAccount){ .key         = a[ i ]->pubkey,
+                                       .owner       = a[ i ]->owner,
+                                       .data        = a[ i ]->data,
+                                       .data_len    = a[ i ]->data_len,
+                                       .lamports    = a[ i ]->lamports,
+                                       .is_signer   = (uchar)!!fd_instr_acc_is_signer_idx  ( instr, i, NULL ),
+                                       .is_writable = (uchar)!!fd_instr_acc_is_writable_idx( instr, i ) };
       }
-      if( FD_UNLIKELY( memcmp( src_data, mint_b.acc->pubkey, 32UL ) != 0 ||
-                       memcmp( dst_data, mint_b.acc->pubkey, 32UL ) != 0 ) ) {
-        return 0;
-      }
-    }
-    ulong const checked = (ulong)( tag == 12U );
-    if( !auth_dup && !extra ) {
-      vm_cus  = checked ? FD_SPL_CU_TRANSFER_CHECKED : FD_SPL_CU_TRANSFER;
-      vm_cus += amount ? 7UL*src_native : 18UL-checked;
-      vm_cus += 2UL*src_delegate;
+      vm_cus = trjitt_token_answer( t, req_accts, instr->data, instr->data_sz );
+      if( FD_UNLIKELY( !vm_cus ) ) return 0;
     } else {
+      /* The authority is one of the token accounts, or there is one
+         account too many: another path of the program. */
+      if( FD_UNLIKELY( auth_len == 355UL || src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
+
+      /* A delegate that is, or shares a word with, the authority costs a
+         different amount. */
+      uint const src_delegate = FD_LOAD( uint, src_data + 72UL );
+      if( FD_UNLIKELY( src_delegate > 1U || FD_LOAD( uint, src_data + 109UL ) > 1U || src_native != FD_LOAD( uint, dst_data + 109UL ) ) ) return 0;
+      if( FD_UNLIKELY( src_delegate && conveyor_key_near( src_data + 76UL, auth_acc->pubkey ) ) ) return 0;
+      if( src_native && FD_UNLIKELY( src_b.acc->lamports < amount || dst_b.acc->lamports + amount < amount ) ) return 0;
+      if( FD_UNLIKELY( src_amt < amount || memcmp( src_data + 32UL, auth_acc->pubkey, 32UL ) || memcmp( src_data, dst_data, 32UL ) ) ) return 0;
+      if( tag == 12U ) {
+        uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
+        ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
+        if( FD_UNLIKELY( mint_len != 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ||
+                         memcmp( src_data, mint_b.acc->pubkey, 32UL ) ) ) return 0;
+      }
+      ulong const checked = (ulong)( tag == 12U );
       if( extra ) vm_cus = checked ? 180UL+2UL*(ulong)auth_dup : 143UL+2UL*(ulong)auth_dup;
       else        vm_cus = checked ? 187UL : 138UL;
       vm_cus += 2UL*(ulong)extra_dup;
@@ -1002,7 +1015,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
         return 0;
       }
       ulong new_src = src_amt - amount;
-      ulong new_dst = dst_amt + amount; /* modular u64 per SplToken.lean */
+      ulong new_dst = dst_amt + amount; /* modulo 2^64, as the program does */
       memcpy( src_mut + 64UL, &new_src, 8UL );
       memcpy( dst_mut + 64UL, &new_dst, 8UL );
       if( src_native ) {
@@ -1027,6 +1040,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     }
 
     __atomic_fetch_add( &g_conveyor_stats.token_fastpath_spl_hits, 1UL, __ATOMIC_RELAXED );
+    if( proved ) __atomic_fetch_add( &g_conveyor_stats.token_fastpath_proved, 1UL, __ATOMIC_RELAXED );
     *out_instr_err = FD_EXECUTOR_INSTR_SUCCESS;
     return 1;
   }
@@ -1173,7 +1187,9 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
 
   if( FD_UNLIKELY( conveyor_strict_vm_cpi_active() ) ) return 0;
   int const verify_mode = conveyor_verify_fastpath_active();
-  if( !verify_mode && !fd_exec_conveyor_get_token_fastpath() ) return 0;
+  int const mode        = fd_exec_conveyor_get_token_fastpath();
+  if( mode==FD_EXEC_TOKEN_FASTPATH_OFF ) return 0;
+  int const proved_only = mode==FD_EXEC_TOKEN_FASTPATH_PROVED;
 
   /* A speculative engine that tracks VM accesses to an override cannot
      see what the native path reads: such instructions stay in the VM. */
@@ -1221,7 +1237,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
 
   if( FD_LIKELY( !verify_mode ) ) {
     int handled = conveyor_try_token_fastpath_core(
-        instr_ctx, is_deprecated, prog_kind, out_instr_err );
+        instr_ctx, is_deprecated, prog_kind, proved_only, out_instr_err );
     if( !handled ) {
       __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
     }
@@ -1266,7 +1282,7 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
   uchar const          pre_log_warn = log ? log->warn   : 0U;
 
   int fast_rc = FD_EXECUTOR_INSTR_SUCCESS;
-  int handled = conveyor_try_token_fastpath_core( instr_ctx, is_deprecated, prog_kind, &fast_rc );
+  int handled = conveyor_try_token_fastpath_core( instr_ctx, is_deprecated, prog_kind, proved_only, &fast_rc );
 
   if( !handled ) {
     __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );

@@ -146,6 +146,8 @@ struct fd_exec_conveyor_stats {
   ulong l1_affinity_handoffs;
 
   ulong token_fastpath_spl_hits;
+
+  ulong token_fastpath_proved;    /* of those, decided by trjitt_token.h */
   ulong token_fastpath_t22_hits;
   ulong token_fastpath_lifecycle_hits; /* SyncNative, CloseAccount and the three that create an account */
   ulong token_fastpath_fallbacks;
@@ -216,9 +218,20 @@ fd_exec_spec_crew_stop( fd_exec_spec_crew_t * crew );
 /* Configure or query the canonical SPL Token / Token-2022 CPI fast-path
    (called by execrp / execle privileged_init from [development.emberdancer]
    token_cpi_fastpath, or overridden via EMBERDANCER_TOKEN_FASTPATH /
-   EMBERDANCER_STRICT_VM_CPI / EMBERDANCER_VERIFY_TOKEN_FASTPATH). */
+   EMBERDANCER_STRICT_VM_CPI / EMBERDANCER_VERIFY_TOKEN_FASTPATH).
+
+   PROVED runs only those SPL Token transfers directly whose effect and
+   cost are proved in Lean against the program's bytecode
+   (trjitt_token.h).  ALL adds the instructions written in C by hand,
+   which are tested against the VM: Token-2022, creating, syncing and
+   closing accounts, and transfers whose authority is one of the token
+   accounts. */
+#define FD_EXEC_TOKEN_FASTPATH_OFF    (0)
+#define FD_EXEC_TOKEN_FASTPATH_ALL    (1)
+#define FD_EXEC_TOKEN_FASTPATH_PROVED (2)
+
 void
-fd_exec_conveyor_set_token_fastpath( int enabled );
+fd_exec_conveyor_set_token_fastpath( int mode );
 
 int
 fd_exec_conveyor_get_token_fastpath( void );

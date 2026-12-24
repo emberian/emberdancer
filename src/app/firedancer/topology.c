@@ -1290,7 +1290,10 @@ fd_topo_initialize( config_t * config ) {
 
   fd_topob_wksp( topo, "bpf_frames" );
   if( FD_UNLIKELY( jit_enabled ) ) setup_topo_jit( topo, config );
-  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath ) );
+  /* FD_EXEC_TOKEN_FASTPATH_{OFF,ALL,PROVED} */
+  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath",
+                              !config->development.emberdancer.token_cpi_fastpath          ? 0 :
+                               config->development.emberdancer.token_cpi_fastpath_unproved ? 1 : 2 ) );
 
   fd_topo_obj_t * bpf_frames_obj = setup_topo_bpf_frames( topo, "bpf_frames", config->firedancer.runtime.bpf_shared_frames, config->firedancer.runtime.bpf_local_frames, execrp_tile_cnt+execle_tile_cnt );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i   ) ], bpf_frames_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );

@@ -171,7 +171,10 @@ backtest_topo( config_t * config ) {
     FOR(config->development.emberdancer.jit_tile_count) fd_topob_tile( topo, "jit", "jit", "metric_in", NEXT_CPU, 0, 0, 0 );
     setup_topo_jit( topo, config );
   }
-  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath", config->development.emberdancer.token_cpi_fastpath ) );
+  /* FD_EXEC_TOKEN_FASTPATH_{OFF,ALL,PROVED} */
+  FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.token_cpi_fastpath",
+                              !config->development.emberdancer.token_cpi_fastpath          ? 0 :
+                               config->development.emberdancer.token_cpi_fastpath_unproved ? 1 : 2 ) );
 
   /**********************************************************************/
   /* Add the capture tile to topo                                       */
