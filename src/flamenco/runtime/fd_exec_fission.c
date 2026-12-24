@@ -206,7 +206,9 @@ struct fission_lib {
   ulong    (* path_abi         )( void );
   void *   (* path_store_new   )( sim_options_t const * sim, uint keep_rent_exempt, uint max_paths );
   void     (* path_store_free  )( void * ps );
-  int      (* path_run         )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, sim_clock_t const * clock, path_outcome_t * out );
+  int      (* path_run         )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, void * stamps, sim_clock_t const * clock, void * memo, path_outcome_t * out );
+  ulong    (* path_memo_sz     )( uint entries );
+  void *   (* path_memo_init   )( void * mem, ulong sz );
   long     (* path_record      )( void * ps, void const * snap, sim_tx_t const * tx, path_acct_t const * accts );
   int      (* path_try         )( void * ps, uint path, sim_tx_t const * tx, path_acct_t const * accts, sim_clock_t const * clock, path_outcome_t * out );
   void     (* path_publish     )( void * ps, uint path, uint tag );
@@ -601,7 +603,9 @@ fission_load_lib( fission_lib_t * lib,
     { "trjitt_path_abi",                       &lib->path_abi          },
     { "trjitt_path_store_new",                 &lib->path_store_new    },
     { "trjitt_path_store_free",                &lib->path_store_free   },
-    { "trjitt_path_run",                       &lib->path_run          },
+    { "trjitt_path_run_memo",                  &lib->path_run          },
+    { "trjitt_path_memo_footprint",            &lib->path_memo_sz      },
+    { "trjitt_path_memo_init",                 &lib->path_memo_init    },
     { "trjitt_path_record",                    &lib->path_record       },
     { "trjitt_path_try",                       &lib->path_try          },
     { "trjitt_path_publish",                   &lib->path_publish      },
@@ -747,7 +751,7 @@ fission_prog_query( fission_t *             f,
 }
 
 static void                 fission_chains_delete( fission_t * f );
-static fission_chains_t *   fission_chains_new   ( void );
+static fission_chains_t *   fission_chains_new   ( fission_lib_t const * lib );
 static sim_acct_t const *   fission_chain_find   ( fission_t const * f, fd_pubkey_t const * key );
 
 static void
@@ -825,7 +829,7 @@ fission_acquire( fd_exec_wave_pool_t * pool ) {
   for( uint w=0U; w<f->worker_cnt; w++ ) if( FD_UNLIKELY( !(f->worker[ w ].priv = fission_priv_new( w )) ) ) { fission_delete( f ); return NULL; }
   if( FD_UNLIKELY( pthread_create( &f->compiler, NULL, fission_compiler_main, f ) ) ) { fission_delete( f ); return NULL; }
   f->compiler_started = 1;
-  f->chains = fission_chains_new();
+  f->chains = fission_chains_new( &f->lib );
   fd_exec_wave_pool_ext_set( pool, FD_EXEC_WAVE_EXT_FISSION, f, fission_delete );
   return f;
 }
@@ -2108,6 +2112,7 @@ decline:
 #define CHAIN_TAB_SZ     (8192UL)  /* a power of two */
 #define CHAIN_KIND_CNT   (4096UL)  /* a power of two */
 #define CHAIN_JOB_CNT    (4UL)
+#define CHAIN_MEMO_CNT   (64U)     /* entries of 8 KiB, one for each path and pool */
 #define CHAIN_PATH_MAX   (1024U)
 #define CHAIN_MISS_MAX   (4UL)     /* full executions after which a chain that has little else ends */
 
@@ -2280,6 +2285,7 @@ struct fission_chains {
   /* Of the chain that runs: one at a time.  Another one that is ready
      meanwhile runs like any transactions. */
   pthread_mutex_t   lock;
+  void *            memo;      /* what the paths that held last found in the accounts and need not check again, or NULL */
   chain_acct_t      acct[ CHAIN_ACCT_MAX ];
   ulong             acct_cnt;
   ushort            tab[ CHAIN_TAB_SZ ];   /* index in acct + 1 */
@@ -2299,14 +2305,25 @@ struct fission_chains {
   int               recorder_stop;
 };
 
+/* Paths run without one as well, only slower.  It compares the words it
+   depends on, so it does not matter which fork or block they are of. */
+static void *
+chain_memo_new( fission_lib_t const * lib ) {
+  void * mem = NULL;
+  ulong  sz  = lib->path_memo_sz( CHAIN_MEMO_CNT );
+  if( FD_UNLIKELY( posix_memalign( &mem, 64UL, sz ) ) ) return NULL;
+  return lib->path_memo_init( mem, sz );
+}
+
 static fission_chains_t *
-fission_chains_new( void ) {
+fission_chains_new( fission_lib_t const * lib ) {
   fission_chains_t * c = calloc( 1UL, sizeof(fission_chains_t) );
   if( FD_UNLIKELY( !c ) ) return NULL;
   c->outcome = calloc( CHAIN_PATH_MAX, sizeof(fission_outcome_t) );
   c->vain    = calloc( CHAIN_KIND_CNT, sizeof(chain_vain_t)      );
   c->job     = calloc( CHAIN_JOB_CNT,  sizeof(chain_job_t)       );
   if( FD_UNLIKELY( !c->outcome || !c->vain || !c->job ) ) { free( c->outcome ); free( c->vain ); free( c->job ); free( c ); return NULL; }
+  c->memo = chain_memo_new( lib );
   pthread_mutex_init( &c->lock,     NULL );
   pthread_mutex_init( &c->job_lock, NULL );
   pthread_cond_init ( &c->job_cv,   NULL );
@@ -2329,7 +2346,7 @@ fission_chains_delete( fission_t * f ) {
   }
   if( c->paths ) f->lib.path_store_free( c->paths );
   free( c->kind_of ); free( c->seg ); free( c->quit );
-  free( c->outcome ); free( c->vain ); free( c->job );
+  free( c->outcome ); free( c->vain ); free( c->job ); free( c->memo );
   pthread_mutex_destroy( &c->lock );
   pthread_mutex_destroy( &c->job_lock );
   pthread_cond_destroy ( &c->job_cv );
@@ -3182,7 +3199,7 @@ chain_txn( fission_t *        f,
   int            held = 0;
   if( FD_LIKELY( pays ) ) {
     FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports-fee );
-    held = f->lib.path_run( c->paths, s, acct, &c->clock, o );
+    held = f->lib.path_run( c->paths, s, acct, NULL, &c->clock, c->memo, o );
     if( FD_LIKELY( held ) ) o->fee_lamports = fee;
     else                    FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports );
   }
@@ -3792,6 +3809,7 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
 
   fission_chains_t * c = f->chains;
   pthread_mutex_init( &c->lock, NULL );
+  c->memo      = chain_memo_new( &f->lib );
   c->outcome   = shm->outcome;
   c->vain      = shm->vain;
   c->job       = shm->job;
