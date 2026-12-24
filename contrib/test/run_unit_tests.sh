@@ -123,13 +123,21 @@ case "$PAGE_SZ" in
 esac
 PAGE_CNT="${PAGE_CNT:-$(( (JOB_MEM + PAGE_KIB*1024 - 1) / (PAGE_KIB*1024) ))}"
 
+# ALLOWED holds the list of CPUs that tests can be pinned to
+parse_list ALLOWED "$(awk '/^Cpus_allowed_list:/ { print $2 }' /proc/self/status)"
+
 # Count and map available CPUs per NUMA
 declare -a NUMA_CPUS
 for numa in "${NUMAS[@]}"; do
   cpulist="$(cat /sys/devices/system/node/node"$numa"/cpulist)"
   declare -a "NUMA_CPUMAP_$numa"
   declare -n cpus="NUMA_CPUMAP_$numa"
-  parse_list cpus "$cpulist"
+  declare -a node_cpus=()
+  parse_list node_cpus "$cpulist"
+  # Only those this shell may run on: a container or a cpuset can have less than the node
+  for cpu in "${node_cpus[@]}"; do
+    if [[ " ${ALLOWED[*]} " == *" $cpu "* ]]; then cpus+=( "$cpu" ); fi
+  done
   NUMA_CPUS[$numa]="${#cpus[@]}"
 done
 
