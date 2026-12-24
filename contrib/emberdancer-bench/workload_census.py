@@ -28,6 +28,12 @@ numbers, type and size in bytes.  All numbers are little endian.
        per word      account:kind|index, kind in bits 28 to 31:
                      1 read before it was fully written, 2 written,
                      4 partly written, 8 changed
+  6  more about the transaction before it, for critical_path_whatif.py:
+       per account      change of the lamports, change of the word where a
+                        token account has its amount, 1 if no other data
+                        changed
+       per instruction  accounts:data size, the first 8 bytes of the
+                        data, the accounts' indices, eight to a word
   5  a longest dependency chain, last transaction first: kind (0 by
      time, 1 by number of transactions), then transaction indices
   4  text: what each program did (fd_exec_workload_write)

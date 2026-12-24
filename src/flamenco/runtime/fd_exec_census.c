@@ -13,10 +13,17 @@
 #define CHG_DATA     (4U)
 #define USE_NATIVE   (8U) /* a builtin program had it: reads are not recorded, assume all */
 
+/* A token account's length without extensions, and where its amount is */
+#define TOKEN_LEN (165UL)
+#define TOKEN_AMT (64UL)
+
 struct acct_rec {
   fd_pubkey_t key;
   fd_pubkey_t owner;
   uint        flags;
+  int         amount_only; /* of the data, no more than the token amount changed */
+  long        d_lamports;
+  long        d_amount;    /* change of the word where a token account has its amount */
 };
 
 /* Lists of (account index in transaction)<<32 | line */
@@ -247,6 +254,9 @@ fd_exec_census_txn_end( fd_exec_census_t *   c,
     struct acct_rec * ar = &r->acct[ i ];
     ar->key   = out->accounts.keys[ i ];
     ar->flags = 0U;
+    ar->amount_only = 0;
+    ar->d_lamports  = 0L;
+    ar->d_amount    = 0L;
     fd_acc_t const * a = out->accounts.account[ i ];
     if( FD_LIKELY( a ) ) memcpy( ar->owner.uc, a->owner, 32UL );
     else                 memset( ar->owner.uc, 0,        32UL );
@@ -263,9 +273,15 @@ fd_exec_census_txn_end( fd_exec_census_t *   c,
     ulong prior_len = a->prior_data ? a->prior_data_len : 0UL;
     ulong prior_lam = a->prior_data ? a->prior_lamports : 0UL;
     if( a->lamports!=prior_lam ) ar->flags |= CHG_LAMPORTS;
+    ar->d_lamports = (long)( a->lamports-prior_lam );
     if( a->data_len!=prior_len || !a->prior_data || memcmp( a->owner, a->prior_owner, 32UL ) || !!a->executable!=!!a->prior_executable ) {
       if( a->lamports || prior_lam ) ar->flags |= CHG_META;
       continue; /* everyone who names the account depends on it: no need for lines */
+    }
+    if( prior_len>=TOKEN_LEN ) {
+      ar->d_amount    = (long)( FD_LOAD( ulong, a->data+TOKEN_AMT )-FD_LOAD( ulong, a->prior_data+TOKEN_AMT ) );
+      ar->amount_only = !memcmp( a->data, a->prior_data, TOKEN_AMT ) &&
+                        !memcmp( a->data+TOKEN_AMT+8UL, a->prior_data+TOKEN_AMT+8UL, prior_len-TOKEN_AMT-8UL );
     }
     for( ulong off=0UL; off<prior_len; off+=LINE_SZ ) {
       if( memcmp( a->data+off, a->prior_data+off, fd_ulong_min( LINE_SZ, prior_len-off ) ) ) {
@@ -547,6 +563,30 @@ fd_exec_census_write_block( fd_exec_census_t *                c,
     for( ulong k=0UL; k<t->instr_cnt; k++ ) list_push( buf, t->instr[ k ].program_id );
     for( ulong w=0UL; w<r->word.cnt; w++ ) if( ( r->word.v[ w ]>>32 )<m->acct_cnt ) list_push( buf, r->word.v[ w ] );
     put( c, 3U, buf->v, buf->cnt*sizeof(ulong) );
+
+    /* How the balances moved, and which accounts each instruction names */
+    buf->cnt = 0UL;
+    for( ulong a=0UL; a<m->acct_cnt; a++ ) {
+      struct acct_rec const * ar = a<r->acct_cnt && fd_pubkey_eq( &r->acct[ a ].key, &m->keys[ a ] ) ? &r->acct[ a ] : NULL;
+      list_push( buf, ar ? (ulong)ar->d_lamports : 0UL );
+      list_push( buf, ar ? (ulong)ar->d_amount   : 0UL );
+      list_push( buf, ar ? (ulong)ar->amount_only : 0UL );
+    }
+    for( ulong k=0UL; k<t->instr_cnt; k++ ) {
+      fd_txn_instr_t const * ix   = &t->instr[ k ];
+      uchar const *          data = txn_ptrs[ i ].payload+ix->data_off;
+      uchar const *          acct = txn_ptrs[ i ].payload+ix->acct_off;
+      ulong disc = 0UL;
+      memcpy( &disc, data, fd_ulong_min( ix->data_sz, 8UL ) );
+      PUSH( ix->acct_cnt, ix->data_sz );
+      list_push( buf, disc );
+      for( ulong j=0UL; j<ix->acct_cnt; j+=8UL ) {
+        ulong eight = 0UL;
+        memcpy( &eight, acct+j, fd_ulong_min( ix->acct_cnt-j, 8UL ) );
+        list_push( buf, eight );
+      }
+    }
+    put( c, 6U, buf->v, buf->cnt*sizeof(ulong) );
   }
 # undef PUSH
 

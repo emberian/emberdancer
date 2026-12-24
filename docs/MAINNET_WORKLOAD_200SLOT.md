@@ -347,6 +347,36 @@ help either, because the counters do change. An executor that knew the
 new value of three words could run the maker's updates side by side.
 That is the case the fission engine is made for.
 
+## What relaxed locks could save
+
+`contrib/emberdancer-bench/critical_path_whatif.py` computes the longest
+chains again as if some uses of an account did not have to wait for each
+other. It goes by what the recording says a transaction did, which a
+scheduler does not know beforehand, and charges nothing for finding out.
+So these are ceilings. *Maker at 0.22* counts the prop AMM's transactions
+with 22% of their time, about what kept paths leave of it. Sums over the
+200 slots in ms; with eight workers they are at most 2% higher.
+
+| Uses that do not wait for each other | Longest chains | | Maker at 0.22 | |
+|---|---:|---:|---:|---:|
+| none, as locked | 6,989 | | 5,009 | |
+| fee payers that no instruction names (28,308 transactions), and other accounts that none names (118 uses) | 6,986 | -0.0% | 5,009 | 0.0% |
+| credits to token accounts and System accounts | 6,818 | -2.4% | 4,694 | -6.3% |
+| accounts of failed transactions | 6,594 | -5.7% | 4,346 | -13.2% |
+| all of these | 6,475 | -7.4% | 4,113 | -17.9% |
+| all of these, and accounts that were left as they were | 6,302 | -9.8% | 3,774 | -24.7% |
+
+- **Sharing a fee payer is not worth anything here.** The transactions of
+  one payer conflict elsewhere as well.
+- **Credits are worth 2 to 6%**, and that is with an oracle that takes
+  every account whose balance only grew for a creditor's, pool vaults
+  included.
+- **Failed transactions hold the most.** They lock what they would have
+  written, and write nothing. Of the 13,483 uses of the Pump fees account
+  `5YxQFdt3`, 10,619 are by transactions that failed. Of the 2,178 that
+  succeeded and locked it for writing, 362 paid lamports into it, 10 took
+  some out and the others left it alone. Nobody read its data.
+
 ## What follows for the host
 
 - **Memory system calls had already been dealt with.** The glue answered
