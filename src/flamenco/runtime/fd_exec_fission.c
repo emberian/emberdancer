@@ -2908,6 +2908,11 @@ chain_txn( fission_t *        f,
     if( FD_UNLIKELY( check ) ) {
       char const * differs = chain_differs( s, rec, o, &c->run );
       if( !differs && tips!=f->outcome[ c->run.tag ].tips ) differs = "tips";
+      /* chain_differs knows custom errors and "another one".  What replay
+         and clients are told is the error of the recorded transaction. */
+      fission_outcome_t const * told = &c->outcome[ o->tag ];
+      fission_outcome_t const * real = &f->outcome[ c->run.tag ];
+      if( !differs && ( told->txn_err!=real->txn_err || told->exec_err!=real->exec_err ) ) differs = "error";
       FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.confirmed, 1UL );
       if( FD_UNLIKELY( differs ) ) {
         FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.contradicted, 1UL );
