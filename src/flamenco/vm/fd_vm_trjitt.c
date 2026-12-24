@@ -2997,6 +2997,13 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
       memo->stack_open = trjitt_open_next( stack_used, stack_ext > stack_open ? stack_ext : 0UL );
       memo->heap_open  = trjitt_open_next( heap_used,  heap_ext  > heap_open  ? heap_ext  : 0UL );
     }
+#if defined(__x86_64__)
+    if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+      ulong stack_at = trjitt_find_nonzero( sc->stack, 0UL, sc->stack_cap );
+      ulong heap_at  = trjitt_find_nonzero( sc->heap,  0UL, sc->heap_cap  );
+      if( FD_UNLIKELY( stack_at < sc->stack_cap || heap_at < sc->heap_cap ) ) FD_LOG_CRIT(( "not zero after clearing: stack byte %lu of %lu, heap byte %lu of %lu", stack_at, sc->stack_cap, heap_at, sc->heap_cap ));
+    }
+#endif
     tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
     tls->stat_scratch_bytes       += stack_dirty + heap_dirty;
     v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;

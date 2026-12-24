@@ -231,6 +231,96 @@ test_leftovers( fd_exec_instr_ctx_t * instr_ctx ) {
   return runs;
 }
 
+/* 1c. The same for a heap of the default size, used the way Rust's
+       allocator does: a word at the start and the rest from the end
+       down.  In between come stores to every other place, also across
+       page boundaries and past the end, by the program or through sol_memset_, which have to
+       do what they do in the interpreter and leave nothing behind. */
+static void
+test_heap_ends( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  /* r1 = place near the end, r6 = first word, r7 = any place,
+     r8 = write r7 with sol_memset_, r9 = how many bytes */
+  ulong writer[] = {
+    /*  0 */ fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 0x5aU ),
+    /*  1 */ fd_vm_instr( FD_SBPF_OP_STXDW,     6, 2, 0, 0U ),
+    /*  2 */ fd_vm_instr( FD_SBPF_OP_STXDW,     1, 2, 0, 0U ),
+    /*  3 */ fd_vm_instr( FD_SBPF_OP_JNE_IMM,   8, 0, 3, 0U ),
+    /*  4 */ fd_vm_instr( FD_SBPF_OP_STXDW,     7, 2, 0, 0U ),
+    /*  5 */ fd_vm_instr( FD_SBPF_OP_LDXDW,     0, 7, 0, 0U ),
+    /*  6 */ fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0U ),
+    /*  7 */ fd_vm_instr( FD_SBPF_OP_MOV64_REG, 1, 7, 0, 0U ),
+    /*  8 */ fd_vm_instr( FD_SBPF_OP_MOV64_REG, 3, 9, 0, 0U ),
+    /*  9 */ fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0, 0, 0, 0x3770fb22U ),
+    /* 10 */ fd_vm_instr( FD_SBPF_OP_LDXDW,     0, 7, 0, 0U ),
+    /* 11 */ fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0U ),
+  };
+  /* r0 = OR of all of [r1,r1+r3) */
+  ulong reader[] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0, 0,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     4, 1,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_OR64_REG,  0, 4,  0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1, 0,  0, 8U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 3, 0,  0, (uint)-8 ),
+    fd_vm_instr( FD_SBPF_OP_JNE_IMM,   3, 0, -5, 0U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0U ),
+  };
+  ulong const writer_cnt = sizeof(writer)/8UL, reader_cnt = sizeof(reader)/8UL;
+  fd_progcache_rec_t rec_w, rec_r;
+  make_rec( &rec_w, 0x1103UL, 0x1UL, 10UL );
+  make_rec( &rec_r, 0x1104UL, 0x1UL, 10UL );
+
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 11U, 0UL ) );
+  ulong const heap_sz = FD_VM_HEAP_DEFAULT;
+  ulong fail_cnt = 0UL;
+  for( ulong i=0UL; i<6000UL; i++ ) {
+    /* Of 100 runs, 60 of the usual kind, from which the backend learns */
+    int   steady = i%100UL<60UL;
+    ulong top    = heap_sz - 8UL - ( steady ? 0UL : fd_rng_ulong_roll( rng, 3000UL ) );
+    ulong off    = top;
+    if( !steady ) switch( fd_rng_uint_roll( rng, 4U ) ) {
+    case 0U: off = fd_rng_ulong_roll( rng, heap_sz+16UL );                                                          break;
+    case 1U: off = 256UL*fd_rng_ulong_roll( rng, 129UL ) - fd_ulong_min( 256UL, fd_rng_ulong_roll( rng, 9UL ) );    break; /* wraps below the heap at 0 */
+    case 2U: off = heap_sz - fd_rng_ulong_roll( rng, 1200UL );                                                      break;
+    default: off = fd_rng_ulong_roll( rng, 1200UL );                                                                break;
+    }
+    ulong syscall = steady ? 0UL : fd_rng_ulong_roll( rng, 2UL );
+    ulong sz      = fd_rng_uint_roll( rng, 8U ) ? fd_rng_ulong_roll( rng, 80UL ) : fd_rng_ulong_roll( rng, heap_sz );
+    int   err[ 2 ]; ulong r0[ 2 ];
+    for( ulong native=0UL; native<2UL; native++ ) {
+      ulong regs[ FD_VM_REG_CNT ] = {0};
+      regs[ 1 ]  = FD_VM_MEM_MAP_HEAP_REGION_START+top;
+      regs[ 6 ]  = FD_VM_MEM_MAP_HEAP_REGION_START;
+      regs[ 7 ]  = FD_VM_MEM_MAP_HEAP_REGION_START+off;
+      regs[ 8 ]  = syscall;
+      regs[ 9 ]  = sz;
+      regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+      FD_TEST( fd_vm_init( vm, instr_ctx, heap_sz, 10000UL, (uchar const *)writer, sizeof(writer), writer, writer_cnt, 0UL, sizeof(writer),
+                           0UL, NULL, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+      err[ native ] = native ? fd_vm_exec_cached( vm, &rec_w ) : fd_vm_exec_notrace_interp( vm );
+      r0 [ native ] = vm->reg[ 0 ];
+    }
+    if( FD_UNLIKELY( err[ 0 ]!=err[ 1 ] || ( !err[ 0 ] && r0[ 0 ]!=r0[ 1 ] ) ) )
+      FD_LOG_ERR(( "run %lu top %lu off %lu syscall %lu sz %lu: interpreter err %d r0 %lx, backend err %d r0 %lx", i, top, off, syscall, sz, err[ 0 ], r0[ 0 ], err[ 1 ], r0[ 1 ] ));
+    fail_cnt += !!err[ 0 ];
+
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    regs[ 1 ]  = FD_VM_MEM_MAP_HEAP_REGION_START;
+    regs[ 3 ]  = heap_sz;
+    regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+    FD_TEST( fd_vm_init( vm, instr_ctx, heap_sz, 1000000UL, (uchar const *)reader, sizeof(reader), reader, reader_cnt, 0UL, sizeof(reader),
+                         0UL, NULL, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec_r )==FD_VM_SUCCESS );
+    if( FD_UNLIKELY( vm->reg[ 0 ] ) ) FD_LOG_ERR(( "run %lu top %lu off %lu syscall %lu sz %lu left 0x%lx behind", i, top, off, syscall, sz, vm->reg[ 0 ] ));
+    if( !( i%500UL ) ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+  FD_TEST( fail_cnt );
+  FD_LOG_NOTICE(( "PASS: test_heap_ends (%lu runs failed as they should)", fail_cnt ));
+}
+
 /* 2. COW Region 0 + Account Resize via sol_memset_ followed by direct native store
       into the newly grown region bytes, plus direct_mapping sol_memcpy_/sol_memcmp_. */
 static void
@@ -1185,6 +1275,7 @@ main( int     argc,
       FD_TEST( ( st1.scratch_bytes-st0.scratch_bytes )/native<FD_VM_STACK_MAX ); /* the bound is in effect */
     }
   }
+  test_heap_ends( instr_ctx );
   test_cow_region0_and_syscall_account_growth( instr_ctx );
   test_data_moves_at_first_store( instr_ctx );
   test_memory_syscalls( instr_ctx );

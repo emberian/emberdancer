@@ -395,7 +395,15 @@ with 22% of their time, about what kept paths leave of it. Sums over the
   store with one limit; the far end needs a look into the region table.
   On one Zen 5 core the 200 slots spent about a tenth less on clearing
   and took 2.1% more instructions and 1.3% more cycles in total. Not
-  kept.
+  kept. Tried again on 2026-12-23, when native code already found the far
+  end through its table of guesses, and only for kinds of instruction
+  that leave a middle at least K times as large as what they use at the
+  end. On 128 other blocks 40 to 46 KB instead of 51 were looked at per run,
+  but the cycles stayed the same: in rounds paired with the version
+  without it, +0.02 G of 6.4 G for K=4 (six rounds, -0.12 to +0.14),
+  +0.04 G for K=10 (six) and -0.01 G for K=30 (four), with 0.3% to 0.9%
+  more instructions. For every program, K=0, it was 0.12 G slower (two
+  rounds). Not kept either.
 - **A cross-program call seldom changes the caller's regions.** Of
   237,967 calls 212,008 (89%) changed no size and no write permission,
   and native code goes on with the translations it had. The others
