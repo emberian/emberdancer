@@ -9,6 +9,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -638,7 +640,7 @@ store_get( fd_vm_jitcode_svc_t * svc,
 
 
 static void
-store_put_blob( fd_vm_jitcode_store_t *      store,
+store_put_blob( fd_vm_jitcode_svc_t *        svc,
                 fd_vm_jitcode_prog_t const * prog,
                 uchar const                  key[ static 32 ],
                 uint                         tier,
@@ -728,7 +730,7 @@ profile_put( fd_vm_jitcode_svc_t *        svc,
   uint * blob = malloc( cnt*sizeof(uint) );
   if( FD_UNLIKELY( !blob ) ) return;
   svc->compiler->profile_write( profile, blob, cnt );
-  store_put_blob( svc->store, prog, key, FD_VM_JITCODE_PROFILE, blob, cnt*sizeof(uint), 0U, 1 );
+  store_put_blob( svc, prog, key, FD_VM_JITCODE_PROFILE, blob, cnt*sizeof(uint), 0U, 1 );
   free( blob );
 }
 
@@ -752,7 +754,7 @@ obtain( fd_vm_jitcode_svc_t *        svc,
   void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
   if( FD_UNLIKELY( !h ) ) return 0;
   __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );
-  if( svc->store ) store_put_blob( svc->store, prog, key, tier, *out_code, *out_sz, tier==FD_VM_JITCODE_TIER_FULL ? runs : 0U, stale );
+  if( svc->store ) store_put_blob( svc, prog, key, tier, *out_code, *out_sz, tier==FD_VM_JITCODE_TIER_FULL ? runs : 0U, stale );
   *out_handle = h;
   return 1;
 }
@@ -929,7 +931,7 @@ serve_layout( fd_vm_jitcode_svc_t *       svc,
   fd_rwlock_unwrite( &code->lock );
 
   if( FD_LIKELY( mine && svc->store ) ) {
-    store_put_blob( svc->store, prog, key, FD_VM_JITCODE_TIER_FULL, src, sz, p->laid, 1 );
+    store_put_blob( svc, prog, key, FD_VM_JITCODE_TIER_FULL, src, sz, p->laid, 1 );
     profile_put( svc, prog, key, p->profile );
   }
   svc->compiler->free( svc->compiler->ctx, handle );
@@ -1030,6 +1032,7 @@ struct fd_vm_jitcode_store {
   int                fd;
   ulong              sz;
   ulong              max_sz;
+  int                full;    /* said that nothing more is written */
   struct store_idx * idx;
   ulong              idx_cnt;
   ulong              idx_max;
@@ -1142,6 +1145,67 @@ store_salvage_profiles( int      fd,
   return sz;
 }
 
+/* Copies the records that still count, the newest one of each key and
+   tier, to a new file and puts it in place of the one at path.  Does
+   nothing unless that gives back a quarter of the file, or anything at
+   all when the file is close to its limit.  Until the rename the old
+   file is whole, and a failure leaves it in use. */
+static void
+store_compact( fd_vm_jitcode_store_t * store,
+               char const *            path ) {
+  ulong live_sz = sizeof(struct store_hdr), live = 0UL;
+  for( ulong i=0UL; i<store->idx_cnt; i++ ) {
+    struct store_idx const * r = &store->idx[ i ];
+    if( store_query( store, r->key, r->tier )!=r ) continue;
+    live_sz += sizeof(struct store_rec)+(ulong)r->code_sz;
+    live++;
+  }
+  ulong dead = store->sz-live_sz;
+  if( FD_LIKELY( !dead || ( dead<store->sz/4UL && store->sz<store->max_sz-store->max_sz/4UL ) ) ) return;
+
+  char tmp[ PATH_MAX ];
+  if( FD_UNLIKELY( !fd_cstr_printf_check( tmp, sizeof(tmp), NULL, "%s.compact", path ) ) ) return;
+  if( FD_UNLIKELY( unlink( tmp ) && errno!=ENOENT ) ) {
+    FD_LOG_WARNING(( "unlink(%s) failed (%i-%s)", tmp, errno, fd_io_strerror( errno ) ));
+    return;
+  }
+  ulong const        buf_sz = 1UL<<20;
+  uchar *            buf    = malloc( buf_sz );
+  struct store_idx * idx    = malloc( live*sizeof(struct store_idx)+1UL );
+  int                fd     = open( tmp, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW, 0600 );
+  int                ok     = buf && idx && fd>=0 && pread_all( store->fd, buf, sizeof(struct store_hdr), 0UL ) &&
+                              pwrite_all( fd, buf, sizeof(struct store_hdr), 0UL );
+  ulong off = sizeof(struct store_hdr), cnt = 0UL;
+  for( ulong i=0UL; ok && i<store->idx_cnt; i++ ) {
+    struct store_idx const * r = &store->idx[ i ];
+    if( store_query( store, r->key, r->tier )!=r ) continue;
+    ulong tot = sizeof(struct store_rec)+(ulong)r->code_sz;
+    for( ulong at=0UL; ok && at<tot; at+=buf_sz ) {
+      ulong n = fd_ulong_min( buf_sz, tot-at );
+      ok = pread_all( store->fd, buf, n, r->off+at ) && pwrite_all( fd, buf, n, off+at );
+    }
+    idx[ cnt ] = *r;
+    idx[ cnt++ ].off = off;
+    off += tot;
+  }
+  if( FD_UNLIKELY( !ok || rename( tmp, path ) ) ) {
+    FD_LOG_WARNING(( "compacting %s failed (%i-%s); going on with the file as it is", path, errno, fd_io_strerror( errno ) ));
+    if( fd>=0 ) { close( fd ); unlink( tmp ); }
+    free( buf );
+    free( idx );
+    return;
+  }
+  FD_LOG_NOTICE(( "%s: %lu of %lu records were replaced by newer ones; %lu MiB instead of %lu", path, store->idx_cnt-cnt, store->idx_cnt, off>>20, store->sz>>20 ));
+  if( FD_UNLIKELY( close( store->fd ) ) ) FD_LOG_WARNING(( "close failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  free( store->idx );
+  free( buf );
+  store->fd      = fd;
+  store->sz      = off;
+  store->idx     = idx;
+  store->idx_cnt = cnt;
+  store->idx_max = cnt;
+}
+
 fd_vm_jitcode_store_t *
 fd_vm_jitcode_store_open( char const * path,
                           uchar const  compiler_id[ static 32 ],
@@ -1207,6 +1271,7 @@ fd_vm_jitcode_store_open( char const * path,
     }
   }
   store->sz = off;
+  store_compact( store, path );
   return store;
 }
 
@@ -1310,10 +1375,20 @@ fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
   return cnt;
 }
 
+/* Counts a record that the store did not take, and says so once. */
+static void
+store_refuse( fd_vm_jitcode_svc_t * svc,
+              char const *          why ) {
+  __atomic_fetch_add( &svc->code->stats.store_refused, 1UL, __ATOMIC_RELAXED );
+  if( svc->store->full ) return;
+  svc->store->full = 1;
+  FD_LOG_WARNING(( "the store of compiled programs %s at %lu MiB: what does not fit is compiled again after a restart", why, svc->store->sz>>20 ));
+}
+
 /* Appends a record.  A second one for the same key and tier replaces
    the first, and is only written if again is set. */
 static void
-store_put_blob( fd_vm_jitcode_store_t *      store,
+store_put_blob( fd_vm_jitcode_svc_t *        svc,
                 fd_vm_jitcode_prog_t const * prog,
                 uchar const                  key[ static 32 ],
                 uint                         tier,
@@ -1321,8 +1396,10 @@ store_put_blob( fd_vm_jitcode_store_t *      store,
                 ulong                        code_sz,
                 uint                         laid,
                 int                          again ) {
-  if( FD_UNLIKELY( !code_sz || code_sz>UINT_MAX || store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) return;
+  fd_vm_jitcode_store_t * store = svc->store;
+  if( FD_UNLIKELY( !code_sz || code_sz>UINT_MAX ) ) return;
   if( FD_UNLIKELY( !again && store_query( store, key, tier ) ) ) return;
+  if( FD_UNLIKELY( store->sz+sizeof(struct store_rec)+code_sz>store->max_sz ) ) { store_refuse( svc, "is full (jit_store_size_mib)" ); return; }
   struct store_rec rec[1];
   memset( rec, 0, sizeof(struct store_rec) );
   rec->magic   = STORE_REC_MAGIC;
@@ -1341,6 +1418,7 @@ store_put_blob( fd_vm_jitcode_store_t *      store,
                    !pwrite_all( store->fd, rec, sizeof(struct store_rec), store->sz ) ) ) {
     FD_LOG_WARNING(( "writing native code to the store failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     store->max_sz = 0UL; /* stop */
+    store_refuse( svc, "cannot be written" );
     return;
   }
   if( FD_LIKELY( store_idx_add( store, rec, store->sz ) ) ) store->sz += sizeof(struct store_rec)+code_sz;

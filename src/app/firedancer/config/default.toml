@@ -2493,9 +2493,10 @@ telemetry = true
         # are used a lot.
         vm_mode = "interp"
 
-        # Number of jit tiles.  One keeps up with a running validator;
-        # more shorten the time after a start until most programs run
-        # natively.
+        # Number of jit tiles.  More shorten the time after a start until
+        # most programs run natively; until then they are interpreted and
+        # nothing waits.  The published replays used three.  How many a
+        # node needs that follows the chain has not been measured.
         jit_tile_count = 1
 
         # Memory for native code.  The least recently used programs are
@@ -2509,7 +2510,11 @@ telemetry = true
         # tile appends its index to the name, and loads its file for all
         # of them before the first program runs.  Empty disables it.  The
         # contents are executed: the file must not be writable by other
-        # users.
+        # users.  A program that is compiled again is added again, up to
+        # four times; a start drops all but the newest, for which it needs
+        # room for a second file.  When jit_store_size_mib is reached
+        # nothing more is kept, which is logged and counted in the metric
+        # jit_store_refused.
         jit_store_path = ""
         jit_store_size_mib = 4096
 

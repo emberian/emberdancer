@@ -57,6 +57,7 @@ metrics_write( fd_jit_tile_ctx_t * ctx ) {
   FD_MCNT_SET( JIT, REJECTED,        s->rejects        );
   FD_MCNT_SET( JIT, SHARED,          s->shared_hits    );
   FD_MCNT_SET( JIT, STORE_LOADED,    s->store_hits     );
+  FD_MCNT_SET( JIT, STORE_REFUSED,   s->store_refused  );
   FD_MCNT_SET( JIT, REQUEST_SUPERSEDED, s->stale_requests);
   FD_MCNT_SET( JIT, EVICTED,         s->evictions      );
   FD_MCNT_SET( JIT, REQUEST_DROPPED, __atomic_load_n( &ctx->svc->ctl->drop_cnt, __ATOMIC_RELAXED ) );

@@ -359,7 +359,11 @@ threads, new mappings, executable memory. So it does not compile.
   program, the compiler library's hash and the CPU's features. Each jit
   tile writes a file of its own and places all of its code in the shared
   region before the first request, so what one tile compiled serves all
-  of them after a restart, however requests are spread then.
+  of them after a restart, however requests are spread then. The file is a
+  log: compiling a program again, for the optimizing compiler or for a
+  learned layout, adds a record. A start copies the newest records to a
+  new file when a quarter of the old one has been replaced. A full store
+  takes nothing more; `jit_store_refused` counts that.
 - The library's runtime starts a thread and opens files on first use.
   The jit tile starts it before its sandbox and continues in a forked
   child, which has neither. Its policy allows heap management, the store

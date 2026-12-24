@@ -2328,6 +2328,7 @@
 | <span class="metrics-name">jit_&#8203;rejected</span> | counter | Programs the native code compiler does not support, by all jit tiles |
 | <span class="metrics-name">jit_&#8203;shared</span> | counter | Compile requests answered with code another program cache record already had |
 | <span class="metrics-name">jit_&#8203;store_&#8203;loaded</span> | counter | Compile requests answered with code from the on-disk store |
+| <span class="metrics-name">jit_&#8203;store_&#8203;refused</span> | counter | Compiled programs and block profiles the on-disk store did not take, because it is full or cannot be written, by all jit tiles |
 | <span class="metrics-name">jit_&#8203;request_&#8203;superseded</span> | counter | Compile requests whose program cache record was reused before the answer |
 | <span class="metrics-name">jit_&#8203;request_&#8203;dropped</span> | counter | Compile requests execution tiles dropped because the queue was full |
 | <span class="metrics-name">jit_&#8203;evicted</span> | counter | Programs evicted from the native code region |

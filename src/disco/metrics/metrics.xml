@@ -2316,6 +2316,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="Rejected" summary="Programs the native code compiler does not support, by all jit tiles" />
     <counter name="Shared" summary="Compile requests answered with code another program cache record already had" />
     <counter name="StoreLoaded" summary="Compile requests answered with code from the on-disk store" />
+    <counter name="StoreRefused" summary="Compiled programs and block profiles the on-disk store did not take, because it is full or cannot be written, by all jit tiles" />
     <counter name="RequestSuperseded" summary="Compile requests whose program cache record was reused before the answer" />
     <counter name="RequestDropped" summary="Compile requests execution tiles dropped because the queue was full" />
     <counter name="Evicted" summary="Programs evicted from the native code region" />

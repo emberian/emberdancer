@@ -116,6 +116,8 @@ struct fd_vm_jitcode_stats {
   ulong rejects;
   ulong shared_hits;     /* requests served by code another record already had */
   ulong store_hits;      /* programs taken from the on-disk store             */
+  ulong store_refused;   /* records the on-disk store did not take: it is full
+                            or cannot be written                              */
   ulong layouts;         /* programs compiled again, laid out by a profile    */
   ulong stale_requests;  /* the record was recycled before or while compiling  */
   ulong evictions;
@@ -352,8 +354,11 @@ typedef struct fd_vm_jitcode_store fd_vm_jitcode_store_t;
    the calling user (or root) and be writable by nobody else, or it is
    refused.  A torn or damaged tail is cut off.  max_sz bounds the file;
    nothing more is written once it is reached.  Returns NULL on failure
-   (logged).  Needs openat, fstat and ftruncate; later use only
-   pread64 and pwrite64 on fd_vm_jitcode_store_fd. */
+   (logged).  Records that newer ones have replaced are dropped here, by
+   writing a new file beside the old one: that takes up to max_sz more
+   disk for the moment.  Needs openat, fstat, ftruncate, unlink and
+   rename; later use only pread64 and pwrite64 on
+   fd_vm_jitcode_store_fd. */
 fd_vm_jitcode_store_t *
 fd_vm_jitcode_store_open( char const * path,
                           uchar const  compiler_id[ static 32 ],

@@ -367,12 +367,17 @@ test_race( long dur_ns ) {
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !pthread_create( &r[ i ], NULL, race_reader, (void *)( i+1UL ) ) );
   FD_TEST( !pthread_create( &c[ 0 ], NULL, race_compiler, g_race->svc ) );
   FD_TEST( !pthread_create( &c[ 1 ], NULL, race_compiler, svc2 ) );
-  fd_log_sleep( dur_ns );
+  /* On a busy machine it takes longer until all of what is asked for below
+     has happened */
+  fd_vm_jitcode_stats_t const * st = &svc2->code->stats;
+  for( ulong i=0UL; i<20UL; i++ ) {
+    fd_log_sleep( dur_ns );
+    if( FD_LIKELY( FD_VOLATILE_CONST( st->full_compiles ) && FD_VOLATILE_CONST( st->evictions )>100UL && FD_VOLATILE_CONST( st->stale_requests ) ) ) break;
+  }
   __atomic_store_n( &g_race_stop, 1, __ATOMIC_RELAXED );
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !pthread_join( r[ i ], NULL ) );
   for( ulong i=0UL; i<2UL; i++ ) FD_TEST( !pthread_join( c[ i ], NULL ) );
 
-  fd_vm_jitcode_stats_t const * st = &svc2->code->stats;
   FD_LOG_NOTICE(( "race: %lu lookups, %lu native; %lu quick, %lu full, %lu evictions, %lu shared, %lu superseded",
                   g_race_total, g_race_native, st->quick_compiles, st->full_compiles, st->evictions, st->shared_hits, st->stale_requests ));
   /* It only says something if all of this happened */
@@ -470,6 +475,56 @@ call_sampled( env_t *              env,
   return sampled;
 }
 
+/* A store that is full says so, and makes room at the next start by
+   dropping what newer records replaced. */
+static void
+test_store_full( void ) {
+  char dir[] = "/tmp/test_vm_jitcode.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  char path[ 64 ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/store", dir ) );
+  uchar const id[ 32 ] = { 1 };
+  ulong const often    = FD_VM_JITCODE_SAMPLE_DEFAULT;
+
+  /* How large the file gets with one program and its first layout */
+  struct stat st[ 1 ];
+  ulong max = 1UL<<24, refused = 0UL;
+  for( ulong round=0UL; round<2UL; round++ ) {
+    unlink( path );
+    fd_vm_jitcode_store_t * store = fd_vm_jitcode_store_open( path, id, max );
+    FD_TEST( store );
+    env_t env[1]; env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+    fd_progcache_rec_t * rec = rec_load( 5UL, 77UL );
+    FD_TEST( !lookup_check( env->exec, rec, 77UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+    call_sampled( env, rec, often*FD_VM_JITCODE_LAYOUT_RUNS_0, 1U );
+    rec_unload( rec );
+    if( round ) { /* no room for this one */
+      rec = rec_load( 5UL, 78UL );
+      FD_TEST( !lookup_check( env->exec, rec, 78UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+      FD_TEST( lookup_check( env->exec, rec, 78UL, 1UL )==FD_VM_JITCODE_TIER_FULL ); /* it runs all the same */
+      rec_unload( rec );
+    }
+    refused = ((fd_vm_jitcode_t *)env->code)->stats.store_refused;
+    env_delete( env );
+    fd_vm_jitcode_store_close( store );
+    FD_TEST( !stat( path, st ) && (ulong)st->st_size<=max );
+    max = (ulong)st->st_size;
+    FD_TEST( refused==round );
+  }
+
+  fd_vm_jitcode_store_t * store = fd_vm_jitcode_store_open( path, id, max );
+  FD_TEST( store && fd_vm_jitcode_store_cnt( store )==2UL ); /* code and profile */
+  env_t env[1]; env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
+  FD_TEST( fd_vm_jitcode_svc_preload( env->svc )==1UL );
+  fd_progcache_rec_t * rec = rec_load( 5UL, 78UL );
+  FD_TEST( !lookup_check( env->exec, rec, 78UL, 1UL ) && fd_vm_jitcode_svc_poll( env->svc ) );
+  FD_TEST( !((fd_vm_jitcode_t *)env->code)->stats.store_refused && fd_vm_jitcode_store_cnt( store )==3UL );
+  rec_unload( rec );
+  env_delete( env );
+  fd_vm_jitcode_store_close( store );
+  FD_TEST( !unlink( path ) && !rmdir( dir ) ); /* and no other file is left */
+}
+
 /* A program is compiled again once enough of its calls were seen, with
    their blocks first, and the blocks outlive the compiler. */
 static void
@@ -520,11 +575,15 @@ test_layout( void ) {
      the profile after 64; code and profile after 128; the other program */
   FD_TEST( fd_vm_jitcode_store_cnt( store )==10UL );
   fd_vm_jitcode_store_close( store );
+  struct stat before; FD_TEST( !stat( path, &before ) );
 
-  /* A restart finds the laid out code and samples no more, whether it is
-     placed at the start or asked for */
+  /* A restart keeps the last code and profile of the first program and
+     the code of the second.  It finds the laid out code and samples no
+     more, whether it is placed at the start or asked for */
   for( int preload=0; preload<2; preload++ ) {
     store = fd_vm_jitcode_store_open( path, id1, 1UL<<24 );
+    FD_TEST( store && fd_vm_jitcode_store_cnt( store )==3UL );
+    struct stat after; FD_TEST( !stat( path, &after ) && after.st_size<before.st_size && !( after.st_mode & 077 ) );
     env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
     if( preload ) FD_TEST( fd_vm_jitcode_svc_preload( env->svc )==2UL );
     rec = rec_load( 5UL, 77UL );
@@ -537,7 +596,7 @@ test_layout( void ) {
 
   /* Another compiler starts from the profile, not from the code */
   store = fd_vm_jitcode_store_open( path, id2, 1UL<<24 );
-  FD_TEST( store && fd_vm_jitcode_store_cnt( store )==6UL );
+  FD_TEST( store && fd_vm_jitcode_store_cnt( store )==1UL );
   env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
   rec = rec_load( 5UL, 77UL );
   g_order_cnt = 0UL;
@@ -662,6 +721,7 @@ main( int     argc,
   test_recycled_record();
   test_queue_full();
   test_store();
+  test_store_full();
   test_preload();
   test_layout();
   test_race( race_ms*1000000L );
