@@ -2688,6 +2688,285 @@ test_commit_class_full( void ) {
   test_shmem_delete();
 }
 
+/* ====================================================================
+   Names (fd_accdb_names, fd_accdb_read_named).
+
+   The promise: while the account has the name that came with a copy, it
+   is byte for byte that copy.  A commit may be anywhere. */
+
+struct named {
+  int   ok;
+  ulong name;
+  ulong lamports;
+  int   executable;
+  uchar owner[ 32UL ];
+  uchar data[ 1024UL ];
+  ulong data_len;
+};
+typedef struct named named_t;
+
+static named_t g_named;
+
+static void
+fiber_named_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  named_t * n = &g_named;
+  n->ok = fd_accdb_read_named( f->accdb, f->nocache.fork_id, f->nocache.pubkey, sizeof(n->data), &n->name, &n->lamports, &n->executable, n->owner, n->data, &n->data_len );
+}
+
+static fd_racesan_async_t *
+fiber_named( fiber_t *          fiber,
+             fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t fork_id,
+             uchar const *      pubkey ) {
+  fiber->accdb           = accdb;
+  fiber->nocache.fork_id = fork_id;
+  fd_memcpy( fiber->nocache.pubkey, pubkey, 32UL );
+  memset( &g_named, 0xEE, sizeof(g_named) );
+  fd_racesan_async_new( fiber->async, fiber->stack, FIBER_STACK_MAX, fiber_named_exec, fiber );
+  return fiber->async;
+}
+
+static ulong
+name_now( fd_accdb_t *       accdb,
+          fd_accdb_fork_id_t fork_id,
+          uchar const *      pubkey,
+          int *              own ) {
+  fd_pubkey_t key; memcpy( key.uc, pubkey, 32UL );
+  ulong name; uchar o;
+  fd_accdb_names( accdb, fork_id, 1UL, &key, &name, &o );
+  *own = o;
+  return name;
+}
+
+/* named_holds checks the promise for g_named against the account as it
+   is now, with no commit under way.  Returns whether the name is still
+   the account's. */
+
+static int
+named_holds( fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t fork_id,
+             uchar const *      pubkey ) {
+  int own;
+  if( !g_named.ok || name_now( accdb, fork_id, pubkey, &own )!=g_named.name ) return 0;
+  uchar const * pks[ 1 ] = { pubkey };
+  int           wr [ 1 ] = { 0 };
+  fd_acc_t      acc[ 1 ];
+  fd_accdb_acquire( accdb, fork_id, 1UL, pks, wr, acc );
+  FD_TEST( acc->lamports==g_named.lamports && acc->executable==g_named.executable && acc->data_len==g_named.data_len );
+  FD_TEST( !memcmp( acc->owner, g_named.owner, 32UL ) );
+  FD_TEST( !acc->data_len || !memcmp( acc->data, g_named.data, acc->data_len ) );
+  fd_accdb_release( accdb, 1UL, acc );
+  return 1;
+}
+
+/* What the writers below commit.  The second is rewritten in place over
+   the first, the third moves to another line, the last is a tombstone. */
+static struct { ulong lamports; uchar owner0; ulong data_len; uchar fill; } const named_state[ 4 ] = {
+  { LAMP_A, TAG_A, 100UL, 0x11 },
+  { LAMP_B, TAG_B, 100UL, 0x33 },
+  { LAMP_A, TAG_B, 300UL, 0x44 },
+  { 0UL,    0,       0UL, 0x00 },
+};
+
+static fd_racesan_async_t *
+fiber_named_write( fiber_t *          fiber,
+                   fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey,
+                   ulong              s ) {
+  return fiber_io( fiber, fiber_write_exec, accdb, fork_id, pubkey, named_state[ s ].lamports, named_state[ s ].owner0, named_state[ s ].data_len, named_state[ s ].fill );
+}
+
+static void
+named_seed( fd_accdb_t *       accdb,
+            fd_accdb_fork_id_t fork_id,
+            uchar const *      pubkey,
+            ulong              s ) {
+  uchar owner[ 32UL ] = { named_state[ s ].owner0 };
+  seq_write_data( accdb, fork_id, pubkey, named_state[ s ].lamports, owner, named_state[ s ].data_len, named_state[ s ].fill );
+}
+
+/* test_named_vs_commit parks the reader at each of its steps, and the
+   writer at each of its own, and lets the other one go first. */
+
+static void
+test_named_vs_commit( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jr   = join_new();
+  fd_accdb_t *       jw   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( ctl, root );
+  uchar K[ 32UL ]; mk_key( 9900UL, K );
+
+  /* Names of what is not there, of an older fork's version, of the
+     fork's own, and of that rewritten without a change */
+  int own;
+  FD_TEST( name_now( ctl, fork, K, &own )==FD_ACCDB_NAME_NONE && !own );
+  named_seed( ctl, root, K, 0UL );
+  ulong n0 = name_now( ctl, fork, K, &own );
+  FD_TEST( !own && n0!=FD_ACCDB_NAME_NONE );
+  named_seed( ctl, fork, K, 0UL );
+  ulong n1 = name_now( ctl, fork, K, &own );
+  FD_TEST( own && n1!=n0 );
+  FD_TEST( name_now( ctl, root, K, &own )!=n1 && own );
+  named_seed( ctl, fork, K, 1UL );
+  ulong n2 = name_now( ctl, fork, K, &own );
+  FD_TEST( own && n2!=n1 && n2!=n0 );
+  FD_TEST( name_now( ctl, fork, K, &own )==n2 );
+
+  /* A commit that only marks a programdata write renames it too */
+  fd_racesan_async_t * p = fiber_pd_commit( &g_fiber[1], jw, fork, K, 1 );
+  async_finish( p );
+  fiber_done( &g_fiber[1] );
+  FD_TEST( name_now( ctl, fork, K, &own )!=n2 );
+
+  /* data_max */
+  named_seed( ctl, fork, K, 2UL );
+  ulong name, lam, len; int exec; uchar owner[ 32UL ];
+  FD_TEST( !fd_accdb_read_named( jr, fork, K, 299UL, &name, &lam, &exec, owner, g_named.data, &len ) );
+  FD_TEST(  fd_accdb_read_named( jr, fork, K, 300UL, &name, &lam, &exec, owner, g_named.data, &len ) && len==300UL );
+
+  static char const * const reader_at[] = { "accdb_named:post_name", "accdb_named:post_meta", "accdb_nocache:pre_seq", "accdb_nocache:pre_copy", "accdb_nocache:post_copy", "accdb_nocache:mid_recheck", "accdb_named:pre_recheck" };
+  static char const * const writer_at[] = { "accdb_commit:pre", "accdb_commit:pre_rename", "accdb_commit:post_rename", "accdb_commit:pre_dirty" };
+  ulong kept = 0UL, renamed = 0UL;
+  for( ulong from=0UL; from<4UL; from++ ) for( ulong to=0UL; to<4UL; to++ ) {
+    /* The whole commit while the reader is parked */
+    for( ulong r=0UL; r<sizeof(reader_at)/sizeof(reader_at[0]); r++ ) {
+      named_seed( ctl, fork, K, from );
+      fd_racesan_async_t * n = fiber_named( &g_fiber[0], jr, fork, K );
+      int parked = fd_racesan_async_step_until( n, reader_at[ r ], STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK;
+      FD_TEST( parked || from==3UL ); /* a tombstone has no line to copy */
+      if( parked ) {
+        fd_racesan_async_t * w = fiber_named_write( &g_fiber[1], jw, fork, K, to );
+        async_finish( w );
+        fiber_done( &g_fiber[1] );
+        async_finish( n );
+      }
+      fiber_done( &g_fiber[0] );
+      FD_TEST( g_named.ok && named_holds( ctl, fork, K ) );
+    }
+    /* The whole read while the writer is parked, and one that starts
+       there and ends after the commit has */
+    for( ulong x=0UL; x<sizeof(writer_at)/sizeof(writer_at[0]); x++ ) for( ulong r=0UL; r<2UL; r++ ) {
+      named_seed( ctl, fork, K, from );
+      fd_racesan_async_t * w = fiber_named_write( &g_fiber[1], jw, fork, K, to );
+      FD_TEST( fd_racesan_async_step_until( w, writer_at[ x ], STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      fd_racesan_async_t * n = fiber_named( &g_fiber[0], jr, fork, K );
+      if( r ) FD_TEST( fd_racesan_async_step_until( n, "accdb_named:post_name", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      else    async_finish( n );
+      if( !r && x ) FD_TEST( !g_named.ok ); /* it only sees the account being changed */
+      async_finish( w );
+      if( r ) async_finish( n );
+      fiber_done( &g_fiber[0] );
+      fiber_done( &g_fiber[1] );
+      int held = named_holds( ctl, fork, K );
+      if( r ) FD_TEST( held );
+      kept += (ulong)held; renamed += (ulong)( g_named.ok && !held );
+    }
+  }
+  FD_TEST( kept && renamed );
+
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jw );
+  test_shmem_delete();
+}
+
+/* test_named_weave: readers against a run of commits and evictions in
+   random order. */
+
+static void
+test_named_weave( void ) {
+  test_shmem_new_tiny();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jr   = join_new();
+  fd_accdb_t *       jw   = join_new();
+  fd_accdb_t *       jb   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( ctl, root );
+  uchar K[ 32UL ]; mk_key( 9901UL, K );
+  named_seed( ctl, fork, K, 0UL );
+  ulong ok = 0UL, held = 0UL, disk = 0UL;
+  for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {
+    ulong h = fd_ulong_hash( i ^ g_seed_base );
+    if( h&256UL ) { /* start from the disk */
+      ulong cls, idx;
+      if( line_find( ctl, K, &cls, &idx ) ) evict_line( ctl, cls, idx );
+    }
+    ulong reads = fd_accdb_metrics( jr )->read_ops;
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, fiber_named      ( &g_fiber[0], jr, fork, K ) );
+    fd_racesan_weave_add( w, fiber_named_write( &g_fiber[1], jw, fork, K, (h>>4)&3UL ) );
+    fd_racesan_weave_add( w, fiber_compact_loop( &g_fiber[2], jb, 1 ) );
+    fd_racesan_weave_exec_rand( w, h, STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    for( ulong k=0UL; k<3UL; k++ ) fiber_done( &g_fiber[k] );
+    ok   += (ulong)g_named.ok;
+    held += (ulong)named_holds( ctl, fork, K );
+    disk += (ulong)( fd_accdb_metrics( jr )->read_ops!=reads );
+  }
+  FD_LOG_NOTICE(( "  %lu reads: %lu copied, %lu with a name that held, %lu from the disk", ITER_DEFAULT, ok, held, disk ));
+  FD_TEST( held && ok>held && disk );
+
+  join_delete( ctl );
+  join_delete( jr );
+  join_delete( jw );
+  join_delete( jb );
+  test_shmem_delete();
+}
+
+/* test_named_class_full: a commit that goes straight to disk ends
+   UPDATING while the data word still names the line with the old bytes.
+   A copy made there mixes the two versions, so its name must not last. */
+
+static void
+test_named_class_full( void ) {
+  test_shmem_new_tiny();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       jh   = join_new();
+  fd_accdb_t *       jr   = join_new();
+  fd_accdb_t *       jw   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar         keys[ TEST_TINY_CACHE_MIN_RESERVED ][ 32UL ];
+  uchar const * pks [ TEST_TINY_CACHE_MIN_RESERVED ];
+  int           wr  [ TEST_TINY_CACHE_MIN_RESERVED ] = {0};
+  fd_acc_t      busy[ TEST_TINY_CACHE_MIN_RESERVED ];
+  for( ulong i=0UL; i<TEST_TINY_CACHE_MIN_RESERVED; i++ ) {
+    mk_key( 9910UL+i, keys[ i ] );
+    pks[ i ] = keys[ i ];
+    seq_write( ctl, root, keys[ i ], 100UL+i, NULL );
+  }
+  uchar K[ 32UL ]; mk_key( 9930UL, K );
+  named_seed( ctl, root, K, 2UL ); /* 300 bytes, class 1 */
+  fd_accdb_acquire( jh, root, TEST_TINY_CACHE_MIN_RESERVED, pks, wr, busy );
+
+  fd_racesan_async_t * w = fiber_named_write( &g_fiber[1], jw, root, K, 1UL ); /* 100 bytes, class 0 */
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre_unbind", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  fd_racesan_async_t * n = fiber_named( &g_fiber[0], jr, root, K );
+  async_finish( n );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( g_named.ok && g_named.lamports==LAMP_B && g_named.data_len==300UL ); /* the mix */
+  async_finish( w );
+  fiber_done( &g_fiber[1] );
+  FD_TEST( !named_holds( ctl, root, K ) );
+
+  n = fiber_named( &g_fiber[0], jr, root, K );
+  async_finish( n );
+  fiber_done( &g_fiber[0] );
+  fd_accdb_release( jh, TEST_TINY_CACHE_MIN_RESERVED, busy );
+  FD_TEST( named_holds( ctl, root, K ) && g_named.lamports==LAMP_B && g_named.data_len==100UL );
+
+  join_delete( ctl );
+  join_delete( jh );
+  join_delete( jr );
+  join_delete( jw );
+  test_shmem_delete();
+}
+
 /* test_fallback_vs_reserve: a commit that finds its class fully held
    goes to disk, never into a line of another class, so acquire's
    per-class reservations keep guaranteeing progress.  Eight small
@@ -3889,6 +4168,9 @@ main( int     argc,
     TEST( test_nocache_vs_recheck ),
     TEST( test_nocache_vs_commit ),
     TEST( test_commit_class_full ),
+    TEST( test_named_vs_commit ),
+    TEST( test_named_weave ),
+    TEST( test_named_class_full ),
     TEST( test_fallback_vs_reserve ),
     TEST( test_reservation_steal ),
     TEST( test_writeback_vs_recreate ),

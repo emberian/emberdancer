@@ -530,6 +530,11 @@ struct __attribute__((aligned(64))) fd_accdb_ring {
 
 typedef struct fd_accdb_ring fd_accdb_ring_t;
 
+/* Counters of in-place commits (fd_accdb.c "Names").  Versions that
+   share one look rewritten when the other is. */
+#define FD_ACCDB_OVERWRITES_LG  (20)
+#define FD_ACCDB_OVERWRITES_MAX (1UL<<FD_ACCDB_OVERWRITES_LG)
+
 struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
   fd_spinlock_t grow_lock      __attribute__((aligned(64)));
@@ -772,6 +777,10 @@ struct fd_accdb_shmem_private {
   /* Counts fd_accdb_reset calls.  A reset restarts line seqs, so what a
      join remembers about seqs is void across one. */
   ulong cache_reset_cnt;
+
+  /* Commits that rewrote a version in place, counted by the version's
+     accmeta index (fd_accdb_overwrites).  See fd_accdb.c "Names". */
+  uint overwrites[ FD_ACCDB_OVERWRITES_MAX ] __attribute__((aligned(64)));
 
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };

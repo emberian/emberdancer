@@ -3024,6 +3024,40 @@ dirty_copy( fd_accdb_t *     accdb,
 #endif
 }
 
+/* Names.  A name is the accmeta index of a version and the number of
+   commits that rewrote it in place.  On a given fork, equal names mean
+   equal contents:
+
+     - An accmeta that a fork sees is not recycled while the fork is
+       live, and its contents only change by an in-place commit of its
+       own fork.
+     - An in-place commit marks the offset UPDATING, counts itself, then
+       changes the version, then ends UPDATING.  So a reader that loads
+       the count, finds the offset not UPDATING, copies, and finds the
+       count the same has copied the contents that go with it: if any
+       byte came from a commit, that commit had counted itself before the
+       second load, so before the first, and so had ended before the
+       offset was loaded.  (A commit straight to disk ends UPDATING before
+       the data word changes, and therefore counts itself again after.)
+
+   Many versions share a counter, so names can differ without need.  A
+   version of an older fork is never rewritten, and is named without it. */
+
+static inline uint *
+overwrites_of( fd_accdb_t * accdb,
+               uint         acc_idx ) {
+  return &accdb->shmem->overwrites[ ( acc_idx*0x9E3779B1U )>>( 32-FD_ACCDB_OVERWRITES_LG ) ];
+}
+
+static inline ulong
+name_of( fd_accdb_t *               accdb,
+         fd_accdb_fork_t const *    fork,
+         uint                       acc_idx,
+         int *                      own ) {
+  *own = accdb->acc_pool[ acc_idx ].key.generation==fork->shmem->generation;
+  return ( (ulong)acc_idx<<32 ) | (ulong)( *own ? FD_VOLATILE_CONST( *overwrites_of( accdb, acc_idx ) ) : 0U );
+}
+
 /* release_inner commits or discards one group of acquired accounts. */
 
 static void
@@ -3083,6 +3117,9 @@ release_inner( fd_accdb_t * accdb,
       uint                 old = FD_ACCDB_DATA_ES( m->data );
       es |= old & FD_ACCDB_SIZE_PD_WRITE_BIT;  /* sticky within the slot */
       off_swap( accdb, m, FD_ACCDB_OFF_UPDATING, old );
+      fd_racesan_hook( "accdb_commit:pre_rename" );
+      FD_ATOMIC_FETCH_AND_ADD( overwrites_of( accdb, a->_acc ), 1U );  /* after UPDATING, before anything changes */
+      fd_racesan_hook( "accdb_commit:post_rename" );
       m->lamports = a->lamports;
       accdb->metrics->accounts_committed_overwrite_per_class[ c ]++;
 
@@ -3117,7 +3154,9 @@ release_inner( fd_accdb_t * accdb,
           FD_COMPILER_MFENCE();  /* the record before its offset */
           fd_accdb_acc_xchg_offset( m, off );
           FD_COMPILER_MFENCE();  /* a real offset before unbound: a cold load reads the record */
+          fd_racesan_hook( "accdb_commit:pre_unbind" );
           FD_VOLATILE( m->data ) = FD_ACCDB_DATA( FD_ACCDB_ACC_CIDX_INVAL, es & ~FD_ACCDB_SIZE_CACHE_VALID_BIT );
+          FD_ATOMIC_FETCH_AND_ADD( overwrites_of( accdb, a->_acc ), 1U );  /* the word named og for a while after UPDATING */
           continue;
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
@@ -3396,6 +3435,97 @@ done:
   return result;
 }
 
+#define READ_NAMED_TRIES (4096UL)
+
+int
+fd_accdb_read_named( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     uchar const *      pubkey,
+                     ulong              data_max,
+                     ulong *            out_name,
+                     ulong *            out_lamports,
+                     int *              out_executable,
+                     uchar *            out_owner,
+                     uchar *            out_data,
+                     ulong *            out_data_len ) {
+  /* The epoch keeps the accmeta and its record alive */
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  /* Find the visible version, as acquire does. */
+  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();  /* the root before the chain */
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  uint              head = (uint)( fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
+  uint              a    = FD_VOLATILE_CONST( accdb->acc_map[ head ] );
+  while( a!=UINT_MAX ) {
+    fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+    uint                       next = FD_VOLATILE_CONST( m->map.next );
+    if( FD_LIKELY( !memcmp( pubkey, m->key.pubkey, 32UL ) &&
+                   ( m->key.generation<=root_generation ||
+                     fd_accdb_acc_fork_id( m )==fork_id.val ||
+                     descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) ) ) ) ) break;
+    if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) { a = FD_VOLATILE_CONST( accdb->acc_map[ head ] ); continue; }
+    a = next;
+  }
+
+  *out_name       = FD_ACCDB_NAME_NONE;
+  *out_lamports   = 0UL;
+  *out_executable = 0;
+  *out_data_len   = 0UL;
+  memset( out_owner, 0, 32UL );
+
+  int ok = a==UINT_MAX;
+  fd_accdb_accmeta_t const * m = ok ? NULL : &accdb->acc_pool[ a ];
+  for( ulong t=0UL; !ok && t<READ_NAMED_TRIES; t++ ) {
+    if( FD_UNLIKELY( t ) ) { fd_racesan_hook( "accdb_named:retry" ); FD_SPIN_PAUSE(); }
+    int   own;
+    ulong name = name_of( accdb, fork, a, &own );
+    fd_racesan_hook( "accdb_named:post_name" );
+    FD_COMPILER_MFENCE();  /* the count before the offset */
+    ulong off = fd_accdb_acc_offset( m );
+    if( FD_UNLIKELY( off==FD_ACCDB_OFF_UPDATING ) ) continue;
+    FD_COMPILER_MFENCE();  /* the offset before the contents */
+    ulong lamports = FD_VOLATILE_CONST( m->lamports );
+    ulong d        = FD_VOLATILE_CONST( m->data );
+    uint  es       = FD_ACCDB_DATA_ES( d );
+    ulong data_len = lamports ? FD_ACCDB_SIZE_DATA( es ) : 0UL;
+    fd_racesan_hook( "accdb_named:post_meta" );
+    if( FD_LIKELY( lamports ) ) {
+      if( FD_UNLIKELY( data_len>data_max ) ) break;
+      FD_COMPILER_MFENCE();  /* the word before the line */
+      if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) {
+        if( FD_UNLIKELY( !fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &m->data, d, out_owner, out_data, data_len ) ) ) continue;
+        accdb->metrics->bytes_copied += data_len;
+      } else {
+        /* An unbound version has a record.  With the word unchanged
+           after the offset was loaded, it is the one that d sizes. */
+        off = fd_accdb_acc_offset( m );
+        if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) || FD_VOLATILE_CONST( m->data )!=d ) ) continue;
+        accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( data_len ) ]++;
+        ulong start = off+offsetof( fd_accdb_disk_meta_t, owner );
+        read_full( accdb, start, out_owner, 32UL );
+        if( data_len ) read_full( accdb, start+32UL, out_data, data_len );
+      }
+    } else {
+      memset( out_owner, 0, 32UL );  /* a failed try may have left something */
+    }
+    fd_racesan_hook( "accdb_named:pre_recheck" );
+    FD_COMPILER_MFENCE();  /* the contents before the count */
+    if( FD_UNLIKELY( name_of( accdb, fork, a, &own )!=name ) ) continue;
+    *out_name       = name;
+    *out_lamports   = lamports;
+    *out_executable = lamports ? FD_ACCDB_SIZE_EXEC( es ) : 0;
+    *out_data_len   = data_len;
+    ok = 1;
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  return ok;
+}
+
 int
 fd_accdb_read_one_meta( fd_accdb_t *       accdb,
                         fd_accdb_fork_id_t fork_id,
@@ -3566,8 +3696,8 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
   return result;
 }
 
-/* batch_meta looks cnt accounts up in the index.  Fills out_lamports
-   and out_data_len if not NULL.  Prefetches the cache line header and
+/* batch_meta looks cnt accounts up in the index.  Fills out_lamports,
+   out_data_len and out_name (with the names, and out_own) if not NULL.  Prefetches the cache line header and
    up to prefetch_sz bytes of data of those that are in the cache. */
 
 static void
@@ -3577,6 +3707,8 @@ batch_meta( fd_accdb_t *        accdb,
             fd_pubkey_t const * pubkeys,
             ulong *             out_lamports,
             uint *              out_data_len,
+            ulong *             out_name,
+            uchar *             out_own,
             ulong               prefetch_sz ) {
   if( FD_UNLIKELY( !cnt ) ) return;
 
@@ -3621,8 +3753,11 @@ batch_meta( fd_accdb_t *        accdb,
       }
       ulong lamports = 0UL;
       uint  data_len = 0U;
+      ulong name     = FD_ACCDB_NAME_NONE;
+      int   own      = 0;
       if( FD_LIKELY( a!=UINT_MAX ) ) {
         fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+        if( out_name ) name = name_of( accdb, fork, a, &own );
         lamports = FD_VOLATILE_CONST( m->lamports );
         if( FD_LIKELY( lamports ) ) data_len = FD_ACCDB_SIZE_DATA( FD_VOLATILE_CONST( m->executable_size ) );
         if( prefetch_sz ) {
@@ -3638,6 +3773,7 @@ batch_meta( fd_accdb_t *        accdb,
       }
       if( out_lamports ) out_lamports[ off+i ] = lamports;
       if( out_data_len ) out_data_len[ off+i ] = data_len;
+      if( out_name     ) { out_name[ off+i ] = name; out_own[ off+i ] = (uchar)own; }
     }
   }
 
@@ -3652,7 +3788,17 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
                           fd_pubkey_t const * pubkeys,
                           ulong *             out_lamports,
                           uint *              out_data_len ) {
-  batch_meta( accdb, fork_id, cnt, pubkeys, out_lamports, out_data_len, 0UL );
+  batch_meta( accdb, fork_id, cnt, pubkeys, out_lamports, out_data_len, NULL, NULL, 0UL );
+}
+
+void
+fd_accdb_names( fd_accdb_t *        accdb,
+                fd_accdb_fork_id_t  fork_id,
+                ulong               cnt,
+                fd_pubkey_t const * pubkeys,
+                ulong *             out_name,
+                uchar *             out_own ) {
+  batch_meta( accdb, fork_id, cnt, pubkeys, NULL, NULL, out_name, out_own, 0UL );
 }
 
 void
@@ -3660,7 +3806,7 @@ fd_accdb_prefetch( fd_accdb_t *        accdb,
                    fd_accdb_fork_id_t  fork_id,
                    ulong               cnt,
                    fd_pubkey_t const * pubkeys ) {
-  batch_meta( accdb, fork_id, cnt, pubkeys, NULL, NULL, 1024UL );
+  batch_meta( accdb, fork_id, cnt, pubkeys, NULL, NULL, NULL, NULL, 1024UL );
 }
 
 /* background_preevict (the accdb tile) refills a class's free lines up

@@ -405,6 +405,7 @@ fd_accdb_shmem_new( void * shmem,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache_region_off[ c ] = (ulong)_cache_regions[ c ] - (ulong)shmem;
   fd_accdb_shmem_cache_alloc_reset( accdb );
   accdb->cache_reset_cnt = 0UL;
+  memset( accdb->overwrites, 0, sizeof(accdb->overwrites) );
 
   accdb->delta.seed       = seed+1UL;
   accdb->delta.chain_off  = (ulong)_delta_map - (ulong)shmem;

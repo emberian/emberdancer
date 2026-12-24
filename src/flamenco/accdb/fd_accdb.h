@@ -684,6 +684,55 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
                           ulong *             out_lamports,
                           uint *              out_data_len );
 
+/* fd_accdb_names names the versions of cnt accounts that fork_id sees.
+   If an account has the same name on the same fork later, it has the
+   same contents then: lamports, owner, executable flag, data length,
+   data, and what fd_accdb_probe_pd_this_fork says of it.  A name can
+   change without the contents.  An account that is not in the index has
+   the name FD_ACCDB_NAME_NONE.
+
+   out_own[i] is set to 1 if the version was committed on fork_id
+   itself.  One that was not is what the parent fork sees and keeps
+   seeing, and can be acquired there for reading at any time (or for
+   writing, if it is never committed) whatever happens on fork_id.
+
+   Reads only metadata.  Takes no reference, and may run while other
+   joins write the same accounts on the same fork. */
+
+#define FD_ACCDB_NAME_NONE (ULONG_MAX)
+
+void
+fd_accdb_names( fd_accdb_t *        accdb,
+                fd_accdb_fork_id_t  fork_id,
+                ulong               cnt,
+                fd_pubkey_t const * pubkeys,
+                ulong *             out_name,
+                uchar *             out_own );
+
+/* fd_accdb_read_named copies an account as fork_id sees it, with the
+   name of that version, while other joins may be writing it on the same
+   fork.  If the account still has this name later, it is byte for byte
+   what was copied.  Of a copy whose name is not the account's any more
+   nothing can be said, not even that it ever was the account.  An account
+   that does not exist or has no lamports is copied as the default
+   account.
+
+   Returns 1 if it did.  Returns 0 if the account has more than data_max
+   bytes, or if a commit kept getting in the way.  out_owner and out_data
+   may have been written to then. */
+
+int
+fd_accdb_read_named( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     uchar const *      pubkey,
+                     ulong              data_max,
+                     ulong *            out_name,
+                     ulong *            out_lamports,
+                     int *              out_executable,
+                     uchar *            out_owner,
+                     uchar *            out_data,
+                     ulong *            out_data_len );
+
 /* fd_accdb_prefetch hints that cnt accounts are about to be acquired at
    fork_id: it brings their index entries and the first bytes of those
    that are in the cache closer to this core.  It takes no reference,
