@@ -5,6 +5,7 @@
 
 #include "../../progcache/fd_progcache_user.h"
 #include "../../vm/fd_vm_gpu.h"
+#include "../../vm/fd_vm_trjitt.h"
 #include "../fd_exec_conveyor.h"
 #include "../fd_exec_call.h"
 #include "../fd_exec_workload.h"
@@ -2420,6 +2421,8 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
     fd_log_collector_msg_literal( ctx, "Program is not deployed" );
     return FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID;
   }
+
+  fd_vm_trjitt_prefetch( cache_entry );
 
   /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L446 */
   fd_borrowed_account_drop( &program_account );

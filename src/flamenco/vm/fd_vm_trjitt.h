@@ -92,6 +92,12 @@ int
 fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
                              struct fd_progcache_rec const * rec );
 
+/* fd_vm_trjitt_prefetch fetches the beginning of the native code of
+   rec's program, if it has any, into this core's cache.  Call it while
+   there is still something else to do before the program runs. */
+void
+fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec );
+
 /* fd_vm_trjitt_attach makes this process run programs from the given
    shared code region.  code is mapped read-execute, ctl read-write.
    Allocates the calling thread's buffers and reader slot, so a

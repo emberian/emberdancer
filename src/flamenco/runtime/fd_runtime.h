@@ -101,6 +101,10 @@ struct fd_runtime {
     ulong           trace_length;
     /* The current instruction index being executed */
     int             current_idx;
+    /* 1 + the transaction's index of the instructions sysvar account,
+       ULONG_MAX if it does not name it, 0 if nobody has looked yet.
+       fd_txn_ctx_push looks at a transaction's first instruction. */
+    ulong           instructions_sysvar;
   } instr;
 
   struct {

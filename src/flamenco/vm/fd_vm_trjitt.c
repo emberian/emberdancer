@@ -2153,23 +2153,23 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
    is not inside that entry; it then writes what it found.  Any content
    is safe.  This fills in the first pages of every entry of a new table:
    more would cost large accounts more than the searches it saves, and
-   take words from other accounts.  Where entries share a page, the one
+   take words from other accounts.  An empty entry is no exception: the
+   word it writes is wrong, or belongs to the entry before it, which is
+   written after.  Where entries share a page, the one
    that starts there first is kept: a program reads an account's header
    before its data.  The first skip entries, the whole stack and heap,
    are left out: stack, heap and input all start at a multiple of 512
    pages, so they would take the words of the first accounts, and native
    code only looks there for a store to a part that is not open yet. */
-#define FD_TRJITT_GUESS_PAGES (2UL)
-
 static inline void
 trjitt_guess_regions( TrjittNativeCtx * c,
                       ulong             skip ) {
   TrjittExtRegion const * r = c->ext_regions_ptr;
   for( ulong i=c->ext_regions_count; i-- > skip; ) {
-    if( FD_UNLIKELY( !r[ i ].len ) ) continue;
     ulong at  = r[ i ].vm_addr >> 13;
-    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + FD_TRJITT_GUESS_PAGES - 1UL );
-    for( ; at<=end; at++ ) c->region_guess[ at & 511UL ] = (uint)i;
+    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + 1UL );
+    c->region_guess[ end & 511UL ] = (uint)i;
+    c->region_guess[ at  & 511UL ] = (uint)i;
   }
 }
 
@@ -3431,6 +3431,19 @@ fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
   if( FD_UNLIKELY( !rec ) ) return fd_vm_trjitt_exec_notrace( vm );
   if( FD_LIKELY( g_trjitt.shared_code ) ) return trjitt_exec_shared( vm, rec );
   return trjitt_dispatch_keyed( vm, rec, &rec->pair.prog, rec->deploy_slot, rec->feature_slot );
+}
+
+/* Code lines to fetch before a program is entered.  The blocks that most
+   calls run come first in its code. */
+#define FD_TRJITT_PREFETCH_LINES (16UL)
+
+void
+fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec ) {
+  fd_vm_jitcode_t const * code = g_trjitt.shared_code;
+  if( FD_UNLIKELY( !code ) ) return;
+  uchar const * entry = fd_vm_jitcode_peek( code, rec );
+  if( FD_UNLIKELY( !entry ) ) return;
+  for( ulong k=0UL; k<FD_TRJITT_PREFETCH_LINES; k++ ) __builtin_prefetch( entry+64UL*k, 0, 2 );
 }
 
 int

@@ -954,6 +954,174 @@ test_mapped( fd_svm_mini_t * mini,
   FD_LOG_NOTICE(( "mapped account data... ok" ));
 }
 
+/* Random instructions of many accounts, some of them named more than
+   once.  What the program would see at every address is worked out from
+   the format alone and compared with what the regions map there. */
+
+#define RANDOM_ACC_CNT (40UL)
+
+static void
+test_random( fd_svm_mini_t * mini,
+             fd_alloc_t *    alloc,
+             fd_rng_t *      rng ) {
+  static uchar                   data[ RANDOM_ACC_CNT ][ 300 ];
+  static fixture_account_t       accs[ RANDOM_ACC_CNT ];
+  static fixture_instr_account_t iaccs[ FD_TXN_INSTR_ACCT_MAX ];
+  static uchar                   idata[ 100 ];
+  static fd_vm_input_region_t    regions[ 1000 ];
+  static fd_vm_acc_region_meta_t metas[ FD_TXN_INSTR_ACCT_MAX ];
+  ulong                          pre_lens[ FD_TXN_INSTR_ACCT_MAX ];
+
+  for( ulong iter=0UL; iter<2000UL; iter++ ) {
+    fd_pubkey_t const program = { .ul = { 0x10 } };
+    fd_memset( accs, 0, sizeof(accs) );
+    for( ulong i=0UL; i<RANDOM_ACC_CNT; i++ ) {
+      accs[ i ].pubkey     = (fd_pubkey_t){ .ul = { 0x10+i, i, 7UL, i } };
+      if( !i ) accs[ i ].pubkey = program;
+      accs[ i ].owner      = fd_rng_uint_roll( rng, 2U ) ? program : (fd_pubkey_t){ .ul = { 0x10, 0UL, 0UL, 1UL } };
+      accs[ i ].lamports   = fd_rng_ulong( rng );
+      accs[ i ].executable = !i;
+      accs[ i ].data       = data[ i ];
+      accs[ i ].data_len   = fd_rng_uint_roll( rng, 3U ) ? fd_rng_ulong_roll( rng, 301UL ) : 0UL;
+      for( ulong k=0UL; k<300UL; k++ ) data[ i ][ k ] = fd_rng_uchar( rng );
+    }
+    for( ulong k=0UL; k<sizeof(idata); k++ ) idata[ k ] = fd_rng_uchar( rng );
+    ulong cnt = fd_rng_ulong_roll( rng, iter%8UL ? 30UL : FD_TXN_INSTR_ACCT_MAX+1UL );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      iaccs[ i ] = (fixture_instr_account_t){ .index_in_transaction = (ushort)fd_rng_uint_roll( rng, (uint)RANDOM_ACC_CNT ),
+                                              .is_signer            = (uchar)fd_rng_uint_roll( rng, 2U ),
+                                              .is_writable          = (uchar)fd_rng_uint_roll( rng, 2U ) };
+    }
+    fixture_input_t in = {
+      .name = "random", .accounts = accs, .instr_accounts = iaccs, .num_accounts = RANDOM_ACC_CNT, .num_instr_accounts = cnt,
+      .instr_data = idata, .instr_data_len = fd_rng_ulong_roll( rng, sizeof(idata)+1UL ), .program_id = program
+    };
+
+    uchar **            storage = NULL;
+    fd_exec_instr_ctx_t ctx[1];
+    setup_instr_ctx( &in, 0, mini, alloc, &storage, ctx );
+    fd_txn_out_t * txn_out = ctx->txn_out;
+
+    uint  region_cnt = 0U;
+    ulong idata_off  = 0UL;
+    ulong aptr_off   = 0UL;
+    ulong ser_sz     = 0UL;
+    int   direct     = (int)fd_rng_uint_roll( rng, 2U );
+    fd_memset( regions, 0xA5, sizeof(regions) );
+    fd_memset( metas,   0xA5, sizeof(metas)   );
+    FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, regions, &region_cnt, metas, direct, 0, &idata_off, &aptr_off, &ser_sz ) );
+    uchar * ser = ctx->runtime->bpf_loader_serialization.frame[ ctx->runtime->instr.stack_sz-1UL ];
+
+    /* Regions follow each other without a gap in the address space */
+    ulong at = 0UL;
+    for( uint r=0U; r<region_cnt; r++ ) {
+      FD_TEST( regions[ r ].vaddr_offset==at && regions[ r ].region_sz<=regions[ r ].address_space_reserved );
+      at += regions[ r ].address_space_reserved;
+    }
+    ulong const input_sz = at;
+
+    at = 0UL;
+    uint r = 0U;
+#   define NEXT( type, want ) do {                                                                        \
+      while( r<region_cnt && at>=regions[ r ].vaddr_offset+regions[ r ].address_space_reserved ) r++;     \
+      FD_TEST( r<region_cnt );                                                                            \
+      ulong _off = at-regions[ r ].vaddr_offset;                                                          \
+      FD_TEST( _off+sizeof(type)<=regions[ r ].region_sz );                                               \
+      type _want = (want);                                                                                \
+      FD_TEST( !memcmp( (uchar const *)regions[ r ].haddr+_off, &_want, sizeof(type) ) );                 \
+      at += sizeof(type);                                                                                 \
+    } while(0)
+#   define VA (MM_INPUT_START+at)
+
+    NEXT( ulong, cnt );
+    ulong distinct = 0UL;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      ulong idx = iaccs[ i ].index_in_transaction;
+      ulong pos = 0UL;
+      while( iaccs[ pos ].index_in_transaction!=idx ) pos++;
+      if( pos<i ) {
+        NEXT( ulong, pos );
+        FD_TEST( !memcmp( &metas[ i ], &metas[ pos ], sizeof(metas[0]) ) );
+        continue;
+      }
+      distinct++;
+      fixture_account_t const * a = &accs[ idx ];
+      FD_TEST( metas[ i ].vm_addr==VA );
+      NEXT( uchar, 0xFF );
+      NEXT( uchar, iaccs[ i ].is_signer );
+      NEXT( uchar, iaccs[ i ].is_writable );
+      NEXT( uchar, !idx );
+      NEXT( uint,  0U );
+      FD_TEST( metas[ i ].vm_key_addr==VA );      NEXT( fd_pubkey_t, a->pubkey );
+      FD_TEST( metas[ i ].vm_owner_addr==VA );    NEXT( fd_pubkey_t, a->owner );
+      FD_TEST( metas[ i ].vm_lamports_addr==VA ); NEXT( ulong, a->lamports );
+      NEXT( ulong, a->data_len );
+      FD_TEST( metas[ i ].vm_data_addr==VA );
+      FD_TEST( metas[ i ].original_data_len==a->data_len && pre_lens[ i ]==a->data_len );
+      FD_TEST( metas[ i ].acc==txn_out->accounts.account[ idx ] && metas[ i ].touched==&txn_out->accounts.touched[ idx ] );
+
+      fd_vm_input_region_t const * d = &regions[ metas[ i ].region_idx+1U ];
+      FD_TEST( d->vaddr_offset==at && d->haddr==(ulong)metas[ i ].acc->data && d->region_sz==a->data_len );
+      FD_TEST( d->address_space_reserved==a->data_len+MAX_PERMITTED_DATA_INCREASE && d->acc_region_meta_idx==i );
+      FD_TEST( d->is_writable==( iaccs[ i ].is_writable && fd_pubkey_eq( &a->owner, &program ) ) );
+      FD_TEST( regions[ metas[ i ].region_idx ].acc_region_meta_idx==ULONG_MAX );
+      at += a->data_len+MAX_PERMITTED_DATA_INCREASE;
+      while( at%8UL ) NEXT( uchar, 0 );
+      NEXT( ulong, ULONG_MAX );
+    }
+    FD_TEST( region_cnt==2UL*distinct+1UL );
+    NEXT( ulong, in.instr_data_len );
+    FD_TEST( idata_off==VA );
+    for( ulong k=0UL; k<in.instr_data_len; k++ ) NEXT( uchar, idata[ k ] );
+    NEXT( fd_pubkey_t, program );
+    if( direct ) {
+      while( at%8UL ) NEXT( uchar, 0 );
+      FD_TEST( aptr_off==VA );
+      for( ulong i=0UL; i<cnt; i++ ) NEXT( ulong, metas[ i ].vm_addr );
+    } else {
+      FD_TEST( aptr_off==ULONG_MAX );
+    }
+    FD_TEST( at==input_sz );
+#   undef NEXT
+#   undef VA
+
+    /* A balance changed at a random position arrives in that account and
+       in no other, or is refused */
+    if( distinct ) {
+      ulong i   = fd_rng_ulong_roll( rng, cnt );
+      ulong idx = iaccs[ i ].index_in_transaction;
+      ulong pos = 0UL;
+      while( iaccs[ pos ].index_in_transaction!=idx ) pos++;
+      fd_vm_input_region_t const * h = &regions[ metas[ i ].region_idx ];
+      uchar * field = (uchar *)( h->haddr+( metas[ i ].vm_lamports_addr-MM_INPUT_START-h->vaddr_offset ) );
+      FD_STORE( ulong, field, accs[ idx ].lamports/2UL );
+      int same = accs[ idx ].lamports/2UL==accs[ idx ].lamports;
+      int want = same                                          ? FD_EXECUTOR_INSTR_SUCCESS :
+                 !fd_pubkey_eq( &accs[ idx ].owner, &program ) ? FD_EXECUTOR_INSTR_ERR_EXTERNAL_ACCOUNT_LAMPORT_SPEND :
+                 !iaccs[ pos ].is_writable                     ? FD_EXECUTOR_INSTR_ERR_READONLY_LAMPORT_CHANGE : FD_EXECUTOR_INSTR_SUCCESS;
+      FD_TEST( fd_bpf_loader_input_deserialize_parameters( ctx, pre_lens, ser, ser_sz, 0 )==want );
+      for( ulong k=0UL; k<RANDOM_ACC_CNT; k++ ) {
+        int changed = k==idx && !want && !same;
+        FD_TEST( txn_out->accounts.account[ k ]->lamports==( changed ? accs[ k ].lamports/2UL : accs[ k ].lamports ) );
+        FD_TEST( txn_out->accounts.touched[ k ]==changed );
+      }
+    }
+
+    /* An account that is borrowed cannot be serialized */
+    if( cnt ) {
+      ulong idx = iaccs[ fd_rng_ulong_roll( rng, cnt ) ].index_in_transaction;
+      ctx->runtime->accounts.refcnt[ idx ] = 1UL;
+      region_cnt = 0U;
+      FD_TEST( fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, regions, &region_cnt, metas, direct, 0, &idata_off, &aptr_off, &ser_sz )==FD_EXECUTOR_INSTR_ERR_ACC_BORROW_FAILED );
+      ctx->runtime->accounts.refcnt[ idx ] = 0UL;
+    }
+
+    fd_bpf_frames_release( ctx->runtime->bpf_frames, ctx->runtime->bpf_loader_serialization.frame[ 0 ] );
+    cleanup_instr_ctx( &in, alloc, storage );
+  }
+  FD_LOG_NOTICE(( "random instructions... ok" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -1021,6 +1189,9 @@ main( int argc, char ** argv ) {
 
   test_touched( mini, alloc );
   test_mapped( mini, alloc );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
+  test_random( mini, alloc, rng );
+  fd_rng_delete( fd_rng_leave( rng ) );
   fd_wksp_free_laddr( fd_alloc_delete( fd_alloc_leave( alloc ) ) );
   fd_wksp_delete_anonymous( fix_wksp );
 

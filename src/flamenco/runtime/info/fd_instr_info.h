@@ -99,6 +99,8 @@ fd_instr_info_setup_instr_account( fd_instr_info_t * instr,
                                                                   is_signer );
 }
 
+/* Fills in instr from an instruction of the transaction, the accounts of
+   which are set up: whether they are writable is taken from txn_out. */
 void
 fd_instr_info_init_from_txn_instr( fd_instr_info_t *      instr,
                                    fd_txn_in_t const *    txn_in,

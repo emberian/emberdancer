@@ -1002,8 +1002,12 @@ fd_txn_ctx_push( fd_runtime_t *      runtime,
 
   /* A beloved refactor moves sysvar instructions updating to the instruction level as of v2.2.12...
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L607-L617 */
-  ulong idx = fd_runtime_find_index_of_account( txn_out, &fd_sysvar_instructions_id );
-  if( FD_UNLIKELY( idx!=ULONG_MAX ) ) {
+  if( FD_UNLIKELY( !runtime->instr.instructions_sysvar || ( runtime->instr.stack_sz==1 && !runtime->instr.current_idx ) ) ) {
+    ulong found = fd_runtime_find_index_of_account( txn_out, &fd_sysvar_instructions_id );
+    runtime->instr.instructions_sysvar = found==ULONG_MAX ? ULONG_MAX : found+1UL;
+  }
+  if( FD_UNLIKELY( runtime->instr.instructions_sysvar!=ULONG_MAX ) ) {
+    ulong idx = runtime->instr.instructions_sysvar-1UL;
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L608 */
     fd_acc_t * ref = fd_runtime_get_account_at_index( txn_in, txn_out, (ushort)idx, NULL );
     if( FD_UNLIKELY( !ref ) ) return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
