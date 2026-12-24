@@ -187,6 +187,21 @@ typedef struct {
   uchar  ret[ 1024 ];
 } path_call_t;
 
+/* The result of a trace that ran before its transaction's turn: what
+   it read, and what it would store.  One piece of memory without
+   pointers.  form, read, move and store are offsets of arrays in it. */
+typedef struct { ulong data_len; uchar owner[ 32 ]; uint account; uint executable; } path_form_t;
+typedef struct { ulong offset; uint account; uint len; uint at; uint pad; } path_bytes_t;                    /* offset: in the data, or PATH_LAMPORTS */
+typedef struct { ulong offset; ulong found; ulong least; ulong most; uint account; uint pad; } path_move_t;  /* a word that may be anything from least to most */
+typedef struct {
+  path_outcome_t out;
+  ulong          whole[ 2 ];     /* accounts, by position, whose version must be the same */
+  uint           size;           /* 0 once it was taken */
+  uint           n_form, n_read, n_move, n_store, n_adjust;
+  uint           form,   read,   move,   store,   adjust;
+  uint           pad;
+} path_receipt_t;
+
 /* Where a store that several processes share lies */
 typedef struct {
   void *         data;
@@ -211,6 +226,12 @@ struct fission_lib {
   int      (* path_try         )( void * ps, uint path, sim_tx_t const * tx, path_acct_t const * accts, sim_clock_t const * clock, path_outcome_t * out );
   int      (* path_run_call    )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, void * stamps, sim_clock_t const * clock, void * memo, path_call_t * call, path_outcome_t * out );
   int      (* path_try_call    )( void * ps, uint path, sim_tx_t const * tx, path_acct_t const * accts, sim_clock_t const * clock, path_call_t * call, path_outcome_t * out );
+  /* As path_run, but changes nothing and writes a receipt of at most room bytes.  Returns 0 if there is no trace, or no room. */
+  int      (* path_run_receipt )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, sim_clock_t const * clock, path_receipt_t * receipt, ulong room );
+  /* At the transaction's turn: stores the result and returns 1 if it is still what the trace gives on accts, else changes nothing and returns 0, and why
+     is the account that is in the way.  Bit i of same says that account i is of the version that the trace ran on: it is not looked at. */
+  int      (* path_take        )( path_receipt_t * receipt, ulong const same[ 2 ], path_acct_t const * accts,
+                                  void (* write)( void * user, uint acct, ulong off, void const * bytes, ulong sz ), void * user, uint * why );
   void     (* path_publish     )( void * ps, uint path, uint tag );
   void     (* path_drop        )( void * ps, uint path );
   void     (* path_stats       )( void * ps, path_stats_t * out );

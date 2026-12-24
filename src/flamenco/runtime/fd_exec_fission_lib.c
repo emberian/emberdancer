@@ -17,8 +17,8 @@ fission_abi( void ) {
 
 static ulong
 fission_path_abi( void ) {
-  ulong const size[] = { sizeof(path_call_t), sizeof(path_acct_t), sizeof(path_outcome_t), sizeof(path_stats_t), sizeof(sim_tx_t), sizeof(sim_ix_t), sizeof(sim_clock_t), sizeof(sim_options_t) };
-  ulong h = 6UL; /* version */
+  ulong const size[] = { sizeof(path_receipt_t), sizeof(path_call_t), sizeof(path_acct_t), sizeof(path_outcome_t), sizeof(path_stats_t), sizeof(sim_tx_t), sizeof(sim_ix_t), sizeof(sim_clock_t), sizeof(sim_options_t) };
+  ulong h = 7UL; /* version */
   for( ulong i=0UL; i<sizeof(size)/sizeof(ulong); i++ ) h = (h^size[ i ])*0x100000001B3UL;
   return h;
 }
@@ -53,6 +53,8 @@ fission_load_lib( fission_lib_t * lib,
     { "trjitt_path_try",                       &lib->path_try          },
     { "trjitt_path_run_call",                  &lib->path_run_call     },
     { "trjitt_path_try_call",                  &lib->path_try_call     },
+    { "trjitt_path_run_receipt",               &lib->path_run_receipt  },
+    { "trjitt_path_take",                      &lib->path_take         },
     { "trjitt_path_publish",                   &lib->path_publish      },
     { "trjitt_path_drop",                      &lib->path_drop         },
     { "trjitt_path_stats",                     &lib->path_stats        },
