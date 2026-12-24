@@ -714,8 +714,9 @@ typedef struct {
 typedef struct {
   ulong total_calls;
   ulong native_calls;
-  ulong native_late;   /* in the second half of the rounds */
+  ulong native_late;   /* after the last program was compiled for good */
   ulong total_late;
+  ulong back;          /* calls of a program on the interpreter after one that was native */
   ulong mismatches;
   int   jit_ready;
   int   done;
@@ -879,7 +880,13 @@ shared_exec_tile( int report_fd ) {
     struct timespec ts = { .tv_nsec = 1000000L };
     clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
   }
-  for( ulong r=0UL; r<SHARED_ROUNDS; r++ ) {
+  /* How long the compiles take depends on the machine: the two tiles may
+     even share a CPU.  So the rounds go on until all are done, and then
+     for as many again. */
+  uchar was_native[ SHARED_PROG_CNT ] = {0};
+  ulong late = 0UL;
+  while( late<SHARED_ROUNDS/2UL ) {
+    int compiled = __atomic_load_n( &g_sh.code_rx->stats.full_compiles, __ATOMIC_ACQUIRE )>=SHARED_PROG_CNT;
     for( ulong i=0UL; i<SHARED_PROG_CNT; i++ ) {
       fd_vm_trjitt_stats_t st0, st1;
       run_result_t         res;
@@ -889,8 +896,11 @@ shared_exec_tile( int report_fd ) {
       ulong native = st1.native_calls-st0.native_calls;
       rep->total_calls++;
       rep->native_calls += native;
-      if( r>=SHARED_ROUNDS/2UL ) { rep->total_late++; rep->native_late += native; }
+      rep->back         += (ulong)( was_native[ i ] && !native );
+      was_native[ i ]    = (uchar)( was_native[ i ] | !!native );
+      if( late ) { rep->total_late++; rep->native_late += native; }
     }
+    late += (ulong)( compiled || late ); /* the first such round is not counted: the last compile may not be published yet */
     struct timespec ts = { .tv_nsec = 1000000L };
     clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
   }
@@ -898,8 +908,11 @@ shared_exec_tile( int report_fd ) {
   for(;;) { struct timespec ts = { .tv_sec = 1 }; clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL ); }
 }
 
+/* sample: 0, or one call in so many of a new program is interpreted to
+   see which blocks it enters (fd_vm_jitcode.h). */
 static void
-test_shared_code_between_tiles( char const * lib_path ) {
+test_shared_code_between_tiles( char const * lib_path,
+                                uint         sample ) {
   ulong code_footprint = fd_vm_jitcode_footprint( SHARED_CODE_SZ );
   int mfd = memfd_create( "jitcode", MFD_CLOEXEC );
   FD_TEST( mfd>=0 && !ftruncate( mfd, (long)code_footprint ) );
@@ -914,6 +927,7 @@ test_shared_code_between_tiles( char const * lib_path ) {
   g_sh.pc->rec.max  = SHARED_PROG_CNT;
   g_sh.pc->data_base = g_sh.data;
   FD_TEST( fd_vm_jitcode_new( g_sh.code_rw, SHARED_CODE_SZ, FD_VM_JITCODE_POLICY_TIERED ) && fd_vm_jitcode_ctl_new( g_sh.ctl ) );
+  g_sh.ctl->sample = sample;
 
   static fd_progcache_t progcache[1];
   progcache->join[0]     = g_sh.pc[0];
@@ -952,13 +966,14 @@ test_shared_code_between_tiles( char const * lib_path ) {
 
   shared_report_t const *       rep = g_sh.rep;
   fd_vm_jitcode_stats_t const * st  = &g_sh.code_rw->stats;
-  FD_LOG_NOTICE(( "shared code between two sandboxed tiles: %lu of %lu calls native (%.1f%%), second half %.1f%%; "
+  FD_LOG_NOTICE(( "shared code between two sandboxed tiles: %lu of %lu calls native (%.1f%%), %.1f%% once all were compiled; "
                   "%lu quick and %lu full compiles for %lu programs; no forbidden system call",
                   rep->native_calls, rep->total_calls, 100.0*(double)rep->native_calls/(double)rep->total_calls,
                   100.0*(double)rep->native_late/(double)rep->total_late, st->quick_compiles, st->full_compiles, SHARED_PROG_CNT ));
   FD_TEST( !rep->mismatches );
-  FD_TEST( 100UL*rep->native_calls>95UL*rep->total_calls );
-  FD_TEST( rep->native_late==rep->total_late );
+  FD_TEST( rep->total_late );
+  if( !sample ) FD_TEST( !rep->back && rep->native_late==rep->total_late );
+  else          FD_TEST( rep->back && ( rep->total_late-rep->native_late )*sample<=rep->total_late+SHARED_PROG_CNT*sample );
   FD_TEST( st->quick_compiles==SHARED_PROG_CNT && st->full_compiles==SHARED_PROG_CNT && !st->rejects );
 }
 
@@ -998,7 +1013,8 @@ main( int     argc,
   if( !lib_path ) {
     FD_LOG_NOTICE(( "SKIP native parts: pass --jit-lib /path/to/libleansvm_jit.so to run them" ));
   } else {
-    test_shared_code_between_tiles( lib_path );
+    test_shared_code_between_tiles( lib_path, 0U );
+    test_shared_code_between_tiles( lib_path, FD_VM_JITCODE_SAMPLE_DEFAULT );
     test_unprepared_is_fatal( lib_path, &ref_warm, &ref_cold );
     test_prepared_in_jail   ( lib_path, &ref_warm, &ref_cold, &ref_memfd );
     test_under_tile_policy  ( lib_path, &ref_warm, &ref_cold, &ref_memfd, 1, 0 );
@@ -1006,9 +1022,9 @@ main( int     argc,
     test_under_tile_policy  ( lib_path, &ref_warm, &ref_cold, &ref_memfd, 1, 1 );
   }
 
-  FD_LOG_NOTICE(( "pass" ));
+  FD_LOG_NOTICE(( "%s", lib_path ? "pass" : "pass, but for the skipped parts" ));
   fd_halt();
-  return 0;
+  return lib_path ? 0 : 77; /* 77: skipped, see contrib/test/run_unit_tests.sh */
 }
 
 #else /* !__linux__ */
@@ -1019,7 +1035,7 @@ main( int     argc,
   fd_boot( &argc, &argv );
   FD_LOG_NOTICE(( "SKIP: test_sandbox_tile_exec requires Linux seccomp" ));
   fd_halt();
-  return 0;
+  return 77;
 }
 
 #endif

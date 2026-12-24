@@ -736,7 +736,7 @@ main( int     argc,
   if( FD_UNLIKELY( fd_vm_trjitt_init_from_env() || ( !fd_vm_trjitt_lib_handle() && !( sim_lib && *sim_lib ) ) ) ) {
     FD_LOG_WARNING(( "skip: no JIT library (EMBERDANCER_TRJITT_LIB)" ));
     fd_svm_test_halt( mini );
-    return 0;
+    return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
   fd_exec_fission_set_tuning( 1, 1 );
 

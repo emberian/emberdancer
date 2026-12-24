@@ -1288,7 +1288,9 @@ main( int     argc,
   free( runtime );
   free( instr_ctx );
 
-  FD_LOG_NOTICE(( "pass" ));
+  /* On the interpreter these tests compare it with itself. */
+  int native = fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP && !!fd_vm_trjitt_lib_handle();
+  FD_LOG_NOTICE(( "%s", native ? "pass" : "pass, but native code was skipped: no JIT library (EMBERDANCER_TRJITT_LIB)" ));
   fd_halt();
-  return 0;
+  return native ? 0 : 77; /* 77: skipped, see contrib/test/run_unit_tests.sh */
 }

@@ -1260,7 +1260,7 @@ main( int     argc,
   if( FD_UNLIKELY( !pack ) ) {
     FD_LOG_NOTICE(( "skip: needs --pack, see contrib/emberdancer-bench/pack_capture.py" ));
     fd_halt();
-    return 0;
+    return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
   if( !threads ) continue_in_namespace();
   if( cpu_list ) {

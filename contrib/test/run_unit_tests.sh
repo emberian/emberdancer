@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 # run_unit_tests.sh is a poor man's NUMA-aware greedy test scheduler.
+#
+# A test that did not test something it is for, because this machine or
+# environment lacks what that needs, exits with 77.  Such tests are
+# reported and counted as skipped.  With --no-skip they are failures.
 
 set -euo pipefail
 
@@ -12,6 +16,7 @@ JOB_MEM=$((1*(1<<30)))  # 1GiB default per-test workspace
 PAGE_CNT=
 TESTS=
 VERBOSE=0
+NO_SKIP=0
 
 # Workspace budgets in GiB of tests that need more than 1 GiB, converted
 # to PAGE_SZ pages for dispatch and admission.  Other tests use PAGE_CNT.
@@ -63,6 +68,9 @@ while [[ $# -gt 0 ]]; do
       ;;
     "-v")
       VERBOSE=1
+      ;;
+    "--no-skip")
+      NO_SKIP=1
       ;;
     *)
       echo "Unknown flag: $FLAG" >&2
@@ -195,6 +203,10 @@ memlock_kib="$(ulimit -l)"
 if [[ "$memlock_kib" != unlimited ]] && (( MAX_TEST_PAGES*PAGE_KIB > memlock_kib )); then
   echo "test.sh: WARNING: MEMLOCK limit is $memlock_kib KiB, but the largest selected workspace needs $(( MAX_TEST_PAGES*PAGE_KIB )) KiB; tests that lock more will fail" >&2
 fi
+
+# Tests of the runtime put files at the descriptors that tiles have them
+# at, far above the 1024 that a login shell allows.
+ulimit -Sn "$(ulimit -Hn)" || echo "test.sh: WARNING: at most $(ulimit -Sn) open files; tests of the runtime will fail" >&2
 
 # Ensure we have at least one CPU slot, and a node with one that fits
 # the largest selected test, or it can never be scheduled.
@@ -363,6 +375,7 @@ sow () {
 }
 
 FAIL_CNT=0
+SKIP_CNT=0
 
 # reap
 #   wait for a job to finish
@@ -397,7 +410,11 @@ reap () {
       unset PID2PAGES["$pid"]
       NUMA_SLOTS[$numa]="$(( NUMA_SLOTS[numa] + 1 ))"
       NUMA_PAGES[$numa]="$(( NUMA_PAGES[numa] + pages ))"
-      if [[ "$rc" -ne 0 ]]; then
+      if [[ "$rc" -eq 77 && "$NO_SKIP" -eq 0 ]]; then
+        SKIP_CNT="$(( SKIP_CNT + 1 ))"
+        printf "\033[0;33mSKIP\033[0m%12s   %s: %s\n" "$elapsed" "$unit" "$logfull" >&2
+        grep -i "skip" "$log" "$logfull" -shm 1 | head -n 1 | sed -e "$(printf "s/^/%19s/" '')" >&2 || true
+      elif [[ "$rc" -ne 0 ]]; then
         FAIL_CNT="$(( FAIL_CNT + 1 ))"
         printf "\033[0;31mFAIL\033[0m%12s   %s (exit %d): %s\n" "$elapsed" "$unit" "$rc" "$logfull" >&2
         grep -sv "Log at" "$log" | sed -e "$(printf "s/^/%19s%-20s /" '' "$unit")" || true >&2
@@ -420,6 +437,6 @@ if [[ "$FAIL_CNT" -gt 0 ]]; then
   echo -e "\033[0;31mFAIL\033[0m ($FAIL_CNT failure)" >&2
   exit 1
 else
-  echo -e "\033[0;32mPASS\033[0m" >&2
+  echo -e "\033[0;32mPASS\033[0m$( [[ "$SKIP_CNT" -eq 0 ]] || echo " ($SKIP_CNT skipped)" )" >&2
   exit 0
 fi

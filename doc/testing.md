@@ -62,6 +62,18 @@ Example `Local.mk` configuration:
 $(call run-unit-test,test_mymodule)
 ```
 
+A test that cannot test what it is for, because the machine or the
+environment lacks something, returns 77 instead of 0.  The runner lists it
+as `SKIP` and counts it in its last line; with `TEST_OPTS=--no-skip` it is
+a failure.
+
+**Tests of native sBPF code** need trjitt's library, which this repository
+does not contain, and are skipped without it.  To run them all:
+```
+make -j unit-test
+make run-jit-test TRJITT=/path/to/libleansvm_jit.so TEST_OPTS="--page-sz normal -j 4"
+```
+
 ### Fuzz Tests
 
 **Fuzz tests** verify the behavior of a component given a large number

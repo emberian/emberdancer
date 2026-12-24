@@ -1821,7 +1821,7 @@ main( int     argc,
   if( !fd_vm_gpu_is_available() ) {
     FD_LOG_NOTICE(( "skipping test_vm_gpu: no Vulkan 1.3 Wave32 GPU available on this host" ));
     fd_svm_test_halt( mini );
-    return 0;
+    return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
 
   fd_exec_instr_ctx_t instr_ctx[1];

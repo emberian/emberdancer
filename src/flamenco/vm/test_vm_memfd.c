@@ -156,7 +156,7 @@ main( int     argc,
 #ifndef __linux__
   FD_LOG_NOTICE(( "SKIP: test_vm_memfd requires Linux memfd_create + F_ADD_SEALS + seccomp" ));
   fd_halt();
-  return 0;
+  return 77; /* skipped, see contrib/test/run_unit_tests.sh */
 #else
 
   char const * lib_path = getenv( "EMBERDANCER_TRJITT_LIB" );
@@ -164,7 +164,7 @@ main( int     argc,
   if( !lib_path || !*lib_path || access( lib_path, R_OK ) != 0 ) {
     FD_LOG_NOTICE(( "SKIP: set TRJITT_LIB=/path/to/libleansvm_jit.so to run live memfd JIT acid tests" ));
     fd_halt();
-    return 0;
+    return 77;
   }
 
   /* 1. Spawn out-of-process sealed-memfd JIT service PRIOR to sandbox entry */

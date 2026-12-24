@@ -1,5 +1,5 @@
 .PHONY: default all info check bin rust include lib unit-test integration-test fuzz-test help clean distclean asm ppp show-deps proof
-.PHONY: run-unit-test run-integration-test run-script-test run-fuzz-test
+.PHONY: run-unit-test run-jit-test run-integration-test run-script-test run-fuzz-test
 .PHONY: seccomp-policies cov-report dist-cov-report frontend frontend-generated frontend-clean env objdir
 
 # Key default build dirs on CC version+EXTRAS so flavors never share an
@@ -73,7 +73,7 @@ endif
 endif
 
 # Auxiliary rules that should not set up dependencies
-AUX_RULES:=clean distclean help run-unit-test run-integration-test cov-report dist-cov-report seccomp-policies frontend frontend-generated frontend-clean env objdir
+AUX_RULES:=clean distclean help run-unit-test run-jit-test run-integration-test cov-report dist-cov-report seccomp-policies frontend frontend-generated frontend-clean env objdir
 
 # Dry rules that should set up dependency targets, but not generate them
 DRY_RULES:=check show-deps proof
@@ -176,6 +176,7 @@ help:
 	# "make unit-test" makes all unit-tests for the current platform
 	# "make integration-test" makes all integration-tests for the current platform
 	# "make run-unit-test" runs all unit-tests for the current platform. NOTE: this will not (re)build the test executables
+	# "make run-jit-test TRJITT=/path/to/libleansvm_jit.so" runs the unit-tests of native sBPF code, which need the library, and fails if any of them skips something
 	# "make run-integration-test" runs all integration-tests for the current platform. NOTE: this will not (re)build the test executables
 	# "make help" prints this message
 	# "make clean" removes editor temp files, the current platform build and its build/<name> links
@@ -204,6 +205,9 @@ $(SCRUB)
 
 run-unit-test:
 	contrib/test/run_unit_tests.sh --tests $(OBJDIR)/unit-test/automatic.txt $(TEST_OPTS)
+
+run-jit-test:
+	contrib/test/run_jit_tests.sh "$(TRJITT)" $(OBJDIR)/unit-test $(TEST_OPTS)
 
 run-integration-test:
 	contrib/test/run_integration_tests.sh --tests $(OBJDIR)/integration-test/automatic.txt $(TEST_OPTS)
