@@ -105,6 +105,10 @@ static void *         mock_sched_task_done_data;
 static ulong          mock_sched_task_done_alts_cnt;   /* copied out of the fd_sched_txn_alts_t a TXN_EXEC passes as data, a local of the caller */
 static fd_acct_addr_t const * mock_sched_task_done_alts_addrs;
 
+static fd_sched_chain_next_t mock_sched_chain;
+static int            mock_sched_chain_res;
+static int            mock_sched_chain_joined;
+
 static uint           mock_sched_fec_last_first;  /* is_first_in_block of the last FEC ingested */
 static uint           mock_sched_fec_last_up;     /* starts_at_update_parent of the last FEC ingested */
 static ulong          mock_sched_fec_last_parent; /* parent_bank_idx of the last FEC ingested */
@@ -137,6 +141,13 @@ ulong mock_sched_states_fn      ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_slot_
 void  mock_sched_metrics_fn     ( fd_sched_t * s FD_PARAM_UNUSED, fd_clock_tile_t const * c FD_PARAM_UNUSED ) {}
 void  mock_sched_poh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, ulong b FD_PARAM_UNUSED, ulong c FD_PARAM_UNUSED, fd_hash_t const * d FD_PARAM_UNUSED ) {}
 void  mock_sched_flh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, int b FD_PARAM_UNUSED ) {}
+int   mock_sched_chain_next_fn  ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_chain_next_t * o ) {
+  *o = mock_sched_chain;
+  int res = mock_sched_chain_res;
+  mock_sched_chain_res = 0;
+  return res;
+}
+void  mock_sched_chain_joined_fn( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_chain_next_t const * n FD_PARAM_UNUSED, int joined ) { mock_sched_chain_joined = joined; }
 ulong mock_sched_task_next_fn   ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_task_t * t FD_PARAM_UNUSED ) { return 0UL; }
 void  mock_sched_root_notify_fn ( fd_sched_t * s FD_PARAM_UNUSED, ulong i ) {
   mock_sched_root_notify_cnt++;
@@ -192,6 +203,8 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_set_poh_params    mock_sched_poh_fn
 #define fd_sched_set_flh_active    mock_sched_flh_fn
 #define fd_sched_task_next_ready   mock_sched_task_next_fn
+#define fd_sched_chain_next        mock_sched_chain_next_fn
+#define fd_sched_chain_joined      mock_sched_chain_joined_fn
 #define fd_sched_root_notify       mock_sched_root_notify_fn
 #define fd_sched_task_done         mock_sched_task_done_fn
 #define fd_sched_get_txn           mock_sched_get_txn_fn
@@ -862,15 +875,40 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
   task->txn_exec->slot     = 1UL;
   task->txn_exec->txn_idx  = mock_sched_txn_idx;
   task->txn_exec->exec_idx = 0UL;
+  static fd_execrp_chain_t chain[ 1 ];
+  ctx->execrp_chain = chain;
   for( ulong i=0UL; i<2UL; i++ ) {
-    mock_sched_txn_info.flags = i==0UL ? FD_SCHED_TXN_ALT_UNRESOLVED : 0UL;
+    mock_sched_txn_info.flags         = i==0UL ? FD_SCHED_TXN_ALT_UNRESOLVED : 0UL;
+    mock_sched_txn_info.index_in_slot = 7UL+i;
     chunk = ctx->exec_out[ 0 ].chunk;
     dispatch_task( ctx, test_stem, task );
     fd_execrp_txn_exec_msg_t const * exec_req = fd_chunk_to_laddr_const( wksp, chunk );
-    FD_TEST( exec_req->txn_idx==mock_sched_txn_idx );
-    FD_TEST( exec_req->want_alts==(i==0UL) );
+    FD_TEST( exec_req->bank_idx==bank->idx );
+    FD_TEST( chain->state==1UL );
+    FD_TEST( chain->ele[ 0 ].txn_idx==mock_sched_txn_idx );
+    FD_TEST( chain->ele[ 0 ].index_in_slot==7UL+i );
+    FD_TEST( chain->ele[ 0 ].want_alts==(i==0UL) );
+    FD_TEST( !chain->ele[ 0 ].on_path );
+    FD_TEST( chain->txn[ 0 ].payload_sz==mock_sched_txn.payload_sz );
   }
   FD_TEST( bank->refcnt==4UL );
+
+  /* What a tile at work takes holds the bank like a dispatch, and what
+     comes after it has closed its chain does not. */
+  for( ulong i=0UL; i<2UL; i++ ) {
+    mock_sched_chain        = (fd_sched_chain_next_t){ .bank_idx=bank->idx, .exec_idx=0UL, .txn_idx=mock_sched_txn_idx, .pos=1UL+i };
+    mock_sched_chain_res    = 1;
+    mock_sched_chain_joined = -1;
+    if( i ) FD_TEST( !fd_execrp_chain_more( chain, 2UL ) );
+    FD_TEST( try_chain( ctx ) );
+    FD_TEST( mock_sched_chain_joined==!i );
+    FD_TEST( bank->refcnt==5UL );
+    FD_TEST( chain->state==( i ? 2UL|FD_EXECRP_CHAIN_CLOSED : 2UL ) );
+    FD_TEST( chain->ele[ 1 ].txn_idx==mock_sched_txn_idx );
+  }
+  FD_TEST( !try_chain( ctx ) );
+  fd_cost_tracker_store_unpin( cost_tracker_store, bank->cost_tracker_fork_id );
+  bank->refcnt--;
 
   /* An LtHash result routes by kind with the sum in the tile's result
      entry and no transaction index, and drops the ref the dispatch

@@ -6696,6 +6696,42 @@ message MetricsIpechoRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos
+message MetricsExecrpTaskDurationNanos {
+  // Transaction execution, of one or of a chain of dependent transactions
+  uint64 txn_exec = 1;
+  // Transaction signature verification
+  uint64 txn_sigverify = 2;
+  // PoH hashing
+  uint64 poh_hash = 3;
+  // Out-of-band lthash batches on the parent fork
+  uint64 lthash_sub = 4;
+  // Out-of-band lthash batches on the block's fork
+  uint64 lthash_add = 5;
+  // Alpenglow footer certificate verification
+  uint64 cert_verify = 6;
+  // Alpenglow footer vote rewards
+  uint64 rewards = 7;
+}
+
+// Tasks from the replay tile completed, by type
+message MetricsExecrpTaskProcessed {
+  // Transaction execution, of one or of a chain of dependent transactions
+  uint64 txn_exec = 1;
+  // Transaction signature verification
+  uint64 txn_sigverify = 2;
+  // PoH hashing
+  uint64 poh_hash = 3;
+  // Out-of-band lthash batches on the parent fork
+  uint64 lthash_sub = 4;
+  // Out-of-band lthash batches on the block's fork
+  uint64 lthash_add = 5;
+  // Alpenglow footer certificate verification
+  uint64 cert_verify = 6;
+  // Alpenglow footer vote rewards
+  uint64 rewards = 7;
+}
+
 // Duration of one write to the account database file
 message MetricsExecrpAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -11896,6 +11932,10 @@ message MetricsReplay {
   MetricsReplayAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 164;
   // Duration of one write to the account database file
   MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
+  // Transactions handed to an execrp tile while it still executed what they wait for
+  uint64 sched_txn_chained = 485493731;
+  // Transactions offered to an execrp tile that had just finished what they wait for
+  uint64 sched_txn_chain_missed = 476478177;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
@@ -13379,6 +13419,16 @@ message MetricsExecrp {
   MetricsExecrpAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 70;
   // Duration of one write to the account database file
   MetricsExecrpAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 71;
+  // Tasks from the replay tile completed, by type
+  MetricsExecrpTaskProcessed task_processed = 506275812;
+  // Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos
+  MetricsExecrpTaskDurationNanos task_duration_nanos = 350741170;
+  // Accounts of out-of-band lthash batches that were hashed
+  uint64 oob_lthash_account_hashed = 300939730;
+  // Data bytes of the accounts of out-of-band lthash batches that were hashed
+  uint64 oob_lthash_hashed_bytes = 293746952;
+  // Accounts of out-of-band lthash batches whose hash was known from an earlier batch
+  uint64 oob_lthash_account_remembered = 395230060;
   // Program derived addresses found in the tile's own table
   uint64 pda_remembered = 422871668;
   // Program derived addresses found in the table all execution tiles share

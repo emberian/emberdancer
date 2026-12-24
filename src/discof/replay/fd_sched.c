@@ -513,6 +513,8 @@ struct fd_sched_metrics {
   ulong txn_none_in_flight_tickcount;
   ulong txn_parsed_cnt;
   ulong txn_exec_done_cnt;
+  ulong txn_chained_cnt;      /* given to a tile that still executed what they wait for */
+  ulong txn_chain_missed_cnt; /* offered to such a tile when it had just finished */
   ulong txn_sigverify_done_cnt;
   ulong txn_mixin_done_cnt;
   ulong txn_done_cnt;
@@ -689,9 +691,18 @@ struct fd_sched {
   uint                      lthash_draining_cnt;
   fd_sched_txn_sigverify_t sigverify_inflight[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* indexed by exec tile */
 
-  /* A chain keeps its tile busy, and counts as one transaction in
-     flight, until its last one is done. */
-  ulong                     chain_left[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* transactions after the one that is done next */
+  /* What each tile was given since it was last idle.  It keeps the tile
+     busy, and counts as one transaction in flight, until the last one is
+     done.  chain_open has the tiles that may take more, chain_look those
+     of them where something changed since the last look. */
+  struct {
+    uint txn_idx[ FD_SCHED_CHAIN_MAX ];
+    uint cnt;
+    uint done_cnt; /* they are done in order */
+  }                         chain[ FD_SCHED_MAX_EXEC_TILE_CNT ];
+  ulong                     chain_open;
+  ulong                     chain_look;
+  ulong                     chain_ahead;
   fd_rdisp_chain_t          chain_scratch[ 1 ];
   fd_sched_chain_class_fn_t chain_class;
   void *                    chain_ctx;
@@ -2324,7 +2335,10 @@ fd_sched_new( void *     mem,
   sched->cert_dispatch          = 1;
   sched->chain_class            = NULL;
   sched->chain_ctx              = NULL;
-  memset( sched->chain_left, 0, sizeof(sched->chain_left) );
+  sched->chain_open             = 0UL;
+  sched->chain_look             = 0UL;
+  sched->chain_ahead            = 0UL;
+  memset( sched->chain, 0, sizeof(sched->chain) );
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   memset( sched->signer, 0, sizeof(sched->signer) );
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
@@ -2690,6 +2704,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
   }
 
   block->fec_completed_ns = fec->completed_ns;
+  sched->chain_look       = ULONG_MAX;
 
   int err = fd_sched_parse( sched, block, fec->alut_ctx );
 
@@ -2817,11 +2832,11 @@ chain_build( fd_sched_t *          sched,
              fd_sched_txn_exec_t * exec ) {
   exec->chain_cnt   = 0UL;
   exec->chain_class = FD_SCHED_CLASS_PLAIN;
-  sched->chain_left[ exec->exec_idx ] = 0UL;
   if( FD_LIKELY( !sched->chain_class || block->lthash_inband || (sched->txn_info_pool[ exec->txn_idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED) ) ) return;
   ulong class = sched->chain_class( sched->chain_ctx, sched->txn_pool+exec->txn_idx, block->slot );
   exec->chain_class = class;
-  int trial = class!=FD_SCHED_CLASS_PLAIN && class!=FD_SCHED_CLASS_FAST;
+  if( FD_LIKELY( class==FD_SCHED_CLASS_PLAIN ) ) return;
+  int trial = class!=FD_SCHED_CLASS_FAST;
 
   fd_rdisp_chain_t * scratch = sched->chain_scratch;
   fd_rdisp_chain_init( scratch );
@@ -2861,8 +2876,75 @@ chain_build( fd_sched_t *          sched,
     exec->chain_cnt++;
     last = best;
   }
+}
 
-  sched->chain_left[ exec->exec_idx ] = exec->chain_cnt;
+int
+fd_sched_chain_next( fd_sched_t *            sched,
+                     fd_sched_chain_next_t * out ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  ulong look = sched->chain_look & sched->chain_open;
+  if( FD_LIKELY( !look ) ) return 0;
+  ulong bank_idx = sched->active_bank_idx;
+  if( FD_UNLIKELY( bank_idx==ULONG_MAX ) ) return 0;
+  /* A tile that finishes should take the best of what is ready. */
+  if( FD_UNLIKELY( fd_rdisp_has_next_ready_txn( sched->rdisp, bank_idx ) ) ) return 0;
+
+  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
+  for( ; look; look=fd_ulong_pop_lsb( look ) ) {
+    int   t   = fd_ulong_find_lsb( look );
+    ulong pos = sched->chain[ t ].cnt;
+    sched->chain_look = fd_ulong_clear_bit( sched->chain_look, t );
+    if( FD_UNLIKELY( sched->tile_to_bank_idx[ t ]!=bank_idx ) ) continue; /* of a dying block */
+    if( pos-sched->chain[ t ].done_cnt>sched->chain_ahead ) continue; /* has enough */
+
+    fd_rdisp_chain_t * scratch = sched->chain_scratch;
+    fd_rdisp_chain_init( scratch );
+    uint const * member = sched->chain[ t ].txn_idx;
+    uint         last   = member[ pos-1UL ];
+    int          ok     = 1;
+    for( ulong i=sched->chain[ t ].done_cnt; i<pos-1UL && ok; i++ ) ok = fd_rdisp_chain_add( sched->rdisp, scratch, member[ i ] );
+    /* What is ready before the last member is added does not wait for it,
+       and can start on another tile before it is done. */
+    for( uint i=0U; i<scratch->ready_cnt; i++ ) if( scratch->ready[ i ]==last ) { scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ]; break; }
+    uint old_cnt = scratch->ready_cnt;
+    if( ok ) ok = fd_rdisp_chain_add( sched->rdisp, scratch, last );
+    if( FD_UNLIKELY( !ok ) ) return -1;
+
+    uint best = UINT_MAX; /* the first one in block order */
+    for( uint i=old_cnt; i<scratch->ready_cnt; i++ ) {
+      uint idx = scratch->ready[ i ];
+      if( FD_UNLIKELY( sched->txn_info_pool[ idx ].flags & FD_SCHED_TXN_ALT_UNRESOLVED ) ) continue;
+      if( FD_UNLIKELY( sched->chain_class && !block->lthash_inband && sched->chain_class( sched->chain_ctx, sched->txn_pool+idx, block->slot )!=FD_SCHED_CLASS_PLAIN ) ) continue;
+      if( best==UINT_MAX || sched->txn_info_pool[ idx ].index_in_slot<sched->txn_info_pool[ best ].index_in_slot ) best = idx;
+    }
+    if( best==UINT_MAX ) return -1;
+    out->bank_idx = bank_idx;
+    out->exec_idx = (ulong)t;
+    out->txn_idx  = best;
+    out->pos      = pos;
+    return 1;
+  }
+  return 0;
+}
+
+void
+fd_sched_chain_joined( fd_sched_t *                  sched,
+                       fd_sched_chain_next_t const * next,
+                       int                           joined ) {
+  int t = (int)next->exec_idx;
+  FD_TEST( fd_ulong_extract_bit( sched->chain_open, t ) && sched->chain[ t ].cnt==next->pos && next->pos<FD_SCHED_CHAIN_MAX );
+  if( FD_UNLIKELY( !joined ) ) {
+    sched->chain_open = fd_ulong_clear_bit( sched->chain_open, t );
+    sched->metrics->txn_chain_missed_cnt++;
+    return;
+  }
+  fd_rdisp_chain_claim( sched->rdisp, next->txn_idx );
+  sched->chain[ t ].txn_idx[ sched->chain[ t ].cnt++ ] = (uint)next->txn_idx;
+  sched->txn_info_pool[ next->txn_idx ].tick_exec_disp = fd_tickcount();
+  sched->txn_info_pool[ next->txn_idx ].exec_tile_idx  = next->exec_idx;
+  sched->metrics->txn_chained_cnt++;
+  if( FD_UNLIKELY( sched->chain[ t ].cnt==FD_SCHED_CHAIN_MAX ) ) sched->chain_open = fd_ulong_clear_bit( sched->chain_open, t );
+  else                                                           sched->chain_look = fd_ulong_set_bit  ( sched->chain_look, t );
 }
 
 /* If may_drain is set, allow one drain chunk once nothing else can be
@@ -3127,9 +3209,17 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
     sched->txn_info_pool[ out->txn_exec->txn_idx ].exec_tile_idx  = exec_tile_idx0;
 
     chain_build( sched, block, out->txn_exec );
+    sched->chain[ exec_tile_idx0 ].txn_idx[ 0 ] = (uint)txn_idx;
+    sched->chain[ exec_tile_idx0 ].cnt          = (uint)( 1UL+out->txn_exec->chain_cnt );
+    sched->chain[ exec_tile_idx0 ].done_cnt     = 0U;
     for( ulong i=0UL; i<out->txn_exec->chain_cnt; i++ ) {
+      sched->chain[ exec_tile_idx0 ].txn_idx[ i+1UL ] = out->txn_exec->chain[ i ];
       sched->txn_info_pool[ out->txn_exec->chain[ i ] ].tick_exec_disp = now;
       sched->txn_info_pool[ out->txn_exec->chain[ i ] ].exec_tile_idx  = exec_tile_idx0;
+    }
+    if( FD_LIKELY( sched->chain_ahead && out->txn_exec->chain_cnt<FD_SCHED_CHAIN_MAX-1UL ) ) {
+      sched->chain_open = fd_ulong_set_bit( sched->chain_open, (int)exec_tile_idx0 );
+      sched->chain_look = fd_ulong_set_bit( sched->chain_look, (int)exec_tile_idx0 );
     }
 
     sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_clear_bit( exec_ready_bitset0, (int)exec_tile_idx0);
@@ -3393,8 +3483,12 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
 
       block->txn_exec_done_cnt++;
       FD_TEST( !fd_ulong_extract_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx ) );
-      if( FD_UNLIKELY( sched->chain_left[ exec_tile_idx ] ) ) sched->chain_left[ exec_tile_idx ]--;
-      else {
+      FD_TEST( sched->chain[ exec_tile_idx ].done_cnt<sched->chain[ exec_tile_idx ].cnt &&
+               sched->chain[ exec_tile_idx ].txn_idx[ sched->chain[ exec_tile_idx ].done_cnt ]==(uint)txn_idx );
+      sched->chain[ exec_tile_idx ].done_cnt++;
+      sched->chain_look = ULONG_MAX; /* it may have been all that something waited for besides a tile's last one */
+      if( FD_LIKELY( sched->chain[ exec_tile_idx ].done_cnt==sched->chain[ exec_tile_idx ].cnt ) ) {
+        sched->chain_open = fd_ulong_clear_bit( sched->chain_open, exec_tile_idx );
         block->txn_exec_in_flight_cnt--;
         sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx );
       }
@@ -3572,6 +3666,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       }
       block->add_done_cnt += (uint)rec->cnt;
       for( ulong i=0UL; i<rec->cnt; i++ ) fd_rdisp_complete_txn( sched->rdisp, (ulong)rec->ptxn_idx[ i ], 1 );
+      sched->chain_look = ULONG_MAX;
       block->lthash_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->lthash_ready_bitset[ 0 ], exec_tile_idx ) );
       sched->lthash_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->lthash_ready_bitset[ 0 ], exec_tile_idx );
@@ -3883,6 +3978,13 @@ fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolut
 }
 
 void
+fd_sched_set_chain_ahead( fd_sched_t * sched, ulong ahead ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( ahead<FD_SCHED_CHAIN_MAX );
+  sched->chain_ahead = ahead;
+}
+
+void
 fd_sched_set_chain_class( fd_sched_t *              sched,
                           fd_sched_chain_class_fn_t class,
                           void *                    ctx ) {
@@ -4052,6 +4154,8 @@ fd_sched_metrics_write( fd_sched_t *            sched,
   FD_MCNT_SET( REPLAY, SCHED_TXN_IDLE_DURATION_NANOS, m->txn_none_in_flight_tickcount+fd_ulong_if( !busy_cnt, open_ticks, 0UL ) );
   FD_MCNT_SET( REPLAY, SCHED_TXN_PARSED, m->txn_parsed_cnt );
   FD_MCNT_SET( REPLAY, SCHED_TXN_EXECUTED, m->txn_exec_done_cnt );
+  FD_MCNT_SET( REPLAY, SCHED_TXN_CHAINED, m->txn_chained_cnt );
+  FD_MCNT_SET( REPLAY, SCHED_TXN_CHAIN_MISSED, m->txn_chain_missed_cnt );
   FD_MCNT_SET( REPLAY, SCHED_TXN_SIGNATURE_VERIFIED, m->txn_sigverify_done_cnt );
   FD_MCNT_SET( REPLAY, SCHED_TXN_POH_MIXED, m->txn_mixin_done_cnt );
   FD_MCNT_SET( REPLAY, SCHED_TXN_DONE, m->txn_done_cnt );

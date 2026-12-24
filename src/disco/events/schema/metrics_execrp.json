@@ -450,17 +450,16 @@
             "description": "Tasks from the replay tile completed, by type",
             "field_number": 506275812,
             "aliases": {
-                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards", "txn_chain"]
+                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards"]
             },
             "fields": {
-                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution" },
+                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution, of one or of a chain of dependent transactions" },
                 "txn_sigverify": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction signature verification" },
                 "poh_hash":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "PoH hashing" },
                 "lthash_sub":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the parent fork" },
                 "lthash_add":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the block's fork" },
                 "cert_verify":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer certificate verification" },
-                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" },
-                "txn_chain":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Execution of a chain of dependent transactions" }
+                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" }
             }
         },
         "task_duration_nanos": {
@@ -468,17 +467,16 @@
             "description": "Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos",
             "field_number": 350741170,
             "aliases": {
-                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards", "txn_chain"]
+                "all": ["txn_exec", "txn_sigverify", "poh_hash", "lthash_sub", "lthash_add", "cert_verify", "rewards"]
             },
             "fields": {
-                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution" },
+                "txn_exec":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction execution, of one or of a chain of dependent transactions" },
                 "txn_sigverify": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Transaction signature verification" },
                 "poh_hash":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "PoH hashing" },
                 "lthash_sub":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the parent fork" },
                 "lthash_add":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash batches on the block's fork" },
                 "cert_verify":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer certificate verification" },
-                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" },
-                "txn_chain":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Execution of a chain of dependent transactions" }
+                "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" }
             }
         },
         "oob_lthash_account_hashed":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches that were hashed", "field_number": 300939730 },

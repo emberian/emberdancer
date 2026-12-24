@@ -227,17 +227,6 @@ fd_exec_fission_end_block( fd_exec_wave_pool_t * pool );
 
 #define FD_EXEC_FISSION_CODE_SZ   (32UL<<20) /* memory for the paths' native code */
 
-/* What goes to a tile.  Written by replay while no chain is on the
-   tile. */
-struct fd_exec_fission_chain {
-  ulong      cnt;
-  ulong      txn_idx      [ FD_EXEC_FISSION_CHAIN_MAX ];
-  ulong      index_in_slot[ FD_EXEC_FISSION_CHAIN_MAX ];
-  uchar      on_path      [ FD_EXEC_FISSION_CHAIN_MAX ]; /* 0 if this one is for the ordinary executor */
-  fd_txn_p_t txn          [ FD_EXEC_FISSION_CHAIN_MAX ];
-};
-typedef struct fd_exec_fission_chain fd_exec_fission_chain_t;
-
 /* What came of a transaction that ran in a chain */
 struct fd_exec_fission_txn_result {
   int   txn_err;
@@ -276,10 +265,6 @@ fd_exec_fission_shm_t * fd_exec_fission_shm_join( void * mem );
 void
 fd_exec_fission_shm_stats( fd_exec_fission_shm_t const * shm,
                            fd_exec_fission_shm_stats_t * out );
-
-fd_exec_fission_chain_t *
-fd_exec_fission_shm_chain( fd_exec_fission_shm_t * shm,
-                           ulong                   tile_idx );
 
 /* Dispatcher.  fd_exec_fission_admit returns the class of a transaction
    that is to be dispatched in a block of this slot: 1 if its kind is on
@@ -323,8 +308,8 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
                           int                     verify );
 
 /* fd_exec_fission_tile_run executes and commits transactions [first,end)
-   of the tile's buffer, all of them or none.  All of [begin,end) have
-   on_path set.  Returns the first one that it did not get to: that one is
+   of txns, all of them or none, with end<=FD_EXEC_FISSION_CHAIN_MAX.
+   All of [begin,end) were admitted.  Returns the first one that it did not get to: that one is
    for the ordinary executor, and those after it can be handed in again
    with the same begin and end, the first time with first==begin.
    result[ i ] is filled in for those it executed.  txn_out is
@@ -335,6 +320,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_runtime_t *                 runtime,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
+                          fd_txn_p_t const *             txns,
                           ulong                          begin,
                           ulong                          first,
                           ulong                          end,

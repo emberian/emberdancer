@@ -3150,15 +3150,12 @@ struct __attribute__((aligned(4096))) fd_exec_fission_shm {
   struct { int busy; } __attribute__((aligned(128))) tile[ FD_EXEC_FISSION_TILE_MAX ];
 
   /* followed by, each on a page boundary:
-       fd_exec_fission_chain_t chain[ tile_cnt ]
        uchar                   job_mem[ CHAIN_JOB_CNT ][ FISSION_SHM_JOB_SZ ]
        uchar                   elf[ FISSION_SHM_ELF_SZ ]
        uchar                   path[ FISSION_SHM_PATH_SZ ] */
 };
 
-FD_FN_CONST static inline ulong fission_shm_chain_sz( void ) { return fd_ulong_align_up( sizeof(fd_exec_fission_chain_t), 4096UL ); }
-
-static inline uchar * fission_shm_job_mem( fd_exec_fission_shm_t * shm ) { return (uchar *)(shm+1)+shm->tile_cnt*fission_shm_chain_sz(); }
+static inline uchar * fission_shm_job_mem( fd_exec_fission_shm_t * shm ) { return (uchar *)(shm+1); }
 static inline uchar * fission_shm_elf    ( fd_exec_fission_shm_t * shm ) { return fission_shm_job_mem( shm )+CHAIN_JOB_CNT*FISSION_SHM_JOB_SZ; }
 static inline uchar * fission_shm_path   ( fd_exec_fission_shm_t * shm ) { return fission_shm_elf( shm )+FISSION_SHM_ELF_SZ; }
 
@@ -3167,7 +3164,7 @@ FD_FN_CONST ulong fd_exec_fission_shm_align( void ) { return alignof(fd_exec_fis
 FD_FN_CONST ulong
 fd_exec_fission_shm_footprint( ulong tile_cnt ) {
   if( FD_UNLIKELY( !tile_cnt || tile_cnt>FD_EXEC_FISSION_TILE_MAX ) ) return 0UL;
-  return sizeof(fd_exec_fission_shm_t)+tile_cnt*fission_shm_chain_sz()+CHAIN_JOB_CNT*FISSION_SHM_JOB_SZ+FISSION_SHM_ELF_SZ+FISSION_SHM_PATH_SZ;
+  return sizeof(fd_exec_fission_shm_t)+CHAIN_JOB_CNT*FISSION_SHM_JOB_SZ+FISSION_SHM_ELF_SZ+FISSION_SHM_PATH_SZ;
 }
 
 void *
@@ -3197,12 +3194,6 @@ void
 fd_exec_fission_shm_stats( fd_exec_fission_shm_t const * shm,
                            fd_exec_fission_shm_stats_t * out ) {
   *out = shm->stats;
-}
-
-fd_exec_fission_chain_t *
-fd_exec_fission_shm_chain( fd_exec_fission_shm_t * shm,
-                           ulong                   tile_idx ) {
-  return (fd_exec_fission_chain_t *)( (uchar *)(shm+1)+tile_idx*fission_shm_chain_sz() );
 }
 
 static void
@@ -3582,6 +3573,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_runtime_t *                 runtime,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
+                          fd_txn_p_t const *             txns,
                           ulong                          begin,
                           ulong                          first,
                           ulong                          end,
@@ -3589,12 +3581,11 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   fission_t *             f     = tile->f;
   fission_chains_t *      c     = f->chains;
   fd_exec_fission_shm_t * shm   = f->shm;
-  fd_exec_fission_chain_t const * chain = fd_exec_fission_shm_chain( shm, tile->tile_idx );
 
   if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) || fd_bank_report_runtime_diffs( bank ) || runtime->log.enable_log_collector || runtime->log.capture_ctx ) ) return first;
 
   f->bank         = bank;
-  f->txns         = chain->txn;
+  f->txns         = txns;
   f->meta         = tile->meta;
   f->txn_cnt      = end;
   f->block        = bank->f.slot;
@@ -3621,9 +3612,9 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
     for( ulong i=begin; i<end; i++ ) {
       tile->node_of  [ i ] = (uint)begin;
       tile->node_next[ i ] = i+1UL<end ? (uint)i+1U : UINT_MAX;
-      if( FD_UNLIKELY( !fission_tile_resolve( f, &chain->txn[ i ], &tile->meta[ i ], i ) ) ) f->ruled_out = 1;
+      if( FD_UNLIKELY( !fission_tile_resolve( f, &txns[ i ], &tile->meta[ i ], i ) ) ) f->ruled_out = 1;
     }
-    if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &chain->txn[ begin ] ), f->block, 0, 1U );
+    if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &txns[ begin ] ), f->block, 0, 1U );
   }
   f->outcome_cnt = 0UL;
   c->block_held  = c->block_full = 0UL;

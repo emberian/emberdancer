@@ -3067,6 +3067,13 @@ on_snapshot_message( fd_replay_tile_t *  ctx,
   return;
 }
 
+FD_STATIC_ASSERT( FD_SCHED_CHAIN_MAX==FD_EXECRP_CHAIN_MAX, chain_max );
+
+/* How many transactions an exec tile has waiting behind the one that it
+   executes.  A second one, so that a short transaction does not end
+   before the next one is there. */
+#define REPLAY_CHAIN_AHEAD (2UL)
+
 static ulong
 chain_class( void *             admit,
              fd_txn_p_t const * txn,
@@ -3074,35 +3081,51 @@ chain_class( void *             admit,
   return fd_exec_fission_admit( admit, txn, slot );
 }
 
-/* Sends an execution task that is a chain, or that may be on a kept
-   path, by way of the tile's buffer in shared memory. */
+/* Fills in transaction pos of an exec tile's chain. */
 static void
-dispatch_chain( fd_replay_tile_t *          ctx,
-                fd_stem_context_t *         stem,
-                fd_sched_txn_exec_t const * exec,
-                fd_bank_t *                 bank ) {
-  ulong cnt = 1UL+exec->chain_cnt;
-  bank->refcnt += cnt;
-  for( ulong i=0UL; i<cnt; i++ ) fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+chain_fill( fd_replay_tile_t * ctx,
+            ulong              exec_idx,
+            ulong              pos,
+            ulong              bank_idx,
+            ulong              txn_idx,
+            int                on_path ) {
+  FD_TEST( exec_idx<ctx->exec_cnt && pos<FD_EXECRP_CHAIN_MAX );
+  fd_execrp_chain_t *         chain    = &ctx->execrp_chain[ exec_idx ];
+  fd_execrp_chain_txn_t *     ele      = &chain->ele[ pos ];
+  fd_sched_txn_info_t const * txn_info = fd_sched_get_txn_info( ctx->sched, txn_idx );
+  ele->txn_idx         = txn_idx;
+  ele->index_in_slot   = txn_info->index_in_slot;
+  ele->capture_txn_idx = 0UL;
+  ele->want_alts       = !!(txn_info->flags & FD_SCHED_TXN_ALT_UNRESOLVED);
+  ele->on_path         = on_path;
+  if( FD_UNLIKELY( ctx->capture_ctx ) ) ele->capture_txn_idx = ctx->capture_ctx->current_txn_idx++;
+  memcpy( ele->fec_merkle_root, ctx->block_id_arr[ bank_idx ].latest_mr.uc, 32UL );
+  fd_txn_p_copy( &chain->txn[ pos ], fd_sched_get_txn( ctx->sched, txn_idx ) );
+}
 
-  fd_exec_fission_chain_t * chain = fd_exec_fission_shm_chain( ctx->fission, exec->exec_idx );
-  chain->cnt = cnt;
-  for( ulong i=0UL; i<cnt; i++ ) {
-    ulong txn_idx = i ? exec->chain[ i-1UL ] : exec->txn_idx;
-    chain->txn_idx      [ i ] = txn_idx;
-    chain->index_in_slot[ i ] = fd_sched_get_txn_info( ctx->sched, txn_idx )->index_in_slot;
-    chain->on_path      [ i ] = i ? exec->chain_fast[ i-1UL ] : (uchar)( exec->chain_class!=FD_SCHED_CLASS_PLAIN );
-    fd_txn_p_copy( &chain->txn[ i ], fd_sched_get_txn( ctx->sched, txn_idx ) );
+/* A transaction on an exec tile keeps its bank and that bank's costs. */
+static void
+txn_exec_hold( fd_bank_t * bank ) {
+  bank->refcnt++;
+  fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
+}
+
+/* Gives an exec tile that is at work a transaction that waits for nothing
+   but what is on that tile.  Returns 1 if this took some time. */
+static int
+try_chain( fd_replay_tile_t * ctx ) {
+  fd_sched_chain_next_t next[ 1 ];
+  int res = fd_sched_chain_next( ctx->sched, next );
+  if( FD_LIKELY( res<=0 ) ) return !!res;
+  chain_fill( ctx, next->exec_idx, next->pos, next->bank_idx, next->txn_idx, 0 );
+  int joined = fd_execrp_chain_push( &ctx->execrp_chain[ next->exec_idx ], next->pos );
+  if( FD_LIKELY( joined ) ) {
+    fd_bank_t * bank = fd_banks_bank_query( ctx->banks, next->bank_idx );
+    FD_TEST( bank );
+    txn_exec_hold( bank );
   }
-  fd_exec_fission_admitted( ctx->fission_admit, exec->chain_class, exec->slot );
-
-  fd_replay_out_link_t *      exec_out = &ctx->exec_out[ exec->exec_idx ];
-  fd_execrp_txn_chain_msg_t * msg      = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
-  msg->bank_idx = exec->bank_idx;
-  msg->cnt      = cnt;
-  memcpy( msg->fec_merkle_root, ctx->block_id_arr[ exec->bank_idx ].latest_mr.uc, 32UL );
-  fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_CHAIN<<32) | exec->exec_idx, exec_out->chunk, sizeof(*msg), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
-  exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*msg), exec_out->chunk0, exec_out->wmark );
+  fd_sched_chain_joined( ctx->sched, next, joined );
+  return 1;
 }
 
 static void
@@ -3112,43 +3135,34 @@ dispatch_task( fd_replay_tile_t *  ctx,
 
   switch( task->task_type ) {
     case FD_SCHED_TT_TXN_EXEC: {
-      fd_txn_p_t * txn_p = fd_sched_get_txn( ctx->sched, task->txn_exec->txn_idx );
-
-      fd_bank_t * bank = fd_banks_bank_query( ctx->banks, task->txn_exec->bank_idx );
+      fd_sched_txn_exec_t const * exec = task->txn_exec;
+      fd_bank_t *                 bank = fd_banks_bank_query( ctx->banks, exec->bank_idx );
       FD_TEST( bank );
 
       /* Add the transaction to the block dumper if necessary. This
          logic doesn't need to be fork-aware since it's only meant to
          be used in backtest. */
       if( FD_UNLIKELY( ctx->dump_proto_ctx && ctx->dump_proto_ctx->dump_block_to_pb ) ) {
-        fd_dump_block_to_protobuf_collect_tx( ctx->block_dump_ctx, txn_p );
+        fd_dump_block_to_protobuf_collect_tx( ctx->block_dump_ctx, fd_sched_get_txn( ctx->sched, exec->txn_idx ) );
       }
 
       if( FD_UNLIKELY( !bank->first_transaction_scheduled_nanos ) ) bank->first_transaction_scheduled_nanos = fd_clock_tile_now( ctx->clock );
 
-      FD_TEST( task->txn_exec->exec_idx<ctx->exec_cnt );
-      if( FD_UNLIKELY( task->txn_exec->chain_class!=FD_SCHED_CLASS_PLAIN || task->txn_exec->chain_cnt ) ) {
-        dispatch_chain( ctx, stem, task->txn_exec, bank );
-        break;
+      FD_TEST( exec->exec_idx<ctx->exec_cnt );
+      ulong cnt = 1UL+exec->chain_cnt;
+      for( ulong i=0UL; i<cnt; i++ ) {
+        ulong txn_idx = i ? exec->chain[ i-1UL ]      : exec->txn_idx;
+        int   on_path = i ? exec->chain_fast[ i-1UL ] : exec->chain_class!=FD_SCHED_CLASS_PLAIN;
+        chain_fill( ctx, exec->exec_idx, i, exec->bank_idx, txn_idx, on_path );
+        txn_exec_hold( bank );
       }
+      fd_execrp_chain_open( &ctx->execrp_chain[ exec->exec_idx ], cnt );
+      if( FD_UNLIKELY( ctx->fission ) ) fd_exec_fission_admitted( ctx->fission_admit, exec->chain_class, exec->slot );
 
-      bank->refcnt++;
-
-      fd_cost_tracker_store_pin( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id );
-
-      fd_replay_out_link_t * exec_out = &ctx->exec_out[ task->txn_exec->exec_idx ];
+      fd_replay_out_link_t *     exec_out = &ctx->exec_out[ exec->exec_idx ];
       fd_execrp_txn_exec_msg_t * exec_msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
-      fd_txn_p_copy( exec_msg->txn, txn_p );
-      exec_msg->bank_idx = task->txn_exec->bank_idx;
-      exec_msg->txn_idx  = task->txn_exec->txn_idx;
-      memcpy( exec_msg->fec_merkle_root, ctx->block_id_arr[ task->txn_exec->bank_idx ].latest_mr.uc, 32UL );
-      fd_sched_txn_info_t const * txn_info = fd_sched_get_txn_info( ctx->sched, task->txn_exec->txn_idx );
-      exec_msg->index_in_slot = txn_info->index_in_slot;
-      exec_msg->want_alts     = !!(txn_info->flags & FD_SCHED_TXN_ALT_UNRESOLVED);
-      if( FD_UNLIKELY( ctx->capture_ctx ) ) {
-        exec_msg->capture_txn_idx = ctx->capture_ctx->current_txn_idx++;
-      }
-      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32) | task->txn_exec->exec_idx, exec_out->chunk, sizeof(*exec_msg), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+      exec_msg->bank_idx = exec->bank_idx;
+      fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32) | exec->exec_idx, exec_out->chunk, sizeof(*exec_msg), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*exec_msg), exec_out->chunk0, exec_out->wmark );
       break;
     }
@@ -3898,6 +3912,12 @@ after_credit( fd_replay_tile_t *  ctx,
   if( FD_LIKELY( try_replay( ctx, stem ) ) ) {
     *charge_busy = 1;
     *opt_poll_in = 0;
+    return;
+  }
+
+  /* Nothing can start now.  Line up what can start next. */
+  if( FD_LIKELY( try_chain( ctx ) ) ) {
+    *charge_busy = 1;
     return;
   }
 
@@ -5144,6 +5164,9 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong execrp_result_obj_id = fd_pod_query_ulong( topo->props, "execrp_result", ULONG_MAX );
   FD_TEST( execrp_result_obj_id!=ULONG_MAX );
   ctx->execrp_result = fd_topo_obj_laddr( topo, execrp_result_obj_id );
+  ulong execrp_chain_obj_id = fd_pod_query_ulong( topo->props, "execrp_chain", ULONG_MAX );
+  FD_TEST( execrp_chain_obj_id!=ULONG_MAX );
+  ctx->execrp_chain = fd_topo_obj_laddr( topo, execrp_chain_obj_id );
 
   ctx->in_cnt          = tile->in_cnt;
   ctx->execrp_idle_cnt = 0UL;
@@ -5341,10 +5364,12 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_sched_set_cert_dispatch( ctx->sched, !ctx->capture_ctx && !ctx->report_runtime_diffs );
 
   /* What follows account writes one by one needs every transaction to go
-     through the ordinary executor. */
+     through the ordinary executor, and gets them one by one. */
+  int   one_by_one     = ctx->capture_ctx || ctx->report_runtime_diffs || ctx->dump_proto_ctx;
   ulong fission_obj_id = fd_pod_query_ulong( topo->props, "fission", ULONG_MAX );
   ctx->fission = NULL;
-  if( FD_UNLIKELY( fission_obj_id!=ULONG_MAX && !ctx->capture_ctx && !ctx->report_runtime_diffs && !ctx->dump_proto_ctx ) ) {
+  if( FD_LIKELY( !one_by_one ) ) fd_sched_set_chain_ahead( ctx->sched, REPLAY_CHAIN_AHEAD );
+  if( FD_UNLIKELY( fission_obj_id!=ULONG_MAX && !one_by_one ) ) {
     ctx->fission = fd_exec_fission_shm_join( fd_topo_obj_laddr( topo, fission_obj_id ) );
     FD_TEST( ctx->fission );
     ctx->fission_admit = fd_exec_fission_admit_new( admit_mem, ctx->fission );

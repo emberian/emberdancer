@@ -231,7 +231,8 @@ typedef struct fd_sched_block_end fd_sched_block_end_t;
 
 /* A task is one transaction, or a chain of them: txn_idx and then
    chain[0,chain_cnt), for one exec tile to execute in this order.
-   fd_sched_task_done has to be called for each, in the same order. */
+   fd_sched_task_done has to be called for each, in the same order.
+   fd_sched_chain_next can add more to it while the tile is at work. */
 #define FD_SCHED_CHAIN_MAX       (128UL) /* transactions of a chain, with the first one */
 #define FD_SCHED_CHAIN_TRIAL_MAX (16UL)  /* of a class to be tried */
 
@@ -698,17 +699,51 @@ fd_sched_set_bypass_poh_verify( fd_sched_t * sched, int bypass_poh_verify );
 void
 fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolution );
 
-/* fd_sched_set_chain_class makes the scheduler look for chains.  class
+/* While a tile executes a transaction, fd_sched_chain_next looks for one
+   that waits for it, or for the last one that the tile was given after
+   it, and for nothing that is not on that tile.  On another tile it could
+   not start earlier, and here it starts without a round trip to the
+   caller, with what it needs in the caches.  Whatever else that last one
+   releases is left to other tiles.  A tile is given ahead transactions
+   beyond the one it executes; 0, the default, for none.  Nothing is
+   looked for while a transaction is ready that no tile has.
+
+   Returns 1 if there is one, with the tile and its position in what the
+   tile was given since it was last idle (counted from 0, and less than
+   FD_SCHED_CHAIN_MAX).  The caller offers it to the tile, which may just
+   have finished, and has to say how that went with fd_sched_chain_joined
+   before any other call.  Returns -1 if it looked at a tile and found
+   nothing, which takes about as long, and 0 if there was no tile to look
+   at. */
+struct fd_sched_chain_next {
+  ulong bank_idx;
+  ulong exec_idx;
+  ulong txn_idx;
+  ulong pos;
+};
+typedef struct fd_sched_chain_next fd_sched_chain_next_t;
+
+void
+fd_sched_set_chain_ahead( fd_sched_t * sched, ulong ahead );
+
+int
+fd_sched_chain_next( fd_sched_t * sched, fd_sched_chain_next_t * out );
+
+/* joined is 1 if the tile has taken next, which is what
+   fd_sched_chain_next just returned, and 0 if the tile will take nothing
+   more until it is given a task. */
+void
+fd_sched_chain_joined( fd_sched_t * sched, fd_sched_chain_next_t const * next, int joined );
+
+/* fd_sched_set_chain_class adds chains that are known when they are
+   dispatched, for what executes them faster than one by one.  class
    returns the class of a transaction that is about to be dispatched in
-   the block of this slot.  A chain of a class to be tried has no others
-   in it.  Plain and fast ones can follow each other.  Unless it is fast,
-   a transaction joins a chain only if it waits for the member before it
-   and for nothing outside the chain: on another tile it could not start
-   earlier, and here it starts without a round trip to the caller, with
-   what it needs in the caches.  Whatever else that member releases is
-   left to other tiles.
+   the block of this slot.  A plain one goes alone.  A chain of a class to
+   be tried has no others in it.  A fast one takes along whatever fast
+   ones wait only for the chain, and where there is none a plain one that
+   waits for the member before it.
    It is not asked about blocks that hash accounts as they are written.
-   NULL, the default, for no chains. */
+   NULL, the default, if all are plain. */
 typedef ulong (* fd_sched_chain_class_fn_t)( void * ctx, fd_txn_p_t const * txn, ulong slot );
 void
 fd_sched_set_chain_class( fd_sched_t *              sched,

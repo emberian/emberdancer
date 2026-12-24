@@ -1234,8 +1234,13 @@ play_txns( player_t * pl ) {
     }
     if( FD_UNLIKELY( !timed || t->slot<pl->slot0 ) ) continue;
     pl->stage.cnt++;
-    pl->stage.wait     += t->tick_exec_disp-t->tick_parsed;
-    pl->stage.handover += ( t->tick_load_start-t->tick_exec_disp )+( t->tick_exec_done-t->tick_commit_end );
+    /* A tile may have it before it is done with the one before. */
+    static long tile_end[ FD_SCHED_MAX_EXEC_TILE_CNT ];
+    long * end  = &tile_end[ t->exec_tile_idx & ( FD_SCHED_MAX_EXEC_TILE_CNT-1UL ) ];
+    long   from = *end<=t->tick_load_start ? fd_long_max( t->tick_exec_disp, *end ) : t->tick_exec_disp;
+    *end = fd_long_max( *end, t->tick_commit_end );
+    pl->stage.wait     += from-t->tick_parsed;
+    pl->stage.handover += ( t->tick_load_start-from )+( t->tick_exec_done-t->tick_commit_end );
     pl->stage.load     += t->tick_check_start-t->tick_load_start;
     pl->stage.check    += t->tick_exec_start-t->tick_check_start;
     pl->stage.exec     += t->tick_commit_start-t->tick_exec_start;
@@ -1590,9 +1595,11 @@ main( int     argc,
                   EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT_CPI ), EXEC_MS( VM_REGIME_DURATION_NANOS_INTERPRETER ) ));
 #if !IS_UPSTREAM
 # define TASK( t ) tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TASK_PROCESSED_##t##_OFF ), EXEC_MS( TASK_DURATION_NANOS_##t )
-  FD_LOG_NOTICE(( "tasks, all %lu slots, number and ms summed over execrp tiles: txn %lu %.1f chain %lu %.1f sigverify %lu %.1f poh %lu %.1f lthash_sub %lu %.1f lthash_add %lu %.1f cert %lu %.1f rewards %lu %.1f",
-                  slot_cnt, TASK( TXN_EXEC ), TASK( TXN_CHAIN ), TASK( TXN_SIGVERIFY ), TASK( POH_HASH ), TASK( LTHASH_SUB ), TASK( LTHASH_ADD ), TASK( CERT_VERIFY ), TASK( REWARDS ) ));
+  FD_LOG_NOTICE(( "tasks, all %lu slots, number and ms summed over execrp tiles: txn %lu %.1f sigverify %lu %.1f poh %lu %.1f lthash_sub %lu %.1f lthash_add %lu %.1f cert %lu %.1f rewards %lu %.1f",
+                  slot_cnt, TASK( TXN_EXEC ), TASK( TXN_SIGVERIFY ), TASK( POH_HASH ), TASK( LTHASH_SUB ), TASK( LTHASH_ADD ), TASK( CERT_VERIFY ), TASK( REWARDS ) ));
 # undef TASK
+  FD_LOG_NOTICE(( "chains: %lu transactions given to a tile that still executed what they wait for, %lu came too late for that",
+                  tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAINED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAIN_MISSED_OFF ) ));
   FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF )>>20,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ) ));

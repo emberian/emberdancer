@@ -581,13 +581,35 @@ exponentiation, and all certificates of a slot take 0.9 ms together.
 `--lthash-memo 0`, `--lthash-trees 0` and `--signer-cache 0` turn them off
 in the test.
 
+### The next transaction is there before the last one is done
+
+Most of a mainnet block's time is one chain of transactions, each waiting
+for the one before it. A transaction that was done used to be reported to
+the replay tile, which then sent the next one.
+
+Every transaction reaches its execution tile through a buffer in shared
+memory (`fd_execrp_chain_t` in `src/discof/replay/fd_execrp.h`). While the
+tile executes one, the replay tile looks for a transaction that waits for
+it and for nothing that is not on that tile (`fd_sched_chain_next`), and
+adds it. Up to two wait there. It could not start earlier elsewhere, and
+here it starts at once. Whatever else a transaction releases goes to other
+tiles, and nothing is added while a transaction is ready that no tile has.
+
+The tile closes the buffer when it has executed all there is, before it
+reports the last one. Adding and closing are a compare-and-swap on the same
+word, so a transaction is either taken or stays with the replay tile. Each
+transaction is still committed and reported by itself. A capture, runtime
+diffs and protobuf dumps get their transactions one by one.
+`SchedTxnChained` and `SchedTxnChainMissed` count what a tile took and what
+came too late.
+
 ### Chains on kept paths in the tiles
 
 `kept_paths = true` in `[development.emberdancer]` brings
 [chains](#chains-in-mainnet-blocks) into the tiles. Replay's dispatcher
 finds transactions that wait for nothing but each other and sends up to
-128 of them to one execution tile. That tile executes them on its own
-copy of the accounts and commits once.
+128 of them to one execution tile at once. That tile executes them on its
+own copy of the accounts and commits once.
 
     replay --- chain ---> execrp --- transactions without a path ---> jit
                             ^                                          |
@@ -625,12 +647,9 @@ copy of the accounts and commits once.
   (`fd_accdb_acc_version`). A tile used to compare the image of each
   program, up to 10 MiB, once per block. That was up to half of the time
   chains took. With `kept_paths_verify` they are still compared.
-- **Chains without paths.** A transaction that waits for the member before
-  it, and for nothing outside the chain, joins the chain even if it is
-  for the runtime. It could not start earlier elsewhere, and here it
-  starts without a round trip to replay. Whatever else that member
-  releases goes to other tiles. This needs `kept_paths` too: the chain
-  travels in the same memory.
+- **In between.** A transaction without a path that waits for the member
+  before it, and for nothing outside the chain, comes along if no other
+  does.
 - **What no path holds for** is executed by the runtime on the same tile,
   in its place.
 

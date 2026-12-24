@@ -202,6 +202,20 @@ setup_topo_execrp_result( fd_topo_t *  topo,
   return obj;
 }
 
+/* What the execrp tiles are to execute.  In a workspace of its own,
+   since both sides write to it. */
+fd_topo_obj_t *
+setup_topo_execrp_chain( fd_topo_t * topo,
+                         ulong       execrp_tile_cnt ) {
+  fd_topob_wksp( topo, "execrp_chain" );
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "execrp_chain", "execrp_chain" );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_tile_cnt, "obj.%lu.execrp_tile_cnt", obj->id ) );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  for( ulong i=0UL; i<execrp_tile_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, obj->id, "execrp_chain" ) );
+  return obj;
+}
+
 fd_topo_obj_t *
 setup_topo_fec_sets( fd_topo_t *  topo,
                      char const * wksp_name,
@@ -1253,6 +1267,7 @@ fd_topo_initialize( config_t * config ) {
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   setup_topo_footer_cache( topo, "banks" );
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
+  setup_topo_execrp_chain( topo, execrp_tile_cnt );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(resolv_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
   if( snapmk_enabled ) {

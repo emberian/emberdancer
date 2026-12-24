@@ -884,7 +884,7 @@ test_chain( fd_rng_t * rng,
   static struct { uint w, r; int serializing; int block; int state; /* 0 waiting, 1 on a tile, 2 done */ } txn[ CHAIN_TXN_CNT ];
   static ulong order_of[ CHAIN_TXN_CNT+2UL ];
   static struct { ulong idx[ CHAIN_TXN_CNT ]; ulong cnt; ulong next; } tile[ CHAIN_TILE_CNT ];
-  ulong longest = 0UL, chained = 0UL;
+  ulong longest = 0UL, chained = 0UL, grown = 0UL;
   for( ulong iter=0UL; iter<iter_cnt; iter++ ) {
     disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED+iter ) );
     FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
@@ -918,6 +918,18 @@ test_chain( fd_rng_t * rng,
         continue;
       }
       ulong t = fd_rng_ulong_roll( rng, CHAIN_TILE_CNT );
+      ulong from = tile[ t ].cnt; /* those from here on are new */
+      if( tile[ t ].cnt && !fd_rng_uint_roll( rng, 2U ) ) { /* gets one more, if something waits only for what it has */
+        fd_rdisp_chain_init( chain );
+        int ok = 1;
+        for( ulong i=tile[ t ].next; i<tile[ t ].cnt && ok; i++ ) ok = fd_rdisp_chain_add( disp, chain, tile[ t ].idx[ i ] );
+        if( !ok || !chain->ready_cnt ) continue;
+        ulong idx = chain->ready[ fd_rng_uint_roll( rng, chain->ready_cnt ) ];
+        fd_rdisp_chain_claim( disp, idx );
+        tile[ t ].idx[ tile[ t ].cnt++ ] = idx;
+        grown++;
+        goto check;
+      }
       if( tile[ t ].cnt ) { /* completes one */
         ulong idx = tile[ t ].idx[ tile[ t ].next++ ];
         txn[ order_of[ idx ] ].state = 2;
@@ -928,7 +940,9 @@ test_chain( fd_rng_t * rng,
         if( !head && cnt0 && done0==cnt0 ) { FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) ); head = 1; }
         continue;
       }
+      int   any = fd_rdisp_has_next_ready_txn( disp, tag( (ulong)head ) );
       ulong idx = fd_rdisp_get_next_ready( disp, tag( (ulong)head ) );
+      FD_TEST( any==!!idx );
       if( !idx ) continue;
       tile[ t ].idx[ tile[ t ].cnt++ ] = idx;
       if( fd_rng_uint_roll( rng, 4U ) ) {
@@ -939,11 +953,12 @@ test_chain( fd_rng_t * rng,
           tile[ t ].idx[ tile[ t ].cnt++ ] = idx;
         }
       }
-      longest  = fd_ulong_max( longest, tile[ t ].cnt );
       chained += tile[ t ].cnt-1UL;
+check:
+      longest  = fd_ulong_max( longest, tile[ t ].cnt );
       /* All that is earlier and in conflict is done, or in this chain
          and before it */
-      for( ulong i=0UL; i<tile[ t ].cnt; i++ ) {
+      for( ulong i=from; i<tile[ t ].cnt; i++ ) {
         ulong me = order_of[ tile[ t ].idx[ i ] ];
         FD_TEST( !txn[ me ].state && txn[ me ].block==head );
         txn[ me ].state = 1;
@@ -961,7 +976,8 @@ test_chain( fd_rng_t * rng,
     FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
     fd_rdisp_delete( fd_rdisp_leave( disp ) );
   }
-  FD_LOG_NOTICE(( "chains: %lu transactions after the first one, the longest chain has %lu", chained, longest ));
+  FD_LOG_NOTICE(( "chains: %lu transactions after the first one, %lu more while the chain was executed, the longest chain has %lu", chained, grown, longest ));
+  FD_TEST( grown>=iter_cnt );
   FD_TEST( longest>=8UL );
 }
 

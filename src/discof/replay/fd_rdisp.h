@@ -593,7 +593,11 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
    dispatched transaction.  After that ready[0,ready_cnt) are the
    transactions that could be next.  The caller may remove any it does
    not want.  Every further member is claimed and then added.  Members
-   are completed like any transaction, in the chain's order. */
+   are completed like any transaction, in the chain's order.
+
+   A chain can grow while its first members complete.  An fd_rdisp_chain_t
+   is out of date as soon as a member completes, and has to be made again
+   from the members that are not complete yet, in order. */
 
 #define FD_RDISP_CHAIN_READY_MAX (64UL)
 #define FD_RDISP_CHAIN_LG_SLOT   (10)
@@ -620,6 +624,13 @@ int
 fd_rdisp_chain_add( fd_rdisp_t const * disp,
                     fd_rdisp_chain_t * chain,
                     ulong              txn_idx );
+
+/* fd_rdisp_has_next_ready_txn returns 1 if fd_rdisp_get_next_ready would
+   return a transaction, and 0 if it would return a pseudo-transaction or
+   nothing.  schedule_block is STAGED. */
+int
+fd_rdisp_has_next_ready_txn( fd_rdisp_t const *   disp,
+                             FD_RDISP_BLOCK_TAG_T schedule_block );
 
 /* fd_rdisp_chain_claim reserves a member after the first, before it was
    added.  When its last predecessor completes it is DISPATCHED at once,

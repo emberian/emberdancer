@@ -4033,19 +4033,206 @@ run_chain_case( ulong const class[ 8 ],
   delete_sched( sched );
 }
 
+/* Replays blocks of random transactions on four tiles, which are given
+   more while they are at work.  A tile only ever gets what waits for its
+   last transaction and for nothing that is not on it, and nothing while
+   a transaction is ready.  A tile that has just finished takes no
+   more. */
+static void
+run_chain_ahead_case( ulong seed,
+                      ulong ahead,
+                      ulong stats[ static 3 ] ) {
+# define AHEAD_TXN_CNT  (60UL)
+# define AHEAD_ACCT_CNT (9U)
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 0UL ) );
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_chain_ahead( sched, ahead );
+
+  static uchar  payload[ AHEAD_TXN_CNT ][ FD_TXN_MTU ];
+  uchar const * txns   [ AHEAD_TXN_CNT ];
+  ulong         txn_sz [ AHEAD_TXN_CNT ];
+  uint          writes [ AHEAD_TXN_CNT ];
+  int           state  [ AHEAD_TXN_CNT ] = {0}; /* 1 on a tile, 2 done */
+  for( ulong i=0UL; i<AHEAD_TXN_CNT; i++ ) {
+    fd_pubkey_t payer[ 1 ]; fd_memset( payer->uc, (int)(0x40UL+i), sizeof(fd_pubkey_t) );
+    fd_pubkey_t w[ AHEAD_ACCT_CNT ]; ulong n = 0UL;
+    writes[ i ] = 0U;
+    for( uint a=0U; a<AHEAD_ACCT_CNT; a++ ) {
+      if( fd_rng_uint_roll( rng, 5U ) ) continue;
+      writes[ i ] |= 1U<<a;
+      fd_memset( w[ n++ ].uc, (int)(0xc1U+a), sizeof(fd_pubkey_t) );
+    }
+    txns  [ i ] = payload[ i ];
+    txn_sz[ i ] = build_legacy_test_txn( payload[ i ], payer, w, n, (uchar)i );
+  }
+  static uchar encoded[ 65536 ];
+  ulong sz = encode_lthash_batch( encoded, txns, txn_sz, AHEAD_TXN_CNT );
+  FD_TEST( sz<=sizeof(encoded) );
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x2c3d4e5f60718293UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  struct { ulong idx[ AHEAD_TXN_CNT ]; ulong cnt; ulong done; int closed; } tile[ TEST_EXEC_CNT ];
+  memset( tile, 0, sizeof(tile) );
+  int   ended = 0;
+  ulong done  = 0UL;
+  for( ulong step=0UL; !ended; step++ ) {
+    FD_TEST( step<100000UL );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    if( fd_rng_uint_roll( rng, 3U ) ) {
+      fd_sched_task_t task[ 1 ];
+      if( fd_sched_task_next_ready( sched, task ) ) {
+        if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
+          fd_sched_txn_exec_t const * e = task->txn_exec;
+          FD_TEST( !e->chain_cnt && tile[ e->exec_idx ].done==tile[ e->exec_idx ].cnt );
+          tile[ e->exec_idx ].idx[ 0 ] = e->txn_idx;
+          tile[ e->exec_idx ].cnt      = 1UL;
+          tile[ e->exec_idx ].done     = 0UL;
+          tile[ e->exec_idx ].closed   = 0;
+          ulong me = fd_sched_get_txn( sched, e->txn_idx )->payload[ 2 ];
+          FD_TEST( !state[ me ] );
+          state[ me ] = 1;
+          for( ulong o=0UL; o<me; o++ ) FD_TEST( !( writes[ o ]&writes[ me ] ) || state[ o ]==2 );
+          continue;
+        }
+        if( task->task_type==FD_SCHED_TT_BLOCK_END ) ended = 1;
+        lthash_drive_task( sched, task, ctx );
+        continue;
+      }
+      fd_sched_chain_next_t next[ 1 ];
+      int res = fd_sched_chain_next( sched, next );
+      if( res<=0 ) continue;
+      ulong t = next->exec_idx;
+      FD_TEST( ahead && t<TEST_EXEC_CNT && next->bank_idx==2UL && next->pos==tile[ t ].cnt && tile[ t ].done<tile[ t ].cnt );
+      FD_TEST( tile[ t ].cnt-tile[ t ].done<=ahead && !tile[ t ].closed );
+      ulong me   = fd_sched_get_txn( sched, next->txn_idx )->payload[ 2 ];
+      ulong last = fd_sched_get_txn( sched, tile[ t ].idx[ tile[ t ].cnt-1UL ] )->payload[ 2 ];
+      FD_TEST( !state[ me ] && last<me && ( writes[ last ]&writes[ me ] ) );
+      for( ulong o=0UL; o<me; o++ ) {
+        if( !( writes[ o ]&writes[ me ] ) || state[ o ]==2 ) continue;
+        int here = 0;
+        for( ulong k=tile[ t ].done; k<tile[ t ].cnt; k++ ) here |= fd_sched_get_txn( sched, tile[ t ].idx[ k ] )->payload[ 2 ]==o;
+        FD_TEST( here );
+      }
+      /* Nobody else could start now */
+      for( ulong i=0UL; i<AHEAD_TXN_CNT; i++ ) {
+        int waits = state[ i ]!=0;
+        for( ulong o=0UL; o<i; o++ ) waits |= ( writes[ o ]&writes[ i ] ) && state[ o ]!=2;
+        FD_TEST( waits );
+      }
+      int joined = tile[ t ].done+1UL<tile[ t ].cnt || fd_rng_uint_roll( rng, 4U );
+      fd_sched_chain_joined( sched, next, joined );
+      if( !joined ) { tile[ t ].closed = 1; stats[ 1 ]++; continue; }
+      state[ me ] = 1;
+      tile[ t ].idx[ tile[ t ].cnt++ ] = next->txn_idx;
+      stats[ 0 ]++;
+      stats[ 2 ] = fd_ulong_max( stats[ 2 ], tile[ t ].cnt );
+      continue;
+    }
+    ulong t = fd_rng_ulong_roll( rng, TEST_EXEC_CNT );
+    if( tile[ t ].done==tile[ t ].cnt ) continue;
+    ulong idx = tile[ t ].idx[ tile[ t ].done++ ];
+    ulong me  = fd_sched_get_txn( sched, idx )->payload[ 2 ];
+    FD_TEST( state[ me ]==1 );
+    state[ me ] = 2;
+    done++;
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx, t, NULL ) );
+  }
+  FD_TEST( done==AHEAD_TXN_CNT );
+  delete_sched( sched );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+/* The longest chain that a tile can have, and an abandoned block, of
+   which a tile still has some. */
+static void
+run_chain_ahead_limit_case( int abandon ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_chain_ahead( sched, 2UL );
+  ulong const txn_cnt = FD_SCHED_CHAIN_MAX+20UL;
+  fd_pubkey_t payer[ 1 ]; fd_memset( payer->uc, 0x81, sizeof(fd_pubkey_t) );
+  static uchar  payload[ FD_SCHED_CHAIN_MAX+20UL ][ FD_TXN_MTU ];
+  uchar const * txns   [ FD_SCHED_CHAIN_MAX+20UL ];
+  ulong         txn_sz [ FD_SCHED_CHAIN_MAX+20UL ];
+  for( ulong i=0UL; i<txn_cnt; i++ ) {
+    txns  [ i ] = payload[ i ];
+    txn_sz[ i ] = build_legacy_test_txn( payload[ i ], payer, NULL, 0UL, (uchar)i );
+  }
+  static uchar encoded[ 65536 ];
+  ulong sz = encode_lthash_batch( encoded, txns, txn_sz, txn_cnt );
+  FD_TEST( sz<=sizeof(encoded) );
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x2c3d4e5f60718293UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  ulong idx[ FD_SCHED_CHAIN_MAX ];
+  ulong cnt = 0UL, done = 0UL, dispatched = 0UL, tile = ULONG_MAX, next_tag = 0UL;
+  int   ended = 0;
+  for( ulong step=0UL; !ended; step++ ) {
+    FD_TEST( step<10000UL );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    fd_sched_task_t       task[ 1 ];
+    fd_sched_chain_next_t next[ 1 ];
+    if( fd_sched_task_next_ready( sched, task ) ) {
+      if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
+        FD_TEST( done==cnt && fd_sched_get_txn( sched, task->txn_exec->txn_idx )->payload[ 2 ]==next_tag++ );
+        idx[ 0 ] = task->txn_exec->txn_idx; cnt = 1UL; done = 0UL; tile = task->txn_exec->exec_idx;
+        dispatched++;
+        continue;
+      }
+      if( task->task_type==FD_SCHED_TT_BLOCK_END ) ended = 1;
+      lthash_drive_task( sched, task, ctx );
+      continue;
+    }
+    if( fd_sched_chain_next( sched, next )>0 ) {
+      FD_TEST( next->exec_idx==tile && next->pos==cnt && cnt<FD_SCHED_CHAIN_MAX && fd_sched_get_txn( sched, next->txn_idx )->payload[ 2 ]==next_tag++ );
+      fd_sched_chain_joined( sched, next, 1 );
+      idx[ cnt++ ] = next->txn_idx;
+      continue;
+    }
+    if( done==cnt ) continue;
+    if( abandon && next_tag>=10UL ) {
+      FD_TEST( cnt-done==3UL );
+      fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
+      FD_TEST( !fd_sched_chain_next( sched, next ) );
+      for( ; done<cnt; done++ ) {
+        FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
+        FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx[ done ], tile, NULL ) );
+      }
+      FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
+      FD_TEST( fd_sched_is_drained( sched ) );
+      delete_sched( sched );
+      return;
+    }
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx[ done++ ], tile, NULL ) );
+  }
+  FD_TEST( next_tag==txn_cnt && dispatched==2UL ); /* the second chain begins where the first was full */
+  delete_sched( sched );
+}
+
 static void
 test_chains( void ) {
-  /* All plain: 2 goes with 1, and 3, which 1 releases as well, is left
-     to another tile.  4 waits for both.  7 cannot come
-     along because 6 is still on its tile. */
-  run_chain_case( (ulong const[ 8 ]){ 0 }, (int const[ 8 ][ 8 ]){ {0}, { -2 }, {0}, { -4, -5 } } );
+  ulong stats[ 3 ] = {0};
+  for( ulong seed=0UL; seed<150UL; seed++ ) run_chain_ahead_case( seed, 1UL+seed%3UL, stats );
+  FD_LOG_NOTICE(( "chains: %lu transactions given to a tile at work, %lu too late, the longest chain has %lu", stats[ 0 ], stats[ 1 ], stats[ 2 ] ));
+  FD_TEST( stats[ 0 ]>=1000UL && stats[ 1 ]>=100UL && stats[ 2 ]>=5UL );
+  run_chain_ahead_case( 1UL, 0UL, stats );
+  run_chain_ahead_limit_case( 0 );
+  run_chain_ahead_limit_case( 1 );
+
+  /* What goes along at once.  Plain ones never do. */
+  run_chain_case( (ulong const[ 8 ]){ 0 }, (int const[ 8 ][ 8 ]){ {0} } );
   /* Fast ones take whatever is ready */
   run_chain_case( (ulong const[ 8 ]){ 0, 1, 1, 1, 1, 1, 1, 1 }, (int const[ 8 ][ 8 ]){ {0}, { 2, 3, 4, 5 }, {0}, {0}, {0}, {0}, {0}, {0} } );
-  /* Both kinds in one chain: 3 is fast and goes before 2, so what then
-     waits for 2 does not come along */
-  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 1, 0, 1, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, { 3 }, { -4, 5 } } );
+  /* Both kinds in one chain: 5 is fast, and by then 7 waits for nothing
+     else */
+  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 1, 0, 1, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, {0}, {0}, {0}, {0}, { -7 } } );
   /* A class that is tried takes no others and joins no others */
-  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 0, 77, 77, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, { -2 }, {0}, {0}, { 5 }, {0}, {0}, {0} } );
+  run_chain_case( (ulong const[ 8 ]){ 0, 0, 0, 0, 77, 77, 0, 0 }, (int const[ 8 ][ 8 ]){ {0}, {0}, {0}, {0}, { 5 }, {0}, {0}, {0} } );
 }
 
 /* A subtraction batch and the transaction in flight with it land in

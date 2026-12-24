@@ -294,6 +294,24 @@ fd_topo_obj_callbacks_t fd_obj_cb_execrp_result = {
   .align     = execrp_result_align,
 };
 
+static ulong
+execrp_chain_footprint( fd_topo_t const *     topo,
+                        fd_topo_obj_t const * obj ) {
+  return VAL("execrp_tile_cnt")*sizeof(fd_execrp_chain_t);
+}
+
+static ulong
+execrp_chain_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                    fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return alignof(fd_execrp_chain_t);
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_execrp_chain = {
+  .name      = "execrp_chain",
+  .footprint = execrp_chain_footprint,
+  .align     = execrp_chain_align,
+};
+
 fd_topo_run_tile_t
 fdctl_tile_run( fd_topo_tile_t const * tile );
 

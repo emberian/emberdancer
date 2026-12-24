@@ -1130,6 +1130,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="SchedTxnIdleDurationNanos" source="ticks" summary="Time the replay scheduler had no transaction in flight" />
     <counter name="SchedTxnParsed" summary="Transactions the replay pipeline has parsed" />
     <counter name="SchedTxnExecuted" summary="Transactions the replay pipeline has executed" />
+    <counter name="SchedTxnChained" summary="Transactions handed to an execrp tile while it still executed what they wait for" />
+    <counter name="SchedTxnChainMissed" summary="Transactions offered to an execrp tile that had just finished what they wait for" />
     <counter name="SchedTxnSignatureVerified" summary="Transactions the replay pipeline has sigverified" />
     <counter name="SchedTxnPohMixed" summary="Transactions the replay pipeline has performed PoH mixin on" />
     <counter name="SchedTxnDone" summary="Transactions that were fully replayed" />
@@ -1895,14 +1897,14 @@ deliberate exception with lint-allow="<rule id>")
 </enum>
 
 <enum name="ExecrpTaskType">
-    <int value="0" name="TxnExec" label="Transaction execution" />
+    <int value="0" name="TxnExec" label="Transaction execution, of one or of a chain of dependent transactions" />
     <int value="1" name="TxnSigverify" label="Transaction signature verification" />
     <int value="2" name="PohHash" label="PoH hashing" />
     <int value="3" name="LthashSub" label="Out-of-band lthash batches on the parent fork" />
     <int value="4" name="LthashAdd" label="Out-of-band lthash batches on the block's fork" />
     <int value="5" name="CertVerify" label="Alpenglow footer certificate verification" />
     <int value="6" name="Rewards" label="Alpenglow footer vote rewards" />
-    <int value="7" name="TxnChain" label="Execution of a chain of dependent transactions" />
+    <int value="7" name="TxnChain" deprecated="true" label="Execution of a chain of dependent transactions" />
 </enum>
 
 <enum name="VmRegime">

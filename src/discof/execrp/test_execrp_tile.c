@@ -17,6 +17,7 @@
 #include "../../choreo/votor/fd_vote_serde.h"
 #include "../../util/tmpl/fd_unit_test.c"
 #include <unistd.h>
+#include <pthread.h>
 
 #define MAX_LIVE_SLOTS   32
 #define MAX_TXN_PER_SLOT 32
@@ -130,6 +131,11 @@ test_env_create( void ) {
   FD_TEST( result_mem );
   fd_topo_obj_t * result_obj = test_topo_obj_laddr( topo, "execrp_result", "execrp", result_mem );
   FD_TEST( fd_pod_insertf_ulong( topo->props, result_obj->id, "execrp_result" ) );
+
+  void * chain_mem = fd_wksp_alloc_laddr( env->mini->wksp, alignof(fd_execrp_chain_t), sizeof(fd_execrp_chain_t), TOPO_TAG );
+  FD_TEST( chain_mem );
+  fd_topo_obj_t * chain_obj = test_topo_obj_laddr( topo, "execrp_chain", "execrp", chain_mem );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, chain_obj->id, "execrp_chain" ) );
 
   topo_tile->execrp.accdb_obj_id     = accdb_obj->id;
   topo_tile->execrp.progcache_obj_id = progcache_obj->id;
@@ -550,12 +556,11 @@ test_execrp_run_alts( test_env_t * env,
 
   ulong in_chunk = env->execrp->replay_in->chunk0;
   fd_execrp_txn_exec_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
-  fd_memset( in_msg, 0, sizeof(fd_execrp_txn_exec_msg_t) );
-  in_msg->bank_idx        = env->bank_idx;
-  in_msg->txn_idx         = txn_idx;
-  in_msg->capture_txn_idx = txn_idx;
-  in_msg->want_alts       = want_alts;
-  fd_memcpy( in_msg->txn, txn, sizeof(fd_txn_p_t) );
+  in_msg->bank_idx = env->bank_idx;
+  fd_execrp_chain_t * chain = env->execrp->chain;
+  chain->ele[ 0 ] = (fd_execrp_chain_txn_t){ .txn_idx=txn_idx, .capture_txn_idx=txn_idx, .want_alts=want_alts };
+  chain->txn[ 0 ] = *txn;
+  fd_execrp_chain_open( chain, 1UL );
   test_poison_out( env );
 
   fd_stem_context_t stem[1];
@@ -568,6 +573,7 @@ test_execrp_run_alts( test_env_t * env,
   FD_TEST( out_msg->txn_exec->txn_idx==txn_idx );
   FD_TEST( out_msg->txn_exec->slot==bank->f.slot );
   FD_TEST( out_msg->txn_exec->alt_writable_cnt==alt_writable_cnt );
+  FD_TEST( chain->state==( 1UL|FD_EXECRP_CHAIN_CLOSED ) );
   return out_msg;
 }
 
@@ -1109,6 +1115,113 @@ FD_UNIT_TEST( execrp_simple_ok ) {
   FD_TEST( env->execrp->runtime->metrics.cpi_cum==0UL );
 
   test_env_destroy( env );
+}
+
+/* Three transactions of one payer go to the tile together, and are
+   executed and reported in order. */
+
+FD_UNIT_TEST( execrp_chain ) {
+  test_env_t * env  = test_env_create();
+  fd_bank_t *  bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_pubkey_t fee_payer = { .ul = { 0x1111UL } };
+  fd_pubkey_t recipient = { .ul = { 0x2222UL } };
+  test_bank_set_last_fee( env, bank, 5000UL );
+  test_fund_account( env, &fee_payer, 1000000000UL );
+  test_fund_account( env, &recipient, 1UL );
+
+  fd_execrp_chain_t * chain = env->execrp->chain;
+  ulong sum = 0UL;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    test_build_system_transfer_txn( &chain->txn[ i ], bank, fee_payer, recipient, 1000000UL+i );
+    chain->ele[ i ] = (fd_execrp_chain_txn_t){ .txn_idx=50UL+i, .index_in_slot=i };
+    sum += 1000000UL+i;
+  }
+  fd_execrp_chain_open( chain, 2UL );
+  FD_TEST( fd_execrp_chain_push( chain, 2UL ) );
+
+  ulong in_chunk = env->execrp->replay_in->chunk0;
+  fd_execrp_txn_exec_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
+  in_msg->bank_idx = env->bank_idx;
+  fd_stem_context_t stem[1];
+  FD_TEST( !returnable_frag( env->execrp, env->execrp->replay_in->idx, 0UL, (FD_EXECRP_TT_TXN_EXEC<<32) | env->execrp->tile_idx, in_chunk,
+                             sizeof(fd_execrp_txn_exec_msg_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ), test_stem( env->execrp, stem ) ) );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    fd_execrp_task_done_msg_t const * out_msg = test_assert_out_msg( env, i, FD_EXECRP_TT_TXN_EXEC );
+    FD_TEST( out_msg->txn_exec->txn_idx==50UL+i );
+    FD_TEST( out_msg->txn_exec->is_committable && out_msg->txn_exec->txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  }
+  FD_TEST( stem->seqs[ env->execrp->execrp_replay_out->idx ]==3UL );
+  FD_TEST( chain->state==( 3UL|FD_EXECRP_CHAIN_CLOSED ) );
+  FD_TEST( !fd_execrp_chain_push( chain, 3UL ) );
+  FD_TEST( test_read_lamports( env, &fee_payer )==1000000000UL-3UL*5000UL-sum );
+  FD_TEST( test_read_lamports( env, &recipient )==1UL+sum );
+  test_env_destroy( env );
+}
+
+/* Replay adds while the tile executes, on two threads.  The tile sees
+   every transaction that was taken, filled in and in order, and none that
+   was not; replay reuses the chain once it has heard of the last one. */
+
+struct test_race {
+  fd_execrp_chain_t * chain;
+  ulong               round __attribute__((aligned(128))); /* chains opened */
+  ulong               done  __attribute__((aligned(128))); /* transactions reported */
+  ulong               sum;
+};
+typedef struct test_race test_race_t;
+
+#define TEST_RACE_ROUND_CNT (200000UL)
+
+static void *
+test_race_tile( void * arg ) {
+  test_race_t * r = arg;
+  for( ulong round=1UL; round<=TEST_RACE_ROUND_CNT; round++ ) {
+    while( __atomic_load_n( &r->round, __ATOMIC_ACQUIRE )!=round ) FD_SPIN_PAUSE();
+    ulong cnt = 0UL;
+    int   more;
+    do {
+      ulong val = r->chain->ele[ cnt ].txn_idx;
+      if( FD_UNLIKELY( val!=(round<<8|cnt) ) ) FD_LOG_ERR(( "round %lu: transaction %lu is %lx", round, cnt, val ));
+      r->sum += val;
+      cnt++;
+      more = fd_execrp_chain_more( r->chain, cnt );
+      FD_ATOMIC_FETCH_AND_ADD( &r->done, 1UL );
+    } while( more );
+  }
+  return NULL;
+}
+
+FD_UNIT_TEST( execrp_chain_race ) {
+  test_race_t r[ 1 ]; memset( r, 0, sizeof(test_race_t) );
+  r->chain = aligned_alloc( alignof(fd_execrp_chain_t), sizeof(fd_execrp_chain_t) );
+  FD_TEST( r->chain );
+  memset( r->chain, 0, sizeof(fd_execrp_chain_t) );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 17U, 0UL ) );
+  pthread_t thread;
+  FD_TEST( !pthread_create( &thread, NULL, test_race_tile, r ) );
+  ulong given = 0UL, sum = 0UL, late = 0UL, joined = 0UL;
+  for( ulong round=1UL; round<=TEST_RACE_ROUND_CNT; round++ ) {
+    ulong cnt = 1UL+fd_rng_ulong_roll( rng, 3UL );
+    for( ulong i=0UL; i<cnt; i++ ) { r->chain->ele[ i ].txn_idx = round<<8|i; sum += round<<8|i; }
+    fd_execrp_chain_open( r->chain, cnt );
+    __atomic_store_n( &r->round, round, __ATOMIC_RELEASE );
+    while( cnt<8UL ) {
+      for( ulong spin=fd_rng_ulong_roll( rng, 32UL ); spin; spin-- ) FD_SPIN_PAUSE();
+      r->chain->ele[ cnt ].txn_idx = round<<8|cnt;
+      if( !fd_execrp_chain_push( r->chain, cnt ) ) { late++; break; }
+      sum += round<<8|cnt;
+      cnt++;
+      joined++;
+    }
+    given += cnt;
+    while( __atomic_load_n( &r->done, __ATOMIC_ACQUIRE )!=given ) FD_SPIN_PAUSE();
+    FD_TEST( r->chain->state==( cnt|FD_EXECRP_CHAIN_CLOSED ) );
+  }
+  FD_TEST( !pthread_join( thread, NULL ) );
+  FD_TEST( r->sum==sum );
+  FD_LOG_NOTICE(( "%lu joined a chain at work, %lu came too late", joined, late ));
+  FD_TEST( joined && late );
+  free( r->chain );
 }
 
 FD_UNIT_TEST( execrp_simple_fee_payer_fail ) {

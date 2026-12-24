@@ -10,7 +10,7 @@
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
 
 /* Exec tile task types. */
-#define FD_EXECRP_TT_TXN_EXEC      (1UL) /* Transaction execution. */
+#define FD_EXECRP_TT_TXN_EXEC      (1UL) /* Execution of the transactions in the tile's fd_execrp_chain_t.  Answered with a message for each. */
 #define FD_EXECRP_TT_TXN_SIGVERIFY (2UL) /* Transaction sigverify. */
 #define FD_EXECRP_TT_POH_HASH      (3UL) /* PoH hashing. */
 #define FD_EXECRP_TT_LTHASH_SUB    (4UL) /* Hash accounts as they are in the parent bank's fork. */
@@ -18,40 +18,57 @@
 #define FD_EXECRP_TT_CERT_VERIFY   (6UL) /* Alpenglow footer cert verify. */
 #define FD_EXECRP_TT_REWARDS       (7UL) /* Alpenglow footer vote rewards, one slice of the signers. */
 
-#define FD_EXECRP_TT_TXN_CHAIN     (8UL) /* Transactions that wait for each other, in order.  They are in the tile's fd_exec_fission_chain_t.  Answered with a TXN_EXEC message for each. */
-
 /* Sent from the replay tile to the exec tiles.  These describe one of
    several types of tasks for an exec tile.  An idx to the bank in the
    bank pool must be sent over because the key of the bank will change
    as FEC sets are processed. */
 
 struct fd_execrp_txn_exec_msg {
-  ulong      bank_idx;
-  ulong      txn_idx;
-  fd_txn_p_t txn[ 1 ];
-
-  /* Used currently by solcap to maintain ordering of messages
-     this will change to using txn sigs eventually */
-  ulong      capture_txn_idx;
-
-  /* FEC-set merkle root at dispatch time. */
-  uchar      fec_merkle_root[ 32 ];
-
-  /* 0-indexed position of this transaction within its block. */
-  ulong      index_in_slot;
-
-  /* Non-zero asks the exec tile to leave the transaction's expanded
-     writable address lookup table accounts in its result entry. */
-  int        want_alts;
+  ulong bank_idx;
 };
 typedef struct fd_execrp_txn_exec_msg fd_execrp_txn_exec_msg_t;
 
-struct fd_execrp_txn_chain_msg {
-  ulong bank_idx;
-  ulong cnt;
+/* The transactions for an exec tile, in shared memory that belongs to
+   the tile, for it to execute in order.  There is one, or some that wait
+   for each other.  Replay fills in the first ones and opens the chain
+   while the tile has no transactions, and then publishes TXN_EXEC.  From
+   then on it can add more, until the tile finds that it has executed all
+   there are and closes the chain.  The tile does that before it reports
+   the last one, so once replay has heard of all that it put in, the chain
+   is its own again. */
+
+#define FD_EXECRP_CHAIN_MAX    (128UL)
+#define FD_EXECRP_CHAIN_CLOSED (1UL<<63)
+
+struct fd_execrp_chain_txn {
+  ulong txn_idx;
+
+  /* 0-indexed position of this transaction within its block. */
+  ulong index_in_slot;
+
+  /* Used currently by solcap to maintain ordering of messages
+     this will change to using txn sigs eventually */
+  ulong capture_txn_idx;
+
+  /* FEC-set merkle root at dispatch time. */
   uchar fec_merkle_root[ 32 ];
+
+  /* Non-zero asks the exec tile to leave the transaction's expanded
+     writable address lookup table accounts in its result entry. */
+  int   want_alts;
+
+  /* Non-zero if it may be on a kept path (fd_exec_fission.h), along with
+     those next to it.  Replay does not add such transactions later. */
+  int   on_path;
 };
-typedef struct fd_execrp_txn_chain_msg fd_execrp_txn_chain_msg_t;
+typedef struct fd_execrp_chain_txn fd_execrp_chain_txn_t;
+
+struct __attribute__((aligned(128))) fd_execrp_chain {
+  ulong                 state __attribute__((aligned(128))); /* how many there are, and FD_EXECRP_CHAIN_CLOSED */
+  fd_execrp_chain_txn_t ele[ FD_EXECRP_CHAIN_MAX ] __attribute__((aligned(128)));
+  fd_txn_p_t            txn[ FD_EXECRP_CHAIN_MAX ];
+};
+typedef struct fd_execrp_chain fd_execrp_chain_t;
 
 /* A sigverify task carries up to FD_EXECRP_SIGVERIFY_SIG_PARA
    consecutive transactions of one bank, whose signatures fill the
@@ -87,8 +104,7 @@ struct fd_execrp_cert_verify_msg {
 };
 typedef struct fd_execrp_cert_verify_msg fd_execrp_cert_verify_msg_t;
 
-/* This is the largest power of two at which the LtHash task still fits
-   the task union below. */
+/* This many addresses are smaller than the sigverify task. */
 
 #define FD_EXECRP_LTHASH_BATCH_MAX (128UL)
 
@@ -109,7 +125,6 @@ typedef struct fd_execrp_rewards_msg fd_execrp_rewards_msg_t;
 
 union fd_execrp_task_msg {
   fd_execrp_txn_exec_msg_t      txn_exec;
-  fd_execrp_txn_chain_msg_t     txn_chain;
   fd_execrp_txn_sigverify_msg_t txn_sigverify;
   fd_execrp_poh_hash_msg_t      poh_hash;
   fd_execrp_cert_verify_msg_t   cert_verify;
@@ -119,8 +134,7 @@ union fd_execrp_task_msg {
 
 typedef union fd_execrp_task_msg fd_execrp_task_msg_t;
 
-FD_STATIC_ASSERT( sizeof(fd_execrp_lthash_msg_t) <=sizeof(fd_execrp_txn_exec_msg_t), execrp_lthash_msg_sz  );
-FD_STATIC_ASSERT( sizeof(fd_execrp_rewards_msg_t)<=sizeof(fd_execrp_txn_exec_msg_t), execrp_rewards_msg_sz );
+FD_STATIC_ASSERT( sizeof(fd_execrp_task_msg_t)==sizeof(fd_execrp_txn_sigverify_msg_t), execrp_task_msg_sz );
 
 /* Sent from exec tiles to the replay tile, notifying the replay tile
    that a task has been completed.  That is, if the task has any
@@ -248,6 +262,35 @@ typedef struct fd_execrp_result fd_execrp_result_t;
 FD_STATIC_ASSERT( sizeof(fd_execrp_result_t)==sizeof(fd_lthash_value_t), execrp_result_sz );
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_execrp_chain_open is for replay, when the first cnt transactions
+   are filled in, before it publishes TXN_EXEC. */
+static inline void
+fd_execrp_chain_open( fd_execrp_chain_t * chain,
+                      ulong               cnt ) {
+  __atomic_store_n( &chain->state, cnt, __ATOMIC_RELEASE );
+}
+
+/* fd_execrp_chain_push is for replay, when transaction cnt is filled in
+   and there have been cnt before it.  Returns 0 if the tile has closed
+   the chain: it will not look at this one. */
+static inline int
+fd_execrp_chain_push( fd_execrp_chain_t * chain,
+                      ulong               cnt ) {
+  ulong expected = cnt;
+  return __atomic_compare_exchange_n( &chain->state, &expected, cnt+1UL, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
+}
+
+/* fd_execrp_chain_more is for the tile, when it has executed cnt
+   transactions and not yet reported the last of them.  Returns 1 if there
+   is another one.  Otherwise closes the chain and returns 0. */
+static inline int
+fd_execrp_chain_more( fd_execrp_chain_t * chain,
+                      ulong               cnt ) {
+  ulong expected = cnt;
+  if( FD_LIKELY( __atomic_load_n( &chain->state, __ATOMIC_ACQUIRE )!=cnt ) ) return 1;
+  return !__atomic_compare_exchange_n( &chain->state, &expected, cnt|FD_EXECRP_CHAIN_CLOSED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE );
+}
 
 FD_FN_CONST static inline ulong
 fd_execrp_lthash_msg_sz( ulong cnt ) {

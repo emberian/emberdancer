@@ -1723,6 +1723,15 @@ fd_rdisp_has_next_ready( fd_rdisp_t const *     disp,
          ( !unstaged_txn_ll_is_empty( block->ll, disp->pool ) || !ustlt_dlist_is_empty( block->ustlt_created, disp->ustlt_pool ) );
 }
 
+int
+fd_rdisp_has_next_ready_txn( fd_rdisp_t const *   disp,
+                             FD_RDISP_BLOCK_TAG_T schedule_block ) {
+  if( FD_LIKELY( !fd_rdisp_has_next_ready( disp, schedule_block ) ) ) return 0;
+  fd_rdisp_blockinfo_t const * block = block_map_ele_query_const( disp->blockmap, &schedule_block, NULL, disp->block_pool );
+  FD_TEST( block->staged );
+  return !EDGE_IS_PTXN( disp->lanes[ block->staging_lane ].pending->txn_idx );
+}
+
 ulong
 fd_rdisp_get_next_ready( fd_rdisp_t           * disp,
                          FD_RDISP_BLOCK_TAG_T   schedule_block ) {
