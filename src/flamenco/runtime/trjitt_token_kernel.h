@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-/* Written by scripts/token_kernel_c.py from Trjitt/Decompile/TokenKernel.lean. Do not edit.
+/* Written by scripts/kernel_c.py from Trjitt/Decompile/TokenKernel.lean. Do not edit.
  * What the answers mean is `transfer_instr` and `checked_instr` in Trjitt/Decompile/VerifiedTokenFastPath.lean. */
 #ifndef TRJITT_TOKEN_KERNEL_H
 #define TRJITT_TOKEN_KERNEL_H
