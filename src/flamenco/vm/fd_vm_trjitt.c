@@ -1934,6 +1934,12 @@ struct fd_vm_trjitt_inv {
 };
 typedef struct fd_vm_trjitt_inv fd_vm_trjitt_inv_t;
 
+/* In halt_pc when native code starts: it may answer the four memory
+   syscalls itself, without this file (TRJITT_HOST_ANSWER_MEM in
+   trjitt_host.h).  A library without that ignores it.  What these
+   calls cost then counts as instructions in fd_vm_t::ic. */
+#define FD_TRJITT_ANSWER_MEM (ULONG_MAX-1UL)
+
 FD_STATIC_ASSERT( offsetof(fd_vm_trjitt_inv_t, ctx)==0UL, inv_ctx_at_offset_0 );
 
 #if defined(__x86_64__)
@@ -2894,7 +2900,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.rodata_vaddr       = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
   inv.ctx.syscall_trampoline = trjitt_syscall_callback;
   inv.ctx.user_data          = NULL; /* Reserved for trjitt_host_enable_inline_mem! */
-  inv.ctx.halt_pc            = 0UL;
+  inv.ctx.halt_pc            = inv.mem_direct ? FD_TRJITT_ANSWER_MEM : 0UL;
   inv.ctx.stack_wptr         = stack_ptr;
   inv.ctx.stack_wlen         = stack_open;
   inv.ctx.heap_wptr          = heap_ptr;
