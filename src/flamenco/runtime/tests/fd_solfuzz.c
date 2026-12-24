@@ -90,7 +90,7 @@ jit_setup( fd_progcache_join_t const * progcache ) {
   if( !lib || !*lib ) return NULL;
   char const * mode = getenv( "EMBERDANCER_VM_MODE" );
   if( mode && *mode && strcmp( mode, "tiered" ) ) {
-    fd_vm_trjitt_init_from_env();
+    if( FD_UNLIKELY( fd_vm_trjitt_init_from_env() ) ) FD_LOG_ERR(( "the trjitt library %s does not work", lib ));
     return NULL;
   }
   char const * threads = getenv( "EMBERDANCER_JIT_WORKERS" );

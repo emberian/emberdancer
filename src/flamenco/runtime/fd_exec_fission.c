@@ -491,16 +491,14 @@ fission_priv_new( ulong w ) {
   return p;
 }
 
-/* The pool's engine, or NULL if there is no usable library. */
+/* The pool's engine, or NULL if there is no memory for it. */
 static fission_t *
 fission_acquire( fd_exec_wave_pool_t * pool ) {
-  static int unusable; /* the caller of a pool is one thread, and a second look would say the same */
   fission_t * f = fd_exec_wave_pool_ext( pool, FD_EXEC_WAVE_EXT_FISSION );
   if( FD_LIKELY( f ) ) return f;
-  if( unusable ) return NULL;
 
   fission_lib_t lib;
-  if( FD_UNLIKELY( !fission_load_lib( &lib, NULL ) ) ) { unusable = 1; return NULL; }
+  fission_load_lib( &lib, NULL );
   f = calloc( 1UL, sizeof(fission_t) );
   if( FD_UNLIKELY( !f ) ) return NULL;
   f->pool       = pool;
@@ -3476,7 +3474,7 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
   if( FD_UNLIKELY( !tile ) ) return NULL;
   tile->tile_idx = tile_idx;
   fission_t * f = tile->f;
-  if( FD_UNLIKELY( !fission_load_lib( &f->lib, lib_path ) ) ) return NULL;
+  fission_load_lib( &f->lib, lib_path );
   f->lib.path_attach( (void const * *)FISSION_CALLS_ADDR );
   f->shm        = shm;
   f->tab_seed   = shm->seed;
@@ -3703,7 +3701,7 @@ fd_exec_fission_recorder_new( fd_exec_fission_shm_t * shm,
   fd_exec_fission_recorder_t * r = calloc( 1UL, sizeof(fd_exec_fission_recorder_t) );
   if( FD_UNLIKELY( !r ) ) return NULL;
   fission_t * f = r->f;
-  if( FD_UNLIKELY( !fission_load_lib( &f->lib, NULL ) ) ) return NULL;
+  fission_load_lib( &f->lib, NULL );
   r->code   = code;
   f->shm    = shm;
   f->store  = f->lib.store_new();

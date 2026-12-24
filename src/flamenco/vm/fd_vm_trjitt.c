@@ -1140,13 +1140,11 @@ trjitt_bg_worker_main( void * arg ) {
   trjitt_pin_bg_worker_off_exec_cpu( worker_idx );
 #endif
 
-  if( g_trjitt.fn_lean_init_thread ) {
-    g_trjitt.fn_lean_init_thread();
-  }
+  g_trjitt.fn_lean_init_thread();
   /* Worker 0 warms Lean's runtime & internal Task Manager pool AFTER moving off
      the validator's execution CPU so Lean's worker threads inherit the background
      CPU affinity mask! */
-  if( worker_idx == 0UL && g_trjitt.fn_lean_abi_ver ) {
+  if( worker_idx == 0UL ) {
     (void)g_trjitt.fn_lean_abi_ver();
   }
 
@@ -1266,9 +1264,7 @@ trjitt_bg_worker_main( void * arg ) {
     pthread_mutex_unlock( &g_trjitt.q_lock );
   }
 
-  if( g_trjitt.fn_lean_fini_thread ) {
-    g_trjitt.fn_lean_fini_thread();
-  }
+  g_trjitt.fn_lean_fini_thread();
   return NULL;
 }
 
@@ -1323,49 +1319,44 @@ trjitt_init_once( void ) {
 }
 
 /* Loads the JIT library (or finds it linked into the process) and
-   resolves its interface.  Returns 0 on failure (logged). */
-static int
+   resolves its interface.  Only for who asked for native code: a library
+   that is not there or does not fit ends the process, which would
+   otherwise go on as something else than what was asked for. */
+static void
 trjitt_load_lib( char const * lib_path ) {
-  if( g_trjitt.lib_loaded ) return 1;
+  if( g_trjitt.lib_loaded ) return;
 
-  void * handle = NULL;
+  char const * name   = lib_path && *lib_path ? lib_path : "(linked in)";
+  void *       handle = RTLD_DEFAULT;
   if( lib_path && *lib_path ) {
     handle = dlopen( lib_path, RTLD_NOW | RTLD_LOCAL );
-    if( FD_UNLIKELY( !handle ) ) {
-      FD_LOG_WARNING(( "fd_vm_trjitt: dlopen('%s') failed (%s)", lib_path, dlerror() ));
-      return 0;
-    }
-  } else if( dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) != NULL ) {
-    handle = RTLD_DEFAULT;
-  } else {
-    FD_LOG_WARNING(( "fd_vm_trjitt: no JIT library given" ));
-    return 0;
+    if( FD_UNLIKELY( !handle ) ) FD_LOG_ERR(( "cannot load the trjitt library: dlopen(%s) failed (%s)", lib_path, dlerror() ));
+  } else if( FD_UNLIKELY( !dlsym( RTLD_DEFAULT, "trjitt_host_exec" ) ) ) {
+    FD_LOG_ERR(( "native code was asked for, and there is no trjitt library" ));
   }
 
-  int syms_ok =
-    trjitt_load_sym( &g_trjitt.fn_ctx_size,          sizeof(g_trjitt.fn_ctx_size),          handle, "trjitt_host_ctx_size"                ) &&
-    trjitt_load_sym( &g_trjitt.fn_compile_reg,       sizeof(g_trjitt.fn_compile_reg),       handle, "trjitt_host_compile_with_registries" ) &&
-    trjitt_load_sym( &g_trjitt.fn_exec,              sizeof(g_trjitt.fn_exec),              handle, "trjitt_host_exec"                    ) &&
-    trjitt_load_sym( &g_trjitt.fn_free,              sizeof(g_trjitt.fn_free),              handle, "trjitt_host_free"                    ) &&
-    trjitt_load_sym( &g_trjitt.fn_code_len,          sizeof(g_trjitt.fn_code_len),          handle, "trjitt_host_code_len"                ) &&
-    trjitt_load_sym( &g_trjitt.fn_code_ptr,          sizeof(g_trjitt.fn_code_ptr),          handle, "trjitt_host_code_ptr"                ) &&
-    trjitt_load_sym( &g_trjitt.fn_active_preset,     sizeof(g_trjitt.fn_active_preset),     handle, "trjitt_host_active_preset"           ) &&
-    trjitt_load_sym( &g_trjitt.fn_enable_inline_mem, sizeof(g_trjitt.fn_enable_inline_mem), handle, "trjitt_host_enable_inline_mem"       );
-
-  (void)trjitt_load_sym( &g_trjitt.fn_fn_ptr,           sizeof(g_trjitt.fn_fn_ptr),           handle, "trjitt_host_fn_ptr"       );
-  (void)trjitt_load_sym( &g_trjitt.fn_lean_init_thread, sizeof(g_trjitt.fn_lean_init_thread), handle, "lean_initialize_thread"   );
-  (void)trjitt_load_sym( &g_trjitt.fn_lean_fini_thread, sizeof(g_trjitt.fn_lean_fini_thread), handle, "lean_finalize_thread"     );
-  (void)trjitt_load_sym( &g_trjitt.fn_lean_abi_ver,     sizeof(g_trjitt.fn_lean_abi_ver),     handle, "lean_svm_jit_abi_version" );
-
-  if( FD_UNLIKELY( !syms_ok || g_trjitt.fn_ctx_size() != sizeof(TrjittNativeCtx) ) ) {
-    FD_LOG_WARNING(( "fd_vm_trjitt: ABI mismatch or missing symbol in '%s'", lib_path ? lib_path : "RTLD_DEFAULT" ));
-    if( handle != RTLD_DEFAULT ) dlclose( handle );
-    return 0;
-  }
+#define LOAD( field, sym ) do {                                                                                                     \
+    if( FD_UNLIKELY( !trjitt_load_sym( &g_trjitt.field, sizeof(g_trjitt.field), handle, (sym) ) ) )                                 \
+      FD_LOG_ERR(( "this program needs another trjitt library: %s has no %s", name, (sym) ));                                       \
+  } while(0)
+  LOAD( fn_ctx_size,          "trjitt_host_ctx_size"                );
+  LOAD( fn_compile_reg,       "trjitt_host_compile_with_registries" );
+  LOAD( fn_exec,              "trjitt_host_exec"                    );
+  LOAD( fn_free,              "trjitt_host_free"                    );
+  LOAD( fn_code_len,          "trjitt_host_code_len"                );
+  LOAD( fn_code_ptr,          "trjitt_host_code_ptr"                );
+  LOAD( fn_active_preset,     "trjitt_host_active_preset"           );
+  LOAD( fn_enable_inline_mem, "trjitt_host_enable_inline_mem"       );
+  LOAD( fn_fn_ptr,            "trjitt_host_fn_ptr"                  );
+  LOAD( fn_lean_init_thread,  "lean_initialize_thread"              );
+  LOAD( fn_lean_fini_thread,  "lean_finalize_thread"                );
+  LOAD( fn_lean_abi_ver,      "lean_svm_jit_abi_version"            );
+#undef LOAD
+  if( FD_UNLIKELY( g_trjitt.fn_ctx_size()!=sizeof(TrjittNativeCtx) ) )
+    FD_LOG_ERR(( "this program needs another trjitt library: the context of %s has %lu bytes, here it has %lu", name, (ulong)g_trjitt.fn_ctx_size(), sizeof(TrjittNativeCtx) ));
 
   g_trjitt.dl_handle  = handle;
   g_trjitt.lib_loaded = 1;
-  return 1;
 }
 
 static void
@@ -2864,7 +2855,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   uchar * heap_ptr  = v->heap;
 
   /* NULL for lazy and compact code: see trjitt_exec_prog */
-  if( !direct_fn && g_trjitt.fn_fn_ptr ) direct_fn = g_trjitt.fn_fn_ptr( prog );
+  if( !direct_fn ) direct_fn = g_trjitt.fn_fn_ptr( prog );
   ulong const jstack_sz = direct_fn ? FD_TRJITT_JSTACK_SZ : FD_TRJITT_JSTACK_LIB_SZ;
 
   ulong const saved_stack_haddr = v->region_haddr[ FD_VM_STACK_REGION ];
@@ -3694,7 +3685,7 @@ trjitt_probe_frames( uint32_t flags0,
   uchar * jstack = trjitt_mmap_jstack( FD_TRJITT_JSTACK_LIB_SZ );
   uchar * top    = jstack + FD_TRJITT_JSTACK_LIB_SZ;
   uchar * stack  = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
-  int     ok     = jstack && stack && g_trjitt.fn_fn_ptr;
+  int     ok     = jstack && stack;
   ulong   used[ 8 ][ FD_VM_MAX_CALL_DEPTH ];
   ulong const n_max = FD_VM_MAX_CALL_DEPTH - 1UL;
   for( uint variant = 0U; ok && variant < 8U; variant++ ) {
@@ -3790,7 +3781,7 @@ fd_vm_jitcode_compiler_t *
 fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
                        char const *               lib_path ) {
   pthread_once( &g_trjitt_once, trjitt_init_once );
-  if( FD_UNLIKELY( !trjitt_load_lib( lib_path ) ) ) return NULL;
+  trjitt_load_lib( lib_path );
 
   /* Native code is a function of the program, this library build and,
      potentially, the features of the CPU it was compiled on. */
@@ -3853,21 +3844,17 @@ fd_vm_trjitt_init( char const * lib_path,
   int err = 0;
   pthread_mutex_lock( &g_trjitt.sync_compile_lock );
   if( mode != FD_VM_TRJITT_MODE_INTERP ) {
-    if( FD_LIKELY( trjitt_load_lib( lib_path ) ) ) {
-      fd_vm_jitcode_compiler_t c = { .compile = trjitt_compiler_compile, .free = trjitt_compiler_free };
-      if( FD_LIKELY( fd_vm_trjitt_compiler_warm( &c ) ) ) {
-        g_trjitt.frame_base = c.frame_base;
-        g_trjitt.frame_sz   = c.frame_sz;
-        int const by_lib = mode == FD_VM_TRJITT_MODE_LAZY || mode == FD_VM_TRJITT_MODE_COMPACT;
+    trjitt_load_lib( lib_path );
+    fd_vm_jitcode_compiler_t c = { .compile = trjitt_compiler_compile, .free = trjitt_compiler_free };
+    if( FD_LIKELY( fd_vm_trjitt_compiler_warm( &c ) ) ) {
+      g_trjitt.frame_base = c.frame_base;
+      g_trjitt.frame_sz   = c.frame_sz;
+      int const by_lib = mode == FD_VM_TRJITT_MODE_LAZY || mode == FD_VM_TRJITT_MODE_COMPACT;
 #if defined(__x86_64__)
-        if( by_lib && !trjitt_probe_frames( trjitt_mode_to_flags( mode ), trjitt_mode_to_flags( mode ), &g_trjitt.frame_base, &g_trjitt.frame_sz ) ) g_trjitt.frame_sz = 0U;
+      if( by_lib && !trjitt_probe_frames( trjitt_mode_to_flags( mode ), trjitt_mode_to_flags( mode ), &g_trjitt.frame_base, &g_trjitt.frame_sz ) ) g_trjitt.frame_sz = 0U;
 #endif
-        if( mode == FD_VM_TRJITT_MODE_TIERED ) trjitt_start_workers( workers );
-        trjitt_prealloc_thread( by_lib ? FD_TRJITT_JSTACK_LIB_SZ : FD_TRJITT_JSTACK_SZ );
-      } else {
-        mode = FD_VM_TRJITT_MODE_INTERP;
-        err  = -1;
-      }
+      if( mode == FD_VM_TRJITT_MODE_TIERED ) trjitt_start_workers( workers );
+      trjitt_prealloc_thread( by_lib ? FD_TRJITT_JSTACK_LIB_SZ : FD_TRJITT_JSTACK_SZ );
     } else {
       mode = FD_VM_TRJITT_MODE_INTERP;
       err  = -1;

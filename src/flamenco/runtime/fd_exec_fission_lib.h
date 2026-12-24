@@ -271,9 +271,11 @@ FD_PROTOTYPES_BEGIN
 
 /* fission_load_lib finds the library's functions.  path is the library,
    or NULL for EMBERDANCER_SIM_LIB or else the one the JIT was loaded
-   from.  Returns 0 if there is none, or one of another version. */
+   from.  Only for who was asked to use kept paths or call traces: if
+   there is no library, or one of another version, the process ends.  To
+   go on without them would be to do something else than was asked for. */
 
-int
+void
 fission_load_lib( fission_lib_t * lib,
                   char const *    path );
 

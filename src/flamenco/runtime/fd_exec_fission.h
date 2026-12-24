@@ -295,8 +295,10 @@ fd_exec_fission_admitted( fd_exec_fission_admit_t * admit,
 /* Executor.  fd_exec_fission_tile_new loads the library at lib_path and
    gets all memory, before the tile enters its sandbox.  shm and the code
    are at the same addresses in all tiles that execute and record, the
-   latter executable.  Returns NULL if the library cannot be used.  With verify, the runtime executes every transaction
-   on a kept path as well, and a difference is fatal. */
+   latter executable.  A library of another version ends the process
+   (fission_load_lib).  Returns NULL if there is no memory.  With verify,
+   the runtime executes every transaction on a kept path as well, and a
+   difference is fatal. */
 
 struct fd_exec_fission_tile;
 typedef struct fd_exec_fission_tile fd_exec_fission_tile_t;

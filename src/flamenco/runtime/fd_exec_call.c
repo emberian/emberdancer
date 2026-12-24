@@ -307,7 +307,7 @@ call_load( void ) {
   g_call.recheck = s && *s ? fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ) : 1024UL;
   s = getenv( "EMBERDANCER_CALL_DUTY" );
   g_call.duty = s && *s ? fd_ulong_min( fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ), 100UL ) : CALL_DUTY;
-  if( FD_UNLIKELY( !fission_load_lib( &g_call.lib, NULL ) ) ) return;
+  fission_load_lib( &g_call.lib, NULL );
   g_call.programs = g_call.lib.store_new();
   pthread_t thread;
   if( FD_UNLIKELY( !g_call.programs || pthread_create( &thread, NULL, call_recorder_main, NULL ) ) ) {

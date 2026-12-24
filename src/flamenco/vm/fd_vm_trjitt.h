@@ -126,8 +126,10 @@ fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler );
 /* fd_vm_trjitt_init loads the library at lib_path (NULL: linked into
    the process) for private use in the given mode, with workers
    background compile threads in "tiered" mode.  Returns 0 on success or
-   if the mode is "interp", -1 if the library cannot be used, in which
-   case the process stays on the interpreter. */
+   if the mode is "interp".  A library that is not there or is not the
+   one this program was built for ends the process.  Returns -1 if it
+   does not work on this machine, in which case the process stays on the
+   interpreter. */
 int
 fd_vm_trjitt_init( char const * lib_path,
                    char const * mode_str,

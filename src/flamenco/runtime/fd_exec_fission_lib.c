@@ -23,25 +23,23 @@ fission_path_abi( void ) {
   return h;
 }
 
-/* path is the library, or NULL for the default */
-int
+void
 fission_load_lib( fission_lib_t * lib,
                   char const *    path ) {
   if( !path ) path = getenv( "EMBERDANCER_SIM_LIB" );
-  void *       handle = NULL;
+  void * handle = NULL;
   if( path && *path ) {
     handle = dlopen( path, RTLD_NOW|RTLD_LOCAL );
-    if( FD_UNLIKELY( !handle ) ) {
-      FD_LOG_WARNING(( "fd_exec_fission: dlopen(%s) failed (%s)", path, dlerror() ));
-      return 0;
-    }
+    if( FD_UNLIKELY( !handle ) ) FD_LOG_ERR(( "kept paths and call traces need a trjitt library: dlopen(%s) failed (%s)", path, dlerror() ));
   } else {
     handle = fd_vm_trjitt_lib_handle();
-    if( FD_UNLIKELY( !handle ) ) {
-      FD_LOG_WARNING(( "fd_exec_fission: no JIT library loaded and EMBERDANCER_SIM_LIB not set" ));
-      return 0;
-    }
+    if( FD_UNLIKELY( !handle ) ) FD_LOG_ERR(( "kept paths and call traces need a trjitt library: none is loaded, and EMBERDANCER_SIM_LIB is not set" ));
   }
+  /* Where the library lies that is in use, whoever loaded it */
+  Dl_info where[ 1 ] = {0};
+  void *  any = dlsym( handle, "trjitt_host_exec" );
+  if( FD_LIKELY( any && dladdr( any, where ) && where->dli_fname ) ) path = where->dli_fname;
+  if( !path || !*path ) path = "(linked in)";
   struct { char const * name; void * fn; } const sym[] = {
     { "trjitt_path_abi",                       &lib->path_abi          },
     { "trjitt_path_store_new",                 &lib->path_store_new    },
@@ -90,15 +88,10 @@ fission_load_lib( fission_lib_t * lib,
   };
   for( ulong i=0UL; i<sizeof(sym)/sizeof(sym[0]); i++ ) {
     void * p = dlsym( handle, sym[ i ].name );
-    if( FD_UNLIKELY( !p ) ) {
-      FD_LOG_WARNING(( "fd_exec_fission: the library has no %s", sym[ i ].name ));
-      return 0;
-    }
+    if( FD_UNLIKELY( !p ) ) FD_LOG_ERR(( "kept paths and call traces need another trjitt library: %s has no %s", path, sym[ i ].name ));
     memcpy( sym[ i ].fn, &p, sizeof(void *) );
   }
-  if( FD_UNLIKELY( lib->abi()!=fission_abi() || lib->path_abi()!=fission_path_abi() ) ) {
-    FD_LOG_WARNING(( "fd_exec_fission: the library's interface is of another version" ));
-    return 0;
-  }
-  return 1;
+  if( FD_UNLIKELY( lib->abi()!=fission_abi() || lib->path_abi()!=fission_path_abi() ) )
+    FD_LOG_ERR(( "kept paths and call traces need another trjitt library: the interface of %s is %016lx and %016lx, this program was built for %016lx and %016lx",
+                 path, lib->abi(), lib->path_abi(), fission_abi(), fission_path_abi() ));
 }
