@@ -6,6 +6,7 @@
 #include "../../progcache/fd_progcache_user.h"
 #include "../../vm/fd_vm_gpu.h"
 #include "../fd_exec_conveyor.h"
+#include "../fd_exec_call.h"
 #include "../fd_exec_workload.h"
 #include "../fd_runtime_helpers.h"
 #include "../fd_executor.h"
@@ -691,6 +692,7 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     if( FD_UNLIKELY( fd_exec_workload_tls ) ) fd_exec_workload_how( fd_exec_workload_tls, FD_EXEC_WORKLOAD_DIRECT );
     return fast_err;
   }
+  if( FD_UNLIKELY( fd_exec_call_active() ) && fd_exec_call_try( instr_ctx, cache_entry, is_deprecated, &fast_err ) ) return fast_err;
   return fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );
 }
 

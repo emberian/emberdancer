@@ -27,6 +27,7 @@ machine load they were taken under; the machine was never quiet.
 | Opt-vault | `src/flamenco/runtime/fd_exec_opt_vault.{h,c}` | Takes a block whose transactions share zero-net vaults or fee collectors and executes them optimistically, re-executing serially when a vault does not return to its start state |
 | Credits | `src/flamenco/runtime/fd_exec_credit.{h,c}`, `src/flamenco/vm/fd_vm_taint.{h,c}` | Lets the block executor run transactions side by side that pay into the same token account; see below |
 | Fission | `src/flamenco/runtime/fd_exec_fission.{h,c}` | Takes a block that is mostly one long chain, like thousands of swaps on one pool, or the hot chains in a mainnet block, and runs in order only what depends on the order; see below |
+| Calls on synthesized traces | `src/flamenco/runtime/fd_exec_call.{h,c}` | Runs one instruction, or one call that a program makes, on a recorded trace together with everything it calls in turn; see below |
 | GPU co-processor | `src/ballet/gpu/`, `src/flamenco/runtime/fd_exec_gpu.{h,c}`, `src/flamenco/vm/fd_vm_gpu.{h,c}` | Vulkan compute: batch Ed25519, LtHash, Reed-Solomon, and an sBPF interpreter shader |
 | ZK sidecar hooks | `src/flamenco/runtime/fd_zk_sidecar.{h,c}`, `contrib/zk-sidecar/` | Records per-slot account pre/post states for an external prover |
 
@@ -217,6 +218,77 @@ What it does not do:
   that are as slow as without the engine.
 - One chain runs at a time. Another that is ready meanwhile is executed
   like any other transactions.
+
+### Calls on synthesized traces
+
+Traces of whole transactions are of no use for a router's: which markets a
+route goes over, in what order and with what around it, is new nearly
+every time. The swap on each market is not. With
+`EMBERDANCER_CALL_PATHS=1`, `fd_exec_call` looks at every program right
+where the loader is about to run it, a transaction's own instructions and
+the calls that programs make alike. If a trace holds, the accounts, compute
+units and return data become what they are after the call, and neither the
+program nor anything it would have called is run.
+
+- By then the runtime has checked the caller's rights. The balances are
+  checked after it, as after any other call. Calls that would exceed the
+  64 instructions a transaction may have, or that name a program that is on
+  the stack already, are executed by the runtime.
+- The height in the stack is part of what a trace is for:
+  `sol_get_stack_height` tells programs, and the CPI guard of Token-2022
+  acts on it.
+- A trace comes from an execution by the runtime, is proved by trjitt's
+  checker to do what the programs do (`certifySubtrace_sound`), and is used
+  only once it gave the runtime's accounts, units, return data and number
+  of calls. One in 1,024 calls on a trace is executed by the runtime as
+  well, and then the runtime's outcome counts.
+- Accounts that are the transaction's to write are read and written where
+  they lie. The others are copied, which for a swap is a few small ones.
+- Many calls take less time than a lookup. The engine times both for every
+  kind of call, by program, height and sizes, and looks up only where that
+  has paid so far, apart from one call in 64.
+- There are no traces for calls that create, close or resize an account,
+  for those nobody signs for, with a heap over 32 KiB, or while somebody
+  collects logs. The engine has a thread and gets memory as it runs, so it
+  is for the block executor and not for a validator's sandboxed tiles.
+
+It needs trjitt 9e50658 or later. `test_exec_call` runs routes over random
+markets, none like another to the engine, whose markets call a token
+program and return what the next one is given, and compares everything
+with the runtime.
+
+**On mainnet blocks they cost more than they save**, which is why they are
+off by default. 192 consecutive slots with 47,120 transactions, through the
+block harness with one execution thread on an isolated Zen 5 core at 4 GHz,
+signatures not checked, medians of five runs each in turns:
+
+| | without | with traces |
+|---|---|---|
+| one pass, traces are recorded while it runs | 5,462 ms | 6,011 ms |
+| second pass over the same slots | 4,618 ms | 5,058 ms |
+
+All bank hashes are right in all of these runs. In a pass with `verify` the
+runtime executed all 44,293 calls that ran on traces as well: no difference
+in accounts, units, return data or number of calls, and none in the error
+and units of any transaction.
+
+- Traces cover 3 to 5% of the compute units. A third to a half of the calls
+  that are recorded get no trace: most the library gives up on, some the
+  checker cannot decide.
+- By itself a trace is much faster for some swaps. In trjitt's
+  `call_path_conformance`, against its own engine and on a machine with
+  other load: PumpSwap 2.0 instead of 44 us, Meteora DAMM v2 0.5 instead of
+  11 us. For Raydium's concentrated liquidity it is slower, 23 instead of
+  13 us. A Token transfer is 0.13 instead of 0.6 to 1.9 us, so there is
+  little to save.
+- A trace reads and writes an account as one block with its lamports. So a
+  lookup copies every account the call may write, also those it does not,
+  and after a trace nobody knows which chunks of a large account changed:
+  all of it is copied and hashed. A compiled program pays for the chunks it
+  touches. The profile shows the time there, and in the lookups.
+
+What would change that is a trace that checks its guards on the accounts as
+they lie, and says which bytes it stores.
 
 ### Credits
 
@@ -714,6 +786,7 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines. The second also turns credits on |
 | `EMBERDANCER_POOL_FISSION`, `EMBERDANCER_VERIFY_FISSION` | 0, 0 | Offer blocks to the fission engine; the second also has the runtime execute every transaction and stops at a difference |
 | `EMBERDANCER_FISSION_CHAIN_MIN`, `EMBERDANCER_FISSION_RECHECK` | 8, 1024 | The shortest chain that is made a node of its own (0: none); one in how many transactions on a kept path the runtime executes as well |
+| `EMBERDANCER_CALL_PATHS`, `EMBERDANCER_CALL_RECHECK`, `EMBERDANCER_CALL_REPORT` | 0, 1024, 0 | Run single instructions and calls on synthesized traces (`verify`: have the runtime execute all of them too, and stop at a difference); one in how many is executed by the runtime as well; totals on stderr at exit |
 | `EMBERDANCER_SIM_LIB` | unset | Library with the fission engine, if it is not in the JIT library |
 | `EMBERDANCER_FISSION_SYNC`, `EMBERDANCER_FISSION_FORCE`, `EMBERDANCER_FISSION_MEMBERS`, `EMBERDANCER_FISSION_REPORT` | 0, 0, 8, 0 | For tests and benchmarks: wait for programs to be compiled instead of declining the block; take blocks without an expected gain; how many transactions a recorded path has to be good for; a line of stage times per block |
 | `EMBERDANCER_TOKEN_FASTPATH` | 0 | `proved`: run directly the SPL Token transfers whose effect and units are proved in Lean against the bytecode (`trjitt_token.h`), and nothing else. `1`: also what is written in C by hand and tested against the VM, that is Token-2022, creating, syncing and closing token accounts, and transfers whose authority is a token account. In the validator `token_cpi_fastpath` is the first and `token_cpi_fastpath_unproved` adds the second |

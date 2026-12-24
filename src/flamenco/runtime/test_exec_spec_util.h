@@ -47,6 +47,10 @@ typedef struct {
 #define MASM_SYM_SOL_MEMCPY          (1)
 #define MASM_SYM_SOL_INVOKE_SIGNED_C (2)
 #define MASM_SYM_SOL_GET_CLOCK       (3)
+#define MASM_SYM_SOL_SET_RETURN      (4)
+#define MASM_SYM_SOL_GET_RETURN      (5)
+#define MASM_SYM_SOL_GET_HEIGHT      (6)
+#define MASM_SYM_CNT                 (7)
 
 FD_FN_UNUSED static uint
 masm_emit( mini_sbpf_asm_t * a, uchar op, uchar dst, uchar src, short off, uint imm ) {
@@ -106,7 +110,7 @@ build_test_sbpf_elf( mini_sbpf_asm_t const * a,
                      ulong *                 out_elf_sz ) {
   static char const shstrtab[] =
     "\0.text\0.rodata\0.dynamic\0.dynsym\0.dynstr\0.shstrtab\0.rel.dyn\0";
-  static char const dynstr[] = "\0sol_memcpy_\0sol_invoke_signed_c\0sol_get_clock_sysvar\0"; /* names at 1, 13 and 33 */
+  static char const dynstr[] = "\0sol_memcpy_\0sol_invoke_signed_c\0sol_get_clock_sysvar\0sol_set_return_data\0sol_get_return_data\0sol_get_stack_height\0"; /* names at 1, 13, 33, 54, 74 and 94 */
   uint const sh_text     =  1U;
   uint const sh_rodata   =  7U;
   uint const sh_dynamic  = 15U;
@@ -127,7 +131,7 @@ build_test_sbpf_elf( mini_sbpf_asm_t const * a,
   ulong const dyn_cnt    = has_rel ? 8UL : 5UL;
   ulong const dyn_sz     = dyn_cnt * sizeof(fd_elf64_dyn);
   ulong const dynsym_off = fd_ulong_align_up( dyn_off + dyn_sz, 8UL );
-  ulong const dynsym_sz  = (has_rel ? 4UL : 1UL) * sizeof(fd_elf64_sym);
+  ulong const dynsym_sz  = (has_rel ? (ulong)MASM_SYM_CNT : 1UL) * sizeof(fd_elf64_sym);
   ulong const dynstr_off = dynsym_off + dynsym_sz;
   ulong const dynstr_sz  = has_rel ? sizeof(dynstr) : 1UL;
   ulong const reldyn_off = fd_ulong_align_up( dynstr_off + dynstr_sz, 8UL );
@@ -184,6 +188,9 @@ build_test_sbpf_elf( mini_sbpf_asm_t const * a,
     syms[ MASM_SYM_SOL_MEMCPY          ] = (fd_elf64_sym){ .st_name = 1U,  .st_info = 0x10U };
     syms[ MASM_SYM_SOL_INVOKE_SIGNED_C ] = (fd_elf64_sym){ .st_name = 13U, .st_info = 0x10U };
     syms[ MASM_SYM_SOL_GET_CLOCK       ] = (fd_elf64_sym){ .st_name = 33U, .st_info = 0x10U };
+    syms[ MASM_SYM_SOL_SET_RETURN      ] = (fd_elf64_sym){ .st_name = 54U, .st_info = 0x10U };
+    syms[ MASM_SYM_SOL_GET_RETURN      ] = (fd_elf64_sym){ .st_name = 74U, .st_info = 0x10U };
+    syms[ MASM_SYM_SOL_GET_HEIGHT      ] = (fd_elf64_sym){ .st_name = 94U, .st_info = 0x10U };
     fd_elf64_rel * rels = (fd_elf64_rel *)(buf + reldyn_off);
     for( uint i = 0U; i < a->reloc_cnt; i++ ) {
       rels[ i ] = (fd_elf64_rel){
@@ -308,7 +315,7 @@ deploy_v3_prog( fd_accdb_t *        accdb,
 typedef struct {
   uchar         prog_idx;
   uchar         acct_cnt;
-  uchar         acct_idxs[ 8 ];
+  uchar         acct_idxs[ 24 ];
   uchar const * data;
   ushort        data_sz;
 } test_ix_t;
@@ -384,18 +391,22 @@ build_signed_legacy_txn( fd_txn_p_t *        out_txn_p,
 }
 
 /* Executes txns[0..txn_cnt) one after the other on rt, with rt's status
-   cache if it has one. */
+   cache if it has one.  While there are logs, nothing is taken from a
+   kept path (fd_exec_call). */
 FD_FN_UNUSED static void
-run_sequential_reference( fd_runtime_t *              rt,
-                          fd_bank_t *                 bank,
-                          fd_txn_p_t const *          txns,
-                          ulong                       txn_cnt,
-                          fd_exec_wave_tx_summary_t * out_sums ) {
+run_sequential( fd_runtime_t *              rt,
+                fd_bank_t *                 bank,
+                fd_txn_p_t const *          txns,
+                ulong                       txn_cnt,
+                fd_exec_wave_tx_summary_t * out_sums,
+                int                         logs ) {
   fd_txn_out_t *      txn_out = (fd_txn_out_t *)aligned_alloc( alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
   fd_log_collector_t * log    = (fd_log_collector_t *)calloc( 1UL, sizeof(fd_log_collector_t) );
   FD_TEST( txn_out && log );
 
   rt->log.log_collector     = log;
+  int const enable_was = rt->log.enable_log_collector;
+  rt->log.enable_log_collector = logs;
   rt->log.enable_vm_tracing = 0;
   rt->fuzz.enabled          = 1;
   rt->fuzz.reclaim_accounts = 1;
@@ -408,7 +419,7 @@ run_sequential_reference( fd_runtime_t *              rt,
       .index_in_slot = i,
       .bundle        = { .is_bundle = 0 },
     };
-    fd_log_collector_init( log, 1 );
+    fd_log_collector_init( log, logs );
     fd_runtime_prepare_and_execute_txn( rt, bank, &txn_in, txn_out );
     int res           = txn_out->err.txn_err;
     int orig_exec_err = txn_out->err.exec_err;
@@ -430,8 +441,18 @@ run_sequential_reference( fd_runtime_t *              rt,
     };
   }
 
+  rt->log.enable_log_collector = enable_was;
   free( log );
   free( txn_out );
+}
+
+FD_FN_UNUSED static void
+run_sequential_reference( fd_runtime_t *              rt,
+                          fd_bank_t *                 bank,
+                          fd_txn_p_t const *          txns,
+                          ulong                       txn_cnt,
+                          fd_exec_wave_tx_summary_t * out_sums ) {
+  run_sequential( rt, bank, txns, txn_cnt, out_sums, 1 );
 }
 
 #endif /* HEADER_fd_src_flamenco_runtime_test_exec_spec_util_h */
