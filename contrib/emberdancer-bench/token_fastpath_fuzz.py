@@ -22,6 +22,7 @@ import ctypes
 import hashlib
 import mmap
 import os
+import pickle
 import random
 import struct
 import sys
@@ -29,6 +30,26 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from defi_gauntlet import PAMM, SYSTEM, TOKEN, TOKEN22, WSOL, Account, Capture, b58dec, encode_account, fields, pb_bytes, pb_uint  # noqa: E402
+
+# Keys the programs compare others with.
+KNOWN = [bytes(32), WSOL, TOKEN, TOKEN22, b58dec("1nc1nerator11111111111111111111111111111111"), b58dec("9pan9bMn5HatX4EJdBwg9VgCa7Uz5HL8N1m5D3NdXejP")]
+
+
+class Keys:
+    """Random keys for one case, some of which agree with an earlier or a known one in some of their four words.
+    The programs compare keys by words and stop early, so such keys cost something else than equal or unrelated ones."""
+
+    def __init__(self, rnd):
+        self.rnd, self.made = rnd, []
+
+    def __call__(self):
+        k = self.rnd.randbytes(32)
+        if self.rnd.random() < 0.1:
+            like, same = self.rnd.choice(KNOWN + self.made), self.rnd.choice((1, 1, 1, 3, 7, self.rnd.randrange(1, 15)))
+            k = b"".join((like if same >> w & 1 else k)[8 * w:8 * w + 8] for w in range(4))
+        self.made.append(k)
+        return k
+
 
 SYSVARS = [b58dec(s) for s in ("SysvarC1ock11111111111111111111111111111111", "SysvarEpochSchedu1e111111111111111111111111",
                                "SysvarRent111111111111111111111111111111111")]
@@ -55,14 +76,16 @@ def ext_types(mint):
 
 
 class Harness:
-    def __init__(self, cap, so):
-        with open(cap.paths[0], "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as b:
-            bank = next(v for f, v in fields(b, 0, len(b)) if f == 6)
-            self.features = next(b[u[0]:u[1]] for f, u in fields(b, *bank) if f == 16)
+    def __init__(self, base, so):
+        self.features, accs = base["features"], base["accounts"]
         self.fixed = {}
-        for prog in (TOKEN, TOKEN22):
-            pd = cap.get(prog).data[4:36]
-            self.fixed[prog] = b"".join(self.acct(k, cap.get(k)) for k in (prog, pd, *SYSVARS))
+        rent = accs[SYSVARS[2]]
+        per_byte, threshold, burn = struct.unpack("<QdB", rent.data[:17])
+        for t in (None, 1.0, 1.5, 2.0):  # the captured rent, and the same minimum by another exemption threshold
+            at = lambda k: accs[k] if t is None or k != SYSVARS[2] else \
+                Account(rent.lamports, 0, rent.owner, struct.pack("<QdB", int(per_byte * threshold / t), t, burn) + rent.data[17:])
+            for prog in (TOKEN, TOKEN22):
+                self.fixed[prog, t] = b"".join(self.acct(k, at(k)) for k in (prog, accs[prog].data[4:36], *SYSVARS))
         self.lib = ctypes.CDLL(so)
         self.lib.sol_compat_init(5)
         self.fn = self.lib.sol_compat_instr_execute_v1
@@ -73,8 +96,8 @@ class Harness:
     def acct(key, a):
         return b"\x1a" + encode_account(key, a)[1:]  # same message as a block account, field 3 here
 
-    def run(self, prog, accs, metas, data, cu):
-        msg = pb_bytes(1, prog) + b"".join(self.acct(k, a) for k, a in accs) + self.fixed[prog]
+    def run(self, prog, accs, metas, data, cu, threshold=None):
+        msg = pb_bytes(1, prog) + b"".join(self.acct(k, a) for k, a in accs) + self.fixed[prog, threshold]
         msg += b"".join(pb_bytes(4, pb_uint(1, i) + pb_uint(2, int(w)) + pb_uint(3, int(s))) for i, w, s in metas)
         msg += pb_bytes(5, data) + pb_uint(6, cu) + pb_bytes(10, self.features)
         n = ctypes.c_ulong(len(self.out))
@@ -93,7 +116,7 @@ class Harness:
 def make_lifecycle_case(rnd, mints):
     """One random instruction that is not a transfer"""
     chance = lambda p: rnd.random() < p
-    key = lambda: rnd.randbytes(32)
+    key = Keys(rnd)
     t22 = chance(0.5)
     prog = TOKEN22 if t22 else TOKEN
     lam = lambda: rnd.getrandbits(40) + 1
@@ -163,10 +186,7 @@ OPS = {9: "CloseAccount", 17: "SyncNative", 18: "InitializeAccount3", 21: "GetAc
 
 def make_case(rnd, mints):
     """One random transfer: (program, accounts, metas, data, units, class)"""
-    def key():
-        k = rnd.randbytes(32)
-        return bytes(8) + k[8:] if rnd.random() < 0.1 else k
-
+    key = Keys(rnd)
     chance = lambda p: rnd.random() < p
     t22 = chance(0.6)
     prog = TOKEN22 if t22 else TOKEN
@@ -201,7 +221,7 @@ def make_case(rnd, mints):
     aown = rnd.choice((SYSTEM, SYSTEM, PAMM, PAMM, key(), TOKEN, TOKEN22))
     accs = [(src, Account(min(lam_s, 2**64 - 1), 0, prog, s)), (mkey, Account(rnd.getrandbits(40) + 1, 0, prog, mint)),
             (dst, Account(min(lam(dst_have), 2**64 - 1), 0, prog, d)), (auth, Account(rnd.getrandbits(40) + 1, 0, aown, rnd.randbytes(alen)))]
-    metas = [(0, chance(0.98), False), (1, chance(0.3), chance(0.03)), (2, True, chance(0.03)), (3, chance(0.5), chance(0.98))]
+    metas = [(0, chance(0.98), chance(0.03)), (1, chance(0.3), chance(0.03)), (2, True, chance(0.03)), (3, chance(0.5), chance(0.98))]
     if tag == 3:
         del metas[1]
     elif chance(0.03):
@@ -247,7 +267,7 @@ def make_ext_case(rnd, epoch):
     """One random Token-2022 instruction over random extension lists.  Returns, besides the case, whether the native
     path has to leave it to the VM."""
     chance = lambda p: rnd.random() < p
-    key = lambda: rnd.randbytes(32)
+    key = Keys(rnd)
     vm = set()  # reasons
     op = rnd.choice((12, 12, 12, 12, 12, 8, 8, 11, 10, 9, 18, 21))
     auth, perm, mkey, src, dst = (key() for _ in range(5))
@@ -373,9 +393,26 @@ REFUSED = ("paused", "hook", "memo", "guard", "wide", "nowhere to withhold", "wi
            "non-transferable", "starts frozen")
 
 
+def load_base(cap_dir, jobs):
+    """What the harness needs of a capture: the features, the programs with their sysvars, every Token-2022 mint."""
+    cap = Capture(cap_dir, jobs)
+    with open(cap.paths[0], "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as b:
+        bank = next(v for f, v in fields(b, 0, len(b)) if f == 6)
+        features = next(b[u[0]:u[1]] for f, u in fields(b, *bank) if f == 16)
+    keys = [k for p in (TOKEN, TOKEN22) for k in (p, cap.get(p).data[4:36])] + SYSVARS
+    mints = []
+    for k, v in cap.loc.items():
+        if v[3] == TOKEN22 and v[4][1] - v[4][0] > 165:
+            d = cap.get(k).data
+            if d[165] == 1:
+                mints.append((k, d))
+    return {"features": features, "accounts": {k: cap.get(k) for k in keys}, "mints": mints}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cap-dir", required=True)
+    ap.add_argument("--base", help="keep what is needed of the capture in this file; reading it back takes a second instead of a minute")
     ap.add_argument("--so", required=True)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--cases", type=int, default=20000)
@@ -386,13 +423,16 @@ def main():
     args = ap.parse_args()
 
     os.environ["EMBERDANCER_VERIFY_TOKEN_FASTPATH"] = "1"
-    cap = Capture(args.cap_dir, args.jobs)
-    mints = []
-    for k, v in cap.loc.items():
-        if v[3] == TOKEN22 and v[4][1] - v[4][0] > 165:
-            d = cap.get(k).data
-            if d[165] == 1:
-                mints.append((k, d))
+    if args.base and os.path.exists(args.base):
+        with open(args.base, "rb") as fh:
+            base = pickle.load(fh)
+    else:
+        base = load_base(args.cap_dir, args.jobs)
+        if args.base:
+            with open(f"{args.base}.{os.getpid()}", "wb") as fh:
+                pickle.dump(base, fh)
+            os.replace(fh.name, args.base)
+    mints = base["mints"]
     # Rare layouts as often as common ones
     by_layout = collections.defaultdict(list)
     for m in mints:
@@ -403,11 +443,11 @@ def main():
     pool += [rnd.choice(by_layout[(18, 19)]) for _ in range(4000)]
     pool += [rnd.choice(by_layout[k]) for k in ((18,), (18, 3, 19)) for _ in range(1000)]
 
-    h = Harness(cap, args.so)
+    h = Harness(base, args.so)
     count = h.lib.sol_compat_token_fastpath_verified_v1
     count.restype = ctypes.c_ulong
     ran, accepted, refused, ok = collections.Counter(), collections.Counter(), collections.Counter(), 0
-    epoch = int.from_bytes(cap.get(SYSVARS[0]).data[16:24], "little")
+    epoch = int.from_bytes(base["accounts"][SYSVARS[0]].data[16:24], "little")
     last = os.open(args.last, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644) if args.last else None
     digest = hashlib.sha256()
     for _ in range(args.cases):
@@ -420,7 +460,7 @@ def main():
             text = repr((kind, sorted(vm), data.hex(), metas, [a.data.hex() for _, a in accs])).encode()
             os.pwrite(last, text.ljust(1 << 16), 0)
         before = count()
-        res, used = h.run(prog, accs, metas, data, units)
+        res, used = h.run(prog, accs, metas, data, units, rnd.choice((1.0, 1.5, 2.0)) if rnd.random() < 0.05 else None)
         digest.update(b"%d %d;" % (res, used))
         ran[kind] += 1
         ok += res == 0

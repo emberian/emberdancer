@@ -77,6 +77,11 @@ EMBERDANCER_TRJITT_LIB=/path/to/libleansvm_jit.so EMBERDANCER_VM_MODE=tiered "$O
 captured chain and compares configurations on them.
 `token_fastpath_fuzz.py` checks token instructions that run directly
 against the VM.
+A tenth of its keys agree with another one in some of their four words,
+because the programs compare keys by words and what that costs depends
+on which agree, and 1 case in 20 has another rent exemption threshold.
+`--base FILE` keeps what it reads from the capture, so later runs start
+in a second.
 Results and commands: [DEFI_GAUNTLET_REPORT.md](../../docs/DEFI_GAUNTLET_REPORT.md).
 
 ## Mainnet Block & 16-Slot Streaming Chain Replay

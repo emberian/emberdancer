@@ -263,6 +263,22 @@ static FD_TL fd_conveyor_prog_memo_t t_prog_memo[ FD_CONVEYOR_PROG_MEMO_SETS ][ 
 static FD_TL ulong                   t_prog_memo_tick = 0UL;
 static FD_TL int                     t_in_fastpath_verify = 0;
 
+/* The token programs compare two keys by words, not always from the
+   first one, and stop at the first difference, so what a comparison
+   costs depends on which words agree.  The costs below are for keys
+   that are equal or have no word in common.  Anyone can make others: an
+   owner or a permanent delegate is any 32 bytes, and two addresses with
+   a common word take 2^32 tries.  conveyor_key_near is 1 for those, and
+   for equal keys; what it finds near but not equal runs in the VM. */
+static inline int
+conveyor_key_near( void const * a,
+                   void const * b ) {
+  uchar const * x = a;
+  uchar const * y = b;
+  return ( FD_LOAD( ulong, x        )==FD_LOAD( ulong, y        ) ) | ( FD_LOAD( ulong, x+ 8UL )==FD_LOAD( ulong, y+ 8UL ) ) |
+         ( FD_LOAD( ulong, x+16UL )==FD_LOAD( ulong, y+16UL ) ) | ( FD_LOAD( ulong, x+24UL )==FD_LOAD( ulong, y+24UL ) );
+}
+
 static inline ulong
 conveyor_calculate_heap_cost( ulong heap_size,
                               ulong heap_cost ) {
@@ -454,8 +470,7 @@ t22_authority( uchar const *     src_data,
   int           owner = !memcmp( src_data+32UL, auth, 32UL );
   uchar const * perm  = t22_ext( mint, FD_T22_EXT_PERM_DELEGATE );
   if( perm ) {
-    static uchar const none[ 32 ] = {0};
-    if( FD_UNLIKELY( !memcmp( perm, none, 32UL ) || FD_LOAD( ulong, perm )==FD_LOAD( ulong, src_data+32UL ) ) ) return -1;
+    if( FD_UNLIKELY( conveyor_key_near( perm, &fd_solana_system_program_id /* zero */ ) || conveyor_key_near( perm, src_data+32UL ) ) ) return -1;
     if( !owner ) return memcmp( perm, auth, 32UL ) ? -1 : 1;
   }
   return owner ? 0 : -1;
@@ -510,12 +525,19 @@ t22_required_sz( t22_tlv_t const * mint ) {
    be one. */
 static inline int
 conveyor_maybe_multisig( fd_acc_t const * acc ) {
-  return acc->data_len==355UL || FD_LOAD( ulong, acc->owner )==g_spl_token_w0 || FD_LOAD( ulong, acc->owner )==g_token_2022_w0;
+  return acc->data_len==355UL || conveyor_key_near( acc->owner, &g_spl_token_id ) || conveyor_key_near( acc->owner, &g_token_2022_id );
 }
 
 static inline int
 conveyor_ownerless( uchar const * key ) {
-  return fd_pubkey_eq( fd_type_pun_const( key ), &fd_solana_system_program_id ) || fd_pubkey_eq( fd_type_pun_const( key ), &fd_sysvar_incinerator_id );
+  return conveyor_key_near( key, &fd_solana_system_program_id ) || conveyor_key_near( key, &fd_sysvar_incinerator_id );
+}
+
+/* The programs multiply by the rent exemption threshold in software
+   floating point, unless it is one they know, each at its own cost. */
+static inline int
+conveyor_rent_known( fd_rent_t const * rent ) {
+  return rent->exemption_threshold==1.0;
 }
 
 /* Burn, FreezeAccount and ThawAccount of Token-2022: a token account,
@@ -669,7 +691,7 @@ conveyor_try_token_lifecycle( fd_exec_instr_ctx_t * instr_ctx,
 
   case 17U: { /* SyncNative.  The reserve is what rent asks for now, whatever the account says. */
     ulong reserve = fd_rent_exempt_minimum_balance( &bank->f.rent, 165UL );
-    if( FD_UNLIKELY( !spl || len!=165UL || data[ 108 ]!=1U || FD_LOAD( uint, data+109UL )!=1U ) ) return 0;
+    if( FD_UNLIKELY( !spl || len!=165UL || data[ 108 ]!=1U || FD_LOAD( uint, data+109UL )!=1U || !conveyor_rent_known( &bank->f.rent ) ) ) return 0;
     if( FD_UNLIKELY( acc->lamports<reserve || acc->lamports-reserve<FD_LOAD( ulong, data+64UL ) ) ) return 0;
     cu = 201UL;
     break;
@@ -708,21 +730,23 @@ conveyor_try_token_lifecycle( fd_exec_instr_ctx_t * instr_ctx,
     uchar const * mint = b1.acc->data;
     ulong         mlen = b1.acc->data_len;
     if( FD_UNLIKELY( fd_instr_acc_is_signer_idx( instr, 1U, NULL ) || !fd_pubkey_eq( fd_type_pun_const( b1.acc->owner ), prog_id ) ||
-                     mlen<82UL || mint[ 45 ]!=1U ) ) return 0;
+                     mlen<82UL || mint[ 45 ]!=1U || !conveyor_rent_known( &bank->f.rent ) ) ) return 0;
     if( FD_UNLIKELY( len<165UL || memcmp( data, zero, 165UL ) || acc->lamports<fd_rent_exempt_minimum_balance( &bank->f.rent, len ) ) ) return 0;
     if( spl ) {
       if( FD_UNLIKELY( len!=165UL || mlen!=82UL ) ) return 0;
-      cu = fd_pubkey_eq( fd_type_pun_const( b1.acc->pubkey ), &g_spl_native_mint ) ? 229UL : 233UL;
+      int wsol = fd_pubkey_eq( fd_type_pun_const( b1.acc->pubkey ), &g_spl_native_mint );
+      if( FD_UNLIKELY( !wsol && conveyor_key_near( b1.acc->pubkey, &g_spl_native_mint ) ) ) return 0;
+      cu = wsol ? 229UL : 233UL;
     } else {
       static uchar const imm[ 5 ] = { 0U, 7U, 0U, 0U, 0U };
       if( FD_UNLIKELY( !t22_tlv_parse( tlv, mint, mlen, 1 ) || t22_ext( tlv, FD_T22_EXT_NON_TRANSFERABLE ) ||
-                       fd_pubkey_eq( fd_type_pun_const( b1.acc->pubkey ), &g_t22_native_mint ) ) ) return 0;
+                       conveyor_key_near( b1.acc->pubkey, &g_t22_native_mint ) ) ) return 0;
       if( FD_UNLIKELY( len!=170UL+t22_required_sz( tlv ) || memcmp( data+165UL, imm, 5UL ) || memcmp( data+170UL, zero, len-170UL ) ) ) return 0;
       uchar const * state = t22_ext( tlv, FD_T22_EXT_DEFAULT_STATE );
       if( FD_UNLIKELY( state && state[ 0 ]!=1U ) ) return 0;
       uchar const * perm = t22_ext( tlv, FD_T22_EXT_PERM_DELEGATE );
       if( perm ) {
-        if( FD_UNLIKELY( !memcmp( perm, zero, 32UL ) ) ) return 0;
+        if( FD_UNLIKELY( conveyor_key_near( perm, &fd_solana_system_program_id /* zero */ ) ) ) return 0;
         warn = "Warning: Mint has a permanent delegate, so tokens in this account may be seized at any time";
       }
       cu = 1566UL-2UL*(ulong)signs;
@@ -747,7 +771,7 @@ conveyor_try_token_lifecycle( fd_exec_instr_ctx_t * instr_ctx,
     uint         other = FD_LOAD( uint, data+129UL ); /* someone else may close it */
     if( FD_UNLIKELY( ( spl ? len!=165UL : !t22_tlv_parse( tlv, data, len, 0 ) ) || data[ 108 ]!=1U || other>1U ||
                      memcmp( data+( other ? 133UL : 32UL ), owner->pubkey, 32UL ) ) ) return 0;
-    if( FD_UNLIKELY( conveyor_ownerless( data+32UL ) || conveyor_maybe_multisig( owner ) ) ) return 0;
+    if( FD_UNLIKELY( conveyor_ownerless( data+32UL ) || conveyor_maybe_multisig( owner ) || conveyor_key_near( acc->pubkey, b1.acc->pubkey ) ) ) return 0;
     uint native = FD_LOAD( uint, data+109UL );
     if( FD_UNLIKELY( native>1U || ( !native && FD_LOAD( ulong, data+64UL ) ) || b1.acc->lamports+acc->lamports<acc->lamports ) ) return 0;
     if( spl ) cu = ( dup ? 120UL : 118UL )-( native ? 2UL : 0UL )-(ulong)other;
@@ -925,12 +949,12 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     if( FD_UNLIKELY( src_len != 165UL || dst_len != 165UL || auth_len == 355UL ) ) return 0;
     if( FD_UNLIKELY( src_data[ 108 ] != 1U || dst_data[ 108 ] != 1U ) ) return 0;
 
-    /* A delegate that is, or shares its first 8 bytes with, the
-       authority costs a different amount. */
+    /* A delegate that is, or shares a word with, the authority costs a
+       different amount. */
     uint const src_delegate = FD_LOAD( uint, src_data +  72UL );
     uint const src_native   = FD_LOAD( uint, src_data + 109UL );
     if( FD_UNLIKELY( src_delegate > 1U || src_native > 1U || src_native != FD_LOAD( uint, dst_data + 109UL ) ) ) return 0;
-    if( FD_UNLIKELY( src_delegate && FD_LOAD( ulong, src_data + 76UL ) == FD_LOAD( ulong, auth_acc->pubkey ) ) ) return 0;
+    if( FD_UNLIKELY( src_delegate && conveyor_key_near( src_data + 76UL, auth_acc->pubkey ) ) ) return 0;
     if( src_native && FD_UNLIKELY( src_b.acc->lamports < amount || dst_b.acc->lamports + amount < amount ) ) return 0;
 
     ulong src_amt = 0UL, dst_amt = 0UL;
@@ -1017,11 +1041,8 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
 
   if( FD_UNLIKELY( conveyor_maybe_multisig( auth_b.acc ) ) ) return 0;
 
-  /* Word-0 pubkey distinctness ensures constant-CU self-transfer check */
-  ulong src_pk_w0 = 0UL, dst_pk_w0 = 0UL;
-  memcpy( &src_pk_w0, src_b.acc->pubkey, 8UL );
-  memcpy( &dst_pk_w0, dst_b.acc->pubkey, 8UL );
-  if( FD_UNLIKELY( src_pk_w0 == dst_pk_w0 ) ) return 0;
+  /* The program compares the two addresses to find a transfer to itself */
+  if( FD_UNLIKELY( conveyor_key_near( src_b.acc->pubkey, dst_b.acc->pubkey ) ) ) return 0;
 
   t22_tlv_t src_tlv[1], dst_tlv[1], mint_tlv[1];
   if( FD_UNLIKELY( !t22_tlv_parse( src_tlv, src_data, src_len, 0 ) || !t22_tlv_parse( dst_tlv, dst_data, dst_len, 0 ) ) ) return 0;
