@@ -3024,13 +3024,22 @@ dirty_copy( fd_accdb_t *     accdb,
 #endif
 }
 
-/* Names.  A name is the accmeta index of a version and the number of
-   commits that rewrote it in place.  On a given fork, equal names mean
-   equal contents:
+/* Names.  A name is the accmeta index of a version, whether it is of the
+   fork that looks (own), and the number of commits that rewrote it in
+   place.  On a fork that stays live, equal names mean equal contents:
 
-     - An accmeta that a fork sees is not recycled while the fork is
-       live, and its contents only change by an in-place commit of its
-       own fork.
+     - An accmeta that the fork sees changes only by an in-place commit
+       of its own fork.
+     - It is not freed as long as the fork sees it, but for one case.  A
+       version is unlinked when a newer one of an ancestor (or the fork)
+       is rooted, which the fork then saw all the time, or when its fork
+       is purged, or when it is a tombstone and is rooted itself.  After
+       the last, the fork finds nothing, and may then get the same
+       accmeta for a version of its own of the same account.  That is why
+       own is in the name.  A version of its own is not freed before the
+       fork is rooted or purged, so this happens at most once.
+     - An account that is not in the index has a name that no version
+       has.
      - An in-place commit marks the offset UPDATING, counts itself, then
        changes the version, then ends UPDATING.  So a reader that loads
        the count, finds the offset not UPDATING, copies, and finds the
@@ -3039,9 +3048,15 @@ dirty_copy( fd_accdb_t *     accdb,
        second load, so before the first, and so had ended before the
        offset was loaded.  (A commit straight to disk ends UPDATING before
        the data word changes, and therefore counts itself again after.)
+     - Counters are never set back, and 2^31 commits do not happen while
+       somebody holds a name.
+
+   In which line a version is cached, and whether, plays no part.
 
    Many versions share a counter, so names can differ without need.  A
    version of an older fork is never rewritten, and is named without it. */
+
+#define NAME_OWN (1U<<31)
 
 static inline uint *
 overwrites_of( fd_accdb_t * accdb,
@@ -3055,7 +3070,7 @@ name_of( fd_accdb_t *               accdb,
          uint                       acc_idx,
          int *                      own ) {
   *own = accdb->acc_pool[ acc_idx ].key.generation==fork->shmem->generation;
-  return ( (ulong)acc_idx<<32 ) | (ulong)( *own ? FD_VOLATILE_CONST( *overwrites_of( accdb, acc_idx ) ) : 0U );
+  return ( (ulong)acc_idx<<32 ) | (ulong)( *own ? FD_VOLATILE_CONST( *overwrites_of( accdb, acc_idx ) ) | NAME_OWN : 0U );
 }
 
 /* release_inner commits or discards one group of acquired accounts. */

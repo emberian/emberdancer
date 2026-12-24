@@ -2874,6 +2874,50 @@ test_named_vs_commit( void ) {
   test_shmem_delete();
 }
 
+/* test_named_recycled: a fork sees the tombstone of an older one.  It is
+   rooted and freed, and the fork gets the same accmeta for a version of
+   its own of the same account.  The two must not have the same name. */
+
+static void
+test_named_recycled( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t mid  = fd_accdb_attach_child( ctl, root );
+  uchar K[ 32UL ]; mk_key( 9902UL, K );
+  named_seed( ctl, root, K, 0UL );
+  named_seed( ctl, mid,  K, 3UL );
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( ctl, mid );
+
+  int   own;
+  ulong dead = name_now( ctl, fork, K, &own );
+  FD_TEST( dead!=FD_ACCDB_NAME_NONE && !own );
+
+  fd_accdb_advance_root( ctl, mid );
+  for( ulong i=0UL; i<16UL && fd_accdb_requests_pending( ctl ); i++ ) drain_background( ctl );
+  FD_TEST( !fd_accdb_requests_pending( ctl ) );
+  FD_TEST( name_now( ctl, fork, K, &own )==FD_ACCDB_NAME_NONE && !own );
+
+  named_seed( ctl, fork, K, 1UL );
+  ulong live = name_now( ctl, fork, K, &own );
+  FD_TEST( own );
+  /* The accmeta is the same one, or this tests nothing: the pool hands
+     out last what it got back last, so ask until it is */
+  for( ulong i=0UL; live>>32!=dead>>32; i++ ) {
+    FD_TEST( i<8UL );
+    fd_accdb_fork_id_t other = fd_accdb_attach_child( ctl, mid );
+    uchar F[ 32UL ]; mk_key( 9910UL+i, F );
+    named_seed( ctl, other, F, 0UL );
+    named_seed( ctl, other, K, 1UL );
+    live = name_now( ctl, other, K, &own );
+    FD_TEST( own );
+  }
+  FD_TEST( live!=dead );
+
+  join_delete( ctl );
+  test_shmem_delete();
+}
+
 /* test_named_weave: readers against a run of commits and evictions in
    random order. */
 
@@ -4169,6 +4213,7 @@ main( int     argc,
     TEST( test_nocache_vs_commit ),
     TEST( test_commit_class_full ),
     TEST( test_named_vs_commit ),
+    TEST( test_named_recycled ),
     TEST( test_named_weave ),
     TEST( test_named_class_full ),
     TEST( test_fallback_vs_reserve ),
