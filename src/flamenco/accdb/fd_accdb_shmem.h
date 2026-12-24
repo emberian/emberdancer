@@ -45,6 +45,7 @@ typedef struct fd_accdb_shmem_metrics fd_accdb_shmem_metrics_t;
 
 struct fd_accdb_metrics {
   ulong      acquire_calls;
+  ulong      peeked_cold; /* fd_accdb_peek read the file */
   ulong      accounts_acquired_per_class[ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong      writable_accounts_acquired_per_class[ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong      accounts_evicted;

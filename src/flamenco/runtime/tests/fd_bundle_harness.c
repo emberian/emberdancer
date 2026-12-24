@@ -193,7 +193,7 @@ fd_solfuzz_bundle_execute( fd_solfuzz_runner_t *                 runner,
   int                  saw_exec_err = 0;
 
   /* Set up every txn_in up-front.  For bundles, acquire all of the
-     bundle's accounts in a single acquire_a/acquire_b pair before any
+     bundle's accounts in a single acquire before any
      txn executes; each txn then binds to this shared pool, which is
      released once after the bundle is committed or cancelled. */
   for( ulong i=0UL; i<txn_cnt; i++ ) {

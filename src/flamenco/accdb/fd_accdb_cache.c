@@ -259,15 +259,3 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
 
   return 1;
 }
-
-ulong
-fd_accdb_cache_class( ulong data_sz ) {
-  if( FD_LIKELY( data_sz<=128UL ) ) return 0UL;
-  else if( FD_LIKELY( data_sz<=512UL ) ) return 1UL;
-  else if( FD_LIKELY( data_sz<=2048UL ) ) return 2UL;
-  else if( FD_LIKELY( data_sz<=8192UL ) ) return 3UL;
-  else if( FD_LIKELY( data_sz<=32768UL ) ) return 4UL;
-  else if( FD_LIKELY( data_sz<=131072UL ) ) return 5UL;
-  else if( FD_LIKELY( data_sz<=1048576UL ) ) return 6UL;
-  return 7UL;
-}

@@ -253,7 +253,7 @@ create_nonce_account_initialized( test_env_t *          env,
 }
 
 /* bundle_acquire mirrors the production execle path: it acquires a whole
-   bundle's accounts in a single acquire_a/acquire_b pair before any txn
+   bundle's accounts in a single acquire before any txn
    executes.  Bundle txns never acquire per-txn; each one binds to this
    pre-acquired pool, so every account a bundle txn references must be in
    the set prepared here.

@@ -81,7 +81,7 @@ void
 fd_accdb_acc_own_private( fd_acc_t * acc );
 
 /* fd_accdb_acc_own makes the data of a writable account the caller's to
-   write.  fd_accdb_acquire_a hands out larger accounts without copying
+   write.  fd_accdb_acquire_ab hands out larger accounts without copying
    them: data then points to the version in the cache, which others may
    be reading, and most accounts that are locked for writing are never
    written.  To be called before each write of or past data, by whoever
@@ -453,27 +453,89 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   int *                 writable,
                   fd_acc_t *            out_accs );
 
-/* fd_accdb_acquire_a and fd_accdb_acquire_b together must not acquire
-   more accounts of the largest cache class than
-   fd_accdb_largest_class_acct_max.  Unlike with fd_accdb_acquire, the
-   data of an account acquired for writing may only be written after
-   fd_accdb_acc_own.  Its other fields can be changed right away. */
+/* fd_accdb_find looks cnt accounts up in the index, as fork_id sees
+   them, without reading or holding them: what the caller has to know
+   before it can say what it wants to acquire, and what the acquire
+   would look up again.  An account that does not exist has no lamports
+   and no data.
+
+   It opens a bracket, which lasts until the fd_accdb_acquire_ab that
+   uses what was found, or fd_accdb_find_end if there is none.  Until
+   then only fd_accdb_peek and fd_accdb_find_programdata may be called
+   on this join. */
+
+struct fd_accdb_found {
+  uint  _acc;      /* the version (UINT_MAX if none) */
+  uint  _map_idx;
+  ulong lamports;
+  ulong data_len;
+};
+
+typedef struct fd_accdb_found fd_accdb_found_t;
 
 void
-fd_accdb_acquire_a( fd_accdb_t *          accdb,
-                    fd_accdb_fork_id_t    fork_id,
-                    ulong                 pubkeys_cnt,
-                    uchar const * const * pubkeys,
-                    int *                 writable,
-                    fd_acc_t *            out_accs );
+fd_accdb_find( fd_accdb_t *          accdb,
+               fd_accdb_fork_id_t    fork_id,
+               ulong                 cnt,
+               uchar const * const * pubkeys,
+               fd_accdb_found_t *    out );
 
 void
-fd_accdb_acquire_b( fd_accdb_t *          accdb,
-                    fd_accdb_fork_id_t    fork_id,
-                    ulong                 reserved_cnt,
-                    ulong                 pubkeys_cnt,
-                    uchar const * const * pubkeys,
-                    fd_acc_t *            out_accs );
+fd_accdb_find_end( fd_accdb_t * accdb );
+
+/* fd_accdb_peek copies the first sz bytes (at most FD_ACCDB_PEEK_MAX) of
+   the data of an account that was found to out, if it has that many and
+   belongs to owner, without holding it.  Returns 1 if it did, else 0.
+   As for an acquire, nobody may be writing the account on this fork. */
+
+#define FD_ACCDB_PEEK_MAX (64UL)
+
+int
+fd_accdb_peek( fd_accdb_t *             accdb,
+               fd_accdb_found_t const * found,
+               uchar const *            owner,
+               ulong                    sz,
+               uchar *                  out );
+
+/* fd_accdb_find_programdata looks up an account that is going to be
+   acquired on the parent of the fork that the other accounts of the
+   bracket are acquired on.  *out_parent is the version that parent_id
+   sees.  The rest is what fd_accdb_probe_pd_this_fork says of fork_id:
+   returns 1 if the account has a version of that fork's own, and only
+   then sets *out_data_len and *out_lamports.  parent_id is the parent of
+   fork_id, or fork_id itself. */
+
+int
+fd_accdb_find_programdata( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           fd_accdb_fork_id_t parent_id,
+                           uchar const *      pubkey,
+                           fd_accdb_found_t * out_parent,
+                           int *              out_pd_write,
+                           ulong *            out_data_len,
+                           ulong *            out_lamports );
+
+/* fd_accdb_acquire_ab acquires a transaction's accounts on fork_id and,
+   for reading, the programdata of its programs on that fork's parent,
+   all at once.  found and exec_found are what fd_accdb_find and
+   fd_accdb_find_programdata said of them; together they are at most
+   fd_accdb_largest_class_acct_max accounts of the largest cache class.
+   Unlike with fd_accdb_acquire, the data of an account acquired for
+   writing may only be written after fd_accdb_acc_own.  Its other fields
+   can be changed right away.  Goes with fd_accdb_release_ab. */
+
+void
+fd_accdb_acquire_ab( fd_accdb_t *             accdb,
+                     fd_accdb_fork_id_t       fork_id,
+                     ulong                    accs_cnt,
+                     uchar const * const *    pubkeys,
+                     int const *              writable,
+                     fd_accdb_found_t const * found,
+                     fd_acc_t *               out_accs,
+                     ulong                    execs_cnt,
+                     uchar const * const *    exec_pubkeys,
+                     fd_accdb_found_t const * exec_found,
+                     fd_acc_t *               out_execs );
 
 /* fd_accdb_prior_version names the prior_owner and prior_data of an
    acquired account that exists: the cache line they are in and the
@@ -499,7 +561,7 @@ fd_accdb_prior_version( fd_accdb_t *     accdb,
    acquired and not yet released, and that the pubkeys in the accs
    match the pubkeys of the acquired accounts.  Release the complete set
    from one acquire on the same joiner; do not split or combine sets.
-   Use fd_accdb_release_ab for a two-phase acquire.  The fork that each
+   Use fd_accdb_release_ab after fd_accdb_acquire_ab.  The fork that each
    acc refers to must still exist (not yet purged or advanced past) at
    the time of release.  This
    includes forks that would be implicitly purged by a concurrent
@@ -514,22 +576,11 @@ fd_accdb_release( fd_accdb_t * accdb,
                   fd_acc_t *   accs );
 
 /* fd_accdb_largest_class_acct_max returns the most accounts of the
-   largest cache class that one two-phase acquire may hold: those found
-   by fd_accdb_acquire_a plus those acquired by fd_accdb_acquire_b.  The
-   cache does not reserve for more, so the caller must not exceed it. */
+   largest cache class that one fd_accdb_acquire_ab may hold.  The cache
+   may not have more, so the caller must not exceed it. */
 
 ulong
 fd_accdb_largest_class_acct_max( fd_accdb_t const * accdb );
-
-/* fd_accdb_release_a abandons a two-phase acquire after
-   fd_accdb_acquire_a, without calling fd_accdb_acquire_b.  It releases
-   the accounts acquired by fd_accdb_acquire_a and gives back the
-   reservations made for programdata. */
-
-void
-fd_accdb_release_a( fd_accdb_t * accdb,
-                    ulong        accs_cnt,
-                    fd_acc_t *   accs );
 
 void
 fd_accdb_release_ab( fd_accdb_t * accdb,

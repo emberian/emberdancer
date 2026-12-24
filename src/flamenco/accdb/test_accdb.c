@@ -1150,31 +1150,42 @@ test_mainnet_footprint( void ) {
   }
 }
 
-/* test_acquire_b_refund_accounting drives the two-phase programdata
-   acquire (acquire_a over-reserves one slot in every live size class per
-   candidate; acquire_b refunds the surplus, keeping one reservation per
-   found programdata account in its own size class) followed by release,
-   and asserts the per-class reservation counters (cache_class_used,
-   surfaced via fd_accdb_cache_class_occupancy's `reserved`) return EXACTLY
-   to their pre-cycle baseline.
+/* acquire_ab looks the accounts up and acquires them, cnt on fork_id and
+   pd_cnt for reading on parent. */
 
-   This locks in that acquire_b's refund accounting balances.  The refund
-   was moved out of fd_accdb_acquire_b (where it walked the acc_map with
-   the joiner epoch idle) into acquire_inner's epoch-protected STEP-1 walk;
-   a miscount (over- or under-refund) leaves a class counter off baseline
-   and fails here.  We exercise a found programdata account in a TRACKED
-   size class plus a missing one (no accmeta -> no decrement) so the
-   per-class arithmetic is covered.
+static void
+acquire_ab( fd_accdb_t *          accdb,
+            fd_accdb_fork_id_t    fork_id,
+            ulong                 cnt,
+            uchar const * const * pks,
+            int const *           wr,
+            fd_acc_t *            acc,
+            fd_accdb_fork_id_t    parent,
+            ulong                 pd_cnt,
+            uchar const * const * pd_pks,
+            fd_acc_t *            pd_acc ) {
+  static fd_accdb_found_t found[ FD_ACCDB_MAX_ACQUIRE_CNT ], pd_found[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  fd_accdb_find( accdb, fork_id, cnt, pks, found );
+  int pd; ulong len, lamports;
+  for( ulong i=0UL; i<pd_cnt; i++ ) fd_accdb_find_programdata( accdb, fork_id, parent, pd_pks[ i ], &pd_found[ i ], &pd, &len, &lamports );
+  fd_accdb_acquire_ab( accdb, fork_id, cnt, pks, wr, found, acc, pd_cnt, pd_pks, pd_found, pd_acc );
+}
+
+/* test_acquire_ab_reservation checks the per-class reservation counters
+   (cache_class_used, surfaced via fd_accdb_cache_class_occupancy's
+   `reserved`): while accounts and programdata are held, exactly one line
+   per account that exists, in its own class, and after the release the
+   pre-cycle baseline.  One programdata account is in a TRACKED class and
+   one does not exist.
 
    A class only tracks reservations when cache_class_max[c] <
    its class minimum*joiner_cnt (otherwise the counter is pinned to
    ULONG_MAX and acquire/release skip it).  A footprint just above the
    Phase-1 minimum keeps the larger class maxes pinned at the
    class minimum floor (=2); joiner_cnt=2 (threshold 4) makes class
-   3 — where pd_big lands — tracked, while leaving 2 slots, enough for
-   the two-candidate over-reservation.  The whole cache is ~42 MiB. */
+   3 — where pd_big lands — tracked.  The whole cache is ~42 MiB. */
 static void
-test_acquire_b_refund_accounting( void ) {
+test_acquire_ab_reservation( void ) {
   int fd;
   fd_accdb_t * accdb = test_setup_ex( &fd, 256UL, 16UL, 1024UL, 1024UL, 1UL<<30UL,
                                       TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 2UL, 0UL );
@@ -1197,21 +1208,21 @@ test_acquire_b_refund_accounting( void ) {
   ulong used0[ FD_ACCDB_CACHE_CLASS_CNT ], max0[ FD_ACCDB_CACHE_CLASS_CNT ], base[ FD_ACCDB_CACHE_CLASS_CNT ];
   fd_accdb_cache_class_occupancy( accdb, used0, max0, base );
 
-  /* Phase A: acquire the two candidates read-only (maybe-programdata
-     over-reservation: +1 to every tracked class per candidate). */
   uchar const * cand_pks[2] = { cand0, cand1 };
   int           cand_wr [2] = { 0, 0 };
   fd_acc_t      cand_acc[2];
-  memset( cand_acc, 0, sizeof(cand_acc) );
-  fd_accdb_acquire_a( accdb, root0, 2UL, cand_pks, cand_wr, cand_acc );
+  uchar const * pd_pks  [2] = { pd_big, pd_none };
+  fd_acc_t      pd_acc  [2];
+  acquire_ab( accdb, root0, 2UL, cand_pks, cand_wr, cand_acc, root0, 2UL, pd_pks, pd_acc );
+  FD_TEST( cand_acc[ 0 ].lamports==100UL && cand_acc[ 1 ].lamports==100UL );
+  FD_TEST( pd_acc[ 0 ].data_len==sizeof(bigdata) && !pd_acc[ 1 ].lamports && !pd_acc[ 1 ].data );
 
-  /* Phase B: resolve programdata and refund the surplus.  reserved_cnt is
-     the candidate count (2), exactly as fd_executor.c passes
-     txn_out->accounts.cnt. */
-  uchar const * pd_pks[2] = { pd_big, pd_none };
-  fd_acc_t      pd_acc[2];
-  memset( pd_acc, 0, sizeof(pd_acc) );
-  fd_accdb_acquire_b( accdb, root0, 2UL, 2UL, pd_pks, pd_acc );
+  ulong held[ FD_ACCDB_CACHE_CLASS_CNT ];
+  fd_accdb_cache_class_occupancy( accdb, used0, max0, held );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    if( base[ c ]!=ULONG_MAX ) FD_TEST( held[ c ]==base[ c ]+( c==0UL ? 2UL : 0UL )+( c==3UL ? 1UL : 0UL ) );
+  }
+  FD_TEST( base[ 3 ]!=ULONG_MAX );
 
   fd_accdb_release_ab( accdb, 2UL, cand_acc, 2UL, pd_acc );
 
@@ -3326,9 +3337,8 @@ test_read_batch_meta( void ) {
 
 /* test_reservation_class_minimums: a cache of exactly the class
    minimums fits the worst-case acquire.  RCM_ACCT_CNT writable accounts
-   of the largest class take a read line, a staging line and a
-   programdata placeholder each there, which is every line of the class,
-   and acquire_b then uses every placeholder.  With one joiner no class
+   of the largest class take a read line and a staging line each there,
+   and their programdata another, which is every line of the class.  With one joiner no class
    tracks reservations, and with two every class does. */
 
 #define RCM_ACCT_CNT (8UL)
@@ -3370,14 +3380,7 @@ test_reservation_class_minimums( ulong joiners ) {
 
   ulong used[ FD_ACCDB_CACHE_CLASS_CNT ], max[ FD_ACCDB_CACHE_CLASS_CNT ], res[ FD_ACCDB_CACHE_CLASS_CNT ];
   for( ulong rep=0UL; rep<2UL; rep++ ) {
-    memset( accs, 0, sizeof(accs) );
-    fd_accdb_acquire_a( accdb, f, RCM_ACCT_CNT, pkp, wr, accs );
-    fd_accdb_cache_class_occupancy( accdb, used, max, res );
-    for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? RCM_ACCT_CNT : ULONG_MAX ) );
-    FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
-
-    memset( pd_acc, 0, sizeof(pd_acc) );
-    fd_accdb_acquire_b( accdb, f, RCM_ACCT_CNT, RCM_ACCT_CNT, pd_pkp, pd_acc );
+    acquire_ab( accdb, f, RCM_ACCT_CNT, pkp, wr, accs, f, RCM_ACCT_CNT, pd_pkp, pd_acc );
     fd_accdb_cache_class_occupancy( accdb, used, max, res );
     for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==( tracked ? 0UL : ULONG_MAX ) );
     FD_TEST( res[ largest ]==( tracked ? 3UL*RCM_ACCT_CNT : ULONG_MAX ) );
@@ -3391,11 +3394,9 @@ test_reservation_class_minimums( ulong joiners ) {
   test_teardown( accdb, fd );
 }
 
-/* test_largest_class_reservation: with more than 157 accounts per
-   acquire, acquire_a reserves fewer programdata placeholders in the
-   largest class than one per account.  160 accounts of over 1 MiB are
-   acquired, which leaves 315-160 placeholders there.  acquire_b and
-   release_ab settle the reservation, and release_a gives it all back. */
+/* test_largest_class_reservation: a bundle's worth of accounts of over
+   1 MiB and some programdata reserve a line each in the largest class
+   and nothing elsewhere, and looking accounts up reserves nothing. */
 
 #define LCR_ACCT_CNT (160UL)
 #define LCR_PD_CNT   (3UL)
@@ -3437,17 +3438,7 @@ test_largest_class_reservation( void ) {
   fd_accdb_cache_class_occupancy( accdb, used, max, res );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
 
-  /* acquire_a: 160 reads and 155 placeholders in the largest class, a
-     placeholder per account elsewhere */
-  memset( accs, 0, sizeof(accs) );
-  fd_accdb_acquire_a( accdb, f, LCR_ACCT_CNT, pkp, wr, accs );
-  fd_accdb_cache_class_occupancy( accdb, used, max, res );
-  for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==LCR_ACCT_CNT );
-  FD_TEST( res[ largest ]==315UL );
-
-  /* acquire_b keeps what the programdata accounts need */
-  memset( pd_acc, 0, sizeof(pd_acc) );
-  fd_accdb_acquire_b( accdb, f, LCR_ACCT_CNT, LCR_PD_CNT, pd_pkp, pd_acc );
+  acquire_ab( accdb, f, LCR_ACCT_CNT, pkp, wr, accs, f, LCR_PD_CNT, pd_pkp, pd_acc );
   fd_accdb_cache_class_occupancy( accdb, used, max, res );
   for( ulong c=0UL; c<largest; c++ ) FD_TEST( res[ c ]==0UL );
   FD_TEST( res[ largest ]==LCR_ACCT_CNT+LCR_PD_CNT );
@@ -3456,12 +3447,10 @@ test_largest_class_reservation( void ) {
   fd_accdb_cache_class_occupancy( accdb, used, max, res );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
 
-  /* release_a gives back everything acquire_a took */
-  memset( accs, 0, sizeof(accs) );
-  fd_accdb_acquire_a( accdb, f, LCR_ACCT_CNT, pkp, wr, accs );
-  fd_accdb_cache_class_occupancy( accdb, used, max, res );
-  FD_TEST( res[ largest ]==315UL );
-  fd_accdb_release_a( accdb, LCR_ACCT_CNT, accs );
+  /* A look-up that leads to nothing */
+  static fd_accdb_found_t found[ LCR_ACCT_CNT ];
+  fd_accdb_find( accdb, f, LCR_ACCT_CNT, pkp, found );
+  fd_accdb_find_end( accdb );
   fd_accdb_cache_class_occupancy( accdb, used, max, res );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( res[ c ]==0UL );
 
@@ -3680,7 +3669,135 @@ test_resident_staging_random( void ) {
 # undef N
 }
 
-/* Random use of fd_accdb_acquire_a, on two joins and against a model:
+/* The acquire that starts from fd_accdb_find, against the calls that
+   look up one thing at a time.  Random forks, versions,
+   tombstones and roots; the keys share few chains, so walks meet the
+   versions of others.  The programdata is looked up and held on the
+   parent, or on the fork itself (parent==fork, as the block harness has
+   it). */
+
+static void
+test_find( void ) {
+# define N (24UL)
+  int fd;
+  fd_accdb_t * accdb = test_setup_ex( &fd, 256UL, 64UL, 65536UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 11U, 0UL ) );
+  uchar       keys[ N ][ 32 ];
+  fd_pubkey_t pk  [ N ];
+  for( ulong i=0UL; i<N; i++ ) { memset( keys[ i ], 0x40+(int)i, 32UL ); memcpy( pk[ i ].uc, keys[ i ], 32UL ); }
+  static uchar data[ 20000 ];
+
+  fd_accdb_fork_id_t live[ 4 ]; /* a line of forks, the root first */
+  ulong              live_cnt = 1UL;
+  live[ 0 ] = fd_accdb_attach_child( accdb, SENTINEL );
+  uchar now_owner[ N ][ 32 ] = {0}, now_byte[ N ] = {0};
+  ulong own_cnt = 0UL, pd_cnt = 0UL, tomb_cnt = 0UL, older_cnt = 0UL, none_cnt = 0UL, dead_cnt = 0UL, peek_cnt = 0UL;
+  for( ulong r=0UL; r<20000UL; r++ ) {
+    fd_accdb_fork_id_t f = live[ live_cnt-1UL ];
+    uint what = fd_rng_uint_roll( rng, 8U );
+    if( what==0U && live_cnt<4UL ) {
+      live[ live_cnt ] = fd_accdb_attach_child( accdb, f );
+      live_cnt++;
+    } else if( what==1U && live_cnt>2UL ) {
+      fd_accdb_advance_root( accdb, live[ 1 ] );
+      memmove( live, live+1, (--live_cnt)*sizeof(live[0]) );
+      if( fd_rng_uint_roll( rng, 2U ) ) drain_background( accdb ); /* or look at a root that has not advanced yet */
+      if( fd_rng_uint_roll( rng, 2U ) ) drain_background( accdb );
+    } else if( what<=4U ) {
+      ulong n     = fd_rng_ulong_roll( rng, N-2UL ); /* two never exist */
+      ulong len   = fd_rng_uint_roll( rng, 2U ) ? fd_rng_ulong_roll( rng, 300UL ) : 8193UL+fd_rng_ulong_roll( rng, sizeof(data)-8192UL );
+      ulong lam   = fd_rng_uint_roll( rng, 4U ) ? 1UL+fd_rng_ulong_roll( rng, 1000UL ) : 0UL;
+      uchar owner[ 32 ]; memset( owner, fd_rng_uchar( rng ), 32UL );
+      now_byte[ n ] = fd_rng_uchar( rng );
+      memset( data, now_byte[ n ], len );
+      memcpy( now_owner[ n ], owner, 32UL );
+      accdb_write_pd( accdb, f, keys[ n ], lam, data, len, owner, !fd_rng_uint_roll( rng, 3U ) );
+    }
+    if( live_cnt<2UL ) continue;
+
+    f = live[ live_cnt-1UL ];
+    fd_accdb_fork_id_t parent = fd_rng_uint_roll( rng, 8U ) ? live[ live_cnt-2UL ] : f;
+
+    /* What the others say */
+    ulong lam[ N ]; uint len[ N ];
+    fd_accdb_read_batch_meta( accdb, f, N, pk, lam, len );
+    ulong d = fd_rng_ulong_roll( rng, N );
+    int   want_pd = 7; ulong want_len = 7UL, want_lam = 7UL;
+    int   want_own    = fd_accdb_probe_pd_this_fork( accdb, f, keys[ d ], &want_pd, &want_len, &want_lam );
+    int   want_exists = fd_accdb_exists( accdb, parent, keys[ d ] );
+    ulong parent_len  = fd_accdb_data_len( accdb, parent, keys[ d ] );
+    static uchar parent_data[ sizeof(data) ]; uchar parent_owner[ 32 ];
+    fd_acc_t was = fd_accdb_read_one( accdb, parent, keys[ d ] );
+    ulong parent_lam = was.lamports;
+    memcpy( parent_owner, was.owner, 32UL );
+    if( was.lamports ) memcpy( parent_data, was.data, was.data_len );
+    fd_accdb_unread_one( accdb, &was );
+
+    /* Look all up, hold three of them, not d */
+    uchar const * pks[ N ];
+    for( ulong i=0UL; i<N; i++ ) pks[ i ] = keys[ i ];
+    fd_accdb_found_t found[ N ];
+    fd_accdb_find( accdb, f, N, pks, found );
+    for( ulong i=0UL; i<N; i++ ) FD_TEST( found[ i ].lamports==lam[ i ] && found[ i ].data_len==len[ i ] );
+
+    uchar const * a_pk[ 3 ]; int a_wr[ 3 ]; fd_accdb_found_t a_found[ 3 ]; fd_acc_t a[ 3 ], b[ 1 ];
+    ulong a_idx[ 3 ];
+    ulong a_cnt = fd_rng_ulong_roll( rng, 4UL );
+    for( ulong i=0UL; i<a_cnt; i++ ) {
+      a_idx[ i ] = ( d+1UL+i*5UL )%N;
+      a_pk[ i ] = keys[ a_idx[ i ] ]; a_wr[ i ] = fd_rng_int_roll( rng, 2 ); a_found[ i ] = found[ a_idx[ i ] ];
+    }
+
+    /* The first bytes of any of them, for the right owner and size only */
+    {
+      ulong n = fd_rng_ulong_roll( rng, N ), sz = fd_rng_ulong_roll( rng, FD_ACCDB_PEEK_MAX+1UL );
+      uchar wrong[ 32 ]; memcpy( wrong, now_owner[ n ], 32UL ); wrong[ 31 ] ^= 1;
+      uchar got[ FD_ACCDB_PEEK_MAX ];
+      int   want = lam[ n ] && len[ n ]>=sz;
+      FD_TEST( !fd_accdb_peek( accdb, &found[ n ], wrong, sz, got ) );
+      FD_TEST( fd_accdb_peek( accdb, &found[ n ], now_owner[ n ], sz, got )==want );
+      if( want ) for( ulong k=0UL; k<sz; k++ ) FD_TEST( got[ k ]==now_byte[ n ] );
+      peek_cnt += (ulong)want;
+    }
+
+    fd_accdb_found_t pf[ 1 ]; int pd = 7; ulong pl = 7UL, pm = 7UL;
+    int own = fd_accdb_find_programdata( accdb, f, parent, keys[ d ], pf, &pd, &pl, &pm );
+    FD_TEST( own==want_own && pd==want_pd && pl==want_len && pm==want_lam );
+    FD_TEST( !!pf->lamports==want_exists && pf->lamports==parent_lam && pf->data_len==parent_len );
+    uchar const * b_pk[ 1 ] = { keys[ d ] };
+    ulong b_cnt = (ulong)( want_exists && fd_rng_uint_roll( rng, 8U ) );
+    fd_accdb_acquire_ab( accdb, f, a_cnt, a_pk, a_wr, a_found, a, b_cnt, b_pk, pf, b );
+
+    for( ulong i=0UL; i<a_cnt; i++ ) {
+      FD_TEST( a[ i ].lamports==lam[ a_idx[ i ] ] && a[ i ].data_len==len[ a_idx[ i ] ] );
+      if( a_wr[ i ] && !fd_rng_uint_roll( rng, 4U ) ) {
+        a[ i ].lamports += 5UL;   /* and one is made, if there was none */
+        if( !lam[ a_idx[ i ] ] ) memset( now_owner[ a_idx[ i ] ], 0, 32UL );  /* a closed one comes back as the default account */
+        a[ i ].commit    = 1;
+      }
+    }
+    if( b_cnt ) {
+      FD_TEST( b->lamports==parent_lam && b->data_len==parent_len );
+      FD_TEST( !memcmp( b->owner, parent_owner, 32UL ) && !memcmp( b->data, parent_data, parent_len ) );
+    }
+    fd_accdb_release_ab( accdb, a_cnt, a, b_cnt, b );
+    for( ulong i=0UL; i<a_cnt; i++ ) FD_TEST( fd_accdb_lamports( accdb, f, a_pk[ i ] )==lam[ a_idx[ i ] ]+( a_wr[ i ] && a[ i ].commit ? 5UL : 0UL ) );
+
+    own_cnt   += (ulong)own;
+    pd_cnt    += (ulong)( own && pd );
+    tomb_cnt  += (ulong)( own && !pm );
+    older_cnt += (ulong)( own && want_exists && parent.val!=f.val );
+    none_cnt  += (ulong)( pf->_acc==UINT_MAX );
+    dead_cnt  += (ulong)( pf->_acc!=UINT_MAX && !pf->lamports );
+  }
+  FD_LOG_NOTICE(( "own %lu (pd_write %lu, closed %lu, over an older one %lu), parent: none %lu, closed %lu; peeked %lu", own_cnt, pd_cnt, tomb_cnt, older_cnt, none_cnt, dead_cnt, peek_cnt ));
+  FD_TEST( own_cnt && pd_cnt && tomb_cnt && older_cnt && none_cnt && dead_cnt && peek_cnt );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  test_teardown( accdb, fd );
+# undef N
+}
+
+/* Random use of fd_accdb_acquire_ab, on two joins and against a model:
    accounts are left alone, read only, written, written with what they
    held, grown and shrunk, given another balance or owner only, and then
    committed or not.  No version but the committed one may ever show a
@@ -3715,8 +3832,7 @@ test_lazy_acquire( void ) {
       idx[ i ] = ( hot+i*3UL )%N; pks[ i ] = keys[ idx[ i ] ]; wr[ i ] = !!fd_rng_uint_roll( rng, 5U );
       if( now[ idx[ i ] ].sz>1048576UL ) { if( big ) { cnt = i; break; } big = 1; }
     }
-    fd_accdb_acquire_a( accdb, f, cnt, pks, wr, acc );
-    fd_accdb_acquire_b( accdb, parent, cnt, 0UL, NULL, none );
+    acquire_ab( accdb, f, cnt, pks, wr, acc, parent, 0UL, NULL, none );
     memcpy( up, now, sizeof(now) );
     for( ulong i=0UL; i<cnt; i++ ) {
       ulong n = idx[ i ];
@@ -3806,8 +3922,7 @@ test_tracked_copies( ulong sz ) {
   for( ulong i=0UL; i<sz; i++ ) want[ i ] = (uchar)( i*31UL+( i>>10 ) );
   for( ulong r=0UL; r<8UL; r++ ) {
     int fails = r==2UL || r==5UL || r==6UL;
-    fd_accdb_acquire_a( accdb, f, 1UL, pks, wr, acc );
-    fd_accdb_acquire_b( accdb, root, 1UL, 0UL, NULL, none );
+    acquire_ab( accdb, f, 1UL, pks, wr, acc, root, 0UL, NULL, none );
     if( !r ) {
       fd_accdb_acc_own( acc );
       fd_memcpy( acc->data, want, sz );
@@ -3888,8 +4003,7 @@ test_tracked_acquire( void ) {
     uchar const * pks[ 1 ] = { keys[ n ] };
     int           wr [ 1 ] = { 1 };
     fd_acc_t      acc[ 1 ], none[ 1 ];
-    fd_accdb_acquire_a( accdb, f, 1UL, pks, wr, acc );
-    fd_accdb_acquire_b( accdb, parent, 1UL, 0UL, NULL, none );
+    acquire_ab( accdb, f, 1UL, pks, wr, acc, parent, 0UL, NULL, none );
     ulong sz = now_sz[ n ];
     FD_TEST( acc->data_len==sz && !memcmp( acc->data, now[ n ], sz ) );
     fd_memcpy( up, now[ n ], sz );
@@ -4038,8 +4152,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_footprint_live_slot_cap ..." ));
   test_footprint_live_slot_cap();
 
-  FD_LOG_NOTICE(( "test_acquire_b_refund_accounting ..." ));
-  test_acquire_b_refund_accounting();
+  FD_LOG_NOTICE(( "test_acquire_ab_reservation ..." ));
+  test_acquire_ab_reservation();
 
   FD_LOG_NOTICE(( "test_sentinel_index_wrap ..." ));
   test_sentinel_index_wrap();
@@ -4104,6 +4218,9 @@ main( int     argc,
   test_resident_staging_random();
   FD_LOG_NOTICE(( "test_lazy_acquire ..." ));
   test_lazy_acquire();
+  FD_LOG_NOTICE(( "test_lazy_acquire... ok" ));
+
+  test_find();
   FD_LOG_NOTICE(( "test_tracked_copies ..." ));
   test_tracked_copies(  516UL<<10 );
   test_tracked_copies( 1622064UL  );

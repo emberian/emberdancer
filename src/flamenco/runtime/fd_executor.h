@@ -116,6 +116,15 @@ fd_executor_validate_transaction_fee_payer( fd_bank_t *         bank,
                                             fd_txn_in_t const * txn_in,
                                             fd_txn_out_t *      txn_out );
 
+/* fd_executor_peek_program returns 1 and sets *programdata_key if an
+   account that fd_accdb_find found is a program of the upgradeable
+   loader, else 0.  The bracket that it was found in is still open. */
+
+int
+fd_executor_peek_program( fd_accdb_t *             accdb,
+                          fd_accdb_found_t const * found,
+                          fd_pubkey_t *            programdata_key );
+
 int
 fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
                                     fd_bank_t *         bank,

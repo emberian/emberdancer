@@ -512,7 +512,7 @@ packed_partition_file_offset( accdb_offset_t const * offset,
    ring the accdb tile fills with lines it freed. */
 #define FD_ACCDB_RING_N (1024UL)
 
-/* Hazard list capacity: an acquire_a plus an acquire_b. */
+/* Hazard list capacity: accounts and their programdata. */
 #define FD_ACCDB_HAZARD_MAX (2UL*FD_ACCDB_MAX_ACQUIRE_CNT)
 
 /* fd_accdb_ring_t is one join's ring of free line hints for one class
@@ -549,7 +549,7 @@ struct fd_accdb_shmem_private {
   /* Set at construction (fd_accdb_shmem_new) when this validator
      supports bundles.  A bundle coalesces up to
      FD_ACCDB_MAX_TXN_PER_ACQUIRE transactions into one acquire, so when
-     set, fd_accdb_acquire_inner permits pubkeys_cnt up to
+     set, fd_accdb_acquire_ab permits a count up to
      FD_ACCDB_MAX_ACQUIRE_CNT instead of the single-transaction limit
      FD_ACCDB_MAX_TX_ACCOUNT_LOCKS. */
   int bundle_enabled;
@@ -564,7 +564,7 @@ struct fd_accdb_shmem_private {
 
   /* Per-join hazard lists: the cidx of every line join j holds for its
      current acquire bracket, one entry per acquired account (account i
-     of an acquire is entry base+i; acquire_b's follow acquire_a's).
+     of an acquire is entry i, programdata last).
      FD_ACCDB_ACC_CIDX_INVAL marks none.  Entries [0,cnt), emptied when
      the bracket closes; 16 entries of padding past the end, so a scan
      can read whole vectors. */

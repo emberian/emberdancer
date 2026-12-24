@@ -284,8 +284,8 @@ struct fiber {
     } pd_commit;
 
     struct {
-      fd_accdb_fork_id_t fork_w;          /* executing fork: acquire_a X writable  */
-      fd_accdb_fork_id_t fork_r;          /* programdata fork: acquire_b D ro      */
+      fd_accdb_fork_id_t fork_w;          /* executing fork: X writable            */
+      fd_accdb_fork_id_t fork_r;          /* programdata fork: D ro                */
       uchar              pubkey_x[ 32UL ];
       uchar              pubkey_d[ 32UL ];
       ulong              expect_lamports; /* D stability oracle (0 = don't check)  */
@@ -626,6 +626,30 @@ fiber_compact_loop( fiber_t *    fiber,
   return fiber->async;
 }
 
+/* peek fiber: finds an account nobody writes and peeks at its first
+   bytes, wherever they are by then.  The answer never depends on that. */
+
+#define PEEK_SZ (36UL)
+
+static void
+fiber_peek_exec( void * _ctx ) {
+  fiber_t * f = _ctx;
+  uchar const *    pk[ 1 ] = { f->nocache.pubkey };
+  uchar            owner[ 32 ] = { f->nocache.expect_owner0 };
+  uchar            other[ 32 ] = { (uchar)( f->nocache.expect_owner0+1 ) };
+  uchar            got[ PEEK_SZ ];
+  fd_accdb_found_t found[ 1 ];
+  fd_accdb_find( f->accdb, f->nocache.fork_id, 1UL, pk, found );
+  FD_TEST( found->lamports==f->nocache.expect_lamports && found->data_len==f->nocache.expect_data_len );
+  fd_racesan_hook( "peektest:found" );
+  memset( got, ~f->nocache.expect_data_fill, PEEK_SZ );
+  FD_TEST( fd_accdb_peek( f->accdb, found, owner, PEEK_SZ, got )==1 );
+  for( ulong i=0UL; i<PEEK_SZ; i++ ) FD_TEST( got[ i ]==f->nocache.expect_data_fill );
+  fd_racesan_hook( "peektest:peeked" );
+  FD_TEST( fd_accdb_peek( f->accdb, found, other, PEEK_SZ, got )==0 );
+  fd_accdb_find_end( f->accdb );
+}
+
 /* probe fiber: runs fd_accdb_probe_pd_this_fork on fork_id.  Asserts the
    result is self-consistent (pd in {0,1}; a gen-match return implies a
    defined data_len) and, above all, never crashes when racing a
@@ -688,8 +712,8 @@ fiber_pd_commit( fiber_t *          fiber,
 }
 
 /* acquire_ab fiber: the executor's implicit-programdata shape.
-   acquire_a of X writable on fork_w (the executing fork), then
-   acquire_b of D read-only on fork_r, exactly like
+   X writable on fork_w (the executing fork) and D read-only on
+   fork_r, found and then acquired together, exactly like
    fd_executor_setup_accounts_for_txn.  When expect_lamports!=0, asserts
    D's {lamports, owner[0]} pair matches when acquired and again before
    release (a concurrent writer on another fork must never mutate the
@@ -701,11 +725,16 @@ fiber_acquire_ab_exec( void * _ctx ) {
   uchar const * pka[1] = { f->acquire_ab.pubkey_x };
   int           wra[1] = { 1 };
   fd_acc_t acc_a[1]; memset( acc_a, 0, sizeof(acc_a) );
-  fd_accdb_acquire_a( f->accdb, f->acquire_ab.fork_w, 1UL, pka, wra, acc_a );
+  fd_accdb_found_t found_a[1];
+  fd_accdb_find( f->accdb, f->acquire_ab.fork_w, 1UL, pka, found_a );
+  fd_racesan_hook( "pdtest:found" );
 
   uchar const * pkb[1] = { f->acquire_ab.pubkey_d };
   fd_acc_t acc_b[1]; memset( acc_b, 0, sizeof(acc_b) );
-  fd_accdb_acquire_b( f->accdb, f->acquire_ab.fork_r, 1UL, 1UL, pkb, acc_b );
+  fd_accdb_found_t found_b[1]; int pd; ulong own_len, own_lamports;
+  fd_accdb_find_programdata( f->accdb, f->acquire_ab.fork_w, f->acquire_ab.fork_r, pkb[0], found_b, &pd, &own_len, &own_lamports );
+  fd_racesan_hook( "pdtest:found" );
+  fd_accdb_acquire_ab( f->accdb, f->acquire_ab.fork_w, 1UL, pka, wra, found_a, acc_a, 1UL, pkb, found_b, acc_b );
 
   if( f->acquire_ab.expect_lamports ) {
     FD_TEST( acc_b[0].lamports==f->acquire_ab.expect_lamports );
@@ -3602,8 +3631,69 @@ test_probe_vs_pd_commit( void ) {
   test_shmem_delete();
 }
 
+/* test_peek_vs_eviction: a peek at a program while its line is written
+   back and taken, while another join loads it from the file, and both.
+   Two more programs of the class keep taken lines in use. */
+
+static void
+test_peek_vs_eviction( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jp  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * jr  = join_new();
+
+  uchar K[ 3 ][ 32UL ];
+  uchar owner[ 32UL ] = { TAG_A };
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( ctl, root );
+  for( ulong k=0UL; k<3UL; k++ ) {
+    mk_key( 8300UL+k, K[ k ] );
+    seq_write_data( ctl, root, K[ k ], LAMP_A+k, owner, PEEK_SZ+k, (uchar)( 0x51UL+k ) );
+  }
+
+  ulong cached = 0UL;
+  ulong cold0  = fd_accdb_metrics( jp )->peeked_cold;
+  for( ulong i=0UL; i<ITER_DEFAULT; i++ ) {
+    ulong k = i%3UL;
+    if( i&1UL ) fd_accdb_debug_force_preevict( ctl );                                        /* starts in the file */
+    else        { fd_acc_t a = fd_accdb_read_one( ctl, f, K[ k ] ); fd_accdb_unread_one( ctl, &a ); } /* starts in the cache */
+
+    fiber_t * p = &g_fiber[ 0 ];
+    p->accdb                    = jp;
+    p->nocache.fork_id          = f;
+    p->nocache.expect_lamports  = LAMP_A+k;
+    p->nocache.expect_owner0    = TAG_A;
+    p->nocache.expect_data_len  = PEEK_SZ+k;
+    p->nocache.expect_data_fill = (uchar)( 0x51UL+k );
+    fd_memcpy( p->nocache.pubkey, K[ k ], 32UL );
+    fd_racesan_async_new( p->async, p->stack, FIBER_STACK_MAX, fiber_peek_exec, p );
+
+    ulong cold = fd_accdb_metrics( jp )->peeked_cold;
+    fd_racesan_weave_t w[1];
+    fd_racesan_weave_new( w );
+    fd_racesan_weave_add( w, p->async );
+    fd_racesan_weave_add( w, fiber_force_preevict( &g_fiber[ 1 ], jb ) );
+    fd_racesan_weave_add( w, fiber_acquire_expect( &g_fiber[ 2 ], jr, f, K[ (i>>1)%3UL ], LAMP_A+(i>>1)%3UL ) );
+    fd_racesan_weave_exec_rand( w, fd_ulong_hash( (i+0x9EEBUL) ^ g_seed_base ), STEP_MAX );
+    FD_TEST( !w->rem_cnt );
+    fd_racesan_weave_delete( w );
+    for( ulong j=0UL; j<3UL; j++ ) fiber_done( &g_fiber[ j ] );
+    cached += fd_accdb_metrics( jp )->peeked_cold==cold;
+  }
+  ulong cold = fd_accdb_metrics( jp )->peeked_cold-cold0;
+  FD_LOG_NOTICE(( "peeks from the file %lu, rounds with none %lu", cold, cached ));
+  FD_TEST( cold && cached );
+
+  join_delete( ctl );
+  join_delete( jp );
+  join_delete( jb );
+  join_delete( jr );
+  test_shmem_delete();
+}
+
 /* test_pd_parent_read_vs_child_write (§8.2 R0-flip + R1): the FIXED
-   shape.  Reader acquire_a's X writable on child C and acquire_b's D
+   shape.  Reader acquires X writable on child C and D
    read-only on frozen parent P while a writer commits D twice on C
    (same size class -- the schedules that crashed pre-fix).  Oracle: the
    parent copy is never mutated under the hold (P is frozen, overwrite
@@ -3663,7 +3753,7 @@ test_pd_parent_read_vs_child_write( void ) {
 }
 
 /* test_pd_parent_hold_vs_advance_root (§8.2 R2a + R2c): the
-   newly-blessed interleaving -- read-only acquire_b(P) walk + hold
+   newly-blessed interleaving -- read-only walk + hold on P
    concurrent with background_advance_root(P) (rooting P itself while
    its child executes).  Covers the descends_set_null(P) and old-root
    bit-remove races against the reader's chain walk; the generation fast
@@ -4226,6 +4316,7 @@ main( int     argc,
     TEST( test_reclaim_vs_snapshot_capture ),
     TEST( test_tombstone_orphan_ebr_poison ),
     TEST( test_probe_vs_pd_commit ),
+    TEST( test_peek_vs_eviction ),
     TEST( test_pd_parent_read_vs_child_write ),
     TEST( test_pd_parent_hold_vs_advance_root ),
     TEST( test_root_lag_reads ),

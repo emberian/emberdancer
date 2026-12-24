@@ -57,15 +57,12 @@
    reserved per class so a worst-case batch of transactions can always
    execute fully in-memory.
 
-   The floor is driven by the per-class peak that fd_accdb_acquire_a can
-   atomically increment for the simultaneously live transactions (a
-   bundle of up to 5).  Per pubkey, per class, the acquire reservation
-   can add up to:
+   The floor is driven by the per-class peak that fd_accdb_acquire_ab
+   can reserve for the simultaneously live transactions (a bundle of up
+   to 5).  Per pubkey, per class, that is at most:
      +1 for the existing account's own size class (cache read line)
      +1 for the writable staging buffer (added to the largest class)
-     +1 for the unknown-programdata placeholder (added to EVERY class,
-        unconditionally per pubkey under MAYBE_PROGRAMDATA, regardless
-        of writable/existence, refunded later by acquire_b)
+     +1 for the programdata of a program (in the programdata's class)
    = 3 slots in the largest class for a writable account that already
    exists there, and 2 slots in any other class.
 
@@ -73,24 +70,10 @@
    96 * (1+1+1) = 288 slots in the largest class and 96 * (1+1) = 192
    slots in any other class per transaction.
 
-   A read-only pubkey contributes at most (1)+(3) = 2 in any class (no
-   writable +1 in the largest class).  Unfortunately
-   - The bundle path acquires every deduped pubkey writable.
-   - We do NOT subtract for a read-only program.  A transaction is free
-     to declare a program as writable.  The writability is demoted
-     unless BPFUpgradeableLoader is present.  That said,
-     BPFUpgradeableLoader is one of the ones that gets demoted.  So if
-     demotion logic happens before acquire (which it is for the
-     non-bundle path), we'd have at least one read-only account.
-     Nonetheless, a transaction with zero instructions is valid, so
-     there need not be an invoked program at all.
-   - We do NOT subtract for the fee payer cannot-be-programdata
-     constraint: the fee payer is still writable and still receives the
-     placeholder reservation at (3) — only an acquire_a code change
-     could exploit that.  Likewise, the read-only program likely lives
-     in a BPF size class (class 3+), but we do not assume which class:
-     we just deduct the writable (2) contribution that any read-only
-     pubkey can never provide.)
+   No transaction comes near that (a program has 36 bytes and is not in
+   the class of its programdata), but only what is acquired is reserved,
+   so the floor costs memory and nothing else.  The bundle path acquires
+   every deduped pubkey writable if one of its transactions writes it.
 
    With bundles, the largest class needs fewer than that, because a
    bundle transaction can load at most 64 MiB of account data.  See
@@ -122,8 +105,8 @@ static const ulong fd_accdb_cache_slot_sz[ FD_ACCDB_CACHE_CLASS_CNT ] = {
 
 #define FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT (64UL<<20)
 
-/* fd_accdb_cache_largest_class_acct_max returns the most read lines and
-   programdata placeholders one acquire can need in the largest class,
+/* fd_accdb_cache_largest_class_acct_max returns the most read lines
+   (programdata included) one acquire can need in the largest class,
    given acquire_acct_max.  A bundle transaction can load at most
    FD_ACCDB_CACHE_LOADED_ACCOUNT_DATA_SIZE_LIMIT bytes of account data,
    programdata included, which is 63 accounts of over 1 MiB (315 for a
@@ -201,7 +184,15 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
                           ulong   acquire_acct_max,
                           ulong * class_cnt );
 
-ulong
-fd_accdb_cache_class( ulong data_sz );
+/* fd_accdb_cache_class returns the size class of an account with
+   data_sz bytes of data. */
+
+FD_FN_CONST static inline ulong
+fd_accdb_cache_class( ulong data_sz ) {
+  return (ulong)( data_sz>    128UL ) + (ulong)( data_sz>    512UL ) +
+         (ulong)( data_sz>   2048UL ) + (ulong)( data_sz>   8192UL ) +
+         (ulong)( data_sz>  32768UL ) + (ulong)( data_sz> 131072UL ) +
+         (ulong)( data_sz>1048576UL );
+}
 
 #endif /* HEADER_fd_src_flamenco_accdb_fd_accdb_cache_h */

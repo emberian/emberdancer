@@ -2116,6 +2116,7 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
 
   uchar const * acquire_pubkeys[ FD_BUNDLE_ACCT_MAX ];
   int           acquire_writable[ FD_BUNDLE_ACCT_MAX ];
+  uchar         acquire_txn     [ FD_BUNDLE_ACCT_MAX ]; /* the first that names it */
   ulong         acquire_cnt = 0UL;
 
   /* Which acquired account each transaction account is, and an open
@@ -2177,29 +2178,84 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
         continue;
       }
 
-      /* Check that this transaction doesn't exceed the capacity of the
-         largest cache class. */
-      ulong data_len     = fd_accdb_data_len( runtime->accdb, bank->accdb_fork_id, key->uc );
-      largest_class_cnt += (ulong)( fd_accdb_cache_class( data_len )==largest_class );
-      if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
-        txn_out->err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-        return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-      }
-
       FD_TEST( acquire_cnt<FD_BUNDLE_ACCT_MAX );
       acquire_pubkeys [ acquire_cnt ] = key->uc;
       /* Acquire writable if any bundle member can write this account. */
       acquire_writable[ acquire_cnt ] = writable;
+      acquire_txn     [ acquire_cnt ] = (uchar)i;
       acquire_idx[ i ][ j ] = (ushort)acquire_cnt;
       acquire_cnt++;
       acquire_map[ slot ] = (ushort)acquire_cnt;
     }
   }
 
-  if( FD_LIKELY( acquire_cnt ) ) {
-    fd_accdb_acquire_a( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, acquire_writable, runtime->accounts.account );
-    runtime->accounts.account_cnt = acquire_cnt;
+  /* Nothing is reserved and nothing executable for an empty bundle */
+  if( FD_UNLIKELY( !acquire_cnt ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
+
+  fd_accdb_found_t found[ FD_BUNDLE_ACCT_MAX ];
+  fd_accdb_find( runtime->accdb, bank->accdb_fork_id, acquire_cnt, acquire_pubkeys, found );
+
+  /* Check that no transaction exceeds the capacity of the largest cache
+     class. */
+  for( ulong k=0UL; k<acquire_cnt; k++ ) {
+    largest_class_cnt += (ulong)( fd_accdb_cache_class( found[ k ].data_len )==largest_class );
+    if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
+      fd_accdb_find_end( runtime->accdb );
+      txn_outs[ acquire_txn[ k ] ].err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+    }
   }
+
+  /* Do the same for executable accounts (programdata accounts).  Dedup
+    against all other executable-only accounts as well as ones that
+    were already included. */
+
+  fd_pubkey_t      programdata_keys[ FD_BUNDLE_ACCT_MAX ];
+  uchar const *    pd_pubkeys      [ FD_BUNDLE_ACCT_MAX ];
+  fd_accdb_found_t pd_found        [ FD_BUNDLE_ACCT_MAX ];
+  ulong            pd_cnt = 0UL;
+
+  FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
+
+  for( ulong k=0UL; k<acquire_cnt; k++ ) {
+    fd_pubkey_t * programdata_key = &programdata_keys[ pd_cnt ];
+    if( FD_LIKELY( !fd_executor_peek_program( runtime->accdb, &found[ k ], programdata_key ) ) ) continue;
+
+    /* Already one of the accounts, or already queued. */
+    ulong slot = fd_ulong_hash( FD_LOAD( ulong, programdata_key->uc ) ) & ( FD_BUNDLE_MAP_CNT-1UL );
+    while( acquire_map[ slot ] && memcmp( acquire_pubkeys[ acquire_map[ slot ]-1UL ], programdata_key->uc, 32UL ) ) slot = ( slot+1UL ) & ( FD_BUNDLE_MAP_CNT-1UL );
+    if( acquire_map[ slot ] ) continue;
+    int dup = 0;
+    for( ulong u=0UL; u<pd_cnt; u++ ) if( FD_UNLIKELY( !memcmp( programdata_keys[ u ].uc, programdata_key->uc, 32UL ) ) ) { dup = 1; break; }
+    if( dup ) continue;
+
+    /* PD is not live as of the parent, so there is nothing to acquire
+       from the parent.  We will still need its latest length for loaded
+       accounts data size, but that is taken care of per transaction by
+       fd_runtime_setup_bundle_executables() without acquiring. */
+    int pd_write; ulong own_len, own_lamports;
+    fd_accdb_find_programdata( runtime->accdb, bank->accdb_fork_id, bank->parent_accdb_fork_id, programdata_key->uc,
+                               &pd_found[ pd_cnt ], &pd_write, &own_len, &own_lamports );
+    if( FD_UNLIKELY( !pd_found[ pd_cnt ].lamports ) ) continue;
+
+    /* Check that any large implicit programdata accounts also do not
+       cause the bundle to exceed the loaded accounts data size limit. */
+    largest_class_cnt += (ulong)( fd_accdb_cache_class( pd_found[ pd_cnt ].data_len )==largest_class );
+    if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
+      fd_accdb_find_end( runtime->accdb );
+      txn_outs[ acquire_txn[ k ] ].err.txn_err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
+    }
+    pd_pubkeys[ pd_cnt ] = programdata_key->uc;
+    pd_cnt++;
+    if( FD_UNLIKELY( pd_cnt==FD_BUNDLE_ACCT_MAX ) ) break; /* one per account at most */
+  }
+
+  fd_accdb_acquire_ab( runtime->accdb, bank->accdb_fork_id,
+                       acquire_cnt, acquire_pubkeys, acquire_writable, found,    runtime->accounts.account,
+                       pd_cnt,      pd_pubkeys,                        pd_found, runtime->accounts.executable );
+  runtime->accounts.account_cnt    = acquire_cnt;
+  runtime->accounts.executable_cnt = pd_cnt;
 
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_txn_out_t * txn_out = &txn_outs[ i ];
@@ -2211,66 +2267,6 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       memcpy( &txn_out->accounts.starting_owner[ j ], acc->prior_owner, sizeof(fd_pubkey_t) );
     }
   }
-
-  /* Do the same for executable accounts (programdata accounts).  Dedup
-    against all other executable-only accounts as well as ones that
-    were already included. */
-
-  fd_pubkey_t   programdata_keys[ FD_BUNDLE_ACCT_MAX ];
-  uchar const * pd_pubkeys      [ FD_BUNDLE_ACCT_MAX ];
-  ulong         pd_cnt = 0UL;
-
-  FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-
-  for( ulong i=0UL; i<runtime->accounts.account_cnt; i++ ) {
-    fd_acc_t * acc = &runtime->accounts.account[ i ];
-    if( FD_LIKELY( memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ) ) continue;
-    fd_bpf_state_t program_loader_state[1];
-    if( FD_UNLIKELY( fd_bpf_loader_program_get_state( acc, program_loader_state )!=FD_EXECUTOR_INSTR_SUCCESS ) ) continue;
-    if( FD_UNLIKELY( program_loader_state->discriminant!=FD_BPF_STATE_PROGRAM ) ) continue;
-
-    fd_pubkey_t const * programdata_key = &program_loader_state->inner.program.programdata_address;
-    /* PD is not live as of the parent, so there is nothing to acquire
-       from the parent.  We will still need its latest length for loaded
-       accounts data size, but that is taken care of per transaction by
-       fd_runtime_setup_bundle_executables() without acquiring. */
-    if( FD_UNLIKELY( !fd_accdb_exists( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc ) ) ) continue;
-
-    /* Already part of the transaction account pool, or already queued. */
-    if( reuse_bundle_executable( runtime, programdata_key ) ) continue;
-    int dup = 0;
-    for( ulong u=0UL; u<pd_cnt; u++ ) if( FD_UNLIKELY( !memcmp( programdata_keys[ u ].uc, programdata_key->uc, 32UL ) ) ) { dup = 1; break; }
-    if( dup ) continue;
-
-    /* Check that any large implicit programdata accounts also do not
-       cause the bundle to exceed the loaded accounts data size limit. */
-    ulong programdata_len = fd_accdb_data_len( runtime->accdb, bank->parent_accdb_fork_id, programdata_key->uc );
-    largest_class_cnt    += (ulong)( fd_accdb_cache_class( programdata_len )==largest_class );
-    if( FD_UNLIKELY( largest_class_cnt>largest_class_max ) ) {
-      /* Find the transaction that declares the program so that the
-         error can be attributed to the correct transaction. */
-      ulong t = 0UL;
-      while( (t+1UL)<txn_cnt && fd_runtime_find_index_of_account( &txn_outs[ t ], fd_type_pun_const( &acc->pubkey ) )==ULONG_MAX ) t++;
-      fd_accdb_release_a( runtime->accdb, runtime->accounts.account_cnt, runtime->accounts.account );
-      runtime->accounts.account_cnt = 0UL;
-      txn_outs[ t ].err.txn_err     = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-      return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
-    }
-
-    FD_TEST( pd_cnt<FD_BUNDLE_ACCT_MAX );
-    programdata_keys[ pd_cnt ] = *programdata_key;
-    pd_pubkeys[ pd_cnt ]       = programdata_keys[ pd_cnt ].uc;
-    pd_cnt++;
-  }
-
-  /* acquire_b refunds the per-class reservations acquire_a made for the
-    union (reserved_cnt==acquire_cnt) that did not turn out to be
-    programdata.  Skip it entirely for an empty bundle (nothing was
-    reserved and nothing is executable). */
-  if( FD_LIKELY( acquire_cnt || pd_cnt ) ) {
-    fd_accdb_acquire_b( runtime->accdb, bank->parent_accdb_fork_id, acquire_cnt, pd_cnt, pd_pubkeys, runtime->accounts.executable );
-  }
-  runtime->accounts.executable_cnt = pd_cnt;
 
   return FD_RUNTIME_EXECUTE_SUCCESS;
 

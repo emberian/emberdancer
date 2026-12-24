@@ -542,7 +542,7 @@ test_listed_programdata_slot_check( fd_svm_mini_t * mini ) {
 
 /* Case 10 (bundle, cross-txn unlisted invoke after a same-slot
    deploy-status change): the R2-CRITICAL-1 case.  The bundle binding
-   must classify the acquire_b copy as parent provenance -> bit gate ->
+   must classify the acquired copy as parent provenance -> bit gate ->
    rejected.  Under the broken discriminator this executed old bytes. */
 static void
 test_bundle_upgrade_gate( fd_svm_mini_t * mini ) {

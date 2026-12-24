@@ -300,6 +300,14 @@ fd_blake3_prepare_fast( fd_blake3_pos_t * restrict s,
 void
 fd_blake3_batch_hash( fd_blake3_op_t const * ops,
                       ulong                  op_cnt ) {
+#if FD_HAS_SSE
+  /* One message of up to a chunk, or the last branch: one lane is
+     faster alone than with seven dead ones. */
+  if( op_cnt==1UL ) {
+    fd_blake3_sse_compress1( ops->out, ops->msg, ops->sz, ops->counter, ops->flags, NULL, NULL );
+    return;
+  }
+#endif
   uchar const * batch_data   [ FD_BLAKE3_PARA_MAX ] __attribute__((aligned(64)));
   uint          batch_data_sz[ FD_BLAKE3_PARA_MAX ] = {0};
   uchar *       batch_hash   [ FD_BLAKE3_PARA_MAX ] __attribute__((aligned(64)));

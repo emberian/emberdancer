@@ -102,12 +102,12 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
 #define RESIDENT_MAX    (8UL)
 #define RESIDENT_SZ_MIN (4096UL)
 
-/* Accounts below LAZY_SZ_MIN are copied by acquire_a, others by
+/* Accounts below LAZY_SZ_MIN are copied by acquire_ab, others by
    fd_accdb_acc_own.  Where the copy is cheap, a VM should not have to
    change the mapping of the account for it. */
 #define LAZY_SZ_MIN (1024UL)
 
-/* Accounts of at least TRACK_SZ_MIN that acquire_a hands out keep track
+/* Accounts of at least TRACK_SZ_MIN that acquire_ab hands out keep track
    of the chunks written (fd_accdb_acc_own_range).  Chunks have
    1<<TRACK_SHIFT_MIN bytes, or more if the account has more than 256 of
    those.  With TRACK_CHECK, every byte of an account is compared where
@@ -133,13 +133,16 @@ struct resident {
 typedef struct resident resident_t;
 
 #define FD_ACCDB_ACQUIRE_STATE_IDLE    (0)
-#define FD_ACCDB_ACQUIRE_STATE_PHASE_A (1)
-#define FD_ACCDB_ACQUIRE_STATE_OPEN    (2)
+#define FD_ACCDB_ACQUIRE_STATE_OPEN    (1)
 
 struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   int fd;
 
   int acquire_state;
+
+  /* fd_accdb_find opened the epoch.  The acquire or fd_accdb_find_end
+     ends it. */
+  int lookup_open;
 
   fd_accdb_shmem_t * shmem;
 
@@ -217,13 +220,11 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   /* Reservation state (res_*).  res_limit[c] is ULONG_MAX if class c
      is untracked, so the hot path never loads the shared counter just
      to learn that.  cred points at this join's shmem->join_cred line.
-     res_held / res_extra are what the open bracket took (res_extra:
-     acquire_a's programdata reservation, settled by acquire_b). */
+     res_held is what the open bracket took. */
   ulong   res_limit[ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong   cred_max [ FD_ACCDB_CACHE_CLASS_CNT ];   /* idle credits kept per class */
   ulong * cred;
   ulong   res_held [ FD_ACCDB_CACHE_CLASS_CNT ];
-  ulong   res_extra[ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong   largest_class_acct_max;                  /* fd_accdb_cache_largest_class_acct_max */
 
   /* Track account addresses changed since a full snap.
@@ -385,6 +386,7 @@ fd_accdb_new( void *              ljoin,
 
   accdb->fd = fd;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
+  accdb->lookup_open   = 0;
   accdb->sleep         = sleep;
   accdb->sleep_tile_id = sleep_tile_id;
 
@@ -423,7 +425,6 @@ fd_accdb_new( void *              ljoin,
     accdb->res_limit[ c ] = tracked ? shmem->cache_class_max[ c ] : ULONG_MAX;
     accdb->cred_max [ c ] = tracked ? fd_ulong_min( 64UL, shmem->cache_class_max[ c ]/( 2UL*shmem->joiner_cnt_max ) ) : 0UL;
     accdb->res_held [ c ] = 0UL;
-    accdb->res_extra[ c ] = 0UL;
     accdb->ring     [ c ] = &shmem->cache_ring[ epoch_idx ][ c ];
     accdb->stash_cnt[ c ] = 0UL;
   }
@@ -578,6 +579,7 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
 
   /* Reset local state */
   accdb->acquire_state       = FD_ACCDB_ACQUIRE_STATE_IDLE;
+  accdb->lookup_open         = 0;
   memset( &accdb->write_stats, 0, sizeof(accdb->write_stats) );
 }
 
@@ -848,6 +850,7 @@ fd_accdb_join_readonly( void *             ljoin,
 
   accdb->fd    = fd_ro;
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
+  accdb->lookup_open   = 0;
   accdb->shmem = shmem;
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
@@ -2542,62 +2545,74 @@ background_compact( fd_accdb_t * accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
-#define RESERVATION_TYPE_SIMPLE            (0)
-#define RESERVATION_TYPE_MAYBE_PROGRAMDATA (1)
-#define RESERVATION_TYPE_ALREADY_RESERVED  (2)
+/* lookup_begin opens a bracket of look-ups for one acquire: what they
+   find stays valid until the bracket ends. */
 
-static void
-fd_accdb_acquire_inner( fd_accdb_t *          accdb,
-                        fd_accdb_fork_id_t    fork_id,
-                        int                   reservation_type,
-                        ulong                 reserved_cnt,
-                        ulong                 pubkeys_cnt,
-                        uchar const * const * pubkeys,
-                        int const *           writable,
-                        fd_acc_t *            out_accs ) {
-  (void)reserved_cnt;  /* acquire_a remembered what it took for us */
-  accdb->metrics->acquire_calls++;
-
-  ulong max_acquire_cnt = accdb->shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
-  FD_TEST( pubkeys_cnt<=max_acquire_cnt );
-
+static inline void
+lookup_begin( fd_accdb_t * accdb ) {
+  if( FD_LIKELY( accdb->lookup_open ) ) return;
   FD_TEST( FD_VOLATILE_CONST( *accdb->my_epoch_slot )==ULONG_MAX );
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
   FD_HW_MFENCE(); /* StoreLoad: our epoch before any load the reclaim scan protects */
+  accdb->lookup_open = 1;
+}
 
-  // PHASE 1.
-  //   Find each account's visible version.  The chain head and accmeta
-  //   are both likely misses, so prefetch them for the whole batch.
+static inline void
+lookup_end( fd_accdb_t * accdb ) {
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  accdb->lookup_open = 0;
+}
 
-  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
-  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+/* version_visible returns whether fork_id sees version m */
+
+static inline int
+version_visible( fd_accdb_accmeta_t const * m,
+                 fd_accdb_fork_t const *    fork,
+                 fd_accdb_fork_id_t         fork_id,
+                 uint                       root_generation ) {
+  return m->key.generation<=root_generation ||
+         fd_accdb_acc_fork_id( m )==fork_id.val ||
+         descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) );
+}
+
+/* index_find sets acc[i] to the version of account i that fork_id sees
+   (UINT_MAX: none) and map_idx[i] to its chain, for cnt accounts.  The
+   caller's epoch is published. */
+
+static inline void
+index_find( fd_accdb_t *          accdb,
+            fd_accdb_fork_id_t    fork_id,
+            ulong                 cnt,
+            uchar const * const * pubkeys,
+            uint *                acc,
+            uint *                map_idx ) {
+  fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
+  uint              root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
   FD_COMPILER_MFENCE();  /* the root before the chain */
   fd_racesan_hook( "accdb_acquire:post_root_gen" );
 
-  /* Prefetch chain heads, then accmetas */
-  uint acc     [ FD_ACCDB_MAX_ACQUIRE_CNT ];  /* the version found (UINT_MAX: none) */
-  uint map_idx [ FD_ACCDB_MAX_ACQUIRE_CNT ];
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+  /* The chain head and accmeta are both likely misses, so prefetch them
+     for the whole batch: chain heads, then accmetas */
+  for( ulong i=0UL; i<cnt; i++ ) {
     map_idx[ i ] = (uint)( fd_hash32( pubkeys[ i ], accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
     __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
   }
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
     acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
     if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
   }
 
   /* Walk each chain to the version this fork sees */
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
     uint a = acc[ i ];
     while( a!=UINT_MAX ) {
       fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
       uint next = FD_VOLATILE_CONST( m->map.next );
       fd_racesan_hook( "accdb_acquire:post_next" );
       if( FD_LIKELY( !memcmp( pubkeys[ i ], m->key.pubkey, 32UL ) &&
-                     ( m->key.generation<=root_generation ||
-                       fd_accdb_acc_fork_id( m )==fork_id.val ||
-                       descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) ) ) ) ) break;
+                     version_visible( m, fork, fork_id, root_generation ) ) ) break;
       /* Before following next: if the node was unlinked since we
          loaded it, next may be a deferred stack link, so restart */
       if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) {
@@ -2610,80 +2625,221 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 #if FD_TMPL_USE_HANDHOLDING
     if( FD_UNLIKELY( a!=UINT_MAX ) ) FD_TEST( accdb->acc_pool[ a ].key.generation<=FD_VOLATILE_CONST( accdb->shmem->generation ) );
 #endif
-    /* A read-only tombstone is not found (it is never loaded) */
-    if( FD_UNLIKELY( a!=UINT_MAX && !writable[ i ] && !accdb->acc_pool[ a ].lamports ) ) a = UINT_MAX;
     acc[ i ] = a;
+  }
+}
 
-    ulong cls = a!=UINT_MAX ? fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ a ].executable_size ) ) : 0UL;
-    if( FD_LIKELY( writable[ i ] ) ) accdb->metrics->writable_accounts_acquired_per_class[ cls ]++;
-    else                             accdb->metrics->accounts_acquired_per_class[ cls ]++;
+/* found_fill describes version acc (UINT_MAX: none) of chain map_idx,
+   and prefetches the header of its line: whoever looks an account up is
+   about to acquire it. */
+
+static inline void
+found_fill( fd_accdb_t *       accdb,
+            uint               acc,
+            uint               map_idx,
+            fd_accdb_found_t * out ) {
+  out->_acc     = acc;
+  out->_map_idx = map_idx;
+  out->lamports = 0UL;
+  out->data_len = 0UL;
+  if( FD_UNLIKELY( acc==UINT_MAX ) ) return;
+  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc ];
+  out->lamports = FD_VOLATILE_CONST( m->lamports );
+  ulong d = FD_VOLATILE_CONST( m->data );
+  if( FD_LIKELY( out->lamports ) ) out->data_len = FD_ACCDB_SIZE_DATA( FD_ACCDB_DATA_ES( d ) );
+  if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) __builtin_prefetch( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), 0, 3 );
+}
+
+void
+fd_accdb_find( fd_accdb_t *          accdb,
+               fd_accdb_fork_id_t    fork_id,
+               ulong                 cnt,
+               uchar const * const * pubkeys,
+               fd_accdb_found_t *    out ) {
+  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE && !accdb->lookup_open );
+  FD_TEST( cnt<=FD_ACCDB_MAX_ACQUIRE_CNT );
+  lookup_begin( accdb );
+  uint acc    [ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint map_idx[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  index_find( accdb, fork_id, cnt, pubkeys, acc, map_idx );
+  for( ulong i=0UL; i<cnt; i++ ) found_fill( accdb, acc[ i ], map_idx[ i ], &out[ i ] );
+}
+
+void
+fd_accdb_find_end( fd_accdb_t * accdb ) {
+  FD_TEST( accdb->lookup_open && accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE );
+  lookup_end( accdb );
+}
+
+int
+fd_accdb_peek( fd_accdb_t *             accdb,
+               fd_accdb_found_t const * found,
+               uchar const *            owner,
+               ulong                    sz,
+               uchar *                  out ) {
+  FD_TEST( accdb->lookup_open && sz<=FD_ACCDB_PEEK_MAX );
+  if( FD_LIKELY( !found->lamports || found->data_len<sz ) ) return 0;
+
+  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ found->_acc ];
+  uchar buf[ 32UL+FD_ACCDB_PEEK_MAX ];
+  for(;;) {
+    ulong d = FD_VOLATILE_CONST( m->data );
+    FD_COMPILER_MFENCE();  /* the word before the line, and before the offset */
+    if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) {
+      fd_accdb_cache_line_t const * l = line_at( accdb, FD_ACCDB_DATA_CIDX( d ) );
+      if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, buf, NULL, 0UL ) ) ) {
+        if( FD_LIKELY( memcmp( buf, owner, 32UL ) ) ) return 0;
+        if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, buf, out, sz ) ) ) return 1;  /* the same version, so the same owner */
+      }
+    } else {
+      /* Not in the cache: it has a record, unless someone is loading it */
+      ulong off = fd_accdb_acc_offset( m );
+      FD_COMPILER_MFENCE();  /* the offset before the word */
+      if( FD_LIKELY( FD_ACCDB_OFF_CLEAN( off ) && FD_VOLATILE_CONST( m->data )==d ) ) {
+        accdb->metrics->peeked_cold++;
+        read_full( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), buf, 32UL+sz );
+        if( FD_LIKELY( memcmp( buf, owner, 32UL ) ) ) return 0;
+        fd_memcpy( out, buf+32UL, sz );
+        return 1;
+      }
+    }
+    fd_racesan_hook( "accdb_peek:retry" );
+    FD_SPIN_PAUSE();
+  }
+}
+
+int
+fd_accdb_find_programdata( fd_accdb_t *       accdb,
+                           fd_accdb_fork_id_t fork_id,
+                           fd_accdb_fork_id_t parent_id,
+                           uchar const *      pubkey,
+                           fd_accdb_found_t * out_parent,
+                           int *              out_pd_write,
+                           ulong *            out_data_len,
+                           ulong *            out_lamports ) {
+  FD_TEST( accdb->lookup_open );
+
+  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();  /* the root before the chain */
+  fd_accdb_fork_t const * fork    = &accdb->fork_pool[ fork_id.val   ];
+  fd_accdb_fork_t const * parent  = &accdb->fork_pool[ parent_id.val ];
+  uint                    map_idx = (uint)( fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL) );
+
+  /* A chain has the newest version first: this fork's own, if there is
+     one, comes before the one that the parent sees. */
+  uint own = UINT_MAX;
+  uint a   = FD_VOLATILE_CONST( accdb->acc_map[ map_idx ] );
+  while( a!=UINT_MAX ) {
+    fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+    uint next = FD_VOLATILE_CONST( m->map.next );
+    fd_racesan_hook( "accdb_find_pd:post_next" );
+    if( FD_LIKELY( !memcmp( pubkey, m->key.pubkey, 32UL ) ) ) {
+      if( FD_UNLIKELY( m->key.generation==fork->shmem->generation ) ) own = a;
+      if( FD_LIKELY( version_visible( m, parent, parent_id, root_generation ) ) ) break;
+    }
+    if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) {
+      a = FD_VOLATILE_CONST( accdb->acc_map[ map_idx ] );
+      continue;
+    }
+    a = next;
+  }
+  found_fill( accdb, a, map_idx, out_parent );
+
+  *out_pd_write = 0;
+  if( FD_LIKELY( own==UINT_MAX ) ) return 0;
+  fd_accdb_accmeta_t const * m  = &accdb->acc_pool[ own ];
+  uint                       es = FD_VOLATILE_CONST( m->executable_size );
+  *out_pd_write = !!FD_ACCDB_SIZE_PD_WRITE( es );
+  *out_data_len = FD_ACCDB_SIZE_DATA( es );
+  *out_lamports = FD_VOLATILE_CONST( m->lamports );
+  return 1;
+}
+
+#define ACQUIRE_MAX (2UL*FD_ACCDB_MAX_ACQUIRE_CNT) /* accounts and their programdata */
+
+/* acquire_inner holds pubkeys_cnt accounts.  Account i goes to
+   out_accs[i], or if i>=accs_cnt to out_execs[i-accs_cnt].
+   found is NULL, or what the look-ups of the open bracket said.  lazy:
+   larger accounts are copied on the first write (fd_accdb_acc_own). */
+
+static void
+acquire_inner( fd_accdb_t *             accdb,
+               fd_accdb_fork_id_t       fork_id,
+               ulong                    pubkeys_cnt,
+               uchar const * const *    pubkeys,
+               int const *              writable,
+               fd_accdb_found_t const * found,
+               int                      lazy,
+               ulong                    accs_cnt,
+               fd_acc_t *               out_accs,
+               fd_acc_t *               out_execs ) {
+  accdb->metrics->acquire_calls++;
+  lookup_begin( accdb );
+
+  // PHASE 1.
+  //   Find each account's visible version, unless the caller has.
+
+  fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  uint acc     [ ACQUIRE_MAX ];  /* the version found (UINT_MAX: none) */
+  uint map_idx [ ACQUIRE_MAX ];
+  if( FD_LIKELY( found ) ) {
+    for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+      acc    [ i ] = found[ i ]._acc;
+      map_idx[ i ] = found[ i ]._map_idx;
+#if FD_TMPL_USE_HANDHOLDING
+      if( acc[ i ]!=UINT_MAX ) FD_TEST( !memcmp( pubkeys[ i ], accdb->acc_pool[ acc[ i ] ].key.pubkey, 32UL ) );
+#endif
+    }
+  } else {
+    index_find( accdb, fork_id, pubkeys_cnt, pubkeys, acc, map_idx );
+  }
+
+  uchar cls[ ACQUIRE_MAX ];
+  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+    /* A read-only tombstone is not found (it is never loaded) */
+    if( FD_UNLIKELY( acc[ i ]!=UINT_MAX && !writable[ i ] && !accdb->acc_pool[ acc[ i ] ].lamports ) ) acc[ i ] = UINT_MAX;
+    cls[ i ] = (uchar)( acc[ i ]!=UINT_MAX ? fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) ) : 0UL );
+    if( FD_LIKELY( writable[ i ] ) ) accdb->metrics->writable_accounts_acquired_per_class[ cls[ i ] ]++;
+    else                             accdb->metrics->accounts_acquired_per_class[ cls[ i ] ]++;
   }
 
   // PHASE 2.
-  //   Reserve a line per found account and a staging line per writer.
-  //   acquire_a also reserves one per account in every class for
-  //   programdata (fewer in the largest class, see
-  //   fd_accdb_largest_class_acct_max); acquire_b keeps what it needs
-  //   and gives back the rest.
+  //   Reserve a line per found account and a staging line per writer,
+  //   all at once: whoever waited for a second reservation while holding
+  //   a first could wait for another that does the same.
 
   /* Count what each class needs */
   ulong need[ FD_ACCDB_CACHE_CLASS_CNT ] = {0};
   ulong largest_class                    = FD_ACCDB_CACHE_CLASS_CNT-1UL;
-  ulong largest_class_reads              = 0UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
     if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) {
-      ulong cls = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) );
-      need[ cls ]++;
-      largest_class_reads += (ulong)(cls==largest_class);
+      need[ cls[ i ] ]++;
     }
     need[ largest_class ] += (ulong)!!writable[ i ];
   }
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) need[ c ] = fd_ulong_if( res_tracked( accdb, c ), need[ c ], 0UL );
 
-  /* acquire_b: settle acquire_a's reservation.  Else take it all,
-     stealing idle credits and retrying on failure. */
-  if( FD_UNLIKELY( reservation_type==RESERVATION_TYPE_ALREADY_RESERVED ) ) {
+  /* Take it all, stealing idle credits and retrying on failure */
+  for(;;) {
+    ulong failed = ULONG_MAX;
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-      FD_TEST( need[ c ]<=accdb->res_extra[ c ] );
-      res_give( accdb, c, accdb->res_extra[ c ]-need[ c ] );
-      accdb->res_held [ c ] += need[ c ];
-      accdb->res_extra[ c ]  = 0UL;
+      if( FD_UNLIKELY( need[ c ] && !res_take( accdb, c, need[ c ] ) ) ) { failed = c; break; }
     }
-  } else {
-    ulong extra = reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA ? pubkeys_cnt : 0UL;
-    ulong take[ FD_ACCDB_CACHE_CLASS_CNT ];
-    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) take[ c ] = need[ c ] + fd_ulong_if( res_tracked( accdb, c ), extra, 0UL );
-
-    /* Limit the number of programdata slots we reserve in the largest
-       cache class by the loaded accounts data size limit. */
-    if( FD_LIKELY( res_tracked( accdb, largest_class ) ) ) {
-      ulong programdata_max = fd_ulong_sat_sub( accdb->largest_class_acct_max, largest_class_reads );
-      take[ largest_class ] = need[ largest_class ] + fd_ulong_min( extra, programdata_max );
-    }
-    for(;;) {
-      ulong failed = ULONG_MAX;
-      for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-        if( FD_UNLIKELY( take[ c ] && !res_take( accdb, c, take[ c ] ) ) ) { failed = c; break; }
-      }
-      if( FD_LIKELY( failed==ULONG_MAX ) ) break;
-      accdb->metrics->acquire_failed++;
-      for( ulong c=0UL; c<failed; c++ ) res_give( accdb, c, take[ c ] );
-      res_steal( accdb, failed );
-      fd_racesan_hook( "accdb_acquire:reservation_retry" );
-      FD_SPIN_PAUSE();
-    }
-    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-      accdb->res_held [ c ] += need[ c ];
-      accdb->res_extra[ c ]  = take[ c ]-need[ c ];
-    }
+    if( FD_LIKELY( failed==ULONG_MAX ) ) break;
+    accdb->metrics->acquire_failed++;
+    for( ulong c=0UL; c<failed; c++ ) res_give( accdb, c, need[ c ] );
+    res_steal( accdb, failed );
+    fd_racesan_hook( "accdb_acquire:reservation_retry" );
+    FD_SPIN_PAUSE();
   }
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->res_held[ c ] = need[ c ];
 
   // PHASE 3.
   //   Writers take a staging line.  This may evict, so do it before
   //   holding anything.
 
-  uint               staging [ FD_ACCDB_MAX_ACQUIRE_CNT ];
-  resident_t const * resident[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint               staging [ ACQUIRE_MAX ];
+  resident_t const * resident[ ACQUIRE_MAX ];
   if( FD_UNLIKELY( accdb->resident_reset_cnt!=FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt ) ) ) {
     accdb->resident_reset_cnt = FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt );
     for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
@@ -2716,8 +2872,8 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
   FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = accdb->hazard_cnt;
 
   /* Resolve entries until every found account is held */
-  uint  todo[ FD_ACCDB_MAX_ACQUIRE_CNT ];
-  uint  cold[ FD_ACCDB_MAX_ACQUIRE_CNT ];
+  uint  todo[ ACQUIRE_MAX ];
+  uint  cold[ ACQUIRE_MAX ];
   ulong todo_cnt = 0UL;
   ulong cold_cnt = 0UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
@@ -2798,7 +2954,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
     /* Private fields */
-    fd_acc_t * out = &out_accs[ i ];
+    fd_acc_t * out = i<accs_cnt ? &out_accs[ i ] : &out_execs[ i-accs_cnt ];
     fd_racesan_hook( "accdb_acquire:pre_out" );
     fd_memcpy( out->pubkey, pubkeys[ i ], 32UL );
     out->commit    = 0;
@@ -2878,7 +3034,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
 #if TRACK_CHECK
         FD_TEST( !memcmp( out->data, l+1UL, out->data_len ) );
 #endif
-      } else if( reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA && out->data_len>=LAZY_SZ_MIN ) {
+      } else if( lazy && out->data_len>=LAZY_SZ_MIN ) {
         out->_own  = out->data;
         out->_lazy = FD_ACCDB_LAZY_UNOWN;
         out->data  = out->prior_data;
@@ -2886,7 +3042,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
         fd_memcpy( out->data, l+1UL, out->data_len );
         accdb->metrics->bytes_copied += out->data_len;
       }
-      if( FD_UNLIKELY( reservation_type==RESERVATION_TYPE_MAYBE_PROGRAMDATA && out->data_len>=TRACK_SZ_MIN ) ) {
+      if( FD_UNLIKELY( lazy && out->data_len>=TRACK_SZ_MIN ) ) {
         uint shift = TRACK_SHIFT_MIN;
         while( ( out->data_len-1UL )>>shift>=256UL ) shift++;
         out->_dirty_shift = shift;
@@ -2895,8 +3051,7 @@ fd_accdb_acquire_inner( fd_accdb_t *          accdb,
     }
   }
 
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  lookup_end( accdb );
 }
 
 void
@@ -2906,35 +3061,43 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
                   uchar const * const * pubkeys,
                   int *                 writable,
                   fd_acc_t *            out_accs ) {
-  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE );
+  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE && !accdb->lookup_open );
   FD_TEST( pubkeys_cnt<=FD_ACCDB_MAX_TX_ACCOUNT_LOCKS );
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_OPEN;
-  fd_accdb_acquire_inner( accdb, fork_id, RESERVATION_TYPE_SIMPLE, 0UL, pubkeys_cnt, pubkeys, writable, out_accs );
+  acquire_inner( accdb, fork_id, pubkeys_cnt, pubkeys, writable, NULL, 0, pubkeys_cnt, out_accs, NULL );
 }
 
 void
-fd_accdb_acquire_a( fd_accdb_t *             accdb,
-                       fd_accdb_fork_id_t    fork_id,
-                       ulong                 pubkeys_cnt,
-                       uchar const * const * pubkeys,
-                       int *                 writable,
-                       fd_acc_t *            out_accs ) {
-  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE );
-  accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_PHASE_A;
-  fd_accdb_acquire_inner( accdb, fork_id, RESERVATION_TYPE_MAYBE_PROGRAMDATA, 0UL, pubkeys_cnt, pubkeys, writable, out_accs );
-}
-
-void
-fd_accdb_acquire_b( fd_accdb_t *          accdb,
-                    fd_accdb_fork_id_t    fork_id,
-                    ulong                 reserved_cnt,
-                    ulong                 pubkeys_cnt,
-                    uchar const * const * pubkeys,
-                    fd_acc_t *            out_accs ) {
-  static int const readonly[ FD_ACCDB_MAX_ACQUIRE_CNT ] = {0};
-  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_PHASE_A );
+fd_accdb_acquire_ab( fd_accdb_t *             accdb,
+                     fd_accdb_fork_id_t       fork_id,
+                     ulong                    accs_cnt,
+                     uchar const * const *    pubkeys,
+                     int const *              writable,
+                     fd_accdb_found_t const * found,
+                     fd_acc_t *               out_accs,
+                     ulong                    execs_cnt,
+                     uchar const * const *    exec_pubkeys,
+                     fd_accdb_found_t const * exec_found,
+                     fd_acc_t *               out_execs ) {
+  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE && accdb->lookup_open );
+  ulong max = accdb->shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
+  FD_TEST( accs_cnt<=max && execs_cnt<=max );
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_OPEN;
-  fd_accdb_acquire_inner( accdb, fork_id, RESERVATION_TYPE_ALREADY_RESERVED, reserved_cnt, pubkeys_cnt, pubkeys, readonly, out_accs );
+
+  uchar const *    all_pubkeys [ ACQUIRE_MAX ];
+  int              all_writable[ ACQUIRE_MAX ];
+  fd_accdb_found_t all_found   [ ACQUIRE_MAX ];
+  for( ulong i=0UL; i<accs_cnt; i++ ) {
+    all_pubkeys [ i ] = pubkeys [ i ];
+    all_writable[ i ] = writable[ i ];
+    all_found   [ i ] = found   [ i ];
+  }
+  for( ulong i=0UL; i<execs_cnt; i++ ) {
+    all_pubkeys [ accs_cnt+i ] = exec_pubkeys[ i ];
+    all_writable[ accs_cnt+i ] = 0;
+    all_found   [ accs_cnt+i ] = exec_found[ i ];
+  }
+  acquire_inner( accdb, fork_id, accs_cnt+execs_cnt, all_pubkeys, all_writable, all_found, 1, accs_cnt, out_accs, out_execs );
 }
 
 /* commit_dst picks a commit's line: a line of class c, retried until
@@ -3254,11 +3417,11 @@ release_end( fd_accdb_t * accdb ) {
   FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = 0UL;
   accdb->hazard_cnt = 0UL;
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    res_give( accdb, c, accdb->res_held[ c ]+accdb->res_extra[ c ] );
+    res_give( accdb, c, accdb->res_held[ c ] );
     accdb->res_held [ c ] = 0UL;
-    accdb->res_extra[ c ] = 0UL;
   }
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_IDLE;
+  accdb->lookup_open   = 0;
 }
 
 void
@@ -3276,15 +3439,6 @@ fd_accdb_largest_class_acct_max( fd_accdb_t const * accdb ) {
 }
 
 void
-fd_accdb_release_a( fd_accdb_t * accdb,
-                    ulong        accs_cnt,
-                    fd_acc_t *   accs ) {
-  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_PHASE_A );
-  release_inner( accdb, accs_cnt, accs );
-  release_end( accdb );
-}
-
-void
 fd_accdb_release_ab( fd_accdb_t * accdb,
                      ulong        accs_cnt,
                      fd_acc_t *   accs,
@@ -3292,7 +3446,7 @@ fd_accdb_release_ab( fd_accdb_t * accdb,
                      fd_acc_t *   execs ) {
   FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_OPEN );
   release_inner( accdb, accs_cnt, accs );
-  if( FD_LIKELY( execs_cnt ) ) release_inner( accdb, execs_cnt, execs );
+  (void)execs_cnt; (void)execs;  /* only read: nothing to commit, and release_end drops the holds */
   release_end( accdb );
 }
 
