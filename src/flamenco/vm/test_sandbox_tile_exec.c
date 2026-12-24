@@ -960,12 +960,16 @@ test_shared_code_between_tiles( char const * lib_path,
     struct timespec ts = { .tv_nsec = 10000000L };
     nanosleep( &ts, NULL );
   }
+  if( !jit_gone && !exec_gone ) {
+    if(      waitpid( jit,  &status, WNOHANG )==jit  ) jit_gone  = 1;
+    else if( waitpid( exec, &status, WNOHANG )==exec ) exec_gone = 1;
+  }
+  /* Neither tile ends by itself: stop them before anything is checked */
+  if( !exec_gone ) { kill( exec, SIGKILL ); (void)waitpid( exec, NULL, 0 ); }
+  if( !jit_gone  ) { kill( jit,  SIGKILL ); (void)waitpid( jit,  NULL, 0 ); }
   if( FD_UNLIKELY( jit_gone  ) ) FD_LOG_ERR(( "the jit tile died (wait status 0x%x; exit code 159 is SIGSYS)", (uint)status ));
   if( FD_UNLIKELY( exec_gone ) ) FD_LOG_ERR(( "the execution tile died (wait status 0x%x%s)", (uint)status, WIFSIGNALED( status ) && WTERMSIG( status )==SIGSYS ? ", SIGSYS" : "" ));
   FD_TEST( g_sh.rep->done );
-  FD_TEST( waitpid( jit, &status, WNOHANG )==0 && waitpid( exec, &status, WNOHANG )==0 );
-  kill( exec, SIGKILL ); (void)waitpid( exec, NULL, 0 );
-  kill( jit,  SIGKILL ); (void)waitpid( jit,  NULL, 0 );
 
   shared_report_t const *       rep = g_sh.rep;
   fd_vm_jitcode_stats_t const * st  = &g_sh.code_rw->stats;
