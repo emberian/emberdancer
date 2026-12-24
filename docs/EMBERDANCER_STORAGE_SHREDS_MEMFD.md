@@ -112,7 +112,7 @@ Measured on 24-thread Intel Core i9-12900 (`Linux`, system load `13.18` during c
 | Warm ~10,000-CU sBPF execution (`Fib(2000)`, inside live `seccomp` jail) | **`2.815 us` native RX vs `11.940 us` C interp (`4.24x` speedup)** |
 
 ### 5.2. GPU Reed–Solomon `GF(2^8)` Solana Turbine Shred FEC (`test_gpu_reedsol`)
-Measured on `AMD Radeon RX 6750 XT` (`RDNA 2`, `12 GB`, Mesa RADV, Vulkan 1.3, Resizable BAR active) vs. 1-thread and 8-thread `Intel Core i9-12900` (`GFNI` + `AVX2` `fd_reedsol`, load `19.07`), across `1,228 B` Solana Turbine shreds (`median` of 11 runs; `Eq. Solana TPS` uses canonical `250 B` average serialized transaction size across `K` data shreds per FEC set):
+Measured on `AMD Radeon RX 6750 XT` (`RDNA 2`, `12 GB`, Mesa RADV, Vulkan 1.3, Resizable BAR active) vs. 1-thread and 8-thread `Intel Core i9-12900` (`GFNI` + `AVX2` `fd_reedsol`, load `19.07`), across `1,228 B` Solana Turbine shreds (`median` of 11 runs):
 
 | Workload (`1,228 B` shreds) | FEC Sets (`Shreds`) | CPU `1T` (`GFNI`) | CPU `8T` (`GFNI`) | GPU BAR-Resident | GPU Full Host->VRAM+DMA | GPU BAR Throughput | GPU BAR Shreds/s | GPU Full Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
