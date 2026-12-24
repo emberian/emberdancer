@@ -141,7 +141,8 @@ typedef struct {
 
 /* Synthesized traces (paths) */
 typedef struct {
-  uchar *       mem;       /* lamports (8 bytes), then data */
+  ulong *       lamports;  /* both are read in place, and written by a path that holds unless there is path_call_t.write */
+  uchar *       data;
   uchar const * owner;
   ulong         data_len;
   void *        program;
@@ -170,8 +171,11 @@ typedef struct {
 } path_stats_t;
 
 /* One instruction or inner call on a synthesized trace */
+#define PATH_LAMPORTS ULONG_MAX
 typedef struct {
-  int  (* ready)( void * user ); /* asked before a path runs, if there is one for the structure; may be NULL */
+  /* Stores sz bytes at off of the data of an account, or its lamports if off is PATH_LAMPORTS.  Called for a path that holds,
+     for each run of bytes it changes, once nothing can fail any more.  NULL: the library writes. */
+  void (* write)( void * user, uint acct, ulong off, void const * bytes, ulong sz );
   void * user;
   uint   room;                   /* instructions the transaction may still have */
   uint   n_calls;                /* calls made, at any depth */

@@ -1825,12 +1825,14 @@ decline:
 #define CHAIN_STAGE_STORE   (5)
 #define CHAIN_STAGE_CNT     (6)
 
-/* A chain's own copy of an account.  The data is 64-byte aligned with the
-   lamports right before it, as paths want them. */
+/* A chain's own copy of an account.  The data of a program that is an
+   account of the first loader is not a copy: it is what fission_prog_t
+   has, which nobody writes, and there is no room then. */
 struct chain_acct {
   fd_pubkey_t      key;
   uchar            owner[ 32 ];
   sim_acct_t       a;       /* lamports are up to date */
+  ulong            lam;     /* the same, for paths to read and write */
   ulong            room;    /* bytes there are for data */
   ulong            cost;    /* of the transactions that write it */
   fission_prog_t * prog;
@@ -2083,8 +2085,8 @@ chain_record( fission_t *   f,
   ulong      n = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     path_acct_t const * p   = &j->acct[ i ];
-    ulong               lam = FD_LOAD( ulong, p->mem );
-    if( lam ) a[ n++ ] = (sim_acct_t){ j->key[ i ], p->owner, lam, p->mem+8UL, p->data_len, ULONG_MAX, p->executable };
+    ulong               lam = *p->lamports;
+    if( lam ) a[ n++ ] = (sim_acct_t){ j->key[ i ], p->owner, lam, p->data, p->data_len, ULONG_MAX, p->executable };
   }
   bad = bad || f->lib.snap_add_accounts( snap, a, n, 1 );
   for( ulong i=0UL; i<cnt && !bad; i++ ) if( j->acct[ i ].program ) bad = f->lib.snap_add_program( snap, j->key[ i ], j->acct[ i ].program );
@@ -2109,7 +2111,7 @@ chain_try( fission_t *   f,
            ( o->err.kind==SIM_ERR_CUSTOM && ( o->err.ix_index!=j->err.ix_index || o->err.custom_code!=j->err.custom_code ) ) ) differs = "outcome";
   else if( o->units_consumed!=j->units ) differs = "compute units";
   else if( o->fee_lamports!=j->fee     ) differs = "fee";
-  else for( ulong i=0UL; i<cnt && !differs; i++ ) if( memcmp( j->acct[ i ].mem, j->post[ i ], 8UL+j->acct[ i ].data_len ) ) differs = "an account";
+  else for( ulong i=0UL; i<cnt && !differs; i++ ) if( memcmp( j->acct[ i ].lamports, j->post[ i ], 8UL+j->acct[ i ].data_len ) ) differs = "an account";
   if( FD_UNLIKELY( differs ) ) {
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.contradicted, 1UL );
     if( g_fission_report ) fprintf( stderr, "fission_path slot %lu path %ld not confirmed: %s\n", j->slot, id, differs );
@@ -2488,14 +2490,12 @@ chain_acct_room( fission_worker_t * k,
                  chain_acct_t *     r,
                  ulong              sz ) {
   ulong   room = fd_ulong_align_up( sz, 64UL );
-  uchar * p    = fission_alloc( &k->arena, 64UL, 64UL+room );
+  uchar * p    = fission_alloc( &k->arena, 64UL, fd_ulong_max( room, 64UL ) );
   if( FD_UNLIKELY( !p ) ) return 0;
-  r->a.data = p+64UL;
+  r->a.data = p;
   r->room   = room;
   return 1;
 }
-
-static inline uchar * chain_acct_mem( chain_acct_t const * r ) { return (uchar *)r->a.data-8UL; }
 
 /* Copies the accounts that transaction t names and the chain has not met
    yet.  Returns 0 if they are too many or memory runs out. */
@@ -2537,18 +2537,23 @@ chain_load( fission_t *        f,
       chain_acct_t * r  = rec[ i ];
       ulong          sz = acc[ i ].lamports ? acc[ i ].data_len : 0UL;
       image[ i ].known  = fd_accdb_acc_version( accdb, &acc[ i ], &image[ i ].line, &image[ i ].seq );
-      ok = chain_acct_room( k, r, sz );
-      if( FD_UNLIKELY( !ok ) ) break;
       if( acc[ i ].lamports ) memcpy( r->owner, acc[ i ].owner, 32UL );
-      if( sz ) memcpy( (uchar *)r->a.data, acc[ i ].data, sz );
-      memset( (uchar *)r->a.data+sz, 0, r->room-sz );
       r->a.pubkey     = r->key.uc;
       r->a.owner      = r->owner;
       r->a.lamports   = acc[ i ].lamports;
       r->a.data_len   = sz;
       r->a.rent_epoch = ULONG_MAX;
       r->a.executable = (uchar)( acc[ i ].lamports && acc[ i ].executable );
-      FD_STORE( ulong, chain_acct_mem( r ), r->a.lamports );
+      r->lam          = r->a.lamports;
+      if( r->a.executable && fd_pubkey_eq( (fd_pubkey_t const *)r->owner, &fd_solana_bpf_loader_program_id ) ) {
+        r->a.data = acc[ i ].data;
+        r->room   = 0UL;
+        if( FD_LIKELY( fission_program_of( f, accdb, &r->a, &image[ i ], &r->prog ) && r->prog ) ) { r->a.data = r->prog->elf; continue; }
+      }
+      ok = chain_acct_room( k, r, sz );
+      if( FD_UNLIKELY( !ok ) ) break;
+      if( sz ) memcpy( (uchar *)r->a.data, acc[ i ].data, sz );
+      memset( (uchar *)r->a.data+sz, 0, r->room-sz );
     }
     fd_accdb_release( accdb, cnt, acc );
     if( FD_UNLIKELY( !ok ) ) return 0;
@@ -2557,7 +2562,7 @@ chain_load( fission_t *        f,
       fd_pubkey_t const * owner = (fd_pubkey_t const *)r->owner;
       r->special = fd_pubkey_eq( &r->key, &fd_sysvar_instructions_id ) || fd_pubkey_eq( owner, &fd_solana_stake_program_id ) ||
                    fd_pubkey_eq( owner, &fd_solana_vote_program_id );
-      if( !r->special && r->a.lamports && ( fd_pubkey_eq( owner, &fd_solana_native_loader_id ) || fd_executor_pubkey_is_bpf_loader( owner ) ) ) {
+      if( !r->special && !r->prog && r->a.lamports && ( fd_pubkey_eq( owner, &fd_solana_native_loader_id ) || fd_executor_pubkey_is_bpf_loader( owner ) ) ) {
         r->special = !fission_program_of( f, accdb, &r->a, &image[ i ], &r->prog );
       }
     }
@@ -2590,13 +2595,13 @@ chain_take_over( fission_t *           f,
     /* Not compared with old: a buffer without room is followed directly by
        the next piece of the arena, which may well be p->data. */
     if( sz && p->data!=r->a.data ) memmove( (uchar *)r->a.data, p->data, sz );
-    if( r->a.data==old ) { if( was>sz ) memset( (uchar *)r->a.data+sz, 0, was-sz ); }
+    if( r->a.data==old ) { if( was>sz && r->room ) memset( (uchar *)r->a.data+sz, 0, was-sz ); }
     else                 memset( (uchar *)r->a.data+sz, 0, r->room-sz );
     if( lam ) memcpy( r->owner, p->owner, 32UL ); else memset( r->owner, 0, 32UL );
     r->a.lamports   = lam;
     r->a.data_len   = sz;
     r->a.executable = (uchar)( lam && p->executable );
-    FD_STORE( ulong, chain_acct_mem( r ), lam );
+    r->lam   = lam;
     r->dirty = 1;
   }
   return 1;
@@ -2714,7 +2719,7 @@ chain_job_open( fission_t *            f,
     FD_STORE( ulong, p+56UL, a->lamports-( i ? 0UL : fee ) );
     if( a->data_len ) memcpy( p+64UL, a->data, a->data_len );
     memset( p+64UL+a->data_len, 0, room-a->data_len );
-    j->acct[ i ] = (path_acct_t){ .mem = p+56UL, .owner = p, .data_len = a->data_len, .program = rec[ i ]->prog ? rec[ i ]->prog->prog : NULL, .executable = a->executable };
+    j->acct[ i ] = (path_acct_t){ .lamports = (ulong *)fd_type_pun( p+56UL ), .data = p+64UL, .owner = p, .data_len = a->data_len, .program = rec[ i ]->prog ? rec[ i ]->prog->prog : NULL, .executable = a->executable };
   }
   fd_rent_t const *           rent  = &f->bank->f.rent;
   fd_epoch_schedule_t const * sched = &f->bank->f.epoch_schedule;
@@ -2746,9 +2751,10 @@ chain_job_submit( fission_t *            f,
   for( ulong i=0UL; i<cnt; i++ ) {
     sim_acct_t const * a = &rec[ i ]->a;
     /* A path cannot change the form of an account */
-    if( a->data_len!=j->acct[ i ].data_len || !a->lamports!=!FD_LOAD( ulong, j->acct[ i ].mem ) || memcmp( rec[ i ]->owner, j->acct[ i ].owner, 32UL ) ) { chain_job_drop( f, j ); return; }
+    if( a->data_len!=j->acct[ i ].data_len || !a->lamports!=!*j->acct[ i ].lamports || memcmp( rec[ i ]->owner, j->acct[ i ].owner, 32UL ) ) { chain_job_drop( f, j ); return; }
     uchar * p = chain_job_alloc( j, 8UL+a->data_len );
-    memcpy( p, chain_acct_mem( rec[ i ] ), 8UL+a->data_len );
+    FD_STORE( ulong, p, a->lamports );
+    if( a->data_len ) memcpy( p+8UL, a->data, a->data_len );
     j->post[ i ] = p;
   }
   j->outcome = f->outcome[ run->tag ];
@@ -2785,7 +2791,7 @@ chain_differs( sim_tx_t const *       s,
     sim_post_t const * p   = &run->post[ q++ ];
     sim_acct_t const * a   = &rec[ j ]->a;
     ulong              lam = p->exists ? p->lamports : 0UL;
-    if( lam!=FD_LOAD( ulong, a->data-8UL ) ) return "lamports";
+    if( lam!=rec[ j ]->lam ) return "lamports";
     if( lam && ( p->data_len!=a->data_len || !p->executable!=!a->executable || memcmp( p->owner, rec[ j ]->owner, 32UL ) || ( a->data_len && memcmp( p->data, a->data, a->data_len ) ) ) ) return "an account";
   }
   return NULL;
@@ -2852,7 +2858,7 @@ chain_txn( fission_t *        f,
       if( FD_UNLIKELY( state!=FISSION_PROG_READY ) ) return CHAIN_TXN_STOP;
       prog = r->prog->prog;
     }
-    acct[ j ] = (path_acct_t){ .mem = chain_acct_mem( r ), .owner = r->owner, .data_len = r->a.data_len, .program = prog, .executable = r->a.executable };
+    acct[ j ] = (path_acct_t){ .lamports = &r->lam, .data = (uchar *)r->a.data, .owner = r->owner, .data_len = r->a.data_len, .program = prog, .executable = r->a.executable };
   }
   if( FD_UNLIKELY( queued ) ) {
     c->pending = 1;
@@ -2888,16 +2894,16 @@ chain_txn( fission_t *        f,
   path_outcome_t o[ 1 ];
   int            held = 0;
   if( FD_LIKELY( pays ) ) {
-    FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports-fee );
+    payer->lam = payer->a.lamports-fee;
     held = f->lib.path_run( c->paths, s, acct, NULL, &c->clock, c->memo, o );
     if( FD_LIKELY( held ) ) o->fee_lamports = fee;
-    else                    FD_STORE( ulong, chain_acct_mem( payer ), payer->a.lamports );
+    else                    payer->lam = payer->a.lamports;
   }
   fission_outcome_t const * oc;
   chain_lap( c, &lap, CHAIN_STAGE_PATH );
   if( FD_LIKELY( held ) ) {
     if( FD_LIKELY( o->err.kind==SIM_OK ) ) for( ulong j=0UL; j<cnt; j++ ) { /* as fd_execute_txn */
-      if( FD_UNLIKELY( rec[ j ]->tip ) ) tips += fd_ulong_sat_sub( FD_LOAD( ulong, acct[ j ].mem ), rec[ j ]->a.lamports );
+      if( FD_UNLIKELY( rec[ j ]->tip ) ) tips += fd_ulong_sat_sub( *acct[ j ].lamports, rec[ j ]->a.lamports );
     }
     if( FD_UNLIKELY( check ) ) {
       char const * differs = chain_differs( s, rec, o, &c->run );
@@ -2914,10 +2920,10 @@ chain_txn( fission_t *        f,
     for( ulong i=0UL; i<2UL; i++ ) for( ulong b=o->wrote[ i ]; b; b&=b-1UL ) {
       chain_acct_t * r = rec[ 64UL*i+(ulong)fd_ulong_find_lsb( b ) ];
       r->dirty      = 1;
-      r->a.lamports = FD_LOAD( ulong, chain_acct_mem( r ) );
+      r->a.lamports = r->lam;
     }
     payer->dirty      = 1;
-    payer->a.lamports = FD_LOAD( ulong, chain_acct_mem( payer ) );
+    payer->a.lamports = payer->lam;
     oc = &c->outcome[ o->tag ];
     (*_held)++;
   } else {

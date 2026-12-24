@@ -30,13 +30,16 @@
 #define CALL_JOB_CNT    (16UL)
 #define CALL_STORE_CNT  (8UL)       /* rents, epochs and sets of rules that paths were recorded under */
 #define CALL_PATH_MAX   (4096U)
-#define CALL_SCRATCH_SZ (4UL<<20)   /* per thread: accounts that a path may not read in place */
-#define CALL_FIXED_SZ   (72UL)      /* what a path looks at of a program's account */
+#define CALL_SCRATCH_SZ (4UL<<20)   /* per thread: copies of accounts, for a path that is only checked */
 
 /* A path is worth its lookup if the call takes some microseconds.  A
-   kind of call is recorded once it was seen this often, then only if it
-   goes on missing, less and less often if in vain. */
-#define CALL_WORTH_NS   (4000UL)
+   kind of call is timed once it was seen this often, and recorded the
+   next time if it is worth it, then only if it goes on missing, less and
+   less often if in vain.  Recording and proving a path takes some 25 ms
+   of another core and 0.1 ms of the block's: it may take CALL_DUTY per
+   cent of a core. */
+#define CALL_WORTH_NS   (4000U)
+#define CALL_DUTY       (10UL)
 #define CALL_SEEN_MIN   (8U)
 #define CALL_TRIES_MIN  (16U)       /* lookups before a kind is judged by them */
 #define CALL_TRIES_MAX  (1024U)
@@ -64,6 +67,7 @@ struct call_known {
   fd_pubkey_t   key;
   uint          line;
   ulong         seq;
+  ulong         slot;     /* when it was deployed, if its loader says so */
   call_prog_t * prog;
 };
 typedef struct call_known call_known_t;
@@ -83,6 +87,7 @@ struct call_kind {
   /* Whether they pay.  Threads may overwrite each other's numbers, which
      decide nothing but who executes a call. */
   uint  run_tk;    /* ticks of an execution by the runtime */
+  uint  run_ns;    /* the same in ns, 0 if it is to be timed before it is recorded */
   uint  try_tk;    /* ticks of a lookup, whether a path held or not */
   uint  tries;     /* lookups, */
   uint  hits;      /* and of these on a path; both are halved now and then */
@@ -142,6 +147,8 @@ static struct {
   pthread_once_t  once;
   int             sync;
   ulong           recheck;
+  ulong           duty;
+  int             hurry;      /* somebody waits for the recorder (fd_exec_call_wait_idle) */
   int             ok;         /* the library is there */
   fission_lib_t   lib;
   void *          programs;   /* the library's */
@@ -153,6 +160,7 @@ static struct {
   ulong           store_cnt;
   call_store_t *  store[ CALL_STORE_CNT ];
   call_job_t      job  [ CALL_JOB_CNT ];
+  ulong           job_cnt;    /* of these not free, read without the lock */
 
   fd_exec_call_stats_t stats;
 } g_call = { .once = PTHREAD_ONCE_INIT, .lock = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
@@ -168,6 +176,12 @@ struct call_tls {
 static FD_TL struct call_tls t_call;
 
 #define STAT( f, n ) FD_ATOMIC_FETCH_AND_ADD( &g_call.stats.f, (n) )
+
+static inline void
+call_job_free( call_job_t * j ) {
+  __atomic_store_n( &j->state, CALL_JOB_FREE, __ATOMIC_RELEASE );
+  __atomic_fetch_sub( &g_call.job_cnt, 1UL, __ATOMIC_RELAXED );
+}
 
 static inline ulong
 call_now_ns( void ) {
@@ -191,8 +205,8 @@ call_record( call_job_t * j ) {
   ulong      n = 0UL;
   for( ulong i=0UL; i<m->cnt; i++ ) {
     path_acct_t const * p   = &m->acct[ i ];
-    ulong               lam = FD_LOAD( ulong, p->mem );
-    if( lam ) a[ n++ ] = (sim_acct_t){ m->key[ i ], p->owner, lam, p->mem+8UL, p->data_len, ULONG_MAX, p->executable };
+    ulong               lam = *p->lamports;
+    if( lam ) a[ n++ ] = (sim_acct_t){ m->key[ i ], p->owner, lam, p->data, p->data_len, ULONG_MAX, p->executable };
   }
   bad = bad || lib->snap_add_accounts( snap, a, n, 1 );
   for( ulong i=0UL; i<m->cnt && !bad; i++ ) if( m->acct[ i ].program ) bad = lib->snap_add_program( snap, m->key[ i ], m->acct[ i ].program );
@@ -214,7 +228,7 @@ call_record( call_job_t * j ) {
   else if( o->units_consumed!=j->units ) differs = "compute units";
   else if( r->n_calls!=j->n_calls      ) differs = "calls";
   else if( !j->custom && ( r->ret_len!=j->ret.len || ( r->ret_len && ( memcmp( r->ret, j->ret.data, r->ret_len ) || memcmp( r->ret_program, j->ret.program_id.uc, 32UL ) ) ) ) ) differs = "return data";
-  else for( ulong i=0UL; i<m->cnt && !differs; i++ ) if( memcmp( m->acct[ i ].mem, j->post[ i ], 8UL+m->acct[ i ].data_len ) ) differs = "an account";
+  else for( ulong i=0UL; i<m->cnt && !differs; i++ ) if( memcmp( m->acct[ i ].lamports, j->post[ i ], 8UL+m->acct[ i ].data_len ) ) differs = "an account";
   if( FD_UNLIKELY( differs ) ) {
     FD_BASE58_ENCODE_32_BYTES( m->key[ m->ix.program_id_index ], key_b58 );
     FD_LOG_WARNING(( "fd_exec_call: slot %lu: a call of %s at height %u is on its path not what it is in the runtime (%s).  The path is not used.",
@@ -263,8 +277,15 @@ call_recorder_main( void * arg ) {
     STAT( record_ns, call_now_ns()-t0 );
     pthread_mutex_lock( &g_call.lock );
     if( p ) __atomic_store_n( &p->state, ok ? CALL_PROG_READY : CALL_PROG_BAD, __ATOMIC_RELEASE );
-    else    __atomic_store_n( &j->state, CALL_JOB_FREE, __ATOMIC_RELEASE );
+    else    call_job_free( j );
     pthread_cond_broadcast( &g_call.cv );
+    if( FD_LIKELY( !g_call.sync && g_call.duty<100UL ) ) {
+      struct timespec ts;
+      clock_gettime( CLOCK_REALTIME, &ts );
+      ulong until = (ulong)ts.tv_sec*1000000000UL+(ulong)ts.tv_nsec+( call_now_ns()-t0 )*( 100UL-g_call.duty )/g_call.duty;
+      ts = (struct timespec){ .tv_sec = (long)( until/1000000000UL ), .tv_nsec = (long)( until%1000000000UL ) };
+      while( !g_call.hurry && pthread_cond_timedwait( &g_call.cv, &g_call.lock, &ts )!=ETIMEDOUT ) {}
+    }
   }
   return NULL;
 }
@@ -284,6 +305,8 @@ static void
 call_load( void ) {
   char const * s = getenv( "EMBERDANCER_CALL_RECHECK" );
   g_call.recheck = s && *s ? fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ) : 1024UL;
+  s = getenv( "EMBERDANCER_CALL_DUTY" );
+  g_call.duty = s && *s ? fd_ulong_min( fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ), 100UL ) : CALL_DUTY;
   if( FD_UNLIKELY( !fission_load_lib( &g_call.lib, NULL ) ) ) return;
   g_call.programs = g_call.lib.store_new();
   pthread_t thread;
@@ -316,6 +339,23 @@ fd_exec_call_set_mode( int mode,
 void
 fd_exec_call_get_stats( fd_exec_call_stats_t * out ) {
   *out = g_call.stats;
+}
+
+void
+fd_exec_call_wait_idle( void ) {
+  if( FD_LIKELY( !g_call.ok ) ) return;
+  pthread_mutex_lock( &g_call.lock );
+  g_call.hurry++;
+  pthread_cond_broadcast( &g_call.cv );
+  for(;;) {
+    int busy = 0;
+    for( ulong i=0UL; i<g_call.prog_cnt; i++ ) busy |= g_call.prog[ i ].state==CALL_PROG_QUEUED;
+    for( ulong i=0UL; i<CALL_JOB_CNT;    i++ ) busy |= g_call.job[ i ].state==CALL_JOB_FILLED;
+    if( !busy ) break;
+    pthread_cond_wait( &g_call.cv, &g_call.lock );
+  }
+  g_call.hurry--;
+  pthread_mutex_unlock( &g_call.lock );
 }
 
 /* The paths for blocks like this one, whose rent, epoch and rules are
@@ -395,16 +435,14 @@ call_program_of( fd_exec_instr_ctx_t * ctx,
   *out = NULL;
   if( fd_pubkey_eq( owner, &fd_solana_native_loader_id ) ) return fd_pubkey_eq( key, &fd_solana_system_program_id ) || fd_pubkey_eq( key, &fd_solana_compute_budget_program_id );
   fd_acc_t const * image = acc;
-  ulong            off   = 0UL;
-  if( fd_pubkey_eq( owner, &fd_solana_bpf_loader_upgradeable_program_id ) ) {
-    fd_bpf_state_t st[ 1 ];
-    int            pd_write = 0;
-    int            parent   = 0;
+  fd_bpf_state_t   st[ 1 ];
+  int const        upgradeable = fd_pubkey_eq( owner, &fd_solana_bpf_loader_upgradeable_program_id );
+  if( upgradeable ) {
+    int pd_write = 0;
+    int parent   = 0;
     if( FD_UNLIKELY( fd_bpf_loader_program_get_state( acc, st ) || st->discriminant!=FD_BPF_STATE_PROGRAM ) ) return 0;
     image = fd_runtime_get_executable_account( ctx->txn_out, &st->inner.program.programdata_address, &parent, &pd_write );
-    if( FD_UNLIKELY( !image || pd_write || image->data_len<PROGRAMDATA_METADATA_SIZE || fd_bpf_loader_program_get_state( image, st ) ||
-                     st->discriminant!=FD_BPF_STATE_PROGRAM_DATA || st->inner.program_data.slot>=ctx->bank->f.slot ) ) return 0;
-    off = PROGRAMDATA_METADATA_SIZE;
+    if( FD_UNLIKELY( !image || pd_write || image->data_len<PROGRAMDATA_METADATA_SIZE ) ) return 0;
   } else if( FD_UNLIKELY( !fd_pubkey_eq( owner, &fd_solana_bpf_loader_program_id ) ) ) return 0;
   /* An account that the transaction may write is no name for its bytes */
   uint  line;
@@ -420,10 +458,18 @@ call_program_of( fd_exec_instr_ctx_t * ctx,
   }
   if( FD_UNLIKELY( !k ) ) k = &t_call.known[ h&(CALL_KNOWN_CNT-1UL) ];
   if( FD_UNLIKELY( !k->prog || k->line!=line || k->seq!=seq || !fd_pubkey_eq( &k->key, key ) ) ) {
+    ulong off  = 0UL;
+    ulong slot = 0UL;
+    if( upgradeable ) {
+      if( FD_UNLIKELY( fd_bpf_loader_program_get_state( image, st ) || st->discriminant!=FD_BPF_STATE_PROGRAM_DATA ) ) return 0;
+      off  = PROGRAMDATA_METADATA_SIZE;
+      slot = st->inner.program_data.slot;
+    }
     call_prog_t * p = call_prog_enter( key, image->data+off, image->data_len-off );
     if( FD_UNLIKELY( !p ) ) return 0;
-    *k = (call_known_t){ .key = *key, .line = line, .seq = seq, .prog = p };
+    *k = (call_known_t){ .key = *key, .line = line, .seq = seq, .slot = slot, .prog = p };
   }
+  if( FD_UNLIKELY( upgradeable && k->slot>=ctx->bank->f.slot ) ) return 0;
   if( FD_UNLIKELY( __atomic_load_n( &k->prog->state, __ATOMIC_ACQUIRE )!=CALL_PROG_READY ) ) return 0;
   *out = k->prog->prog;
   return 1;
@@ -431,13 +477,10 @@ call_program_of( fd_exec_instr_ctx_t * ctx,
 
 /* Puts the instruction into the library's form: every account once,
    signers first and writable ones before others, then its program.
-   mem of an executable account is in fixed_mem, that of the others is
-   still to be set.  Returns 0 if this is a call for the runtime. */
+   Returns 0 if this is a call for the runtime. */
 static int
 call_message( fd_exec_instr_ctx_t * ctx,
-              call_msg_t *          m,
-              uchar                 fixed_mem[ SIM_MAX_TX_ACCOUNTS ][ CALL_FIXED_SZ ] ) {
-  static uchar const later[ 8 ] = {0};
+              call_msg_t *          m ) {
   fd_instr_info_t const * instr = ctx->instr;
   fd_runtime_t const *    rt    = ctx->runtime;
   fd_txn_out_t *          out   = ctx->txn_out;
@@ -473,7 +516,7 @@ call_message( fd_exec_instr_ctx_t * ctx,
   for( uint i=0U; i<n; i++ ) {
     ushort              t   = m->idx[ i ];
     fd_pubkey_t const * key = &out->accounts.keys[ t ];
-    fd_acc_t const *    acc = out->accounts.account[ t ];
+    fd_acc_t *          acc = out->accounts.account[ t ];
     void *              prog = NULL;
     memcpy( m->key[ i ], key->uc, 32UL );
     m->fixed[ i ] = !!acc->executable;
@@ -481,10 +524,8 @@ call_message( fd_exec_instr_ctx_t * ctx,
       if( FD_UNLIKELY( !call_program_of( ctx, key, acc, &prog ) ) ) return 0;
       /* Not one that is on the stack: that call would fail */
       for( uchar l=0; l+1<rt->instr.stack_sz; l++ ) if( FD_UNLIKELY( rt->instr.stack[ l ].instr->program_id==t && t!=instr->program_id ) ) return 0;
-      FD_STORE( ulong, fixed_mem[ i ], acc->lamports );
-      memcpy( fixed_mem[ i ]+8UL, acc->data, fd_ulong_min( acc->data_len, CALL_FIXED_SZ-8UL ) );
     } else if( FD_UNLIKELY( !acc->lamports && ( acc->data_len || !fd_pubkey_eq( (fd_pubkey_t const *)acc->owner, &fd_solana_system_program_id ) ) ) ) return 0;
-    m->acct[ i ] = (path_acct_t){ .mem = acc->executable ? fixed_mem[ i ] : (uchar *)later, .owner = acc->owner, .data_len = acc->data_len, .program = prog, .executable = (uchar)!!acc->executable };
+    m->acct[ i ] = (path_acct_t){ .lamports = &acc->lamports, .data = acc->data, .owner = acc->owner, .data_len = acc->data_len, .program = prog, .executable = (uchar)!!acc->executable };
   }
   m->cnt = n;
   m->ix  = (sim_ix_t){ .program_id_index = pos[ instr->program_id ], .accounts = m->refs, .accounts_len = instr->acct_cnt, .data = instr->data, .data_len = instr->data_sz };
@@ -504,62 +545,67 @@ call_message( fd_exec_instr_ctx_t * ctx,
   return 1;
 }
 
-/* A path reads and writes the lamports of an account right before its
-   data.  In the line of the account database that is ours to write, the
-   eight bytes there belong to the line's header, and are put back. */
+/* Where the bytes go that a path stores.  Accounts are read where they
+   are, and nothing is copied to look a path up.  When one holds, an
+   account becomes ours to write (fd_accdb_acc_own_range) if bytes of it
+   change, and it notes which. */
 struct call_mem {
   fd_exec_instr_ctx_t * ctx;
   call_msg_t *          m;
-  int                   copy;    /* nothing may be changed: a path that is only checked */
-  ulong                 in_place[ (SIM_MAX_TX_ACCOUNTS+63U)/64U ];
-  ulong                 saved   [ SIM_MAX_TX_ACCOUNTS ];
+  uchar *               copy[ SIM_MAX_TX_ACCOUNTS ]; /* only checked: lamports, then data, as the path leaves them */
 };
 typedef struct call_mem call_mem_t;
 
-static int
-call_mem_ready( void * _c ) {
-  call_mem_t * c    = _c;
-  call_msg_t * m    = c->m;
-  ulong        used = 0UL;
-  memset( c->in_place, 0, sizeof(c->in_place) );
-  uint const n_sig = m->tx.num_required_signatures;
-  for( uint i=0U; i<m->cnt; i++ ) {
-    if( m->fixed[ i ] ) continue;
-    fd_acc_t * acc = c->ctx->txn_out->accounts.account[ m->idx[ i ] ];
-    int        wr  = i<n_sig-m->tx.num_readonly_signed || ( i>=n_sig && i<m->cnt-m->tx.num_readonly_unsigned );
-    if( !( !c->copy && wr && acc->_writable && acc->data_len ) ) {
-      ulong sz = fd_ulong_align_up( 64UL+acc->data_len, 64UL );
-      if( FD_UNLIKELY( used+sz>CALL_SCRATCH_SZ ) ) return 0;
-      m->acct[ i ].mem = t_call.scratch+used+56UL;
-      if( acc->data_len ) memcpy( m->acct[ i ].mem+8UL, acc->data, acc->data_len );
-      used += sz;
-    }
+static void
+call_mem_write( void *       _c,
+                uint         i,
+                ulong        off,
+                void const * bytes,
+                ulong        sz ) {
+  call_mem_t *   c   = _c;
+  ushort         t   = c->m->idx[ i ];
+  fd_txn_out_t * out = c->ctx->txn_out;
+  fd_acc_t *     acc = out->accounts.account[ t ];
+  if( off==PATH_LAMPORTS ) {
+    ulong lam = FD_LOAD( ulong, bytes );
+    if( lam==acc->lamports ) return;
+    acc->lamports = lam;
+  } else {
+    if( !memcmp( acc->data+off, bytes, sz ) ) return;
+    fd_accdb_acc_own_range( acc, off, sz );
+    memcpy( acc->data+off, bytes, sz );
   }
-  /* From here on it cannot fail */
-  for( uint i=0U; i<m->cnt; i++ ) {
-    if( m->fixed[ i ] ) continue;
-    fd_acc_t * acc = c->ctx->txn_out->accounts.account[ m->idx[ i ] ];
-    int        wr  = i<n_sig-m->tx.num_readonly_signed || ( i>=n_sig && i<m->cnt-m->tx.num_readonly_unsigned );
-    if( !c->copy && wr && acc->_writable && acc->data_len ) {
-      fd_accdb_acc_own_range( acc, 0UL, 0UL );
-      m->acct[ i ].mem = acc->data-8UL;
-      c->saved[ i ]    = FD_LOAD( ulong, acc->data-8UL );
-      c->in_place[ i>>6 ] |= 1UL<<( i&63U );
-    }
-    FD_STORE( ulong, m->acct[ i ].mem, acc->lamports );
-  }
-  return 1;
+  out->accounts.touched[ t ] = 1;
 }
 
-/* Puts the bytes back that the lamports were in, which are in lam then */
+/* The same for a path that is only checked: on copies */
 static void
-call_mem_restore( call_mem_t * c,
-                  ulong        lam[ SIM_MAX_TX_ACCOUNTS ] ) {
-  for( uint i=0U; i<c->m->cnt; i++ ) {
-    uchar * mem = c->m->acct[ i ].mem;
-    lam[ i ] = FD_LOAD( ulong, mem );
-    if( c->in_place[ i>>6 ]>>( i&63U )&1UL ) FD_STORE( ulong, mem, c->saved[ i ] );
+call_mem_write_copy( void *       _c,
+                     uint         i,
+                     ulong        off,
+                     void const * bytes,
+                     ulong        sz ) {
+  call_mem_t * c = _c;
+  memcpy( c->copy[ i ]+( off==PATH_LAMPORTS ? 0UL : 8UL+off ), bytes, sz );
+}
+
+/* Returns 0 if there is no room. */
+static int
+call_mem_copy( call_mem_t * c ) {
+  call_msg_t const * m    = c->m;
+  ulong              used = 0UL;
+  for( uint i=0U; i<m->cnt; i++ ) {
+    fd_acc_t const * acc = c->ctx->txn_out->accounts.account[ m->idx[ i ] ];
+    c->copy[ i ] = NULL;
+    if( m->fixed[ i ] ) continue;
+    ulong sz = fd_ulong_align_up( 8UL+acc->data_len, 64UL );
+    if( FD_UNLIKELY( used+sz>CALL_SCRATCH_SZ ) ) return 0;
+    c->copy[ i ] = t_call.scratch+used;
+    FD_STORE( ulong, c->copy[ i ], acc->lamports );
+    if( acc->data_len ) memcpy( c->copy[ i ]+8UL, acc->data, acc->data_len );
+    used += sz;
   }
+  return 1;
 }
 
 /* A running mean.  One that was interrupted counts for four at most. */
@@ -599,11 +645,13 @@ call_execute( fd_exec_instr_ctx_t *      ctx,
               call_kind_t *              kind,
               uint *                     n_calls ) {
   ulong before = ctx->runtime->instr.trace_length;
+  ulong ns0    = call_now_ns();
   long  t0     = fd_tickcount();
   t_call.inside++;
   int err = fd_bpf_execute_vm_only( ctx, cache_entry, 0 );
   t_call.inside--;
   call_mean( &kind->run_tk, fd_tickcount()-t0 );
+  call_mean( &kind->run_ns, (long)( call_now_ns()-ns0 ) );
   *n_calls = (uint)( ctx->runtime->instr.trace_length-before );
   return err;
 }
@@ -625,13 +673,14 @@ call_execute_and_record( fd_exec_instr_ctx_t *      ctx,
     if( __atomic_compare_exchange_n( &g_call.job[ i ].state, &want, CALL_JOB_TAKEN, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) j = &g_call.job[ i ];
   }
   if( FD_UNLIKELY( !j ) ) return 0;
+  __atomic_fetch_add( &g_call.job_cnt, 1UL, __ATOMIC_RELAXED );
   ulong sz = fd_ulong_align_up( m->ix.data_len+1UL, 64UL );
   for( uint i=0U; i<m->cnt; i++ ) sz += 2UL*fd_ulong_align_up( 64UL+m->acct[ i ].data_len, 64UL );
   if( FD_UNLIKELY( sz>j->mem_sz ) ) {
     free( j->mem );
     j->mem    = aligned_alloc( 64UL, sz );
     j->mem_sz = j->mem ? sz : 0UL;
-    if( FD_UNLIKELY( !j->mem ) ) { __atomic_store_n( &j->state, CALL_JOB_FREE, __ATOMIC_RELEASE ); return 0; }
+    if( FD_UNLIKELY( !j->mem ) ) { call_job_free( j ); return 0; }
   }
   fd_txn_out_t * out = ctx->txn_out;
   uchar *        mem = j->mem;
@@ -647,7 +696,8 @@ call_execute_and_record( fd_exec_instr_ctx_t *      ctx,
     ulong            one = fd_ulong_align_up( 64UL+acc->data_len, 64UL );
     memcpy( j->owner[ i ], acc->owner, 32UL );
     j->m.acct[ i ].owner = j->owner[ i ];
-    j->m.acct[ i ].mem   = mem+56UL;
+    j->m.acct[ i ].lamports = (ulong *)fd_type_pun( mem+56UL );
+    j->m.acct[ i ].data     = mem+64UL;
     j->post[ i ]         = mem+one+56UL;
     FD_STORE( ulong, mem+56UL, acc->lamports );
     if( acc->data_len ) memcpy( mem+64UL, acc->data, acc->data_len );
@@ -684,7 +734,7 @@ call_execute_and_record( fd_exec_instr_ctx_t *      ctx,
   if( FD_UNLIKELY( !good ) ) {
     uint vain = __atomic_add_fetch( &kind->vain, 1U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->next, __atomic_load_n( &kind->seen, __ATOMIC_RELAXED )+( 1U<<fd_uint_min( vain, 16U ) ), __ATOMIC_RELAXED );
-    __atomic_store_n( &j->state, CALL_JOB_FREE, __ATOMIC_RELEASE );
+    call_job_free( j );
     return 1;
   }
   STAT( jobs, 1UL );
@@ -706,7 +756,7 @@ call_execute_and_check( fd_exec_instr_ctx_t *      ctx,
                         call_msg_t const *         m,
                         path_outcome_t const *     o,
                         path_call_t const *        r,
-                        ulong const *              lam ) {
+                        call_mem_t const *         c ) {
   fd_txn_out_t * out   = ctx->txn_out;
   ulong          meter = out->details.compute_budget.compute_meter;
   uint           n_calls;
@@ -721,7 +771,7 @@ call_execute_and_check( fd_exec_instr_ctx_t *      ctx,
     for( uint i=0U; i<m->cnt && !differs; i++ ) {
       fd_acc_t const * acc = out->accounts.account[ m->idx[ i ] ];
       if( m->fixed[ i ] ) continue;
-      if( acc->lamports!=lam[ i ] || acc->data_len!=m->acct[ i ].data_len || ( acc->data_len && memcmp( acc->data, m->acct[ i ].mem+8UL, acc->data_len ) ) ) differs = "an account";
+      if( acc->lamports!=FD_LOAD( ulong, c->copy[ i ] ) || acc->data_len!=m->acct[ i ].data_len || ( acc->data_len && memcmp( acc->data, c->copy[ i ]+8UL, acc->data_len ) ) ) differs = "an account";
     }
   }
   STAT( checked, 1UL );
@@ -735,14 +785,11 @@ call_execute_and_check( fd_exec_instr_ctx_t *      ctx,
   return err;
 }
 
-/* The call is what the path says */
+/* The call is what the path says, and its accounts are already */
 static int
 call_commit( fd_exec_instr_ctx_t *  ctx,
-             call_msg_t const *     m,
-             call_mem_t const *     c,
              path_outcome_t const * o,
-             path_call_t const *    r,
-             ulong const *          lam ) {
+             path_call_t const *    r ) {
   fd_txn_out_t * out = ctx->txn_out;
   fd_runtime_t * rt  = ctx->runtime;
   out->details.compute_budget.compute_meter -= o->units_consumed;
@@ -759,13 +806,6 @@ call_commit( fd_exec_instr_ctx_t *  ctx,
     FD_TXN_PREPARE_ERR_OVERWRITE( out );
     FD_TXN_ERR_FOR_LOG_INSTR( out, FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR, out->err.exec_err_idx );
     return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
-  }
-  for( uint w=0U; w<2U; w++ ) for( ulong b=o->wrote[ w ]; b; b&=b-1UL ) {
-    uint       i   = 64U*w+(uint)fd_ulong_find_lsb( b );
-    fd_acc_t * acc = out->accounts.account[ m->idx[ i ] ];
-    acc->lamports = lam[ i ];
-    if( c->in_place[ w ]>>( i&63U )&1UL ) acc->_dirty_shift = 0U; /* any byte may be another one */
-    out->accounts.touched[ m->idx[ i ] ] = 1;
   }
   fd_txn_return_data_t * ret = &out->details.return_data;
   ret->len        = r->ret_len;
@@ -805,6 +845,7 @@ fd_exec_call_try( fd_exec_instr_ctx_t *           ctx,
     __atomic_store_n( &kind->made, 0U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->used, 0U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->run_tk, 0U, __ATOMIC_RELAXED );
+    __atomic_store_n( &kind->run_ns, 0U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->try_tk, 0U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->tries,  0U, __ATOMIC_RELAXED );
     __atomic_store_n( &kind->hits,   0U, __ATOMIC_RELAXED );
@@ -813,7 +854,22 @@ fd_exec_call_try( fd_exec_instr_ctx_t *           ctx,
   STAT( seen[ deep ], 1UL );
   uint const seen   = __atomic_add_fetch( &kind->seen, 1U, __ATOMIC_RELAXED );
   uint const made   = __atomic_load_n( &kind->made, __ATOMIC_ACQUIRE );
-  int  const record = seen>=__atomic_load_n( &kind->next, __ATOMIC_RELAXED ) && made<CALL_PATHS_FREE+__atomic_load_n( &kind->used, __ATOMIC_RELAXED )/CALL_PATHS_USES;
+  int        record = seen>=__atomic_load_n( &kind->next, __ATOMIC_RELAXED ) && made<CALL_PATHS_FREE+__atomic_load_n( &kind->used, __ATOMIC_RELAXED )/CALL_PATHS_USES &&
+                      __atomic_load_n( &g_call.job_cnt, __ATOMIC_RELAXED )<CALL_JOB_CNT;
+  if( FD_UNLIKELY( record && !g_call.sync ) ) {
+    uint ns = __atomic_load_n( &kind->run_ns, __ATOMIC_RELAXED );
+    if( ns<CALL_WORTH_NS ) {
+      record = 0;
+      if( !ns ) {
+        uint n_calls;
+        *out_err = call_execute( ctx, cache_entry, kind, &n_calls );
+        return 1;
+      }
+      /* Not worth it, and timed again when it was seen twice as often */
+      __atomic_store_n( &kind->next,   2U*seen, __ATOMIC_RELAXED );
+      __atomic_store_n( &kind->run_ns, 0U,      __ATOMIC_RELAXED );
+    }
+  }
   if( FD_LIKELY( !made && !record ) ) return 0;
   int  const sample = !( seen%CALL_SAMPLE );
   int  const all    = g_call.sync || fd_exec_call_active()==FD_EXEC_CALL_VERIFY;
@@ -821,13 +877,11 @@ fd_exec_call_try( fd_exec_instr_ctx_t *           ctx,
   long const t0     = fd_tickcount();
 
   call_msg_t            m[ 1 ];
-  uchar                 fixed_mem[ SIM_MAX_TX_ACCOUNTS ][ CALL_FIXED_SZ ] __attribute__((aligned(8)));
   fd_sol_sysvar_clock_t clk[ 1 ];
-  if( FD_UNLIKELY( !call_message( ctx, m, fixed_mem ) || !fd_sysvar_cache_clock_read( ctx->sysvar_cache, clk ) ) ) return 0;
+  if( FD_UNLIKELY( !call_message( ctx, m ) || !fd_sysvar_cache_clock_read( ctx->sysvar_cache, clk ) ) ) return 0;
   sim_clock_t const clock = { clk->slot, clk->epoch_start_timestamp, clk->epoch, clk->leader_schedule_epoch, clk->unix_timestamp };
 
   if( FD_LIKELY( made ) ) {
-    if( FD_UNLIKELY( !t_call.scratch && !( t_call.scratch = aligned_alloc( 64UL, CALL_SCRATCH_SZ ) ) ) ) return 0;
     /* As fd_txn_ctx_push counts */
     ulong used = rt->instr.trace_length;
     if( FD_FEATURE_ACTIVE_BANK( bank, early_instruction_trace_overflow_detection ) ) used += (ulong)TXN( ctx->txn_in->txn )->instr_cnt-(ulong)rt->instr.current_idx-1UL;
@@ -835,20 +889,23 @@ fd_exec_call_try( fd_exec_instr_ctx_t *           ctx,
     call_mem_t  c[ 1 ];
     path_call_t r[ 1 ];
     path_outcome_t o[ 1 ];
-    ulong       lam[ SIM_MAX_TX_ACCOUNTS ];
-    c->ctx  = ctx; c->m = m; c->copy = check;
-    memset( c->in_place, 0, sizeof(c->in_place) );
-    r->ready = call_mem_ready; r->user = c;
+    c->ctx = ctx; c->m = m;
+    r->user  = c;
+    r->write = call_mem_write;
+    if( FD_UNLIKELY( check ) ) {
+      if( FD_UNLIKELY( !t_call.scratch && !( t_call.scratch = aligned_alloc( 64UL, CALL_SCRATCH_SZ ) ) ) ) return 0;
+      if( FD_UNLIKELY( !call_mem_copy( c ) ) ) return 0;
+      r->write = call_mem_write_copy;
+    }
     r->room  = (uint)fd_ulong_sat_sub( FD_MAX_INSTRUCTION_TRACE_LENGTH, used );
     int held = g_call.lib.path_run_call( store->paths, &m->tx, m->acct, NULL, &clock, NULL, r, o );
-    call_mem_restore( c, lam );
     call_tried( kind, held, fd_tickcount()-t0 );
     if( FD_LIKELY( held ) ) {
       __atomic_fetch_add( &kind->used, 1U, __ATOMIC_RELAXED );
       STAT( held[ deep ], 1UL );
       STAT( below, (ulong)r->n_calls );
       STAT( units, o->units_consumed );
-      *out_err = FD_UNLIKELY( check ) ? call_execute_and_check( ctx, cache_entry, store, kind, m, o, r, lam ) : call_commit( ctx, m, c, o, r, lam );
+      *out_err = FD_UNLIKELY( check ) ? call_execute_and_check( ctx, cache_entry, store, kind, m, o, r, c ) : call_commit( ctx, o, r );
       return 1;
     }
   }

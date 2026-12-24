@@ -24,6 +24,15 @@
        With EMBERDANCER_CALL_PATHS=verify all are, and a difference is
        fatal.
 
+     - A lookup copies nothing.  A trace checks its guards on the
+       accounts where they are, and one that holds writes the bytes it
+       stores and no others, so an account that no byte of changes is
+       not made ours to write, nor committed.
+
+     - Recording takes a core some 25 ms, and that in the cache the block
+       is executed from.  The recorder gets EMBERDANCER_CALL_DUTY (10) per
+       cent of a core, and only calls that were timed and are worth it.
+
      - Many calls take less time than a lookup.  Both are timed for every
        kind of call, and there are lookups only where they have paid so
        far, apart from one call in 64.
@@ -90,6 +99,12 @@ fd_exec_call_set_mode( int mode /* FD_EXEC_CALL_{OFF,ON,VERIFY} */,
 
 void
 fd_exec_call_get_stats( fd_exec_call_stats_t * out );
+
+/* fd_exec_call_wait_idle returns when all calls handed to the recorder
+   so far are dealt with, for which it may use all of its core. */
+
+void
+fd_exec_call_wait_idle( void );
 
 /* fd_exec_call_try does the work of fd_bpf_execute_vm_only and returns
    1, with *out_err what that would have returned, or returns 0 and has

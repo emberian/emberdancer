@@ -242,8 +242,17 @@ program nor anything it would have called is run.
   only once it gave the runtime's accounts, units, return data and number
   of calls. One in 1,024 calls on a trace is executed by the runtime as
   well, and then the runtime's outcome counts.
-- Accounts that are the transaction's to write are read and written where
-  they lie. The others are copied, which for a swap is a few small ones.
+- A lookup copies nothing. A trace checks its guards on the accounts
+  where they are, and leaves what it stores in a log until all of them
+  hold. Then only the bytes that differ are written, through the interface
+  that marks the chunks of a large account (`fd_accdb_acc_own_range`). An
+  account the call may write but does not change is neither copied nor
+  committed.
+- Recording is what costs. Proving a trace takes some 25 ms of another
+  core, in the cache that the block is executed from, and capturing a call
+  0.1 ms of the block's own thread. So a kind of call is timed before it is
+  recorded, a call that is not worth a trace is never captured, and the
+  recorder gets 10% of a core (`EMBERDANCER_CALL_DUTY`, in per cent).
 - Many calls take less time than a lookup. The engine times both for every
   kind of call, by program, height and sizes, and looks up only where that
   has paid so far, apart from one call in 64.
@@ -252,43 +261,54 @@ program nor anything it would have called is run.
   collects logs. The engine has a thread and gets memory as it runs, so it
   is for the block executor and not for a validator's sandboxed tiles.
 
-It needs trjitt 9e50658 or later. `test_exec_call` runs routes over random
+It needs trjitt 37a0a7b or later. `test_exec_call` runs routes over random
 markets, none like another to the engine, whose markets call a token
 program and return what the next one is given, and compares everything
 with the runtime.
 
-**On mainnet blocks they cost more than they save**, which is why they are
-off by default. 192 consecutive slots with 47,120 transactions, through the
-block harness with one execution thread on an isolated Zen 5 core at 4 GHz,
-signatures not checked, medians of five runs each in turns:
+**What they gain on mainnet blocks is small.** 192 consecutive slots with
+47,120 transactions through the block harness, one execution thread on an
+isolated Zen 5 core at 4 GHz, signatures not checked. Other work on the
+machine moved whole runs by 20%, so traces were on in every other slot of a
+run and in the other half of the slots in the next one, after a pass that
+recorded them, and nothing was recorded meanwhile. 18 runs, and 8 of the
+code before, every slot compared with itself, 95% intervals from resampling
+the slots:
 
-| | without | with traces |
-|---|---|---|
-| one pass, traces are recorded while it runs | 5,462 ms | 6,011 ms |
-| second pass over the same slots | 4,618 ms | 5,058 ms |
+| | without | with traces | |
+|---|---|---|---|
+| inside programs | 2,964 ms | 2,859 ms | -3.5% (-128 to -81 ms) |
+| the whole of the blocks | 5,236 ms | 5,162 ms | **-1.4%** (-114 to -35 ms) |
+| the same before accounts were read in place | 5,647 ms | 5,637 ms | -0.2% (-60 to +38 ms) |
 
-All bank hashes are right in all of these runs. In a pass with `verify` the
-runtime executed all 44,293 calls that ran on traces as well: no difference
-in accounts, units, return data or number of calls, and none in the error
-and units of any transaction.
+While traces are being recorded, one pass from nothing, whole runs in
+turns, medians of four each: 5,444 ms without, 5,446 with, and 6,207 with
+the code before, which recorded as fast as it could. The price of the pace
+is that a pass captures some 160 calls instead of 1,050, so it takes longer
+until most of what can have a trace has one.
 
-- Traces cover 3 to 5% of the compute units. A third to a half of the calls
-  that are recorded get no trace: most the library gives up on, some the
-  checker cannot decide.
-- By itself a trace is much faster for some swaps. In trjitt's
-  `call_path_conformance`, against its own engine and on a machine with
-  other load: PumpSwap 2.0 instead of 44 us, Meteora DAMM v2 0.5 instead of
-  11 us. For Raydium's concentrated liquidity it is slower, 23 instead of
-  13 us. A Token transfer is 0.13 instead of 0.6 to 1.9 us, so there is
-  little to save.
-- A trace reads and writes an account as one block with its lamports. So a
-  lookup copies every account the call may write, also those it does not,
-  and after a trace nobody knows which chunks of a large account changed:
-  all of it is copied and hashed. A compiled program pays for the chunks it
-  touches. The profile shows the time there, and in the lookups.
+- All bank hashes are right in all of these runs. In a pass with `verify`
+  the runtime executed all 47,903 calls that ran on traces as well: no
+  difference in accounts, units, return data or number of calls, and none
+  in the error and units of any of the 47,120 transactions.
+- Earlier this section said that traces make blocks 10% slower and that
+  copying accounts for each lookup was the reason. The slowdown was real
+  and the reason was not: the copies came to 7 ms of 4,570. It was the
+  recorder. It proved traces next to the block for the whole of each pass,
+  and executing and capturing 1,317 calls took 130 ms of the block's own
+  thread.
+- A lookup takes 1.9 us on average, 0.7 of it to put the call into the
+  library's form and 1.2 in the library; by itself, over and over, a Token
+  transfer takes 0.2. The engine looks up some 52,000 of 206,000 calls, and traces cover 3 to 5% of
+  the compute units, which bounds what they can gain.
+- Raydium's and Orca's concentrated liquidity is no faster on a trace, 25
+  to 58 us against 25 to 32 on a machine with other load. The time goes into two functions that divide
+  128-bit numbers, which the library interprets.
 
-What would change that is a trace that checks its guards on the accounts as
-they lie, and says which bytes it stores.
+They stay off by default because of where they can run and not because of
+what they cost: the engine starts a thread and allocates, which a
+validator's sandboxed tiles must not. For the block executor
+`EMBERDANCER_CALL_PATHS=1` is worth it.
 
 ### Credits
 
@@ -786,7 +806,7 @@ environment variables. The block executor of the harness reads:
 | `EMBERDANCER_CONVEYOR`, `EMBERDANCER_OPT_VAULT` | 1, 0 | Offer dominated blocks to the speculative engines. The second also turns credits on |
 | `EMBERDANCER_POOL_FISSION`, `EMBERDANCER_VERIFY_FISSION` | 0, 0 | Offer blocks to the fission engine; the second also has the runtime execute every transaction and stops at a difference |
 | `EMBERDANCER_FISSION_CHAIN_MIN`, `EMBERDANCER_FISSION_RECHECK` | 8, 1024 | The shortest chain that is made a node of its own (0: none); one in how many transactions on a kept path the runtime executes as well |
-| `EMBERDANCER_CALL_PATHS`, `EMBERDANCER_CALL_RECHECK`, `EMBERDANCER_CALL_REPORT` | 0, 1024, 0 | Run single instructions and calls on synthesized traces (`verify`: have the runtime execute all of them too, and stop at a difference); one in how many is executed by the runtime as well; totals on stderr at exit |
+| `EMBERDANCER_CALL_PATHS`, `EMBERDANCER_CALL_RECHECK`, `EMBERDANCER_CALL_DUTY`, `EMBERDANCER_CALL_REPORT` | 0, 1024, 10, 0 | Run single instructions and calls on synthesized traces (`verify`: have the runtime execute all of them too, and stop at a difference); one in how many is executed by the runtime as well; the share of a core the recorder may take, in per cent; totals on stderr at exit |
 | `EMBERDANCER_SIM_LIB` | unset | Library with the fission engine, if it is not in the JIT library |
 | `EMBERDANCER_FISSION_SYNC`, `EMBERDANCER_FISSION_FORCE`, `EMBERDANCER_FISSION_MEMBERS`, `EMBERDANCER_FISSION_REPORT` | 0, 0, 8, 0 | For tests and benchmarks: wait for programs to be compiled instead of declining the block; take blocks without an expected gain; how many transactions a recorded path has to be good for; a line of stage times per block |
 | `EMBERDANCER_TOKEN_FASTPATH` | 0 | `proved`: run directly the SPL Token transfers whose effect and units are proved in Lean against the bytecode (`trjitt_token.h`), and nothing else. `1`: also what is written in C by hand and tested against the VM, that is Token-2022, creating, syncing and closing token accounts, and transfers whose authority is a token account. In the validator `token_cpi_fastpath` is the first and `token_cpi_fastpath_unproved` adds the second |
