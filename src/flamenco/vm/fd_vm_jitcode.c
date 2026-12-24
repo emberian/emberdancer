@@ -12,6 +12,7 @@
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #if FD_HAS_X86
@@ -1173,7 +1174,7 @@ store_compact( fd_vm_jitcode_store_t * store,
   uchar *            buf    = malloc( buf_sz );
   struct store_idx * idx    = malloc( live*sizeof(struct store_idx)+1UL );
   int                fd     = open( tmp, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW, 0600 );
-  int                ok     = buf && idx && fd>=0 && pread_all( store->fd, buf, sizeof(struct store_hdr), 0UL ) &&
+  int                ok     = buf && idx && fd>=0 && !flock( fd, LOCK_EX|LOCK_NB ) && pread_all( store->fd, buf, sizeof(struct store_hdr), 0UL ) &&
                               pwrite_all( fd, buf, sizeof(struct store_hdr), 0UL );
   ulong off = sizeof(struct store_hdr), cnt = 0UL;
   for( ulong i=0UL; ok && i<store->idx_cnt; i++ ) {
@@ -1210,16 +1211,30 @@ fd_vm_jitcode_store_t *
 fd_vm_jitcode_store_open( char const * path,
                           uchar const  compiler_id[ static 32 ],
                           ulong        max_sz ) {
-  int fd = open( path, O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600 );
-  if( FD_UNLIKELY( fd<0 ) ) {
-    FD_LOG_WARNING(( "open(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
-    return NULL;
-  }
+  int         fd;
   struct stat st;
-  if( FD_UNLIKELY( fstat( fd, &st ) ) ) {
-    FD_LOG_WARNING(( "fstat(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
-    close( fd );
-    return NULL;
+  for(;;) {
+    fd = open( path, O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW, 0600 );
+    if( FD_UNLIKELY( fd<0 ) ) {
+      FD_LOG_WARNING(( "open(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+      return NULL;
+    }
+    /* Two writers would write over each other's records.  The lock goes
+       with the open file, also to a forked child. */
+    if( FD_UNLIKELY( flock( fd, LOCK_EX|LOCK_NB ) ) ) {
+      if( FD_LIKELY( errno==EWOULDBLOCK ) ) FD_LOG_WARNING(( "%s is in use by another process; going on without a store", path ));
+      else                                  FD_LOG_WARNING(( "flock(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+      close( fd );
+      return NULL;
+    }
+    struct stat now = {0};
+    if( FD_UNLIKELY( fstat( fd, &st ) || ( stat( path, &now ) && errno!=ENOENT ) ) ) {
+      FD_LOG_WARNING(( "stat(%s) failed (%i-%s)", path, errno, fd_io_strerror( errno ) ));
+      close( fd );
+      return NULL;
+    }
+    if( FD_LIKELY( st.st_nlink && st.st_dev==now.st_dev && st.st_ino==now.st_ino ) ) break;
+    close( fd ); /* its last user put a compacted file in its place just before the lock was ours */
   }
   if( FD_UNLIKELY( !S_ISREG( st.st_mode ) || ( st.st_uid!=geteuid() && st.st_uid ) || ( st.st_mode & ( S_IWGRP|S_IWOTH ) ) ) ) {
     FD_LOG_WARNING(( "%s holds native code but is not a regular file only its owner can write; ignoring it", path ));

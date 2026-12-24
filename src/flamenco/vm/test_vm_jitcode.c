@@ -514,6 +514,7 @@ test_store_full( void ) {
 
   fd_vm_jitcode_store_t * store = fd_vm_jitcode_store_open( path, id, max );
   FD_TEST( store && fd_vm_jitcode_store_cnt( store )==2UL ); /* code and profile */
+  FD_TEST( !fd_vm_jitcode_store_open( path, id, max ) );     /* one writer at a time, of the compacted file too */
   env_t env[1]; env_new_with( env, 64UL, FD_VM_JITCODE_POLICY_FULL, store, &g_profiler );
   FD_TEST( fd_vm_jitcode_svc_preload( env->svc )==1UL );
   fd_progcache_rec_t * rec = rec_load( 5UL, 78UL );

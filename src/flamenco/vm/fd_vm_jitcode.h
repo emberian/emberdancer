@@ -352,7 +352,8 @@ typedef struct fd_vm_jitcode_store fd_vm_jitcode_store_t;
 /* fd_vm_jitcode_store_open opens or creates the store at path and reads
    its index.  Native code from this file is executed: it must belong to
    the calling user (or root) and be writable by nobody else, or it is
-   refused.  A torn or damaged tail is cut off.  max_sz bounds the file;
+   refused, and so is one that is open already, in this process or in
+   another.  A torn or damaged tail is cut off.  max_sz bounds the file;
    nothing more is written once it is reached.  Returns NULL on failure
    (logged).  Records that newer ones have replaced are dropped here, by
    writing a new file beside the old one: that takes up to max_sz more
