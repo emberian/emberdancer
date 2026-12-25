@@ -242,6 +242,18 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
   return (uchar const *)exec->code + code_off;
 }
 
+static inline void
+ran_add( fd_vm_jitcode_ctl_t * ctl,
+         ulong                 idx,
+         ulong                 cu,
+         ulong                 line ) {
+  fd_vm_jitcode_heat_t * h   = &ctl->heat[ idx ];
+  ulong                  tot = __atomic_add_fetch( &h->need.cu, cu, __ATOMIC_RELAXED );
+  /* Once, when it crosses the line: the rate goes back to 0 when there
+     are calls enough. */
+  if( FD_UNLIKELY( tot>=line && tot-cu<line ) ) __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELAXED );
+}
+
 void
 fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
                    ulong                  idx,
@@ -249,12 +261,60 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
   fd_vm_jitcode_ctl_t *  ctl = exec->ctl;
   fd_vm_jitcode_heat_t * h   = &ctl->heat[ idx ];
   if( FD_UNLIKELY( !__atomic_load_n( &h->ref, __ATOMIC_RELAXED ) ) ) __atomic_store_n( &h->ref, 1U, __ATOMIC_RELAXED );
-  if( FD_LIKELY( __atomic_load_n( &h->settled, __ATOMIC_RELAXED ) ) ) return;
-  ulong tot = __atomic_add_fetch( &h->need.cu, cu, __ATOMIC_RELAXED );
-  /* Once, when it crosses the line: the rate goes back to 0 when there
-     are calls enough. */
-  ulong line = FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( exec->code->entry[ idx ].text_cnt );
-  if( FD_UNLIKELY( tot>=line && tot-cu<line ) ) __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELAXED );
+  if( FD_LIKELY( __atomic_load_n( &h->settled, __ATOMIC_RELAXED ) || !cu ) ) return;
+
+  fd_vm_jitcode_entry_t const * e    = &exec->code->entry[ idx ];
+  uint                          gen  = __atomic_load_n( &e->gen, __ATOMIC_RELAXED );
+  ulong                         line = FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( e->text_cnt );
+  ulong                         slot = idx & ( FD_VM_JITCODE_RAN_CNT-1UL );
+  fd_vm_jitcode_ran_slot_t *    s    = &exec->ran[ slot ];
+
+  if( FD_UNLIKELY( s->idx1!=(uint)idx+1U || s->gen!=gen ) ) {
+    if( s->idx1 && s->cu ) {
+      ulong                         oidx = (ulong)( s->idx1-1U );
+      fd_vm_jitcode_entry_t const * oe   = &exec->code->entry[ oidx ];
+      if( __atomic_load_n( &oe->gen, __ATOMIC_RELAXED )==s->gen &&
+          !__atomic_load_n( &ctl->heat[ oidx ].settled, __ATOMIC_RELAXED ) ) {
+        ran_add( ctl, oidx, s->cu, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( oe->text_cnt ) );
+      }
+      exec->ran_dirty &= ~( 1UL<<slot );
+    }
+    s->idx1 = (uint)idx+1U;
+    s->gen  = gen;
+    s->cu   = 0UL;
+  }
+
+  ulong local = s->cu + cu;
+  ulong prev  = __atomic_load_n( &h->need.cu, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( local>=FD_VM_JITCODE_RAN_BATCH || ( prev<line && prev+local>=line ) ) ) {
+    s->cu = 0UL;
+    exec->ran_dirty &= ~( 1UL<<slot );
+    ran_add( ctl, idx, local, line );
+  } else {
+    s->cu = local;
+    exec->ran_dirty |= 1UL<<slot;
+  }
+}
+
+void
+fd_vm_jitcode_flush( fd_vm_jitcode_exec_t * exec ) {
+  ulong dirty = exec->ran_dirty;
+  if( FD_LIKELY( !dirty ) ) return;
+  exec->ran_dirty = 0UL;
+  fd_vm_jitcode_ctl_t * ctl = exec->ctl;
+  for( ; dirty; dirty=fd_ulong_pop_lsb( dirty ) ) {
+    ulong                      slot = (ulong)fd_ulong_find_lsb( dirty );
+    fd_vm_jitcode_ran_slot_t * s    = &exec->ran[ slot ];
+    ulong                      cu   = s->cu;
+    s->cu = 0UL;
+    if( FD_UNLIKELY( !cu || !s->idx1 ) ) continue;
+    ulong                         idx = (ulong)( s->idx1-1U );
+    fd_vm_jitcode_entry_t const * e   = &exec->code->entry[ idx ];
+    if( __atomic_load_n( &e->gen, __ATOMIC_RELAXED )==s->gen &&
+        !__atomic_load_n( &ctl->heat[ idx ].settled, __ATOMIC_RELAXED ) ) {
+      ran_add( ctl, idx, cu, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( e->text_cnt ) );
+    }
+  }
 }
 
 void

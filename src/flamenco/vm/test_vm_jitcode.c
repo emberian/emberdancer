@@ -678,10 +678,16 @@ test_layout( void ) {
   rec_unload( rec );
 
   /* Too few: compiled again when it has run enough to pay for it and
-     enough calls were sampled */
+     enough calls were sampled.  Small calls below FD_VM_JITCODE_RAN_BATCH
+     stay buffered locally until flushed or crossing PAY_AGAIN. */
   rec = rec_load( 5UL, 79UL );
   FD_TEST( call_noted( env, rec, 1UL, PAY, 5U )==1UL && g_compile_cnt==c0+2UL && g_order[ 2 ]==5U );
-  FD_TEST( !call_noted( env, rec, 1UL, PAY_AGAIN-1UL, 5U ) && !call_noted( env, rec, 1UL, 1UL, 5U ) );
+  ulong idx79 = rec->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL );
+  FD_TEST( !call_noted( env, rec, 1UL, 100UL, 5U ) && !env->svc->ctl->heat[ idx79 ].need.cu );
+  fd_vm_jitcode_flush( env->exec );
+  FD_TEST( env->svc->ctl->heat[ idx79 ].need.cu==100UL && !env->svc->ctl->heat[ idx79 ].sample );
+  FD_TEST( !call_noted( env, rec, 1UL, PAY_AGAIN-101UL, 5U ) && !call_noted( env, rec, 1UL, 1UL, 5U ) );
+  FD_TEST( env->svc->ctl->heat[ idx79 ].need.cu==PAY_AGAIN && env->svc->ctl->heat[ idx79 ].sample==often );
   FD_TEST( call_noted( env, rec, often*( runs-1UL ), 1UL, 6U )==runs-1UL && g_compile_cnt==c0+2UL );
   FD_TEST( call_noted( env, rec, 1UL, 1UL, 7U )==1UL && g_compile_cnt==c0+3UL );
   FD_TEST( g_order_cnt==3UL && g_order[ 2 ]==6U && st->layouts==1UL && st->laid_first==2UL ); /* the oldest sampled one is added last */

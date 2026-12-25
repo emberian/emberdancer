@@ -2748,6 +2748,10 @@ fd_exec_wave_execute_block( fd_exec_wave_pool_t *       pool,
   if( out_stats ) {
     *out_stats = pool->last_stats;
   }
+
+  /* No worker runs a program now, and the cache may be reset or its
+     forks may go before the next block */
+  for( uint i=0U; i<pool->num_workers; i++ ) fd_progcache_unhold( pool->workers[ i ].runtime->progcache );
   return !pool->block_has_err;
 }
 

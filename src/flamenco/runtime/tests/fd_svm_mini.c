@@ -514,6 +514,7 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
   FD_TEST( accdb );
   mini->runtime->accdb = accdb;
 
+  fd_progcache_unhold( mini->progcache );
   fd_progcache_reset( mini->progcache->join );
 
   FD_TEST( fd_bpf_frames_shmem_new( mini->bpf_frames_shmem, FD_BPF_FRAMES_HELD_CNT( TEST_BPF_FRAMES_LOCAL ), TEST_BPF_FRAMES_JOINS, TEST_BPF_FRAMES_LOCAL ) );

@@ -1660,9 +1660,9 @@ main( int     argc,
   FD_LOG_NOTICE(( "accounts database, execrp tiles, accounts up to 128 KiB/1 MiB/10 MiB: missed %lu/%lu/%lu evicted dirty %lu/%lu/%lu; read %lu times %lu MiB %.1f ms, wrote %lu times %lu MiB %.1f ms, waited for a load %lu times, copied %lu MiB",
                   ACCDB_CLASSES( CACHE_MISSED ), ACCDB_CLASSES( EVICTED ),
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_READ_OFF ),    tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_READ_BYTES_OFF    )>>20,
-                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_READ_DURATION_NANOS_OFF +FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
+                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_READ_DURATION_NANOS_OFF +FD_HISTF_BUCKET_CNT )/1e6,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_WRITTEN_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_DISK_WRITTEN_BYTES_OFF )>>20,
-                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_WRITE_DURATION_NANOS_OFF+FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
+                  (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_WRITE_DURATION_NANOS_OFF+FD_HISTF_BUCKET_CNT )/1e6,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_WAITED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_COPIED_BYTES_OFF )>>20 ));
 # undef ACCDB_CLASSES
   census_log( accdb, good_cnt );

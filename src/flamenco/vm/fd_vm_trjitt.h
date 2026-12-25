@@ -98,6 +98,11 @@ fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
 void
 fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec );
 
+/* fd_vm_trjitt_flush flushes any thread-local buffered native execution
+   heat to the shared jitcode control region. */
+void
+fd_vm_trjitt_flush( void );
+
 /* fd_vm_trjitt_attach makes this process run programs from the given
    shared code region.  code is mapped read-execute, ctl read-write.
    Allocates the calling thread's buffers and reader slot, so a

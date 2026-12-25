@@ -365,6 +365,7 @@ fd_solfuzz_pb_instr_ctx_destroy( fd_solfuzz_runner_t * runner,
                                  fd_exec_instr_ctx_t * ctx ) {
   if( !ctx ) return;
 
+  fd_progcache_unhold( runner->progcache );
   fd_progcache_reset( runner->progcache->join );
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot

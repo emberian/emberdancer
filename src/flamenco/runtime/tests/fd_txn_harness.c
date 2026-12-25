@@ -28,6 +28,7 @@
 
 static void
 fd_solfuzz_txn_ctx_destroy( fd_solfuzz_runner_t * runner ) {
+  fd_progcache_unhold( runner->progcache );
   fd_progcache_reset( runner->progcache->join );
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot

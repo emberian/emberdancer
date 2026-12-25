@@ -58,6 +58,7 @@ fd_progcache_leave( fd_progcache_t *        cache,
     return NULL;
   }
 
+  fd_progcache_unhold( cache );
   fd_prog_reclaim_work( cache->join );
   if( FD_UNLIKELY( !fd_progcache_shmem_leave( cache->join, opt_shmem ) ) ) return NULL;
   cache->scratch    = NULL;
@@ -453,7 +454,10 @@ fd_progcache_insert( fd_progcache_t *        cache,
   } else {
     /* first acquire attempt (outside loop to increase metrics) */
     rec = fd_progcache_rec_acquire( ljoin, val_footprint );
-    if( FD_UNLIKELY( !rec ) ) cache->metrics->class_full_cnt++;
+    if( FD_UNLIKELY( !rec ) ) {
+      cache->metrics->class_full_cnt++;
+      fd_progcache_unhold( cache ); /* nothing can be evicted while it is held */
+    }
   }
 
   /* spin loop: evict, try spill, acquire (in case another thread freed a slot) */
@@ -623,3 +627,78 @@ fd_progcache_rec_close( fd_progcache_t *     cache,
     rec->exists = 0;
     fd_progcache_spill_close( cache );
   }}
+
+static inline fd_progcache_held_t *
+fd_progcache_held( fd_progcache_t *    cache,
+                   fd_pubkey_t const * prog ) {
+  return &cache->held[ fd_ulong_hash( FD_LOAD( ulong, prog->uc ) ) & (FD_PROGCACHE_HELD_CNT-1UL) ];
+}
+
+void
+fd_progcache_unhold( fd_progcache_t * cache ) {
+  for( ulong i=0UL; i<FD_PROGCACHE_HELD_CNT; i++ ) {
+    fd_progcache_held_t * h = &cache->held[ i ];
+    if( FD_LIKELY( !h->rec || h->use ) ) continue;
+    fd_progcache_rec_close( cache, h->rec );
+    h->rec = NULL;
+  }
+}
+
+fd_progcache_rec_t *
+fd_progcache_use( fd_progcache_t *           cache,
+                  fd_progcache_fork_id_t     fork_id,
+                  fd_pubkey_t const *        prog_addr,
+                  fd_prog_load_env_t const * env,
+                  fd_acc_t const *           progdata_ro ) {
+  if( FD_UNLIKELY( cache->held_fork!=fork_id ) ) {
+    fd_progcache_unhold( cache );
+    cache->held_fork = fork_id;
+  }
+
+  /* The read lock keeps the record what it was when it was found: this
+     program, loaded for these features from this deployment, on the
+     fork's lineage. */
+  fd_progcache_held_t * h = fd_progcache_held( cache, prog_addr );
+  fd_prog_info_t        info[1];
+  if( FD_LIKELY( h->rec && h->fork_id==fork_id && fd_pubkey_eq( &h->rec->pair.prog, prog_addr ) &&
+                 h->rec->feature_slot==env->feature_slot &&
+                 fd_prog_info( info, progdata_ro ) && h->rec->deploy_slot==info->deploy_slot ) ) {
+    h->use++;
+    cache->metrics->lookup_cnt++;
+    cache->metrics->hit_cnt++;
+    cache->metrics->held_cnt++;
+    progcache_metric_per_class( cache->metrics->hit_per_class, h->rec->size_class );
+    return h->rec;
+  }
+
+  /* The place may be taken by a program that is calling this one */
+  int free = !h->use;
+  if( free && h->rec ) {
+    fd_progcache_rec_close( cache, h->rec );
+    h->rec = NULL;
+  }
+  fd_progcache_rec_t * rec = fd_progcache_pull( cache, fork_id, prog_addr, env, progdata_ro );
+  if( FD_UNLIKELY( !rec || !free ) ) return rec;
+
+  /* A spilled record goes with its caller, for it has the spill buffer */
+  fd_progcache_shmem_t * shmem = cache->join->shmem;
+  if( FD_UNLIKELY( rec>=shmem->spill.rec && rec<shmem->spill.rec+FD_MAX_INSTRUCTION_STACK_DEPTH_SIMD_0268 ) ) return rec;
+
+  *h = (fd_progcache_held_t){ .rec = rec, .fork_id = fork_id, .use = 1UL };
+  return rec;
+}
+
+void
+fd_progcache_unuse( fd_progcache_t *     cache,
+                    fd_progcache_rec_t * rec ) {
+  if( FD_UNLIKELY( !rec ) ) return;
+  fd_progcache_held_t * h = fd_progcache_held( cache, &rec->pair.prog );
+  if( FD_LIKELY( h->rec==rec && h->use ) ) {
+    if( FD_UNLIKELY( !--h->use && h->fork_id!=cache->held_fork ) ) {
+      fd_progcache_rec_close( cache, rec );
+      h->rec = NULL;
+    }
+  } else {
+    fd_progcache_rec_close( cache, rec );
+  }
+}

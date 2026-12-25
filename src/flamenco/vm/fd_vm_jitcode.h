@@ -81,9 +81,12 @@
    compile takes less time than it saves, because executors hold up the
    replay and compilers do not. */
 #define FD_VM_JITCODE_FIRST_CU    (10UL)
-#define FD_VM_JITCODE_LAYOUT_CU   (2000UL)
+#define FD_VM_JITCODE_LAYOUT_CU   (500UL)
 #define FD_VM_JITCODE_FIRST_GAIN  (16UL)  /* of a first compile, per unit, over that of a layout */
 #define FD_VM_JITCODE_COST( text_cnt ) ((ulong)(text_cnt)+100UL)
+
+#define FD_VM_JITCODE_RAN_BATCH   (65536UL) /* units accumulated locally before touching shared heat */
+#define FD_VM_JITCODE_RAN_CNT     (64UL)    /* power of 2, <= 64 (tracked in ran_dirty)             */
 
 #define FD_VM_JITCODE_WANT_RUNS       (64U) /* calls of a waiting program whose blocks are noted */
 #define FD_VM_JITCODE_LAYOUT_RUNS_MIN (16U) /* a layout by this many calls is kept */
@@ -250,13 +253,24 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
 };
 typedef struct fd_vm_jitcode_ctl fd_vm_jitcode_ctl_t;
 
+/* Per-executor buffered compute units for unsettled native programs, so
+   tiles do not contend on ctl->heat[idx].need.cu on every native call. */
+struct fd_vm_jitcode_ran_slot {
+  uint  idx1; /* directory index + 1, 0 = empty */
+  uint  gen;
+  ulong cu;
+};
+typedef struct fd_vm_jitcode_ran_slot fd_vm_jitcode_ran_slot_t;
+
 /* An executor thread's handle. */
 struct fd_vm_jitcode_exec {
-  fd_vm_jitcode_t const * code;   /* the read-execute mapping */
-  fd_vm_jitcode_ctl_t *   ctl;
-  ulong *                 seq;    /* this thread's reader epoch */
-  ulong                   depth;
-  ulong                   reuse_seen;
+  fd_vm_jitcode_t const *  code;   /* the read-execute mapping */
+  fd_vm_jitcode_ctl_t *    ctl;
+  ulong *                  seq;    /* this thread's reader epoch */
+  ulong                    depth;
+  ulong                    reuse_seen;
+  ulong                    ran_dirty;
+  fd_vm_jitcode_ran_slot_t ran[ FD_VM_JITCODE_RAN_CNT ];
 };
 typedef struct fd_vm_jitcode_exec fd_vm_jitcode_exec_t;
 
@@ -318,11 +332,16 @@ fd_vm_jitcode_peek( fd_vm_jitcode_t const *    code,
 }
 
 /* fd_vm_jitcode_ran accounts a native call of cu compute units, without
-   those of the programs it called. */
+   those of the programs it called.  Units are batched per executor and
+   flushed at FD_VM_JITCODE_RAN_BATCH, when crossing the layout line, or
+   by fd_vm_jitcode_flush. */
 void
 fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
                    ulong                  idx,
                    ulong                  cu );
+
+void
+fd_vm_jitcode_flush( fd_vm_jitcode_exec_t * exec );
 
 /* fd_vm_jitcode_interpreted accounts a call of cu compute units, without
    those of the programs it called, that was interpreted because the

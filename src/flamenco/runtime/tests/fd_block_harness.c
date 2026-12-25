@@ -226,6 +226,7 @@ fd_solfuzz_pb_block_ctx_destroy( fd_solfuzz_runner_t * runner ) {
   if( getenv( "SOLCAP_FOOTER" ) != NULL || getenv( "EMBERDANCER_SYNTH_CHAIN" ) != NULL ) {
     fd_progcache_advance_root( runner->progcache->join, runner->bank->progcache_fork_id );
   } else {
+    fd_progcache_unhold( runner->progcache );
     fd_progcache_reset( runner->progcache->join );
   }
 

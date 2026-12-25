@@ -46,31 +46,17 @@ fd_instr_info_sum_account_lamports( fd_instr_info_t const * instr,
                                     fd_txn_out_t *          txn_out,
                                     ulong *                 total_lamports_h,
                                     ulong *                 total_lamports_l ) {
-  *total_lamports_h = 0UL;
-  *total_lamports_l = 0UL;
-  for( ulong i=0UL; i<instr->acct_cnt; ++i ) {
-    ushort idx_in_txn = instr->accounts[i].index_in_transaction;
-    fd_acc_t const * ref = txn_out->accounts.account[ idx_in_txn ];
-
-    if( instr->is_duplicate[i] ) {
-      continue;
-    }
-
-    /* Perform a checked add on a fd_uwide */
-    ulong tmp_total_lamports_h = 0UL;
-    ulong tmp_total_lamports_l = 0UL;
-
-    fd_uwide_inc( &tmp_total_lamports_h, &tmp_total_lamports_l,
-                  *total_lamports_h,     *total_lamports_l,
-                  ref->lamports );
-
-    if( tmp_total_lamports_h < *total_lamports_h ) {
-      return FD_EXECUTOR_INSTR_ERR_ARITHMETIC_OVERFLOW;
-    }
-
-    *total_lamports_h = tmp_total_lamports_h;
-    *total_lamports_l = tmp_total_lamports_l;
+  /* At most FD_TXN_INSTR_ACCT_MAX times ULONG_MAX: no overflow */
+  ulong h = 0UL;
+  ulong l = 0UL;
+  for( ulong i=0UL; i<instr->acct_cnt; i++ ) {
+    fd_acc_t const * acc = txn_out->accounts.account[ instr->accounts[ i ].index_in_transaction ];
+    ulong            add = fd_ulong_if( !instr->is_duplicate[ i ], acc->lamports, 0UL );
+    l += add;
+    h += (ulong)( l<add );
   }
+  *total_lamports_h = h;
+  *total_lamports_l = l;
 
   return FD_EXECUTOR_INSTR_SUCCESS;
 }

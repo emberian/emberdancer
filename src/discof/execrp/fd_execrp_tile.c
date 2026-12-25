@@ -13,6 +13,7 @@
 #include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_exec_early.h"
 #include "../jit/fd_jit_tile.h"
+#include "../../flamenco/vm/fd_vm_trjitt.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
@@ -526,6 +527,7 @@ after_credit( fd_execrp_tile_t *  ctx,
               int *               opt_poll_in,
               int *               charge_busy ) {
   (void)opt_poll_in;
+  fd_vm_trjitt_flush();
   if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
   else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );

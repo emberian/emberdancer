@@ -3470,6 +3470,12 @@ fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec ) {
   for( ulong k=0UL; k<FD_TRJITT_PREFETCH_LINES; k++ ) __builtin_prefetch( entry+64UL*k, 0, 2 );
 }
 
+void
+fd_vm_trjitt_flush( void ) {
+  fd_vm_trjitt_tls_t * tls = t_trjitt_tls;
+  if( FD_LIKELY( tls && tls->jitcode_state==1 ) ) fd_vm_jitcode_flush( tls->jitcode );
+}
+
 int
 fd_vm_trjitt_exec_notrace( fd_vm_t * vm ) {
   if( trjitt_mode() == FD_VM_TRJITT_MODE_INTERP ) {

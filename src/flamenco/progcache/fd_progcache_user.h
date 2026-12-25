@@ -60,6 +60,7 @@ struct fd_progcache_metrics {
   ulong hit_cnt;
   ulong miss_cnt;
   ulong hit_loading_cnt;
+  ulong held_cnt;        /* of the hits: this client had the record already */
   ulong class_full_cnt;
   ulong fill_cnt;
   ulong fill_tot_sz;
@@ -78,6 +79,17 @@ struct fd_progcache_metrics {
 };
 
 
+/* A record that a client holds.  use counts the callers that run it. */
+
+struct fd_progcache_held {
+  fd_progcache_rec_t *   rec; /* NULL: none */
+  fd_progcache_fork_id_t fork_id;
+  ulong                  use;
+};
+typedef struct fd_progcache_held fd_progcache_held_t;
+
+#define FD_PROGCACHE_HELD_CNT (64UL) /* power of 2 */
+
 /* fd_progcache_t is a thread-local client to a program cache instance.
    This struct is quite large and therefore not local/stack
    declaration-friendly. */
@@ -92,6 +104,11 @@ struct fd_progcache {
   ulong   scratch_sz;
 
   uint spill_active;
+
+  /* Records this client keeps read locked between uses, by a hash of
+     the program: see fd_progcache_use. */
+  fd_progcache_held_t    held[ FD_PROGCACHE_HELD_CNT ];
+  fd_progcache_fork_id_t held_fork;
 };
 
 /* fd_progcache_spill_held returns 1 if cache holds the spill buffer
@@ -175,6 +192,33 @@ fd_progcache_pull( fd_progcache_t *           cache,
 void
 fd_progcache_rec_close( fd_progcache_t *     cache,
                         fd_progcache_rec_t * rec );
+
+/* fd_progcache_use is fd_progcache_pull for a caller that runs programs.
+   A record's lock is one word that all tiles that run the program take
+   and give back, so this client takes it once and keeps it: the next
+   use of the same program on the same fork writes nothing that others
+   read.  Release what it returns with fd_progcache_unuse.
+
+   What is not in use is given back when the client uses a program on
+   another fork, needs room in the cache itself, or leaves, and by
+   fd_progcache_unhold.  Until then the record cannot be evicted, which
+   the cache treats like any other reader: eviction and reclaiming pass
+   over it.  fd_progcache_reset does not, so clients have to unhold
+   before it. */
+
+fd_progcache_rec_t *
+fd_progcache_use( fd_progcache_t *           cache,
+                  fd_progcache_fork_id_t     fork_id,
+                  fd_pubkey_t const *        prog_addr,
+                  fd_prog_load_env_t const * env,
+                  fd_acc_t const *           progdata_ro );
+
+void
+fd_progcache_unuse( fd_progcache_t *     cache,
+                    fd_progcache_rec_t * rec );
+
+void
+fd_progcache_unhold( fd_progcache_t * cache );
 
 FD_PROTOTYPES_END
 

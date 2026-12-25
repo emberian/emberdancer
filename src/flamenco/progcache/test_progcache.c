@@ -281,6 +281,89 @@ FD_UNIT_TEST( cache_fill_evicts ) {
   test_env_destroy( env );
 }
 
+/* fd_progcache_use keeps the record of a program read locked: it is found
+   again without touching its lock, cannot be evicted, and is given back
+   when the fork changes, when the client itself needs the room, or on
+   request, but never while somebody runs it. */
+
+FD_UNIT_TEST( use_holds ) {
+  test_env_t *     env    = test_env_create_ex( wksp, 16UL, fd_progcache_shmem_min_sz( 16UL ) );
+  fd_progcache_t * cache  = env->progcache;
+  fd_progcache_fork_id_t fork = fd_progcache_attach_child( cache->join, fd_progcache_fork_id_initial() );
+  fd_prog_load_env_t load_env = { .features = env->features, .feature_slot = 0UL };
+
+  /* Keys that share a place in the table of held records */
+  fd_pubkey_t    key[ 2 ];
+  test_account_t acc[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    key[ i ] = test_key( 77UL );
+    key[ i ].uc[ 31 ] = (uchar)( key[ i ].uc[ 31 ]+i );
+    test_account_init( &acc[ i ], &key[ i ], &fd_solana_bpf_loader_program_id, 1, valid_program_data, valid_program_data_sz );
+  }
+# define USE( i, f ) fd_progcache_use( cache, (f), &key[ i ], &load_env, acc[ i ].entry )
+
+  fd_progcache_rec_t * a = USE( 0, fork );
+  FD_TEST( a && a->data_gaddr && a->lock.value==1 );
+  fd_progcache_unuse( cache, a );
+  FD_TEST( a->lock.value==1 );                       /* kept */
+  ulong held0 = cache->metrics->held_cnt;
+  FD_TEST( USE( 0, fork )==a && a->lock.value==1 );  /* and found */
+  FD_TEST( cache->metrics->held_cnt==held0+1UL );
+
+  /* In use, and the program it calls wants its place: that one is not
+     held, and nothing happens to the first */
+  fd_progcache_rec_t * b = USE( 1, fork );
+  FD_TEST( b && b!=a && a->lock.value==1 && b->lock.value==1 );
+  FD_TEST( USE( 0, fork )==a );                      /* calls itself */
+  fd_progcache_unuse( cache, a );
+  fd_progcache_unuse( cache, b );
+  FD_TEST( a->lock.value==1 && b->lock.value==0 );
+  fd_progcache_unhold( cache );
+  FD_TEST( a->lock.value==1 );                       /* still in use */
+  fd_progcache_unuse( cache, a );
+
+  /* Not in use: the other one takes the place */
+  FD_TEST( USE( 1, fork )==b );
+  FD_TEST( a->lock.value==0 && b->lock.value==1 );
+  fd_progcache_unuse( cache, b );
+
+  /* What was loaded for other features is not what is asked for: the
+     cache does not have it, and has no room for two of one program */
+  FD_TEST( cache->metrics->held_cnt==held0+2UL );
+
+  fd_progcache_unhold( cache );
+  FD_TEST( b->lock.value==0 );
+
+  /* A client that holds all it has loaded can still load more */
+  ulong slots  = cache->join->shmem->cache.class_max[ 0 ];
+  ulong spill0 = cache->metrics->spill_cnt;
+  fork = test_root( cache->join, fork );
+  for( ulong i=0UL; i<slots+20UL; i++ ) {
+    fd_pubkey_t    k = test_key( 1000UL+i );
+    test_account_t c;
+    test_account_init( &c, &k, &fd_solana_bpf_loader_program_id, 1, valid_program_data, valid_program_data_sz );
+    if( i==slots-4UL ) fork = test_root( cache->join, fork ); /* only rooted records are evicted */
+    fd_progcache_rec_t * rec = fd_progcache_use( cache, fork, &k, &load_env, c.entry );
+    FD_TEST( rec && rec->data_gaddr );
+    fd_progcache_unuse( cache, rec );
+  }
+  FD_TEST( cache->metrics->spill_cnt==spill0 );
+
+  /* Another fork: nothing of the last one is kept */
+  fd_progcache_rec_t * d = USE( 0, fork );
+  fd_progcache_unuse( cache, d );
+  FD_TEST( d->lock.value==1 );
+  fd_progcache_fork_id_t next = fd_progcache_attach_child( cache->join, fork );
+  fd_progcache_rec_t * e = USE( 1, next );
+  FD_TEST( e && d->lock.value==0 && e->lock.value==1 );
+  fd_progcache_unuse( cache, e );
+# undef USE
+
+  fd_progcache_unhold( cache );
+  fd_progcache_cancel_fork( cache->join, fork );
+  test_env_destroy( env );
+}
+
 /* test_epoch_boundary: Ensure that a valid program gets re-verified
    after an epoch boundary. */
 
