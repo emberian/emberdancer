@@ -3,6 +3,7 @@
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
 #include "fd_vm_trjitt.h"
+#include "../runtime/fd_emberdancer_cfg.h"
 #include "test_vm_util.h"
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_runtime.h"
@@ -159,10 +160,10 @@ main( int     argc,
   return 77; /* skipped, see contrib/test/run_unit_tests.sh */
 #else
 
-  char const * lib_path = getenv( "EMBERDANCER_TRJITT_LIB" );
-  if( !lib_path || !*lib_path ) lib_path = getenv( "TRJITT_LIB" );
+  char lib_buf[ PATH_MAX ];
+  char const * lib_path = fd_trjitt_default_lib_path( lib_buf, sizeof(lib_buf) );
   if( !lib_path || !*lib_path || access( lib_path, R_OK ) != 0 ) {
-    FD_LOG_NOTICE(( "SKIP: set TRJITT_LIB=/path/to/libleansvm_jit.so to run live memfd JIT acid tests" ));
+    FD_LOG_NOTICE(( "SKIP: set EMBERDANCER_TRJITT_LIB=/path/to/libleansvm_jit.so to run live memfd JIT acid tests" ));
     fd_halt();
     return 77;
   }

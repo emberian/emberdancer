@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_conveyor.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_accdb_svm.h"
 #include "trjitt_token.h"
 #include "fd_borrowed_account.h"
@@ -100,33 +101,6 @@ static fd_exec_conveyor_stats_t g_conveyor_stats;
    that is present. */
 #define FD_T22_CU_STEP (54UL)
 
-static int
-conveyor_env_bool( char const * name,
-                   int          def_val ) {
-  char const * s = getenv( name );
-  if( !s || !*s ) return def_val;
-  if( !strcmp( s, "1" ) || !strcasecmp( s, "true" ) || !strcasecmp( s, "yes" ) ) return 1;
-  if( !strcmp( s, "0" ) || !strcasecmp( s, "false" ) || !strcasecmp( s, "no" ) ) return 0;
-  return def_val;
-}
-
-static ulong
-conveyor_env_ulong( char const * name,
-                    ulong        def_val,
-                    ulong        min_val,
-                    ulong        max_val ) {
-  char const * s = getenv( name );
-  if( !s || !*s ) return def_val;
-  char * end = NULL;
-  errno = 0;
-  unsigned long long v = strtoull( s, &end, 10 );
-  if( errno != 0 || end == s || *end != '\0' ) return def_val;
-  ulong r = (ulong)v;
-  if( r < min_val ) r = min_val;
-  if( r > max_val ) r = max_val;
-  return r;
-}
-
 static void
 conveyor_init_once( void ) {
   FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", g_spl_token_id.uc  ) != NULL );
@@ -136,11 +110,11 @@ conveyor_init_once( void ) {
   memcpy( &g_spl_token_w0,  g_spl_token_id.uc,  8UL );
   memcpy( &g_token_2022_w0, g_token_2022_id.uc, 8UL );
 
-  g_env_strict_vm_cpi   = conveyor_env_bool( "EMBERDANCER_STRICT_VM_CPI",         0 );
-  g_env_verify_fastpath = conveyor_env_bool( "EMBERDANCER_VERIFY_TOKEN_FASTPATH", 0 );
-  char const * mode     = getenv( "EMBERDANCER_TOKEN_FASTPATH" );
+  g_env_strict_vm_cpi   = fd_ed_env_bool( "EMBERDANCER_STRICT_VM_CPI", 0 );
+  g_env_verify_fastpath = fd_ed_env_verify( "EMBERDANCER_VERIFY_TOKEN_FASTPATH" );
+  char const * mode     = fd_ed_env_cstr( "EMBERDANCER_TOKEN_FASTPATH" );
   g_env_token_fastpath  = mode && !strcasecmp( mode, "proved" ) ? FD_EXEC_TOKEN_FASTPATH_PROVED
-                        : conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH", g_env_verify_fastpath ) ? FD_EXEC_TOKEN_FASTPATH_ALL
+                        : fd_ed_env_bool( "EMBERDANCER_TOKEN_FASTPATH", 1 ) ? FD_EXEC_TOKEN_FASTPATH_ALL
                         : FD_EXEC_TOKEN_FASTPATH_OFF;
   __atomic_store_n( &g_conveyor_inited, 1, __ATOMIC_RELEASE );
 }
@@ -2426,12 +2400,12 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
                                     ulong *                      out_vm_cpu_ticks,
                                     int *                        out_all_committable ) {
   conveyor_ensure_init();
-  if( !conveyor_env_bool( "EMBERDANCER_CONVEYOR", 1 ) ) return 0;
+  if( !fd_ed_env_bool( "EMBERDANCER_CONVEYOR", 1 ) ) return 0;
 
   fd_accdb_t * accdb = fd_exec_wave_pool_main_accdb( pool );
   fd_pubkey_t  hot_pk;
   ulong        hot_dlen = 0UL;
-  ulong const min_hot_pct = conveyor_env_ulong( "EMBERDANCER_CONVEYOR_MIN_HOT_PCT", FD_CONVEYOR_MIN_HOT_PCT, 1UL, 100UL );
+  ulong const min_hot_pct = fd_ed_env_ulong( "EMBERDANCER_CONVEYOR_MIN_HOT_PCT", FD_CONVEYOR_MIN_HOT_PCT, 1UL, 100UL );
   if( !conveyor_detect_dominant_hot_acct( accdb, bank, txn_meta, txn_cnt, min_hot_pct, &hot_pk, &hot_dlen ) ) {
     return 0;
   }
@@ -2439,8 +2413,8 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
   uint num_workers = fd_exec_wave_pool_worker_cnt( pool );
   if( num_workers > FD_CONVEYOR_MAX_WORKERS ) num_workers = FD_CONVEYOR_MAX_WORKERS;
 
-  int const mvcc_cfg     = conveyor_env_bool( "EMBERDANCER_SUBACCT_MVCC", 1 );
-  int const spec_rev_cfg = (int)conveyor_env_ulong( "EMBERDANCER_SPEC_REVERT", 2UL /* 2=auto */, 0UL, 2UL );
+  int const mvcc_cfg     = fd_ed_env_bool( "EMBERDANCER_SUBACCT_MVCC", 1 );
+  int const spec_rev_cfg = (int)fd_ed_env_ulong( "EMBERDANCER_SPEC_REVERT", 2UL /* 2=auto */, 0UL, 2UL );
   int const is_mvcc_slab = mvcc_cfg && (num_workers > 1U) && (hot_dlen >= FD_SUBACCT_MVCC_MIN_SLAB_BYTES);
 
   fd_exec_conveyor_cohort_t * cohort = conveyor_cohort_acquire( pool );

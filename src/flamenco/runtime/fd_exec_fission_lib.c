@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_fission_lib.h"
+#include "fd_emberdancer_cfg.h"
 #include "../vm/fd_vm_trjitt.h"
 
 #include <dlfcn.h>
@@ -26,7 +27,7 @@ fission_path_abi( void ) {
 void
 fission_load_lib( fission_lib_t * lib,
                   char const *    path ) {
-  if( !path ) path = getenv( "EMBERDANCER_SIM_LIB" );
+  if( !path ) path = fd_ed_env_cstr( "EMBERDANCER_SIM_LIB" );
   void * handle = NULL;
   if( path && *path ) {
     handle = dlopen( path, RTLD_NOW|RTLD_LOCAL );

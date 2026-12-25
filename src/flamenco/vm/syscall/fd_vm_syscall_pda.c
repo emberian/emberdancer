@@ -1,4 +1,5 @@
 #include "fd_vm_syscall.h"
+#include "../../runtime/fd_emberdancer_cfg.h"
 
 #include "../../../ballet/ed25519/fd_curve25519.h"
 
@@ -138,6 +139,11 @@ fd_vm_pda_cache_set_enabled( int enabled ) {
 }
 
 void
+fd_vm_pda_cache_set_verify( int verify ) {
+  FD_VOLATILE( g_pda_cache_verify ) = verify ? 1 : 0;
+}
+
+void
 fd_vm_pda_cache_stats( ulong * out_hit_cnt,
                        ulong * out_miss_cnt,
                        ulong * out_skip_cnt,
@@ -163,22 +169,20 @@ static inline int
 fd_vm_pda_cache_enabled( void ) {
   int enabled = g_pda_cache_enabled;
   if( FD_UNLIKELY( enabled<0 ) ) {
-    char const * s = getenv( "EMBERDANCER_PDA_CACHE" );
-    enabled = !( s && s[0]=='0' && !s[1] );
+    enabled = fd_ed_env_bool( "EMBERDANCER_PDA_CACHE", 1 );
     FD_VOLATILE( g_pda_cache_enabled ) = enabled;
   }
   return enabled;
 }
 
-/* With EMBERDANCER_VERIFY_PDA_CACHE=1 every hit is also derived afresh,
-   and a difference is fatal. */
+/* With EMBERDANCER_VERIFY=1 or EMBERDANCER_VERIFY_PDA_CACHE=1 every hit
+   is also derived afresh, and a difference is fatal. */
 
 static inline int
 fd_vm_pda_cache_verify( void ) {
   int verify = g_pda_cache_verify;
   if( FD_UNLIKELY( verify<0 ) ) {
-    char const * s = getenv( "EMBERDANCER_VERIFY_PDA_CACHE" );
-    verify = s && s[0]=='1' && !s[1];
+    verify = fd_ed_env_verify( "EMBERDANCER_VERIFY_PDA_CACHE" );
     FD_VOLATILE( g_pda_cache_verify ) = verify;
   }
   return verify;

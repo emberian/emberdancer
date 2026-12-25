@@ -9,6 +9,7 @@
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/fd_runtime.h"
 #include "../../flamenco/runtime/fd_executor.h"
+#include "../../flamenco/runtime/fd_emberdancer_cfg.h"
 #include "../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_exec_early.h"
@@ -787,6 +788,11 @@ privileged_init( fd_topo_t const *      topo,
 
   fd_jit_attach( topo );
   fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );
+  if( FD_UNLIKELY( fd_pod_query_int( topo->props, "emberdancer.verify", 0 ) || fd_ed_env_verify( NULL ) ) ) {
+    fd_exec_conveyor_set_verify_token_fastpath( 1 );
+    fd_vm_pda_cache_set_verify( 1 );
+    fd_vm_trjitt_set_verify_region_mem( 1 );
+  }
 
   ctx->early = NULL;
   ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );

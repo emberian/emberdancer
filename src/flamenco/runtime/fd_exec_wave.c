@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_wave.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_txncache.h"
 #include "fd_exec_census.h"
 #include "fd_exec_credit.h"
@@ -49,22 +50,7 @@ wave_now_ms( void ) {
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 }
 
-static ulong
-wave_env_ulong( char const * name,
-                ulong        def_val,
-                ulong        min_val,
-                ulong        max_val ) {
-  char const * s = getenv( name );
-  if( !s || !*s ) return def_val;
-  char * end = NULL;
-  errno = 0;
-  unsigned long long v = strtoull( s, &end, 10 );
-  if( errno != 0 || end == s || *end != '\0' ) return def_val;
-  ulong r = (ulong)v;
-  if( r < min_val ) r = min_val;
-  if( r > max_val ) r = max_val;
-  return r;
-}
+#define wave_env_ulong fd_ed_env_ulong
 
 static inline ulong
 wave_mix64( ulong x ) {
@@ -1823,7 +1809,7 @@ wave_set_background_affinity( fd_exec_wave_pool_t * pool ) {
   /* Never inherit worker 0's single-core pin: lookahead runs on the
      background cores named by EMBERDANCER_JIT_CPUS, or failing that on
      the process's original mask. */
-  char const * bg_spec   = getenv( "EMBERDANCER_JIT_CPUS" );
+  char const * bg_spec   = fd_ed_env_cstr( "EMBERDANCER_JIT_CPUS" );
   int          pinned_bg = 0;
   if( bg_spec && *bg_spec ) {
     cpu_set_t bg_cs;
@@ -2120,7 +2106,7 @@ static void
 wave_parse_cpu_pins( int  out_pins[ FD_WAVE_MAX_WORKERS ],
                      uint cnt ) {
   for( uint i = 0U; i < FD_WAVE_MAX_WORKERS; i++ ) out_pins[i] = -1;
-  char const * spec = getenv( "EMBERDANCER_EXEC_CPUS" );
+  char const * spec = fd_ed_env_cstr( "EMBERDANCER_EXEC_CPUS" );
   if( !spec || !*spec ) return;
 
   uint n = 0U;
@@ -2179,7 +2165,7 @@ fd_exec_wave_pool_create( fd_accdb_shmem_t * shmem,
   int census = (int)wave_env_ulong( "EMBERDANCER_EDGE_CENSUS", 0UL, 0UL, 2UL );
   int workload = (int)wave_env_ulong( "EMBERDANCER_WORKLOAD_CENSUS", 0UL, 0UL, 1UL );
   if( FD_UNLIKELY( census || workload ) ) {
-    char const * path = getenv( "EMBERDANCER_WORKLOAD_OUT" );
+    char const * path = fd_ed_env_cstr( "EMBERDANCER_WORKLOAD_OUT" );
     if( !path || !*path ) path = "workload_census.bin";
     pool->census = fd_exec_census_new( fd_int_max( census, 1 ), workload ? path : NULL, n_workers );
   }

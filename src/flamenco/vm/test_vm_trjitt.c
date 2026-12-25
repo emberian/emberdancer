@@ -3,6 +3,7 @@
 #include "fd_vm_base.h"
 #include "fd_vm_private.h"
 #include "fd_vm_trjitt.h"
+#include "../runtime/fd_emberdancer_cfg.h"
 #include "test_vm_util.h"
 #include "../progcache/fd_progcache_rec.h"
 #include "../runtime/fd_bank.h"
@@ -875,8 +876,7 @@ mem_check( fd_exec_instr_ctx_t * instr_ctx,
     FD_LOG_ERR(( "syscall %08x( %lx, %lx, %lu, %lx ) budget %lu seed %lu: err %d and %d (%d and %d), r0 %lu and %lu, left %lu and %lu, or memory", id, a, b, n, c, cu, seed,
                  want.err, got.err, want.exec_err, got.exec_err, want.r0, got.r0, want.cu, got.cu ));
   }
-  char const * verify = getenv( "EMBERDANCER_VERIFY_REGION_MEM" );
-  if( direct>=0 && verify && !strcmp( verify, "1" ) && st1.native_calls>st0.native_calls ) {
+  if( direct>=0 && fd_ed_env_verify( "EMBERDANCER_VERIFY_REGION_MEM" ) && st1.native_calls>st0.native_calls ) {
     if( FD_UNLIKELY( st1.mem_verified-st0.mem_verified!=(ulong)direct || st1.mem_refused-st0.mem_refused!=(ulong)!direct ) ) {
       FD_LOG_ERR(( "syscall %08x( %lx, %lx, %lu, %lx ) budget %lu: answered from the region table: %lu, expected %d", id, a, b, n, c, cu, st1.mem_verified-st0.mem_verified, direct ));
     }

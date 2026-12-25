@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_opt_vault.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_accdb_svm.h"
 #include "fd_exec_gpu.h"
 #include "fd_executor.h"
@@ -46,17 +47,13 @@ static void
 opt_vault_init_once( void ) {
   FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", g_opt_spl_token_id.uc  ) != NULL );
   FD_TEST( fd_base58_decode_32( "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", g_opt_token_2022_id.uc ) != NULL );
-  char const * s = getenv( "EMBERDANCER_OPT_VAULT" );
-  if( s && ( !strcmp( s, "1" ) || !strcasecmp( s, "true" ) || !strcasecmp( s, "yes" ) ) ) g_opt_vault_env_enabled = 1;
-  s = getenv( "EMBERDANCER_OPT_VAULT_MIN_SHARE_PCT" );
-  if( s && s[ 0 ] ) g_opt_min_share_pct = fd_ulong_min( strtoul( s, NULL, 10 ), 100UL );
-  s = getenv( "EMBERDANCER_OPT_VAULT_CENSUS" );
-  if( s && !strcmp( s, "1" ) ) g_opt_census = 1;
-  s = getenv( "EMBERDANCER_OPT_VAULT_TRACE" );
-  if( s && !strcmp( s, "1" ) ) g_opt_trace = 1;
-  s = getenv( "EMBERDANCER_OPT_VAULT_KINDS" );
-  if( s && !strcmp( s, "tok" ) ) g_opt_share_sys = 0;
-  if( s && !strcmp( s, "sys" ) ) g_opt_share_tok = 0;
+  g_opt_vault_env_enabled = fd_ed_env_bool( "EMBERDANCER_OPT_VAULT", 0 );
+  g_opt_min_share_pct     = fd_ed_env_ulong( "EMBERDANCER_OPT_VAULT_MIN_SHARE_PCT", 25UL, 0UL, 100UL );
+  g_opt_census            = fd_ed_env_bool( "EMBERDANCER_OPT_VAULT_CENSUS", 0 );
+  g_opt_trace             = fd_ed_env_bool( "EMBERDANCER_OPT_VAULT_TRACE",  0 );
+  char const * kinds      = fd_ed_env_cstr( "EMBERDANCER_OPT_VAULT_KINDS" );
+  if( kinds && !strcmp( kinds, "tok" ) ) g_opt_share_sys = 0;
+  if( kinds && !strcmp( kinds, "sys" ) ) g_opt_share_tok = 0;
 }
 
 static inline void

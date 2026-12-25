@@ -20,7 +20,7 @@
    Until one of the two is called everything runs on the interpreter.
    Nothing happens at process start, whatever the environment holds.
 
-   Private modes, by name (EMBERDANCER_VM_MODE or TRJITT_OPT_PRESET for
+   Private modes, by name (EMBERDANCER_VM_MODE for
    fd_vm_trjitt_init_from_env):
    - "tiered"  : Zero-stall 3-tier execution (default when EMBERDANCER_TRJITT_LIB
                  or TRJITT_LIB is configured). Cold calls enqueue a non-blocking
@@ -170,6 +170,10 @@ fd_vm_trjitt_init_from_env( void );
    wakes, none of which the tile filters allow. */
 void
 fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms );
+
+/* Enable or disable runtime region-memory differential verification. */
+void
+fd_vm_trjitt_set_verify_region_mem( int verify );
 
 /* Query current mode. */
 int

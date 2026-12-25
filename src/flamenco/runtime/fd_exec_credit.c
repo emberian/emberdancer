@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_credit.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
 #include "fd_exec_opt_vault.h"
@@ -164,8 +165,7 @@ fd_exec_credit_new( fd_exec_wave_pool_t * pool,
   if( FD_UNLIKELY( !c ) ) return NULL;
   c->pool       = pool;
   c->worker_cnt = worker_cnt;
-  char const * v = getenv( "EMBERDANCER_VERIFY_CREDIT" );
-  c->verify     = v && !strcmp( v, "1" );
+  c->verify     = fd_ed_env_verify( "EMBERDANCER_VERIFY_CREDIT" );
 
   for( ulong i=0UL; i<=CERT_CNT; i++ ) {
     FD_TEST( fd_base58_decode_32( i<CERT_CNT ? credit_cert[ i ].program : spl_token_b58, c->prog[ i ].id.uc ) );

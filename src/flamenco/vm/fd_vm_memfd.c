@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_vm_memfd.h"
+#include "../runtime/fd_emberdancer_cfg.h"
 #include "fd_vm_trjitt.h"
 #include "fd_vm_private.h"
 #include "syscall/fd_vm_syscall.h"
@@ -695,8 +696,8 @@ fd_vm_memfd_server_spawn( fd_vm_memfd_cfg_t const * cfg,
 
   if( memfd_host_arch_id() == 0U ) return FD_VM_MEMFD_ERR_UNSUPPORTED;
 
-  char const * lib_path = (cfg && cfg->lib_path) ? cfg->lib_path : getenv( "EMBERDANCER_TRJITT_LIB" );
-  if( !lib_path || !*lib_path ) lib_path = getenv( "TRJITT_LIB" );
+  char lib_buf[ PATH_MAX ];
+  char const * lib_path = (cfg && cfg->lib_path && *cfg->lib_path) ? cfg->lib_path : fd_trjitt_default_lib_path( lib_buf, sizeof(lib_buf) );
   if( !lib_path || !*lib_path ) return FD_VM_MEMFD_ERR_LIB;
 
   uint max_progs = (cfg && cfg->max_client_progs) ? cfg->max_client_progs : FD_VM_MEMFD_MAX_PROGS_DEF;

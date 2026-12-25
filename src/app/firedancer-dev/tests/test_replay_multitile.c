@@ -78,6 +78,7 @@
 
 #if __has_include("../../../flamenco/vm/fd_vm_jitcode.h")
 #define IS_UPSTREAM 0
+#include "../../../flamenco/runtime/fd_emberdancer_cfg.h"
 #include "../../../flamenco/runtime/fd_exec_early.h"
 #include "../../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../../flamenco/runtime/fd_exec_fission.h"
@@ -152,8 +153,36 @@ static config_t     config[ 1 ];
 static pack_row_t * rows;
 static struct child childs[ CHILD_MAX ];
 static ulong        child_cnt;
-static int          cpus[ CHILD_MAX ];
-static ulong        cpu_cnt;
+
+/* Heterogeneous-CCX & --judge-cpus topology plan */
+#define TOPO_CPU_MAX  (256UL)
+#define TOPO_SIB_MAX  (4UL)
+
+typedef struct {
+  int   key;
+  int   threads[ TOPO_SIB_MAX ];
+  ulong thread_cnt;
+  ulong max_freq_khz;
+  ulong l3_sz_kb;
+  ulong l3_id;
+} topo_core_t;
+
+typedef struct {
+  int   enabled;
+  int   main_cpu;
+  int   main_cpu_fallback;
+  int   replay_cpu;
+  int   accdb_cpu;
+  int   execrp_cpu[ CHILD_MAX ];
+  int   jit_cpu   [ CHILD_MAX ];
+  ulong execrp_cnt;
+  ulong jit_cnt;
+  ulong core_cnt;
+  ulong logical_cnt;
+  int   judge_pinned;
+} topo_plan_t;
+
+static topo_plan_t topo_plan;
 
 /* Capture files ******************************************************/
 
@@ -766,13 +795,286 @@ continue_in_namespace( void ) {
   _exit( WIFEXITED( status ) ? WEXITSTATUS( status ) : 128+WTERMSIG( status ) );
 }
 
+static ulong
+parse_cpu_list( char const * spec,
+                int *        out,
+                ulong        max_cnt ) {
+  ulong cnt = 0UL;
+  if( !spec || !*spec ) return 0UL;
+  char const * p = spec;
+  while( *p && cnt<max_cnt ) {
+    while( *p==',' || *p==' ' || *p=='\t' || *p=='\n' ) p++;
+    if( !*p ) break;
+    char * end = NULL;
+    long a = strtol( p, &end, 10 );
+    if( end==p || a<0L || a>=CPU_SETSIZE ) break;
+    long b = a;
+    p = end;
+    if( *p=='-' ) {
+      p++;
+      b = strtol( p, &end, 10 );
+      if( end==p || b<a || b>=CPU_SETSIZE ) break;
+      p = end;
+    }
+    for( long c=a; c<=b && cnt<max_cnt; c++ ) {
+      int dup = 0;
+      for( ulong j=0UL; j<cnt; j++ ) if( out[ j ]==(int)c ) { dup = 1; break; }
+      if( !dup ) out[ cnt++ ] = (int)c;
+    }
+  }
+  return cnt;
+}
+
+static int
+sysfs_read_str( char const * path,
+                char *       buf,
+                ulong        sz ) {
+  int fd = open( path, O_RDONLY );
+  if( fd<0 ) return 0;
+  ssize_t n = read( fd, buf, (size_t)( sz-1UL ) );
+  close( fd );
+  if( n<=0 ) return 0;
+  buf[ n ] = '\0';
+  while( n>0 && ( buf[ n-1 ]=='\n' || buf[ n-1 ]==' ' || buf[ n-1 ]=='\t' ) ) buf[ --n ] = '\0';
+  return n>0;
+}
+
+static ulong
+sysfs_cpu_max_freq_khz( int cpu ) {
+  char path[ 128 ], buf[ 64 ];
+  snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu );
+  if( !sysfs_read_str( path, buf, sizeof(buf) ) ) {
+    snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu );
+    if( !sysfs_read_str( path, buf, sizeof(buf) ) ) return 0UL;
+  }
+  return strtoul( buf, NULL, 10 );
+}
+
 static void
-pin( ulong i ) {
-  if( !cpu_cnt ) return;
+sysfs_cpu_l3_info( int     cpu,
+                   ulong * out_l3_id,
+                   ulong * out_l3_kb ) {
+  *out_l3_id = (ulong)cpu;
+  *out_l3_kb = 0UL;
+  char path[ 128 ], buf[ 256 ];
+  snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list", cpu );
+  if( sysfs_read_str( path, buf, sizeof(buf) ) ) {
+    int shared[ TOPO_CPU_MAX ];
+    ulong scnt = parse_cpu_list( buf, shared, TOPO_CPU_MAX );
+    if( scnt ) {
+      int lo = shared[ 0 ];
+      for( ulong i=1UL; i<scnt; i++ ) if( shared[ i ]<lo ) lo = shared[ i ];
+      *out_l3_id = (ulong)lo;
+    }
+  }
+  snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index3/size", cpu );
+  if( sysfs_read_str( path, buf, sizeof(buf) ) ) {
+    char * end = NULL;
+    ulong v = strtoul( buf, &end, 10 );
+    if( end && (*end=='M' || *end=='m') ) v *= 1024UL;
+    *out_l3_kb = v;
+  }
+}
+
+static int
+sysfs_cpu_core_key( int cpu ) {
+  char path[ 128 ], buf[ 128 ];
+  snprintf( path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu );
+  if( !sysfs_read_str( path, buf, sizeof(buf) ) ) return cpu;
+  int sibs[ 16 ];
+  ulong cnt = parse_cpu_list( buf, sibs, 16UL );
+  if( !cnt ) return cpu;
+  int lo = sibs[ 0 ];
+  for( ulong i=1UL; i<cnt; i++ ) if( sibs[ i ]<lo ) lo = sibs[ i ];
+  return lo;
+}
+
+static int
+cmp_topo_core( void const * _a,
+               void const * _b ) {
+  topo_core_t const * a = _a;
+  topo_core_t const * b = _b;
+  /* Fastest frequency first, then largest L3 cache, then contiguous CCX,
+     then lowest primary logical CPU ID. */
+  if( a->max_freq_khz != b->max_freq_khz ) return a->max_freq_khz > b->max_freq_khz ? -1 : 1;
+  if( a->l3_sz_kb     != b->l3_sz_kb     ) return a->l3_sz_kb     > b->l3_sz_kb     ? -1 : 1;
+  if( a->l3_id        != b->l3_id        ) return a->l3_id        < b->l3_id        ? -1 : 1;
+  return a->threads[ 0 ] < b->threads[ 0 ] ? -1 : ( a->threads[ 0 ] > b->threads[ 0 ] ? 1 : 0 );
+}
+
+static int
+topo_pick_bg_cpu( topo_core_t const * cores,
+                  ulong               core_cnt,
+                  uchar               used[ TOPO_CPU_MAX ][ TOPO_SIB_MAX ],
+                  ulong               protect_cores ) {
+  /* 1. Unused primary on a non-protected core (highest index first). */
+  for( ulong c=core_cnt; c-->protect_cores; ) {
+    if( !used[ c ][ 0 ] ) { used[ c ][ 0 ]++; return cores[ c ].threads[ 0 ]; }
+  }
+  /* 2. Unused SMT sibling on a non-protected core (highest index first). */
+  for( ulong c=core_cnt; c-->protect_cores; ) {
+    for( ulong t=1UL; t<cores[ c ].thread_cnt; t++ ) {
+      if( !used[ c ][ t ] ) { used[ c ][ t ]++; return cores[ c ].threads[ t ]; }
+    }
+  }
+  /* 3. Unused SMT sibling on any core (highest index first). */
+  for( ulong c=core_cnt; c-->0UL; ) {
+    for( ulong t=1UL; t<cores[ c ].thread_cnt; t++ ) {
+      if( !used[ c ][ t ] ) { used[ c ][ t ]++; return cores[ c ].threads[ t ]; }
+    }
+  }
+  /* 4. Least-loaded thread on a non-protected core (or any core). */
+  ulong lo_c = core_cnt>protect_cores ? protect_cores : 0UL;
+  ulong best_c = core_cnt-1UL, best_t = cores[ best_c ].thread_cnt-1UL;
+  uchar best_u = 255U;
+  for( ulong c=core_cnt; c-->lo_c; ) {
+    for( ulong t=cores[ c ].thread_cnt; t-->0UL; ) {
+      if( used[ c ][ t ]<best_u ) { best_u = used[ c ][ t ]; best_c = c; best_t = t; }
+    }
+  }
+  used[ best_c ][ best_t ]++;
+  return cores[ best_c ].threads[ best_t ];
+}
+
+static void
+topo_plan_build( char const * cpu_list,
+                 char const * judge_list,
+                 ulong        exec_cnt,
+                 ulong        jit_cnt ) {
+  memset( &topo_plan, 0, sizeof(topo_plan) );
+  topo_plan.main_cpu          = -1;
+  topo_plan.main_cpu_fallback = -1;
+  topo_plan.replay_cpu        = -1;
+  topo_plan.accdb_cpu         = -1;
+  topo_plan.execrp_cnt        = exec_cnt;
+  topo_plan.jit_cnt           = jit_cnt;
+  for( ulong i=0UL; i<CHILD_MAX; i++ ) { topo_plan.execrp_cpu[ i ] = -1; topo_plan.jit_cpu[ i ] = -1; }
+
+  int   pool[ TOPO_CPU_MAX ];
+  ulong pool_cnt = 0UL;
+  if( cpu_list && *cpu_list ) {
+    pool_cnt = parse_cpu_list( cpu_list, pool, TOPO_CPU_MAX );
+  } else {
+    cpu_set_t mask[ 1 ];
+    CPU_ZERO( mask );
+    if( !sched_getaffinity( 0, sizeof(mask), mask ) ) {
+      for( int c=0; c<CPU_SETSIZE && pool_cnt<TOPO_CPU_MAX; c++ ) {
+        if( CPU_ISSET( (ulong)c, mask ) ) pool[ pool_cnt++ ] = c;
+      }
+    }
+  }
+  if( !pool_cnt ) return;
+
+  static topo_core_t cores[ TOPO_CPU_MAX ];
+  ulong core_cnt = 0UL;
+  for( ulong i=0UL; i<pool_cnt; i++ ) {
+    int c   = pool[ i ];
+    int key = sysfs_cpu_core_key( c );
+    ulong idx = core_cnt;
+    for( ulong j=0UL; j<core_cnt; j++ ) if( cores[ j ].key==key ) { idx = j; break; }
+    if( idx==core_cnt ) {
+      topo_core_t * co = &cores[ core_cnt++ ];
+      memset( co, 0, sizeof(*co) );
+      co->key          = key;
+      co->max_freq_khz = sysfs_cpu_max_freq_khz( c );
+      sysfs_cpu_l3_info( c, &co->l3_id, &co->l3_sz_kb );
+    }
+    topo_core_t * co = &cores[ idx ];
+    if( co->thread_cnt<TOPO_SIB_MAX ) {
+      ulong pos = co->thread_cnt++;
+      while( pos>0UL && co->threads[ pos-1UL ]>c ) { co->threads[ pos ] = co->threads[ pos-1UL ]; pos--; }
+      co->threads[ pos ] = c;
+    }
+  }
+  qsort( cores, core_cnt, sizeof(topo_core_t), cmp_topo_core );
+
+  static uchar used[ TOPO_CPU_MAX ][ TOPO_SIB_MAX ];
+  memset( used, 0, sizeof(used) );
+
+  /* Place replay and Frontier execrp:0..1 on the fastest physical cores
+     in the primary CCX, then Wavefront execrp:2.. on remaining primaries
+     before touching Wavefront SMT siblings. */
+  topo_plan.replay_cpu = cores[ 0 ].threads[ 0 ];
+  used[ 0 ][ 0 ]++;
+
+  ulong protect_cores = core_cnt>3UL ? 3UL : ( core_cnt>1UL ? 1UL : 0UL );
+  for( ulong e=0UL; e<exec_cnt && e<CHILD_MAX; e++ ) {
+    ulong target_core = 1UL + e;
+    if( target_core<core_cnt && !used[ target_core ][ 0 ] ) {
+      used[ target_core ][ 0 ]++;
+      topo_plan.execrp_cpu[ e ] = cores[ target_core ].threads[ 0 ];
+    } else {
+      topo_plan.execrp_cpu[ e ] = topo_pick_bg_cpu( cores, core_cnt, used, protect_cores );
+    }
+  }
+
+  /* Place accdb and jit tiles on non-Frontier cores / Wavefront SMT
+     siblings so replay and Frontier execrp:0..1 never share a core. */
+  topo_plan.accdb_cpu = topo_pick_bg_cpu( cores, core_cnt, used, protect_cores );
+  for( ulong j=0UL; j<jit_cnt && j<CHILD_MAX; j++ ) {
+    topo_plan.jit_cpu[ j ] = topo_pick_bg_cpu( cores, core_cnt, used, protect_cores );
+  }
+
+  int judge[ TOPO_CPU_MAX ];
+  ulong judge_cnt = parse_cpu_list( judge_list, judge, TOPO_CPU_MAX );
+  int bg_main = topo_pick_bg_cpu( cores, core_cnt, used, protect_cores );
+  if( judge_cnt ) {
+    topo_plan.main_cpu          = judge[ 0 ];
+    topo_plan.main_cpu_fallback = bg_main;
+    topo_plan.judge_pinned      = 1;
+  } else {
+    topo_plan.main_cpu          = bg_main;
+    topo_plan.main_cpu_fallback = -1;
+    topo_plan.judge_pinned      = 0;
+  }
+
+  topo_plan.core_cnt    = core_cnt;
+  topo_plan.logical_cnt = pool_cnt;
+  topo_plan.enabled     = 1;
+
+  char exec_buf[ 256 ] = {0}, jit_buf[ 256 ] = {0};
+  ulong off = 0UL;
+  for( ulong e=0UL; e<exec_cnt && e<CHILD_MAX; e++ ) {
+    off += (ulong)snprintf( exec_buf+off, sizeof(exec_buf)-off, "%s%d", e ? "," : "", topo_plan.execrp_cpu[ e ] );
+  }
+  off = 0UL;
+  for( ulong j=0UL; j<jit_cnt && j<CHILD_MAX; j++ ) {
+    off += (ulong)snprintf( jit_buf+off, sizeof(jit_buf)-off, "%s%d", j ? "," : "", topo_plan.jit_cpu[ j ] );
+  }
+  FD_LOG_NOTICE(( "topology: %lu physical cores (%lu logical, top %.2f GHz L3 %lu KiB): main=%d%s replay=%d accdb=%d execrp=%s jit=%s",
+                  core_cnt, pool_cnt, (double)cores[ 0 ].max_freq_khz/1e6, cores[ 0 ].l3_sz_kb,
+                  topo_plan.main_cpu, topo_plan.judge_pinned ? "(judge)" : "",
+                  topo_plan.replay_cpu, topo_plan.accdb_cpu, exec_buf, jit_cnt ? jit_buf : "-" ));
+}
+
+static int
+topo_plan_cpu_for_tile( fd_topo_tile_t const * tile ) {
+  if( !topo_plan.enabled ) return -1;
+  if( !strcmp( tile->name, "replay" ) ) return topo_plan.replay_cpu;
+  if( !strcmp( tile->name, "accdb"  ) ) return topo_plan.accdb_cpu;
+  if( !strcmp( tile->name, "execrp" ) && tile->kind_id<CHILD_MAX ) return topo_plan.execrp_cpu[ tile->kind_id ];
+  if( !strcmp( tile->name, "jit"    ) && tile->kind_id<CHILD_MAX ) return topo_plan.jit_cpu[ tile->kind_id ];
+  return topo_plan.main_cpu;
+}
+
+static void
+pin_cpu( int cpu,
+         int fallback_cpu ) {
+  if( cpu<0 ) return;
   cpu_set_t set[ 1 ];
   CPU_ZERO( set );
-  CPU_SET( (ulong)cpus[ i%cpu_cnt ], set );
-  if( FD_UNLIKELY( sched_setaffinity( 0, sizeof(set), set ) ) ) FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", cpus[ i%cpu_cnt ], errno, fd_io_strerror( errno ) ));
+  CPU_SET( (ulong)cpu, set );
+  if( FD_UNLIKELY( sched_setaffinity( 0, sizeof(set), set ) ) ) {
+    if( fallback_cpu>=0 && fallback_cpu!=cpu ) {
+      FD_LOG_WARNING(( "sched_setaffinity(%d) failed (%i-%s); falling back to CPU %d", cpu, errno, fd_io_strerror( errno ), fallback_cpu ));
+      CPU_ZERO( set );
+      CPU_SET( (ulong)fallback_cpu, set );
+      if( FD_UNLIKELY( sched_setaffinity( 0, sizeof(set), set ) ) )
+        FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", fallback_cpu, errno, fd_io_strerror( errno ) ));
+      return;
+    }
+    FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", cpu, errno, fd_io_strerror( errno ) ));
+  }
 }
 
 static fd_topo_run_tile_t
@@ -817,7 +1119,7 @@ fds_trim( char const * name ) {
 
 /* With threads set the tiles are threads of this process and not
    sandboxed, as in the backtest command. */
-struct thread_arg { fd_topo_tile_t * tile; ulong idx; int sandbox; };
+struct thread_arg { fd_topo_tile_t * tile; int cpu; int sandbox; };
 
 static int
 tile_process( void * _arg ) {
@@ -825,7 +1127,7 @@ tile_process( void * _arg ) {
   fd_topo_t *         topo = &config->topo;
   FD_TEST( !prctl( PR_SET_PDEATHSIG, SIGKILL ) );
   if( getppid()!=owner ) _exit( 1 );
-  pin( arg->idx );
+  pin_cpu( arg->cpu, -1 );
   /* The tile maps what it uses itself, read-only where it should */
   fd_topo_leave_workspaces( topo );
   fds_trim( arg->tile->name );
@@ -839,7 +1141,7 @@ tile_thread( void * _arg ) {
   struct thread_arg * arg  = _arg;
   fd_topo_tile_t *    tile = arg->tile;
   fd_topo_run_tile_t  run  = tile_run_of( tile->name );
-  pin( arg->idx );
+  pin_cpu( arg->cpu, -1 );
   fd_log_thread_set( tile->name );
   fd_metrics_register( tile->metrics );
   if( run.privileged_init   ) run.privileged_init  ( &config->topo, tile );
@@ -858,9 +1160,10 @@ tiles_start( int threads,
     if( !tile_wanted( tile ) ) continue;
     FD_TEST( child_cnt<CHILD_MAX );
     ulong k = child_cnt++;
+    int   c = topo_plan_cpu_for_tile( tile );
     childs[ k ] = (struct child){ .pid = -1, .name = tile->name, .kind_id = tile->kind_id };
     if( threads ) {
-      args[ k ] = (struct thread_arg){ .tile = tile, .idx = k+1UL };
+      args[ k ] = (struct thread_arg){ .tile = tile, .cpu = c };
       pthread_t thread;
       FD_TEST( !pthread_create( &thread, NULL, tile_thread, &args[ k ] ) );
       continue;
@@ -868,7 +1171,7 @@ tiles_start( int threads,
     /* A stack of its own: the sandbox does not let one grow */
     uchar * stack = mmap( NULL, FD_TILE_PRIVATE_STACK_SZ, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_STACK|MAP_POPULATE, -1, 0 );
     FD_TEST( stack!=MAP_FAILED );
-    args[ k ] = (struct thread_arg){ .tile = tile, .idx = k+1UL, .sandbox = sandbox };
+    args[ k ] = (struct thread_arg){ .tile = tile, .cpu = c, .sandbox = sandbox };
     childs[ k ].pid = clone( tile_process, stack+FD_TILE_PRIVATE_STACK_SZ, SIGCHLD, &args[ k ] );
     FD_TEST( childs[ k ].pid>0 );
     FD_TEST( !munmap( stack, FD_TILE_PRIVATE_STACK_SZ ) ); /* the child has a copy */
@@ -1325,36 +1628,94 @@ cmp_double( void const * a,
   return ( x>y )-( x<y );
 }
 
+static int
+has_cmdline_arg( int          argc,
+                 char **      argv,
+                 char const * key ) {
+  ulong klen = strlen( key );
+  for( int i=1; i<argc; i++ ) {
+    if( !strcmp( argv[ i ], key ) ) return 1;
+    if( !strncmp( argv[ i ], key, klen ) && argv[ i ][ klen ]=='=' ) return 1;
+  }
+  return 0;
+}
+
+/* Strips a boolean/int CLI switch that accepts either bare --flag (-> 1),
+   --flag 0|1, or --flag=0|1. */
+static int
+strip_cmdline_flag( int *        pargc,
+                    char ***     pargv,
+                    char const * key,
+                    int          def_val ) {
+  int     argc = *pargc;
+  char ** argv = *pargv;
+  ulong   klen = strlen( key );
+  int     val  = def_val;
+  int     out  = 1;
+  for( int i=1; i<argc; i++ ) {
+    if( !strcmp( argv[ i ], key ) ) {
+      if( i+1<argc && ( !strcmp( argv[ i+1 ], "0" ) || !strcmp( argv[ i+1 ], "1" ) ) ) {
+        val = argv[ i+1 ][ 0 ]=='1';
+        i++;
+      } else {
+        val = 1;
+      }
+      continue;
+    }
+    if( !strncmp( argv[ i ], key, klen ) && argv[ i ][ klen ]=='=' ) {
+      val = fd_cstr_to_int( argv[ i ]+klen+1UL )!=0;
+      continue;
+    }
+    argv[ out++ ] = argv[ i ];
+  }
+  argv[ out ] = NULL;
+  *pargc = out;
+  return val;
+}
+
 int
 main( int     argc,
       char ** argv ) {
   char const * shmem_path = "/mnt/.fd"; /* fd_boot takes this one too */
   for( int i=1; i+1<argc; i++ ) if( !strcmp( argv[ i ], "--shmem-path" ) ) shmem_path = argv[ i+1 ];
-  char const * pack     = fd_env_strip_cmdline_cstr ( &argc, &argv, "--pack",           NULL, NULL     );
-  char const * work_dir = fd_env_strip_cmdline_cstr ( &argc, &argv, "--work-dir",       NULL, "/tmp"   );
-  ulong        slot_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--slots",          NULL, 32UL     );
-  ulong        warm_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--warm",           NULL, 0UL      ); /* leave these out of the statistics */
-  ulong        exec_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--execrp",         NULL, 4UL      );
-  ulong        ahead    = fd_env_strip_cmdline_ulong( &argc, &argv, "--ahead",          NULL, 8UL      ); /* blocks published ahead of replay */
-  char const * vm_mode  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--vm-mode",        NULL, "interp" );
-  char const * jit_lib  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--jit-lib",        NULL, ""       );
-  ulong        jit_cnt  = fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-tiles",      NULL, 1UL      );
-  char const * jit_store = fd_env_strip_cmdline_cstr( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
-  int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
-  int          paths    = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
-  int          early    = fd_env_strip_cmdline_int  ( &argc, &argv, "--early",          NULL, 0        ); /* 1: idle tiles run transactions before their turn, 2: and what has a result is executed at its turn as well and compared, 3: everything is run early in its own turn */
-  int          lt_memo  = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
-  int          lt_trees = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
-  int          signers  = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
-  int          cached   = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
-  int          sandbox  = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
-  int          threads  = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
-  char const * dup      = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
-  char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
-  char const * line_out = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
-  char const * met_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
-  ulong        census   = fd_env_strip_cmdline_ulong( &argc, &argv, "--census",         NULL, 0UL      ); /* count what the cache's lines hold every so many blocks, not only at the end */
-  char const * cpu_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* this process, then accdb, replay, execrp..., jit */
+  int const vm_mode_set = has_cmdline_arg( argc, argv, "--vm-mode" );
+  int const token_set   = has_cmdline_arg( argc, argv, "--token-fastpath" );
+  int const early_set   = has_cmdline_arg( argc, argv, "--early" );
+  int const verify_mode = strip_cmdline_flag( &argc, &argv, "--verify",   0 );
+  int const base_mode   = strip_cmdline_flag( &argc, &argv, "--baseline", 0 );
+
+  char const * pack       = fd_env_strip_cmdline_cstr ( &argc, &argv, "--pack",           NULL, NULL     );
+  char const * work_dir   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--work-dir",       NULL, "/tmp"   );
+  ulong        slot_cnt   = fd_env_strip_cmdline_ulong( &argc, &argv, "--slots",          NULL, 32UL     );
+  ulong        warm_cnt   = fd_env_strip_cmdline_ulong( &argc, &argv, "--warm",           NULL, 0UL      ); /* leave these out of the statistics */
+  ulong        exec_cnt   = fd_env_strip_cmdline_ulong( &argc, &argv, "--execrp",         NULL, 4UL      );
+  ulong        ahead      = fd_env_strip_cmdline_ulong( &argc, &argv, "--ahead",          NULL, 8UL      ); /* blocks published ahead of replay */
+#if IS_UPSTREAM
+  char const * vm_mode    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--vm-mode",        NULL, "interp" );
+  int          token      = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
+  int          early      = fd_env_strip_cmdline_int  ( &argc, &argv, "--early",          NULL, 0        );
+#else
+  char const * vm_mode    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--vm-mode",        NULL, "tiered" );
+  int          token      = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 1        );
+  int          early      = fd_env_strip_cmdline_int  ( &argc, &argv, "--early",          NULL, 1        );
+#endif
+  char const * jit_lib    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--jit-lib",        NULL, ""       );
+  ulong        jit_cnt    = fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-tiles",      NULL, 1UL      );
+  char const * jit_store  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
+  int          paths      = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
+  int          lt_memo    = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
+  int          lt_trees   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
+  int          signers    = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
+  int          cached     = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
+  int          sandbox    = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
+  int          threads    = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
+  char const * dup        = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
+  char const * txn_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
+  char const * line_out   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
+  char const * met_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
+  ulong        census     = fd_env_strip_cmdline_ulong( &argc, &argv, "--census",         NULL, 0UL      ); /* count what the cache's lines hold every so many blocks, not only at the end */
+  char const * cpu_list   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* execution CPU pool (auto-mapped by freq/CCX) */
+  char const * judge_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL     ); /* optional off-clock CPUs for main/receipt judge */
   fd_boot( &argc, &argv );
 
   if( FD_UNLIKELY( !pack ) ) {
@@ -1362,15 +1723,30 @@ main( int     argc,
     fd_halt();
     return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
-  if( !threads ) continue_in_namespace();
-  if( cpu_list ) {
-    char buf[ 1024 ];
-    fd_cstr_ncpy( buf, cpu_list, sizeof(buf) );
-    char * tok[ CHILD_MAX ];
-    cpu_cnt = fd_cstr_tokenize( tok, CHILD_MAX, buf, ',' );
-    FD_TEST( cpu_cnt && cpu_cnt<=CHILD_MAX );
-    for( ulong i=0UL; i<cpu_cnt; i++ ) cpus[ i ] = fd_cstr_to_int( tok[ i ] );
+#if !IS_UPSTREAM
+  if( base_mode ) {
+    if( !early_set ) early = 0;
+    if( !token_set ) token = 0;
   }
+  if( verify_mode ) {
+    if( !early_set ) early = 2;
+    setenv( "EMBERDANCER_VERIFY", "1", 1 );
+  }
+  static char auto_jit_lib[ PATH_MAX ];
+  if( strcmp( vm_mode, "interp" ) && ( !jit_lib || !jit_lib[ 0 ] ) ) {
+    char const * found = fd_trjitt_default_lib_path( auto_jit_lib, sizeof(auto_jit_lib) );
+    if( found ) {
+      jit_lib = found;
+    } else if( !vm_mode_set ) {
+      FD_LOG_WARNING(( "no trjitt JIT library found (checked EMBERDANCER_TRJITT_LIB, relative trjitt/.lake/build/lib/libleansvm_jit.so, and LD_LIBRARY_PATH); falling back to --vm-mode interp" ));
+      vm_mode = "interp";
+    }
+  }
+#else
+  (void)vm_mode_set; (void)token_set; (void)early_set; (void)verify_mode; (void)base_mode;
+#endif
+  if( !threads ) continue_in_namespace();
+  topo_plan_build( cpu_list, judge_list, exec_cnt, strcmp( vm_mode, "interp" ) ? jit_cnt : 0UL );
 
   ulong sz;
   rows = map_file( pack, "index.bin", &sz );
@@ -1385,6 +1761,7 @@ main( int     argc,
   config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
+  if( verify_mode ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.verify", 1 ) );
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
   if( !lt_trees ) FD_TEST( !fd_pod_remove( topo->props, "lthash_trees" ) );
   if( !signers ) FD_TEST( !fd_pod_remove( topo->props, "signer_cache" ) );
@@ -1483,7 +1860,7 @@ main( int     argc,
   if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
   if( line_out ) FD_TEST( (pl->timeline=fopen( line_out, "w" )) && !setvbuf( pl->timeline, NULL, _IOFBF, 4UL<<20 ) );
 
-  pin( 0UL );
+  pin_cpu( topo_plan.main_cpu, topo_plan.main_cpu_fallback );
   tiles_start( threads, sandbox );
 
   out_link_t genesi[ 1 ] = { out_link( "genesi_out" ) };

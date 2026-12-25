@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include "fd_solfuzz_private.h"
 #include "fd_instr_harness.h"
+#include "../fd_emberdancer_cfg.h"
 #include "../fd_executor.h"
 #include "../fd_runtime.h"
 #include "../program/fd_bpf_loader_program.h"
@@ -355,8 +356,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   runtime->log.enable_log_collector = 0;
 
   /* The checks of the direct token paths compare logs too */
-  char const * verify = getenv( "EMBERDANCER_VERIFY_TOKEN_FASTPATH" );
-  fd_log_collector_init( ctx->runtime->log.log_collector, verify && verify[0]=='1' );
+  fd_log_collector_init( ctx->runtime->log.log_collector, fd_ed_env_verify( "EMBERDANCER_VERIFY_TOKEN_FASTPATH" ) );
   fd_base58_encode_32( txn_out->accounts.keys[ ctx->instr->program_id ].uc, NULL, ctx->program_id_base58 );
 }
 

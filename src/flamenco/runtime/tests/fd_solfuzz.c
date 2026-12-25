@@ -2,6 +2,7 @@
 
 #define _GNU_SOURCE
 #include "fd_solfuzz.h"
+#include "../fd_emberdancer_cfg.h"
 #include "../fd_bank.h"
 #include "../fd_runtime_stack_tmpl.h"
 #include "../fd_runtime.h"
@@ -85,21 +86,21 @@ fd_wksp_demand_paged_delete( fd_wksp_t * wksp ) {
    background threads of this process, otherwise privately. */
 static fd_jit_harness_t *
 jit_setup( fd_progcache_join_t const * progcache ) {
-  char const * lib  = getenv( "EMBERDANCER_TRJITT_LIB" );
-  if( !lib || !*lib ) lib = getenv( "TRJITT_LIB" );
+  char lib_buf[ PATH_MAX ];
+  char const * lib  = fd_trjitt_default_lib_path( lib_buf, sizeof(lib_buf) );
   if( !lib || !*lib ) return NULL;
-  char const * mode = getenv( "EMBERDANCER_VM_MODE" );
-  if( mode && *mode && strcmp( mode, "tiered" ) ) {
+  char const * mode = fd_ed_env_vm_mode();
+  if( mode && strcmp( mode, "tiered" ) ) {
     if( FD_UNLIKELY( fd_vm_trjitt_init_from_env() ) ) FD_LOG_ERR(( "the trjitt library %s does not work", lib ));
     return NULL;
   }
-  char const * threads = getenv( "EMBERDANCER_JIT_WORKERS" );
-  char const * pol     = getenv( "EMBERDANCER_JIT_POLICY" );
+  char const * threads = fd_ed_env_cstr( "EMBERDANCER_JIT_WORKERS" );
+  char const * pol     = fd_ed_env_cstr( "EMBERDANCER_JIT_POLICY" );
   uint policy = ( pol && !strcmp( pol, "quick" ) ) ? FD_VM_JITCODE_POLICY_QUICK :
                 ( pol && !strcmp( pol, "full"  ) ) ? FD_VM_JITCODE_POLICY_FULL  : FD_VM_JITCODE_POLICY_TIERED;
   fd_jit_harness_t * h = fd_jit_harness_new( lib, progcache, policy, 2UL<<30,
-                                             (threads && *threads) ? fd_cstr_to_uint( threads ) : 3U,
-                                             getenv( "EMBERDANCER_JIT_CPUS" ), getenv( "EMBERDANCER_JIT_STORE" ) );
+                                             threads ? fd_cstr_to_uint( threads ) : 3U,
+                                             fd_ed_env_cstr( "EMBERDANCER_JIT_CPUS" ), fd_ed_env_cstr( "EMBERDANCER_JIT_STORE" ) );
   if( FD_UNLIKELY( !h ) ) FD_LOG_ERR(( "setting up native code from %s failed", lib ));
   return h;
 }

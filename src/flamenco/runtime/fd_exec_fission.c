@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_fission.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_exec_fission_lib.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
@@ -44,24 +45,17 @@ static ulong                   g_fission_recheck   = 1024UL; /* one in this many
 static ulong                   g_fission_hop_ns = 38000UL; /* what one link of a chain costs on the DAG (EMBERDANCER_FISSION_HOP_NS) */
 static fd_exec_fission_stats_t g_fission_stats;
 
-static ulong
-fission_env( char const * name,
-             ulong        dflt ) {
-  char const * s = getenv( name );
-  return s && *s ? strtoul( s, NULL, 10 ) : dflt;
-}
-
 static void
 fission_init_once( void ) {
-  if( fission_env( "EMBERDANCER_POOL_FISSION",   0UL ) ) g_fission_mode = FD_EXEC_FISSION_ON;
-  if( fission_env( "EMBERDANCER_VERIFY_FISSION", 0UL ) ) g_fission_mode = FD_EXEC_FISSION_VERIFY;
-  g_fission_force   = !!fission_env( "EMBERDANCER_FISSION_FORCE",  0UL );
-  g_fission_sync    = !!fission_env( "EMBERDANCER_FISSION_SYNC",   0UL );
-  g_fission_report  = !!fission_env( "EMBERDANCER_FISSION_REPORT", 0UL );
-  g_fission_members = (uint)fd_ulong_max( fission_env( "EMBERDANCER_FISSION_MEMBERS", g_fission_members ), 1UL );
-  g_fission_hop_ns  = fission_env( "EMBERDANCER_FISSION_HOP_NS", g_fission_hop_ns );
-  g_fission_chain_min = (uint)fission_env( "EMBERDANCER_FISSION_CHAIN_MIN", g_fission_chain_min );
-  g_fission_recheck   = fd_ulong_max( fission_env( "EMBERDANCER_FISSION_RECHECK", g_fission_recheck ), 1UL );
+  if( fd_ed_env_bool( "EMBERDANCER_POOL_FISSION", 0 ) ) g_fission_mode = FD_EXEC_FISSION_ON;
+  if( fd_ed_env_verify( "EMBERDANCER_VERIFY_FISSION" ) ) g_fission_mode = FD_EXEC_FISSION_VERIFY;
+  g_fission_force     = fd_ed_env_bool( "EMBERDANCER_FISSION_FORCE",  0 );
+  g_fission_sync      = fd_ed_env_bool( "EMBERDANCER_FISSION_SYNC",   0 );
+  g_fission_report    = fd_ed_env_bool( "EMBERDANCER_FISSION_REPORT", 0 );
+  g_fission_members   = (uint)fd_ed_env_ulong( "EMBERDANCER_FISSION_MEMBERS",   g_fission_members,   1UL, UINT_MAX  );
+  g_fission_hop_ns    = fd_ed_env_ulong( "EMBERDANCER_FISSION_HOP_NS",          g_fission_hop_ns,    0UL, ULONG_MAX );
+  g_fission_chain_min = (uint)fd_ed_env_ulong( "EMBERDANCER_FISSION_CHAIN_MIN", g_fission_chain_min, 0UL, UINT_MAX  );
+  g_fission_recheck   = fd_ed_env_ulong( "EMBERDANCER_FISSION_RECHECK",         g_fission_recheck,   1UL, ULONG_MAX );
 }
 
 void

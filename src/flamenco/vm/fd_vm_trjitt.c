@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "../runtime/fd_emberdancer_cfg.h"
 #include "../runtime/fd_exec_payer.h"
 #include "fd_vm_trjitt.h"
 #include "fd_vm_jitcode.h"
@@ -623,25 +624,8 @@ static pthread_once_t        g_trjitt_once = PTHREAD_ONCE_INIT;
 static __thread fd_vm_trjitt_tls_t * t_trjitt_tls = NULL;
 
 /* ============================================================================
- * Helpers: Environment Parsing, ISO C17 dlsym, TLS Management & RCU Drain
+ * Helpers: ISO C17 dlsym, TLS Management & RCU Drain
  * ============================================================================ */
-
-static ulong
-trjitt_env_ulong( char const * name,
-                  ulong        def_val,
-                  ulong        min_val,
-                  ulong        max_val ) {
-  char const * s = getenv( name );
-  if( !s || !*s ) return def_val;
-  char * end = NULL;
-  errno = 0;
-  unsigned long long v = strtoull( s, &end, 10 );
-  if( errno != 0 || end == s || *end != '\0' ) return def_val;
-  ulong res = (ulong)v;
-  if( res < min_val ) res = min_val;
-  if( res > max_val ) res = max_val;
-  return res;
-}
 
 static int
 trjitt_load_sym( void *       dst_fn_ptr,
@@ -1134,7 +1118,7 @@ trjitt_parse_cpulist( char const * spec,
 static void
 trjitt_pin_bg_worker_off_exec_cpu( ulong worker_idx ) {
   cpu_set_t desired;
-  char const * env_cpus = getenv( "EMBERDANCER_JIT_CPUS" );
+  char const * env_cpus = fd_ed_env_cstr( "EMBERDANCER_JIT_CPUS" );
   int allowed[ 64 ];
   int found = 0;
 
@@ -1351,17 +1335,23 @@ trjitt_init_once( void ) {
   g_trjitt.exec_cpu = sched_getcpu();
 #endif
 
-  g_trjitt.scratch_check         = (int)trjitt_env_ulong( "EMBERDANCER_JIT_SCRATCH_CHECK", 0UL, 0UL, 1UL );
-  g_trjitt.mem_check             = (int)trjitt_env_ulong( "EMBERDANCER_VERIFY_REGION_MEM", 0UL, 0UL, 1UL );
-  char const * layout_log = getenv( "EMBERDANCER_LAYOUT_LOG" );
-  if( FD_UNLIKELY( layout_log && *layout_log ) ) {
+  g_trjitt.scratch_check         = fd_ed_env_bool( "EMBERDANCER_JIT_SCRATCH_CHECK", 0 );
+  g_trjitt.mem_check             = fd_ed_env_verify( "EMBERDANCER_VERIFY_REGION_MEM" );
+  char const * layout_log = fd_ed_env_cstr( "EMBERDANCER_LAYOUT_LOG" );
+  if( FD_UNLIKELY( layout_log ) ) {
     g_trjitt.layout_log = fopen( layout_log, "w" );
     if( FD_UNLIKELY( !g_trjitt.layout_log ) ) FD_LOG_ERR(( "EMBERDANCER_LAYOUT_LOG: cannot write %s", layout_log ));
   }
-  g_trjitt.max_cpi_depth         = trjitt_env_ulong( "EMBERDANCER_MAX_CPI_DEPTH",  64UL, 9UL, 1024UL );
-  g_trjitt.tier2_cu_threshold    = trjitt_env_ulong( "EMBERDANCER_TIER2_CU",       2000000UL, 1UL, ULONG_MAX );
-  g_trjitt.tier2_calls_threshold = trjitt_env_ulong( "EMBERDANCER_TIER2_CALLS",    64UL, 1UL, ULONG_MAX );
-  g_trjitt.lazy_slot_threshold   = trjitt_env_ulong( "EMBERDANCER_LAZY_SLOTS",     FD_TRJITT_LAZY_SLOTS_DEF, 0UL, ULONG_MAX );
+  g_trjitt.max_cpi_depth         = fd_ed_env_ulong( "EMBERDANCER_MAX_CPI_DEPTH",  64UL, 9UL, 1024UL );
+  g_trjitt.tier2_cu_threshold    = fd_ed_env_ulong( "EMBERDANCER_TIER2_CU",       2000000UL, 1UL, ULONG_MAX );
+  g_trjitt.tier2_calls_threshold = fd_ed_env_ulong( "EMBERDANCER_TIER2_CALLS",    64UL, 1UL, ULONG_MAX );
+  g_trjitt.lazy_slot_threshold   = fd_ed_env_ulong( "EMBERDANCER_LAZY_SLOTS",     FD_TRJITT_LAZY_SLOTS_DEF, 0UL, ULONG_MAX );
+}
+
+void
+fd_vm_trjitt_set_verify_region_mem( int verify ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+  __atomic_store_n( &g_trjitt.mem_check, verify ? 1 : 0, __ATOMIC_RELEASE );
 }
 
 /* Loads the JIT library (or finds it linked into the process) and
@@ -1410,7 +1400,7 @@ static void
 trjitt_start_workers( uint workers ) {
   if( g_trjitt.num_workers || !workers ) return;
   if( !g_trjitt.q_buf ) {
-    uint q_cap = (uint)trjitt_env_ulong( "EMBERDANCER_JIT_QUEUE_CAP", 2048UL, 16UL, 65536UL );
+    uint q_cap = (uint)fd_ed_env_ulong( "EMBERDANCER_JIT_QUEUE_CAP", 2048UL, 16UL, 65536UL );
     g_trjitt.q_buf = (fd_vm_trjitt_job_t *)calloc( (size_t)q_cap, sizeof(fd_vm_trjitt_job_t) );
     if( FD_UNLIKELY( !g_trjitt.q_buf ) ) return;
     g_trjitt.q_cap = q_cap;
@@ -1461,7 +1451,7 @@ trjitt_teardown( void ) {
     }
   }
 
-  if( getenv( "EMBERDANCER_VM_REPORT" ) != NULL ) {
+  if( fd_ed_env_cstr( "EMBERDANCER_VM_REPORT" ) != NULL ) {
     ulong compiles = __atomic_load_n( &g_trjitt.stat_quick_compiles, __ATOMIC_RELAXED ) +
                      __atomic_load_n( &g_trjitt.stat_full_compiles,  __ATOMIC_RELAXED ) +
                      __atomic_load_n( &g_trjitt.stat_lazy_compiles,  __ATOMIC_RELAXED ) +
@@ -3877,13 +3867,12 @@ fd_vm_trjitt_exec_notrace( fd_vm_t * vm ) {
 
 int
 fd_vm_trjitt_init_from_env( void ) {
-  char const * lib_path = getenv( "EMBERDANCER_TRJITT_LIB" );
-  if( !lib_path || !*lib_path ) lib_path = getenv( "TRJITT_LIB" );
-  char const * mode_env = getenv( "EMBERDANCER_VM_MODE" );
-  if( !mode_env || !*mode_env ) mode_env = getenv( "TRJITT_OPT_PRESET" );
+  char lib_buf[ PATH_MAX ];
+  char const * lib_path = fd_trjitt_default_lib_path( lib_buf, sizeof(lib_buf) );
+  char const * mode_env = fd_ed_env_vm_mode();
   if( !lib_path || !*lib_path ) return 0;
   return fd_vm_trjitt_init( lib_path, mode_env,
-                            (uint)trjitt_env_ulong( "EMBERDANCER_JIT_WORKERS", 3UL, 1UL, (ulong)FD_TRJITT_MAX_WORKERS ) );
+                            (uint)fd_ed_env_ulong( "EMBERDANCER_JIT_WORKERS", 3UL, 1UL, (ulong)FD_TRJITT_MAX_WORKERS ) );
 }
 
 int
@@ -4125,8 +4114,7 @@ trjitt_probe_lazy_read_callback( TrjittNativeCtx * ctx ) {
    Quick and Full tiers (v0 and v3) support it. */
 static int
 trjitt_probe_lazy_read( fd_vm_jitcode_compiler_t const * compiler ) {
-  char const * env = getenv( "EMBERDANCER_LAZY_READ" );
-  if( env && env[ 0 ] == '0' && env[ 1 ] == '\0' ) return 0;
+  if( !fd_ed_env_bool( "EMBERDANCER_LAZY_READ", 1 ) ) return 0;
   static ulong data[ 2 ] __attribute__((aligned(16))) = { 0x1122334455667788ULL, 0ULL };
   uchar * stack = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
   int     ok    = !!stack;

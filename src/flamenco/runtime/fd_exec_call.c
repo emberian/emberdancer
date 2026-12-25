@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_call.h"
+#include "fd_emberdancer_cfg.h"
 #include "fd_exec_fission_lib.h"
 #include "fd_bank.h"
 #include "fd_exec_conveyor.h"
@@ -303,10 +304,8 @@ call_report( void ) {
 
 static void
 call_load( void ) {
-  char const * s = getenv( "EMBERDANCER_CALL_RECHECK" );
-  g_call.recheck = s && *s ? fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ) : 1024UL;
-  s = getenv( "EMBERDANCER_CALL_DUTY" );
-  g_call.duty = s && *s ? fd_ulong_min( fd_ulong_max( strtoul( s, NULL, 10 ), 1UL ), 100UL ) : CALL_DUTY;
+  g_call.recheck = fd_ed_env_ulong( "EMBERDANCER_CALL_RECHECK", 1024UL, 1UL, ULONG_MAX );
+  g_call.duty    = fd_ed_env_ulong( "EMBERDANCER_CALL_DUTY", CALL_DUTY, 1UL, 100UL );
   fission_load_lib( &g_call.lib, NULL );
   g_call.programs = g_call.lib.store_new();
   pthread_t thread;
@@ -316,14 +315,13 @@ call_load( void ) {
   }
   pthread_detach( thread );
   g_call.ok = 1;
-  s = getenv( "EMBERDANCER_CALL_REPORT" );
-  if( s && *s && strcmp( s, "0" ) ) atexit( call_report );
+  if( fd_ed_env_bool( "EMBERDANCER_CALL_REPORT", 0 ) ) atexit( call_report );
 }
 
 int
 fd_exec_call_init_private( void ) {
-  char const * s    = getenv( "EMBERDANCER_CALL_PATHS" );
-  int          mode = !s || !*s || !strcmp( s, "0" ) ? FD_EXEC_CALL_OFF : !strcasecmp( s, "verify" ) ? FD_EXEC_CALL_VERIFY : FD_EXEC_CALL_ON;
+  char const * s    = fd_ed_env_cstr( "EMBERDANCER_CALL_PATHS" );
+  int          mode = !s || !strcmp( s, "0" ) ? FD_EXEC_CALL_OFF : !strcasecmp( s, "verify" ) ? FD_EXEC_CALL_VERIFY : fd_ed_env_verify( NULL ) ? FD_EXEC_CALL_VERIFY : FD_EXEC_CALL_ON;
   int          none = -1;
   __atomic_compare_exchange_n( &fd_exec_call_mode_private, &none, mode, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED );
   return __atomic_load_n( &fd_exec_call_mode_private, __ATOMIC_RELAXED );

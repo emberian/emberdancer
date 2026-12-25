@@ -810,6 +810,9 @@ void
 fd_vm_pda_cache_set_enabled( int enabled );
 
 void
+fd_vm_pda_cache_set_verify( int verify );
+
+void
 fd_vm_pda_cache_stats( ulong * out_hit_cnt,
                        ulong * out_miss_cnt,
                        ulong * out_skip_cnt,
