@@ -719,6 +719,7 @@ run_get( fd_vm_jitcode_svc_t * svc,
    NULL if nothing is.  *out_runs is the number of calls behind it. */
 static void *
 profile_make( fd_vm_jitcode_svc_t *        svc,
+              fd_vm_jitcode_prog_t const * prog,
               uchar const                  key[ static 32 ],
               fd_vm_jitcode_need_t const * need,
               uint                         native,
@@ -736,6 +737,10 @@ profile_make( fd_vm_jitcode_svc_t *        svc,
   }
   if( !profile ) profile = c->profile_new();
   if( FD_UNLIKELY( !profile ) ) return NULL;
+  if( FD_UNLIKELY( c->profile_program( profile, prog->text, prog->text_sz, (uint)prog->sbpf_version, prog->func_pairs, prog->func_pairs_cnt ) ) ) {
+    c->profile_free( profile );
+    return NULL;
+  }
   uint noted = fd_uint_min( __atomic_load_n( &need->runs, __ATOMIC_ACQUIRE ), FD_VM_JITCODE_WANT_RUNS );
   uint got   = 0U;
   for( ulong pos=__atomic_load_n( &need->run_head, __ATOMIC_ACQUIRE ); pos!=ULONG_MAX && got<FD_VM_JITCODE_WANT_RUNS; got++ ) {
@@ -803,7 +808,7 @@ compile( fd_vm_jitcode_svc_t *        svc,
          uchar const **               out_code,
          ulong *                      out_sz ) {
   uint   tier    = policy_tier( svc->code );
-  void * profile = profile_make( svc, key, need, native, out_laid );
+  void * profile = profile_make( svc, prog, key, need, native, out_laid );
   profile_apply( svc, prog, profile );
   void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
   if( FD_LIKELY( h ) ) {

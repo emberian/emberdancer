@@ -3852,16 +3852,19 @@ fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
   out->compile = trjitt_compiler_compile;
   out->free    = trjitt_compiler_free;
   out->ctx     = NULL;
-  void * lib      = g_trjitt.dl_handle;
-  int    profiles =
-    trjitt_load_sym( &out->profile_new, sizeof(out->profile_new), lib, "trjitt_profile_new" ) &&
-    trjitt_load_sym( &out->profile_free, sizeof(out->profile_free), lib, "trjitt_profile_free" ) &&
-    trjitt_load_sym( &out->profile_add_run, sizeof(out->profile_add_run), lib, "trjitt_profile_add_run" ) &&
-    trjitt_load_sym( &out->profile_runs, sizeof(out->profile_runs), lib, "trjitt_profile_runs" ) &&
-    trjitt_load_sym( &out->profile_order, sizeof(out->profile_order), lib, "trjitt_profile_order" ) &&
-    trjitt_load_sym( &out->profile_write, sizeof(out->profile_write), lib, "trjitt_profile_write" ) &&
-    trjitt_load_sym( &out->profile_read, sizeof(out->profile_read), lib, "trjitt_profile_read" );
-  if( FD_UNLIKELY( !profiles ) ) out->profile_new = NULL; /* a library that lays code out in program order only */
+#define LOAD( field, sym ) do {                                                                         \
+    if( FD_UNLIKELY( !trjitt_load_sym( &out->field, sizeof(out->field), g_trjitt.dl_handle, (sym) ) ) ) \
+      FD_LOG_ERR(( "this program needs another trjitt library: %s has no %s", lib_path, (sym) ));       \
+  } while(0)
+  LOAD( profile_new,     "trjitt_profile_new"     );
+  LOAD( profile_free,    "trjitt_profile_free"    );
+  LOAD( profile_program, "trjitt_profile_program" );
+  LOAD( profile_add_run, "trjitt_profile_add_run" );
+  LOAD( profile_runs,    "trjitt_profile_runs"    );
+  LOAD( profile_order,   "trjitt_profile_order"   );
+  LOAD( profile_write,   "trjitt_profile_write"   );
+  LOAD( profile_read,    "trjitt_profile_read"    );
+#undef LOAD
   return out;
 }
 

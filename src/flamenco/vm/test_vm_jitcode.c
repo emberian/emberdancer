@@ -74,16 +74,26 @@ fake_free( void * ctx, void * handle ) {
 static fd_vm_jitcode_compiler_t g_compiler = { .compile=fake_compile, .free=fake_free, .id={ 1 } };
 
 /* A profile that keeps the number of runs and the blocks of the last */
-typedef struct { uint runs, kind, cnt, start[ 8 ]; } fake_profile_t;
+typedef struct { uint runs, kind, cnt, start[ 8 ]; ulong text0; } fake_profile_t; /* text0: of its program, 0 if it was not told */
 
 static void * fake_profile_new ( void )     { return calloc( 1UL, sizeof(fake_profile_t) ); }
 static void   fake_profile_free( void * p ) { free( p ); }
 static uint   fake_profile_runs( void const * p ) { return ((fake_profile_t const *)p)->runs; }
 
 static int
+fake_profile_program( void * _p, uchar const * text, ulong text_sz, uint sbpf_version, uint const * func_pairs, ulong func_pairs_cnt ) {
+  fake_profile_t * p = _p;
+  FD_TEST( text_sz==8UL*TEXT_CNT && sbpf_version==3U && !func_pairs && !func_pairs_cnt );
+  p->text0 = FD_LOAD( ulong, text );
+  return 0;
+}
+
+static int
 fake_profile_add_run( void * _p, uint kind, uint const * start, uint cnt ) {
   fake_profile_t * p = _p;
   FD_TEST( cnt<=8U );
+  FD_TEST( p->text0 ); /* without its program the blocks a run falls into are missing */
+  if( g_race_on ) FD_TEST( (ulong)start[ 0 ]==p->text0 );
   p->runs++;
   p->kind = kind;
   p->cnt  = cnt;
@@ -107,13 +117,14 @@ fake_profile_write( void const * p, uint * out, ulong cap ) {
 static void *
 fake_profile_read( uint const * in, ulong cnt ) {
   if( cnt!=sizeof(fake_profile_t)/4UL ) return NULL;
-  void * p = fake_profile_new();
-  return p ? memcpy( p, in, sizeof(fake_profile_t) ) : NULL;
+  fake_profile_t * p = fake_profile_new();
+  if( p ) { memcpy( p, in, sizeof(fake_profile_t) ); p->text0 = 0UL; } /* which program it is of is not kept */
+  return p;
 }
 
 static fd_vm_jitcode_compiler_t g_profiler = {
   .compile = fake_compile, .free = fake_free,
-  .profile_new   = fake_profile_new,   .profile_free  = fake_profile_free,  .profile_add_run = fake_profile_add_run,
+  .profile_new   = fake_profile_new,   .profile_free  = fake_profile_free,  .profile_add_run = fake_profile_add_run, .profile_program = fake_profile_program,
   .profile_runs  = fake_profile_runs,  .profile_order = fake_profile_order, .profile_write   = fake_profile_write,
   .profile_read  = fake_profile_read
 };

@@ -171,8 +171,12 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode {
 };
 typedef struct fd_vm_jitcode fd_vm_jitcode_t;
 
-/* The blocks one interpreted call entered, each once, in the order of
-   first entry. */
+/* The blocks one interpreted call entered by a jump, a call or a return,
+   taken or not, and where it began, each once, in the order of first
+   entry.  Blocks it fell into from the code in front of them are not
+   here: noting them would cost a look at every instruction, and they
+   follow from the program's text, so the compiler side adds them
+   (trjitt_profile_program in trjitt_host.h). */
 struct fd_vm_jitcode_run {
   ulong pos;          /* where in the pool this is: pos modulo its size */
   ulong prev;         /* pos of the program's run before this one, ULONG_MAX: none */
@@ -399,6 +403,7 @@ struct fd_vm_jitcode_compiler {
      sampled.  As trjitt_profile_* in trjitt_host.h. */
   void * (* profile_new    )( void );
   void   (* profile_free   )( void * profile );
+  int    (* profile_program)( void * profile, uchar const * text, ulong text_sz, uint sbpf_version, uint const * func_pairs, ulong func_pairs_cnt );
   int    (* profile_add_run)( void * profile, uint kind, uint const * start, uint cnt );
   uint   (* profile_runs   )( void const * profile );
   long   (* profile_order  )( void const * profile, uint * out, ulong cap );
