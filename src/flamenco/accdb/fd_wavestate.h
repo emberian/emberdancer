@@ -435,9 +435,18 @@ void
 fd_wavestate_dirty_entry_release( fd_accdb_t *           accdb,
                                   fd_wavestate_dirty_t * d );
 
-/* fd_wavestate_dirty_entry_data returns pointers to the baseline and
-   current data bytes of dirty entry d (NULL when data_len==0 or the
-   line is unpinned). */
+/* fd_wavestate_dirty_entry_flush flushes record d->rec to fd_accdb on
+   fork_id if it is still REC_DIRTY (adopting its WaveState cache line
+   zero-copy when possible).  Safe to call in parallel across disjoint
+   dirty entries at block end. */
+
+void
+fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
+                                fd_accdb_fork_id_t           fork_id,
+                                fd_wavestate_dirty_t const * d );
+
+/* fd_wavestate_line_data returns the data bytes of pinned line cidx
+   (NULL when cidx==FD_WAVESTATE_REC_NOLINE). */
 
 uchar const *
 fd_wavestate_line_data( fd_accdb_t * accdb,

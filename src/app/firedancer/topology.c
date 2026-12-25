@@ -44,6 +44,7 @@
 #include "../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_exec_early.h"
+#include "../../flamenco/accdb/fd_wavestate.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 
@@ -233,6 +234,27 @@ setup_topo_exec_early( fd_topo_t *         topo,
   FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_cnt, "obj.%lu.tile_cnt", obj->id ) );
   FD_TEST( fd_pod_insertf_int  ( topo->props, mode,       "obj.%lu.mode",     obj->id ) );
   FD_TEST( fd_pod_insert_ulong ( topo->props, "exec_early", obj->id ) );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  for( ulong i=0UL; i<execrp_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  return obj;
+}
+
+fd_topo_obj_t *
+setup_topo_wavestate( fd_topo_t *         topo,
+                      fd_config_t const * config ) {
+  ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  ulong rec_max    = 1UL<<20; /* 1M active accounts across sliding block window */
+  ulong txn_max    = fd_ulong_max( config->tiles.replay.max_transaction_lookahead_buffer_size, 65536UL );
+  ulong block_max  = fd_ulong_max( config->firedancer.runtime.max_live_slots, 32UL );
+  ulong seed       = 0UL;
+  FD_TEST( getrandom( &seed, sizeof(seed), 0 )==sizeof(seed) );
+  fd_topob_wksp( topo, "wavestate" );
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "wavestate", "wavestate" );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, rec_max,   "obj.%lu.rec_max",   obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, txn_max,   "obj.%lu.txn_max",   obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, block_max, "obj.%lu.block_max", obj->id ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, seed,      "obj.%lu.seed",      obj->id ) );
+  FD_TEST( fd_pod_insert_ulong ( topo->props, "wavestate", obj->id ) );
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   for( ulong i=0UL; i<execrp_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   return obj;
@@ -1291,6 +1313,7 @@ fd_topo_initialize( config_t * config ) {
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_execrp_chain( topo, execrp_tile_cnt );
   setup_topo_exec_early( topo, config );
+  setup_topo_wavestate( topo, config );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(resolv_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
   if( snapmk_enabled ) {

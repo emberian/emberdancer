@@ -36,6 +36,7 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_lthash_trees;
 extern fd_topo_obj_callbacks_t fd_obj_cb_signer_cache;
 extern fd_topo_obj_callbacks_t fd_obj_cb_fission;
 extern fd_topo_obj_callbacks_t fd_obj_cb_exec_early;
+extern fd_topo_obj_callbacks_t fd_obj_cb_wavestate;
 extern fd_topo_obj_callbacks_t fd_obj_cb_fissioncode;
 extern fd_topo_obj_callbacks_t fd_obj_cb_bpf_frames;
 extern fd_topo_obj_callbacks_t fd_obj_cb_rnonce_ss;
@@ -73,6 +74,7 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_signer_cache,
   &fd_obj_cb_fission,
   &fd_obj_cb_exec_early,
+  &fd_obj_cb_wavestate,
   &fd_obj_cb_fissioncode,
   &fd_obj_cb_bpf_frames,
   &fd_obj_cb_rnonce_ss,

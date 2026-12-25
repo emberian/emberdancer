@@ -9,17 +9,16 @@
  *     store them so, with trjitt_early_balance(start, left, balance now) for the fee payer;
  *   else run the transaction.
  *
- * `all_take` / `first_take` (and `all_take_ov` / `first_take_ov` for overlay-fed inputs with name[i] == UINT64_MAX - 1)
- * in Trjitt/Decompile/EarlyKernelSound.lean: this is what running it now gives. The caller answers for the rest, which is
- * `Named` / `NamedOv` and `Noted` there and `VersionTurn` in EarlyHost.lean:
- *   - an account with the same name is the same account, an overlay-fed account with ov_eq[i] != 0 is byte-for-byte equal
- *     to the account now, and all that the run read is an account in the table or fixed for the block. The status cache and
- *     the limits of the block are asked at the turn;
- *   - every question about the fee payer's balance is in the room, and so is everything else that saw it, a line in a log
- *     among it. A question that every balance answers alike, such as whether two sums that both have it in them are equal,
- *     need not be;
- *   - at the end of the run, with `left`, the questions x = 0 and x = 1 are too, or the rent minimum for 1: an account
- *     that is left with nothing is gone, its owner and data with it.
+ * Multi-tier per-account validation (`trjitt_early_account_tier`, `accountTier_take_sound` in EarlyKernelSound.lean):
+ *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);
+ *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;
+ *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):
+ *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);
+ *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit
+ *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.
+ *
+ * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in
+ * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.
  * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */
 #ifndef TRJITT_EARLY_H
 #define TRJITT_EARLY_H
@@ -150,6 +149,99 @@ static inline uint8_t trjitt_early_payer(uint8_t same, uint64_t lo, uint64_t hi,
  * then what the fee left. */
 static inline uint64_t trjitt_early_balance(uint64_t start, uint64_t left, uint64_t now) {
     return now + (left - start);
+}
+
+/* Tier 0 (O(1)): exact committed version match, or uncommitted overlay content witness when seen_ver == UINT64_MAX - 1. */
+static inline uint8_t trjitt_early_ver_ok(uint64_t seen_ver, uint64_t ver, uint8_t ov_eq) {
+    if (seen_ver == 18446744073709551614ULL) {
+        return (uint8_t)(ov_eq != 0U);
+    } else {
+        return (uint8_t)(seen_ver == ver);
+    }
+}
+
+/* Tier 2: generalized `[lo, hi]` balance or accumulator room test (lamports or SPL Token u64 amount at offset 64). */
+static inline uint8_t trjitt_early_room_ok(uint64_t lo, uint64_t hi, uint64_t cur) {
+    return (uint8_t)((lo <= cur) && (cur <= hi));
+}
+
+/* Close a balance room's lower bound against u64 underflow for net debit `seen -> post`. */
+static inline uint64_t trjitt_early_least_end(uint64_t lo, uint64_t seen, uint64_t post) {
+    return trjitt_early_least(lo, seen, post, 0ULL);
+}
+
+/* Close a balance room's upper bound against u64 overflow for net credit `seen -> post`. */
+static inline uint64_t trjitt_early_most_end(uint64_t hi, uint64_t seen, uint64_t post) {
+    if (seen < post) {
+        return trjitt_early_most(hi, seen, seen, (0ULL - (post - seen)));
+    } else {
+        return hi;
+    }
+}
+
+/* Tier 1 (unread data write-lock severing): header matches, account.data was never read, and cur_lam lies in `[lam_lo, lam_hi]`. */
+static inline uint8_t trjitt_early_unread_data_ok(uint8_t hdr_same, uint8_t data_read_touched, uint64_t lam_lo, uint64_t lam_hi, uint64_t cur_lam) {
+    return (uint8_t)((((hdr_same != 0U) && (!(data_read_touched != 0U))) && (lam_lo <= cur_lam)) && (cur_lam <= lam_hi));
+}
+
+/* Clamped chunk index `0..63` of byte offset `off` at power-of-two chunk shift `shift` (`2^(shift & 63)` bytes per chunk). */
+static inline uint64_t trjitt_early_chunk_idx(uint64_t off, uint64_t shift) {
+    const uint64_t q = off >> (shift & 63ULL);
+    if (q < 63ULL) {
+        return q;
+    } else {
+        return 63ULL;
+    }
+}
+
+/* Single-bit 64-bit chunk mask `1ULL << trjitt_early_chunk_idx(off, shift)`. */
+static inline uint64_t trjitt_early_chunk_bit(uint64_t off, uint64_t shift) {
+    return 1ULL << (trjitt_early_chunk_idx(off, shift) & 63ULL);
+}
+
+/* Record byte offset `off` (at chunk shift `shift`) into a 64-bit chunk mask. */
+static inline uint64_t trjitt_early_chunk_mark(uint64_t mask, uint64_t off, uint64_t shift) {
+    return mask | trjitt_early_chunk_bit(off, shift);
+}
+
+/* Tier 3 (64-bit chunk read/dirty mask): header matches, cur_lam lies in `[lam_lo, lam_hi]`, and `(read_chunks & dirty_chunks_since) == 0`. */
+static inline uint8_t trjitt_early_chunks_ok(uint8_t hdr_same, uint64_t lam_lo, uint64_t lam_hi, uint64_t cur_lam, uint64_t read_chunks, uint64_t dirty_chunks_since) {
+    return (uint8_t)((((hdr_same != 0U) && (lam_lo <= cur_lam)) && (cur_lam <= lam_hi)) && ((read_chunks & dirty_chunks_since) == 0ULL));
+}
+
+/* Whole-chunk selective merge safety: every chunk in `written_chunks` outside `full_written_chunks` is disjoint from `dirty_chunks_since`. */
+static inline uint8_t trjitt_early_chunk_merge_ok(uint64_t written_chunks, uint64_t full_written_chunks, uint64_t dirty_chunks_since) {
+    return (uint8_t)(((written_chunks ^ (written_chunks & full_written_chunks)) & dirty_chunks_since) == 0ULL);
+}
+
+/* Selective 64-bit word merge by `written_chunks`: `post_word` when `(written_chunks & chunk_mask) != 0`, else `cur_word`. */
+static inline uint64_t trjitt_early_chunk_select(uint64_t written_chunks, uint64_t chunk_mask, uint64_t post_word, uint64_t cur_word) {
+    if ((written_chunks & chunk_mask) != 0ULL) {
+        return post_word;
+    } else {
+        return cur_word;
+    }
+}
+
+/* Unified multi-tier per-account validation decision:
+ *   1 = Tier 0 (O(1) version or overlay match),
+ *   2 = Tier 1 (unread account.data write-lock severing + `[lam_lo, lam_hi]` balance room),
+ *   3 = Tier 3 (`(read_chunks & dirty_chunks_since) == 0` 64-bit chunk mask + `[lam_lo, lam_hi]` balance room),
+ *   0 = Stale (re-run required). */
+static inline uint8_t trjitt_early_account_tier(uint64_t seen_ver, uint64_t ver, uint8_t ov_eq, uint8_t hdr_same, uint8_t data_read_touched, uint64_t lam_lo, uint64_t lam_hi, uint64_t cur_lam, uint64_t read_chunks, uint64_t dirty_chunks_since) {
+    if (trjitt_early_ver_ok(seen_ver, ver, (ov_eq != 0U))) {
+        return (uint8_t)(((uint8_t)1U));
+    } else {
+        if (trjitt_early_unread_data_ok((hdr_same != 0U), (data_read_touched != 0U), lam_lo, lam_hi, cur_lam)) {
+            return (uint8_t)(((uint8_t)2U));
+        } else {
+            if (trjitt_early_chunks_ok((hdr_same != 0U), lam_lo, lam_hi, cur_lam, read_chunks, dirty_chunks_since)) {
+                return (uint8_t)(((uint8_t)3U));
+            } else {
+                return (uint8_t)(((uint8_t)0U));
+            }
+        }
+    }
 }
 
 #endif

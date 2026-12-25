@@ -13,6 +13,8 @@
 #include "../admin/fd_adminctl.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
+#include "../../flamenco/runtime/fd_hashes.h"
 #include "../genesis/fd_genesi_tile.h"
 #include "../poh/fd_poh.h"
 #include "../votor/fd_votor_tile.h"
@@ -837,8 +839,10 @@ replay_block_start( fd_replay_tile_t * ctx,
   bank->preparation_begin_nanos = before;
 
   fd_replay_footer_end_t * end = ctx->footer_end + bank_idx;
-  end->leader_credits = 0UL;
-  end->finalized      = 0;
+  end->leader_credits         = 0UL;
+  end->ws_delta_in_flight     = 0UL;
+  end->ws_delta_cert_disp_cnt = 0UL;
+  end->finalized              = 0;
 
   timing_slot_acquire( ctx, bank_idx );
 
@@ -860,6 +864,9 @@ replay_block_start( fd_replay_tile_t * ctx,
   bank->progcache_fork_id    = fd_progcache_attach_child( ctx->progcache, parent_bank->progcache_fork_id );
   bank->accdb_fork_id        = fd_accdb_attach_child    ( ctx->accdb,     parent_bank->accdb_fork_id     );
   bank->parent_accdb_fork_id = parent_bank->accdb_fork_id;
+  if( FD_LIKELY( ctx->ws ) ) {
+    fd_wavestate_follow( ctx->accdb, bank->accdb_fork_id, parent_bank->accdb_fork_id );
+  }
 
   ulong new_epoch  = fd_slot_to_epoch( &parent_bank->f.epoch_schedule, slot, NULL );
   ulong root_epoch = fd_slot_to_epoch( &parent_bank->f.epoch_schedule, ctx->published_root_slot, NULL );
@@ -2168,6 +2175,71 @@ replay_cert_publish( fd_replay_tile_t *             ctx,
    certs went out as cert verify tasks already.  Returns 1 if it marked
    the bank dead. */
 
+static void
+ws_hash_one( uchar const *       key,
+             uchar const *       owner,
+             ulong               lamports,
+             int                 executable,
+             uchar const *       data,
+             ulong               data_len,
+             fd_lthash_value_t * out ) {
+  uchar const *       k[ 1 ] = { key };
+  uchar const *       o[ 1 ] = { owner };
+  ulong               l[ 1 ] = { lamports };
+  int                 e[ 1 ] = { executable };
+  uchar const *       d[ 1 ] = { data };
+  ulong               n[ 1 ] = { data_len };
+  fd_lthash_value_t * h[ 1 ] = { out };
+  fd_hashes_account_lthash_xn( 1UL, k, o, l, e, d, n, h );
+}
+
+static void
+ws_delta_compute_inline( fd_replay_tile_t * ctx,
+                         fd_bank_t *        bank,
+                         ulong              dirty_cnt ) {
+  fd_wavestate_t *       ws = ctx->ws;
+  fd_wavestate_dirty_t * dl = fd_wavestate_dirty( ws );
+  fd_lthash_value_t      delta[ 1 ];
+  fd_lthash_zero( delta );
+  for( ulong k=0UL; k<dirty_cnt; k++ ) {
+    fd_wavestate_dirty_t *     d   = &dl[ k ];
+    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, d->rec );
+    if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, d ) ) {
+      fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
+      fd_wavestate_dirty_entry_release( ctx->accdb, d );
+      continue;
+    }
+    if( d->base_lamports ) {
+      fd_lthash_value_t h[ 1 ];
+      if( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) {
+        uchar const * data = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL;
+        ws_hash_one( rec->key, d->base_owner, d->base_lamports, d->base_executable, data, d->base_data_len, h );
+      } else {
+        fd_acc_t ro = fd_accdb_read_one( ctx->accdb, bank->parent_accdb_fork_id, rec->key );
+        ws_hash_one( ro.pubkey, ro.owner, ro.lamports, ro.executable, ro.data, ro.data_len, h );
+        fd_accdb_unread_one( ctx->accdb, &ro );
+      }
+      fd_lthash_sub( delta, h );
+    }
+    fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
+    fd_wavestate_dirty_entry_release( ctx->accdb, d );
+    if( rec->lamports ) {
+      fd_lthash_value_t h[ 1 ];
+      if( !rec->data_len || rec->line!=FD_WAVESTATE_REC_NOLINE ) {
+        uchar const * data = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL;
+        ws_hash_one( rec->key, rec->owner, rec->lamports, !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ), data, rec->data_len, h );
+      } else {
+        fd_acc_t ro = fd_accdb_read_one( ctx->accdb, bank->accdb_fork_id, rec->key );
+        ws_hash_one( ro.pubkey, ro.owner, ro.lamports, ro.executable, ro.data, ro.data_len, h );
+        fd_accdb_unread_one( ctx->accdb, &ro );
+      }
+      fd_lthash_add( delta, h );
+    }
+  }
+  fd_lthash_add( fd_bank_lthash_locking_modify( bank ), delta );
+  fd_bank_lthash_end_locking_modify( bank );
+}
+
 static int
 replay_block_finalize( fd_replay_tile_t *  ctx,
                        fd_stem_context_t * stem,
@@ -3386,6 +3458,47 @@ try_replay( fd_replay_tile_t *  ctx,
       int dead = 0;
       if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) maybe_arm_early_guess( ctx, bank->idx );
       if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close_block_end( ctx->early, bank->idx );
+      if( FD_LIKELY( ctx->ws && fd_wavestate_cur( ctx->ws ).fork==bank->accdb_fork_id.val ) ) {
+        if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE && bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_SKIP ) ) {
+          ulong dirty_cnt = fd_wavestate_dirty_cnt( ctx->ws );
+          FD_TEST( dirty_cnt!=ULONG_MAX );
+          if( FD_LIKELY( dirty_cnt ) ) {
+            ulong want        = fd_ulong_min( dirty_cnt, ctx->exec_cnt );
+            ulong slice_tiles = fd_sched_footer_dispatch( ctx->sched, bank->idx, want );
+            ulong slice_cnt   = (ulong)fd_ulong_popcnt( slice_tiles );
+            if( FD_LIKELY( slice_cnt ) ) {
+              fd_replay_footer_end_t * end = ctx->footer_end + bank->idx;
+              end->ws_delta_in_flight     = slice_cnt;
+              end->ws_delta_cert_disp_cnt = task->block_end->cert_disp_cnt;
+              ulong per = dirty_cnt / slice_cnt;
+              ulong rem = dirty_cnt % slice_cnt;
+              ulong lo  = 0UL;
+              for( ulong i=0UL; slice_tiles; i++, slice_tiles=fd_ulong_pop_lsb( slice_tiles ) ) {
+                ulong t  = (ulong)fd_ulong_find_lsb( slice_tiles );
+                ulong hi = lo + per + ( i<rem ? 1UL : 0UL );
+                fd_replay_out_link_t *   exec_out = &ctx->exec_out[ t ];
+                fd_execrp_lthash_msg_t * msg      = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
+                msg->bank_idx = bank->idx;
+                msg->cnt      = 0UL;
+                msg->dirty_lo = (uint)lo;
+                msg->dirty_hi = (uint)hi;
+                bank->refcnt++;
+                task_timing_start( ctx, t, bank->idx, FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_ADD, hi-lo, NULL, 0UL, 0U );
+                if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, t );
+                fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_LTHASH_ADD<<32) | t, exec_out->chunk, sizeof(*msg), 0UL, 0UL, 0UL );
+                exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*msg), exec_out->chunk0, exec_out->wmark );
+                lo = hi;
+              }
+              break;
+            }
+            ws_delta_compute_inline( ctx, bank, dirty_cnt );
+          }
+          fd_wavestate_settle( ctx->accdb, bank->accdb_fork_id );
+          bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
+        } else {
+          fd_wavestate_settle( ctx->accdb, bank->accdb_fork_id );
+        }
+      }
       if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, task->block_end->cert_disp_cnt );
       fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL );
       if( FD_UNLIKELY( dead ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
@@ -4243,6 +4356,22 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
     case FD_EXECRP_TT_LTHASH_SUB:
     case FD_EXECRP_TT_LTHASH_ADD: {
       task_timing_done( ctx, exec_tile_idx, bank->idx );
+      if( FD_LIKELY( (sig>>32)==FD_EXECRP_TT_LTHASH_ADD && ctx->ws && ctx->footer_end && ctx->footer_end[ bank->idx ].ws_delta_in_flight ) ) {
+        fd_replay_footer_end_t * end = ctx->footer_end + bank->idx;
+        fd_lthash_add( fd_bank_lthash_locking_modify( bank ), &ctx->execrp_result[ exec_tile_idx ].lthash );
+        fd_bank_lthash_end_locking_modify( bank );
+        FD_TEST( !fd_sched_task_done( ctx->sched, FD_SCHED_TT_REWARDS, ULONG_MAX, exec_tile_idx, NULL ) );
+        end->ws_delta_in_flight--;
+        if( FD_UNLIKELY( !end->ws_delta_in_flight ) ) {
+          fd_wavestate_settle( ctx->accdb, bank->accdb_fork_id );
+          bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
+          int dead = 0;
+          if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, end->ws_delta_cert_disp_cnt );
+          fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL );
+          if( FD_UNLIKELY( dead ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
+        }
+        break;
+      }
       ulong task_type = (sig>>32)==FD_EXECRP_TT_LTHASH_SUB ? FD_SCHED_TT_LTHASH_SUB : FD_SCHED_TT_LTHASH_ADD;
       int res = fd_sched_task_done( ctx->sched, task_type, ULONG_MAX, exec_tile_idx, &ctx->execrp_result[ exec_tile_idx ].lthash );
       FD_TEST( res==0 );
@@ -5077,6 +5206,16 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );
   FD_TEST( fd_rng_secure( &ctx->runtime_stack_seed,   sizeof(ulong) )         );
 
+  ctx->ws       = NULL;
+  ctx->ws_stage = NULL;
+  ulong ws_obj_id = fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX );
+  if( FD_LIKELY( ws_obj_id!=ULONG_MAX ) ) {
+    ctx->ws = fd_wavestate_join( fd_topo_obj_laddr( topo, ws_obj_id ) );
+    FD_TEST( ctx->ws );
+    ctx->ws_stage = mmap( NULL, FD_WAVESTATE_STAGE_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    FD_TEST( ctx->ws_stage!=MAP_FAILED );
+  }
+
   ctx->store_disk_fd = -1;
   ulong store_obj_id = fd_pod_query_ulong( topo->props, "store", ULONG_MAX );
   if( FD_LIKELY( store_obj_id!=ULONG_MAX ) ) {
@@ -5247,6 +5386,10 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_sleep_t * accdb_sleep = topo->sleep_obj_id!=ULONG_MAX ? fd_sleep_join( fd_topo_obj_laddr( topo, topo->sleep_obj_id ) ) : NULL;
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, accdb_sleep, fd_topo_find_tile( topo, "accdb", 0UL ), 0 ) );
   FD_TEST( ctx->accdb );
+  if( FD_LIKELY( ctx->ws ) ) {
+    fd_wavestate_attach( ctx->accdb, ctx->ws );
+    fd_wavestate_set_stage( ctx->accdb, ctx->ws_stage, 0 );
+  }
 
   ctx->capture_ctx = NULL;
   if( FD_UNLIKELY( strcmp( "", tile->replay.solcap_capture ) ) ) {
@@ -5298,6 +5441,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->leader_stats.slot = ULONG_MAX;
   ctx->sched = fd_sched_join( fd_sched_new( sched_mem, ctx->rng, tile->replay.sched_depth, tile->replay.max_live_slots, ctx->max_shreds_per_block, ctx->max_txn_per_slot, fd_topo_tile_name_cnt( topo, "execrp" ) ) );
   FD_TEST( ctx->sched );
+  if( FD_LIKELY( ctx->ws ) ) fd_sched_set_wavestate( ctx->sched, ctx->ws );
 
   ctx->lthash_rec->cnt  = 0UL;
   ctx->lthash_rec->max  = FD_SCHED_LTHASH_START_WRITES_MAX;

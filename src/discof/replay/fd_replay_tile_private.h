@@ -20,6 +20,7 @@
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_exec_early.h"
+#include "../../flamenco/accdb/fd_wavestate.h"
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../disco/events/generated/fd_event_gen.h"
@@ -232,8 +233,10 @@ FD_STATIC_ASSERT( FD_EVENT_BLOCK_COMPLETED_TXN_TIMING_MAX>=FD_MAX_TXN_PER_SLOT, 
 
 struct fd_replay_footer_end {
   fd_alpenglow_rewards_plan_t plan;
-  ulong                       leader_credits; /* Summed from the reward slices as they complete. */
-  int                         finalized;      /* Set once BLOCK_END is processed.  The block then fully completes on its last footer task. */
+  ulong                       leader_credits;     /* Summed from the reward slices as they complete. */
+  ulong                       ws_delta_in_flight; /* WaveState block-delta LtHash slices in flight. */
+  ulong                       ws_delta_cert_disp_cnt;
+  int                         finalized;          /* Set once BLOCK_END is processed.  The block then fully completes on its last footer task. */
 };
 typedef struct fd_replay_footer_end fd_replay_footer_end_t;
 
@@ -248,6 +251,8 @@ struct fd_replay_tile {
   fd_progcache_join_t progcache[1];
 
   fd_accdb_t *    accdb;
+  fd_wavestate_t * ws;
+  void *          ws_stage;
   fd_txncache_t * txncache;
   fd_store_t *    store;
   fd_store_map_t  map_join[1];

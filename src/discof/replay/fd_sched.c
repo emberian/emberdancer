@@ -727,6 +727,9 @@ struct fd_sched {
   ulong                 state_cnt;
   ulong                 state_drop_cnt;
   fd_sched_slot_state_t state_buf[ FD_SCHED_SLOT_STATE_MAX ];
+
+  fd_wavestate_t *       ws;
+  fd_wavestate_metrics_t ws_metrics[ 1 ];
 };
 typedef struct fd_sched fd_sched_t;
 
@@ -1604,7 +1607,7 @@ lthash_maybe_drain( fd_sched_t *       sched,
                     ulong              max ) {
   if( !block->staged || !block->fec_eos || block->lthash_drained ) return 0UL;
   if( FD_UNLIKELY( !block->lthash_mode_picked ) ) lthash_pick_mode( sched, block );
-  if( FD_UNLIKELY( block->lthash_inband ) ) {
+  if( FD_UNLIKELY( block->lthash_inband || sched->ws ) ) {
     sched->lthash_draining_cnt -= (uint)block->lthash_draining;
     block->lthash_draining      = 0;
     block->lthash_drained       = 1;
@@ -2355,6 +2358,8 @@ fd_sched_new( void *     mem,
   sched->state_bank_idx           = ULONG_MAX;
   sched->state_cnt                = 0UL;
   sched->state_drop_cnt           = 0UL;
+  sched->ws                       = NULL;
+  memset( sched->ws_metrics, 0, sizeof(sched->ws_metrics) );
 
   sched->canary                 = FD_SCHED_MAGIC;
   sched->depth                  = depth;
@@ -3637,6 +3642,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
          transition for empty blocks or slow blocks. */
       FD_TEST( !block->block_end_done );
       block->block_end_done = 1;
+      if( FD_LIKELY( sched->ws && bank_idx<sched->ws->block_max ) ) fd_wavestate_block_close( sched->ws, bank_idx );
       if( FD_LIKELY( block_is_done( block ) ) ) slot_state_close( sched, block ); /* else on the last cert task done */
       sched->print_buf_sz = 0UL;
       print_block_metrics( sched, block );
@@ -3676,7 +3682,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
           dead_reason = FD_SCHED_DEAD_REASON_TOO_MANY_WRITABLE_ACCOUNTS;
         } else {
           block->lthash_writable_cnt += (uint)alts->cnt;
-          if( FD_LIKELY( !block->lthash_inband ) ) {
+          if( FD_LIKELY( !block->lthash_inband && !sched->ws ) ) {
             ulong acct_addr_cnt = TXN( sched->txn_pool+txn_idx )->acct_addr_cnt;
             for( ulong i=0UL; i<alts->cnt; i++ ) lthash_register( sched, block, alts->addrs+i, FD_SCHED_LTHASH_REF( sched->txn_info_pool[ txn_idx ].index_in_slot, acct_addr_cnt+i ) );
             sched->metrics->lthash_late_reg_cnt += (uint)alts->cnt;
@@ -4232,6 +4238,12 @@ fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_ma
   sched->lthash_oob_block_max = lthash_oob_block_max;
 }
 
+void
+fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->ws = ws;
+}
+
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
@@ -4291,6 +4303,7 @@ void
 fd_sched_block_start_writes( fd_sched_t * sched, ulong bank_idx, fd_acct_addr_t const * addrs, ulong cnt ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( bank_idx<sched->block_cnt_max );
+  if( FD_LIKELY( sched->ws ) ) return;
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   FD_TEST( block->in_sched && block->staged && block->in_rdisp );
   FD_TEST( !block->lthash_inband );
@@ -4515,6 +4528,7 @@ add_block( fd_sched_t * sched,
   block->lthash_writable_cnt  = 0U;
   block->lthash_mode_picked   = 0;
   block->lthash_inband        = 0;
+  if( FD_LIKELY( sched->ws && bank_idx<sched->ws->block_max ) ) fd_wavestate_block_open( sched->ws, bank_idx );
   FD_TEST( !block->add_owed_cnt && !block->add_created_cnt && !block->sub_queued_cnt && !block->sub_in_flight_cnt && !block->sub_applied_cnt && !block->lthash_in_flight_cnt && !block->lthash_drained && !block->lthash_draining );
 
   block->luf_depth = 0UL;
@@ -5005,17 +5019,20 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
   ulong bank_idx = (ulong)(block-sched->block_pool);
   fd_rdisp_neww_t neww[ fd_rdisp_neww_word_cnt ];
-  ulong txn_idx  = fd_rdisp_add_txn( sched->rdisp, bank_idx, txn, payload, alts, serializing, block->lthash_inband ? NULL : neww );
+  ulong txn_idx  = fd_rdisp_add_txn( sched->rdisp, bank_idx, txn, payload, alts, serializing, ( block->lthash_inband || sched->ws ) ? NULL : neww );
   FD_TEST( txn_idx && txn_idx<sched->depth );
+  if( FD_LIKELY( sched->ws && txn_idx<sched->ws->txn_max ) ) {
+    fd_wavestate_intern_txn( sched->ws, txn_idx, imms, imm_cnt, alts, alt_cnt, sched->ws_metrics );
+  }
   block->lthash_writable_cnt += (uint)writable_cnt;
-  if( FD_LIKELY( !block->lthash_inband ) ) {
+  if( FD_LIKELY( !block->lthash_inband && !sched->ws ) ) {
     ulong first_write_cnt = fd_rdisp_neww_cnt( neww );
     sched->metrics->lthash_parsed_writable_cnt += writable_cnt;
     sched->metrics->lthash_first_write_cnt     += first_write_cnt;
     sched->metrics->lthash_coalesced_cnt       += writable_cnt-first_write_cnt;
     block->add_owed_cnt                        += (uint)first_write_cnt;
   }
-  if( FD_LIKELY( block_owns_lane_map( sched, block ) ) ) {
+  if( FD_LIKELY( !sched->ws && block_owns_lane_map( sched, block ) ) ) {
     for( ulong iter = fd_rdisp_neww_iter_init( neww ); !fd_rdisp_neww_iter_done( iter ); iter=fd_rdisp_neww_iter_next( neww, iter ) ) {
       fd_acct_addr_t const * acct = get_acct( txn, imms, alts, (ushort)iter );
       FD_TEST( acct );

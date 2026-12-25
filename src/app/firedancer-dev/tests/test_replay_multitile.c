@@ -1707,13 +1707,14 @@ main( int     argc,
     if( early_obj_id!=ULONG_MAX ) {
       fd_exec_early_metrics_t es[ 1 ];
       fd_exec_early_stats_sum( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), es );
-      FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu); "
+      FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu) copied_mib %lu; "
                       "wavefront: ov_reads %lu ov_taken %lu gated_waits %lu; cross_block: runs %lu taken %lu mispredict %lu",
                       es->turn[ FD_EXEC_EARLY_TURN_TAKEN ], es->turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
                       es->turn[ FD_EXEC_EARLY_TURN_STALE ], es->turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
                       es->turn[ FD_EXEC_EARLY_TURN_RUNNING ], es->turn[ FD_EXEC_EARLY_TURN_REFUSED ],
                       es->turn[ FD_EXEC_EARLY_TURN_NONE ], es->again, es->looked,
                       es->run[ FD_EXEC_EARLY_RUN_LATE ], es->run[ FD_EXEC_EARLY_RUN_STOPPED ],
+                      es->copied_bytes>>20,
                       es->overlay_reads, es->overlay_taken, es->gated_waits,
                       es->cross_runs, es->cross_taken, es->cross_mispredict ));
     }

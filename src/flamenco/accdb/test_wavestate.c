@@ -196,13 +196,18 @@ test_zero_flush_names_and_read_named( void ) {
   FD_TEST( fd_wavestate_fill( db0, r0 )==1 );
   FD_TEST( fd_wavestate_fill( db0, r1 )==1 );
 
-  /* Before any child write: parent fork f1 read_named and names hit WaveState */
-  ulong name_f1_before = 0UL, lamp = 0UL, dlen = 0UL;
+  /* Before any child write: active fork f2 read_named hits WaveState with disjoint name */
+  ulong name_f2_before = 0UL, lamp = 0UL, dlen = 0UL;
   int   exec = 0;
   uchar got_owner[ 32 ], got_data[ 512 ];
+  FD_TEST( fd_accdb_read_named( db1, f2, k0, sizeof(got_data), &name_f2_before, &lamp, &exec, got_owner, got_data, &dlen )==1 );
+  FD_TEST( lamp==1000UL && dlen==sizeof(data_parent) && !memcmp( got_owner, owner0, 32UL ) && !memcmp( got_data, data_parent, dlen ) );
+  FD_TEST( ( name_f2_before & (1UL<<31) )==0UL && ( name_f2_before & 0x7FFFFFFFUL )!=0UL );
+
+  /* Parent fork f1 read_named sees f1's exact value */
+  ulong name_f1_before = 0UL;
   FD_TEST( fd_accdb_read_named( db1, f1, k0, sizeof(got_data), &name_f1_before, &lamp, &exec, got_owner, got_data, &dlen )==1 );
   FD_TEST( lamp==1000UL && dlen==sizeof(data_parent) && !memcmp( got_owner, owner0, 32UL ) && !memcmp( got_data, data_parent, dlen ) );
-  FD_TEST( ( name_f1_before & (1UL<<31) )==0UL && ( name_f1_before & 0x7FFFFFFFUL )!=0UL );
 
   /* Non-existent k1 has FD_ACCDB_NAME_NONE on both f1 and f2 before creation */
   ulong name_k1 = 0UL;

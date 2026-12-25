@@ -1,4 +1,5 @@
 #include "fd_exec_payer.h"
+#include "../accdb/fd_wavestate.h"
 #include "fd_executor.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
@@ -1443,13 +1444,38 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   err = fd_executor_validate_account_locks( bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
 
-  /* One look into the index for each account.  It tells whether the
+  /* One look into the index for each account not already bound by a
+     speculative WaveState/overlay override.  It tells whether the
      transaction will fail, and the acquire below starts from it. */
   uchar const *    pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
   fd_accdb_found_t found  [ MAX_TX_ACCOUNT_LOCKS ];
-  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) pubkeys[ i ] = txn_out->accounts.keys[ i ].uc;
   fd_accdb_fork_id_t fork_id = fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->use_fork ? fd_exec_spec_tls_bind->fork_id : bank->accdb_fork_id;
-  fd_accdb_find( runtime->accdb, fork_id, txn_out->accounts.cnt, pubkeys, found );
+  if( FD_UNLIKELY( fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->cnt ) ) {
+    uchar const *    need_pk [ MAX_TX_ACCOUNT_LOCKS ];
+    ulong            need_idx[ MAX_TX_ACCOUNT_LOCKS ];
+    fd_accdb_found_t need_fnd[ MAX_TX_ACCOUNT_LOCKS ];
+    ulong            need_cnt = 0UL;
+    fd_exec_spec_bind_t const * sb = fd_exec_spec_tls_bind;
+    for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
+      pubkeys[ i ] = txn_out->accounts.keys[ i ].uc;
+      int bound = 0;
+      for( uint s=0U; s<sb->cnt; s++ ) {
+        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &sb->acct[ s ].key ) ) { bound = 1; break; }
+      }
+      if( bound ) {
+        found[ i ] = (fd_accdb_found_t){ ._acc = UINT_MAX, ._map_idx = UINT_MAX, ._rec = FD_WAVESTATE_REC_NULL };
+      } else {
+        need_pk [ need_cnt ] = pubkeys[ i ];
+        need_idx[ need_cnt ] = i;
+        need_cnt++;
+      }
+    }
+    fd_accdb_find( runtime->accdb, fork_id, need_cnt, need_pk, need_fnd );
+    for( ulong k=0UL; k<need_cnt; k++ ) found[ need_idx[ k ] ] = need_fnd[ k ];
+  } else {
+    for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) pubkeys[ i ] = txn_out->accounts.keys[ i ].uc;
+    fd_accdb_find( runtime->accdb, fork_id, txn_out->accounts.cnt, pubkeys, found );
+  }
 
   /* If the transaction will fail, only acquire the fee payer and the
      potential nonce account (first account of the first instruction). */

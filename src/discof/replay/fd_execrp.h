@@ -109,9 +109,15 @@ typedef struct fd_execrp_cert_verify_msg fd_execrp_cert_verify_msg_t;
 #define FD_EXECRP_LTHASH_BATCH_MAX (128UL)
 
 struct fd_execrp_lthash_msg {
-  ulong          bank_idx;
-  ulong          cnt; /* In [1, FD_EXECRP_LTHASH_BATCH_MAX] */
-  fd_acct_addr_t acct[ FD_EXECRP_LTHASH_BATCH_MAX ];
+  ulong bank_idx;
+  ulong cnt; /* In [1, FD_EXECRP_LTHASH_BATCH_MAX], or 0 for WaveState block-delta slice */
+  union {
+    fd_acct_addr_t acct[ FD_EXECRP_LTHASH_BATCH_MAX ];
+    struct {
+      uint dirty_lo;
+      uint dirty_hi;
+    };
+  };
 };
 typedef struct fd_execrp_lthash_msg fd_execrp_lthash_msg_t;
 

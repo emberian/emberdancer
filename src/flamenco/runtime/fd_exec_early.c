@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _GNU_SOURCE
 #include "fd_exec_early.h"
+#include "../accdb/fd_wavestate.h"
 #include "fd_exec_conveyor.h"
 #include "fd_executor.h"
 #include "fd_exec_payer.h"
@@ -1516,11 +1517,39 @@ early_run_once( fd_exec_early_tile_t * tile,
   }
 
   /* Stage accounts: predicted sysvars (cross-block), uncommitted
-     predecessor overlays (intra-block wavefront chaining), and own-fork
-     accdb copies.  All remaining accounts are acquired from the frozen
-     parent fork by setup. */
+     predecessor overlays (intra-block wavefront chaining), WaveState
+     zero-copy CoW bindings (for active-fork runs, avoiding eager
+     copies of read-only and untouched writable accounts), and own-fork
+     accdb copies for any uncached fallback accounts. */
   *why = FD_EXEC_EARLY_RUN_COPY;
-  fd_accdb_names( rt->accdb, fork_id, cnt, tile->key, tile->name, tile->is_own );
+  fd_acc_t ws_staged[ MAX_TX_ACCOUNT_LOCKS ];
+  ulong    ws_mask = 0UL;
+  if( FD_LIKELY( !is_guess && fd_wavestate_attached( rt->accdb ) ) ) {
+    ws_mask = fd_wavestate_stage_batch( rt->accdb, fork_id, cnt, tile->key, NULL,
+                                        tile->name, tile->is_own, ws_staged, NULL, 0UL );
+    ulong full_mask = cnt==64UL ? ULONG_MAX : ( ( 1UL<<cnt )-1UL );
+    if( FD_UNLIKELY( ws_mask!=full_mask ) ) {
+      fd_pubkey_t miss_key[ MAX_TX_ACCOUNT_LOCKS ];
+      ulong       miss_idx[ MAX_TX_ACCOUNT_LOCKS ];
+      ulong       miss_nam[ MAX_TX_ACCOUNT_LOCKS ];
+      uchar       miss_own[ MAX_TX_ACCOUNT_LOCKS ];
+      ulong       miss_cnt = 0UL;
+      for( ulong i=0UL; i<cnt; i++ ) {
+        if( !( ( ws_mask>>i ) & 1UL ) ) {
+          miss_key[ miss_cnt ] = tile->key[ i ];
+          miss_idx[ miss_cnt ] = i;
+          miss_cnt++;
+        }
+      }
+      fd_accdb_names( rt->accdb, fork_id, miss_cnt, miss_key, miss_nam, miss_own );
+      for( ulong k=0UL; k<miss_cnt; k++ ) {
+        tile->name  [ miss_idx[ k ] ] = miss_nam[ k ];
+        tile->is_own[ miss_idx[ k ] ] = miss_own[ k ];
+      }
+    }
+  } else {
+    fd_accdb_names( rt->accdb, fork_id, cnt, tile->key, tile->name, tile->is_own );
+  }
   tile->bind.cnt              = 0U;
   tile->bind.bound_cnt        = 0U;
   tile->bind.vm_only          = 0;
@@ -1533,7 +1562,7 @@ early_run_once( fd_exec_early_tile_t * tile,
 
   ulong used = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
-    if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; goto stage_fail; }
 
     /* 1. Cross-block predicted sysvar account explicitly named by txn */
     if( FD_UNLIKELY( is_guess ) ) {
@@ -1541,11 +1570,11 @@ early_run_once( fd_exec_early_tile_t * tile,
       if( FD_UNLIKELY( ps>=0 ) ) {
         ulong         ssz = 0UL;
         uchar const * sd  = fd_sysvar_cache_data_query( &guess->sysvar_cache, tile->key[ i ].uc, &ssz );
-        if( FD_UNLIKELY( !sd || ssz>COPY_SZ-used ) ) return ULONG_MAX;
+        if( FD_UNLIKELY( !sd || ssz>COPY_SZ-used ) ) goto stage_fail;
         uchar * was = tile->copy+used;
         memcpy( was, sd, ssz );
         acct_stage_bind( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz );
-        if( FD_UNLIKELY( !ov_in_record( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz, 1U, UINT_MAX, 0U, 0UL ) ) ) return ULONG_MAX;
+        if( FD_UNLIKELY( !ov_in_record( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz, 1U, UINT_MAX, 0U, 0UL ) ) ) goto stage_fail;
         used += fd_ulong_align_up( ssz, 64UL );
         continue;
       }
@@ -1574,21 +1603,51 @@ early_run_once( fd_exec_early_tile_t * tile,
       }
     }
 
-    /* 3. Account modified on fork_id: copy lock-free from accdb.
+    /* 3. WaveState zero-copy binding (CoW-on-first-store: 0 bytes copied
+       for read-only and untouched writable accounts). */
+    if( FD_LIKELY( ( ws_mask>>i ) & 1UL ) ) {
+      uint       s   = tile->bind.cnt;
+      fd_acc_t * acc = &tile->staged[ s ];
+      uchar *    own = tile->own + (ulong)s*OWN_SZ;
+      *acc = ws_staged[ i ];
+      acc->_writable = 1;
+      acc->_own      = own;
+      if( acc->data_len && acc->prior_data ) {
+        acc->data  = acc->prior_data;
+        acc->_lazy = FD_ACCDB_LAZY_UNOWN;
+        if( acc->data_len>=TRACK_SZ_MIN ) {
+          acc->_dirty_shift = TRACK_SHIFT_MIN;
+          while( ( acc->data_len-1UL )>>acc->_dirty_shift>=256UL ) acc->_dirty_shift++;
+        }
+      } else {
+        acc->prior_data = acc->lamports ? acc->prior_owner : NULL;
+        acc->data       = own;
+        acc->_lazy      = FD_ACCDB_LAZY_NONE;
+      }
+      fd_exec_spec_acct_t * bnd = &tile->bind.acct[ s ];
+      bnd->key         = tile->key[ i ];
+      bnd->staged      = acc;
+      bnd->idx_in_txn  = -1;
+      bnd->lamports_lo = acc->lamports;
+      tile->bind.cnt   = s + 1U;
+      continue;
+    }
+
+    /* 4. Account modified on fork_id (not cached in WaveState): copy lock-free from accdb.
        For cross-block guess runs, fork_id is parent_bank's fork whose
        NAME_OWN low bits will clear once child_bank opens (and parent may
        still overwrite in place before freezing), so record it as an
        exact-content overlay witness! */
     if( !tile->is_own[ i ] ) continue;
     ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used, SPEC_COPY_ACCT_MAX_SZ );
-    if( FD_UNLIKELY( sz==ULONG_MAX ) ) return ULONG_MAX;
+    if( FD_UNLIKELY( sz==ULONG_MAX ) ) goto stage_fail;
     if( FD_UNLIKELY( is_guess ) ) {
       fd_acc_t const * acc = &tile->staged[ tile->bind.cnt-1U ];
-      if( FD_UNLIKELY( !ov_in_record( tile, i, tile->copy+used, acc->prior_lamports, acc->prior_executable, acc->prior_owner, acc->prior_data_len, 0U, UINT_MAX, 0U, 0UL ) ) ) return ULONG_MAX;
+      if( FD_UNLIKELY( !ov_in_record( tile, i, tile->copy+used, acc->prior_lamports, acc->prior_executable, acc->prior_owner, acc->prior_data_len, 0U, UINT_MAX, 0U, 0UL ) ) ) goto stage_fail;
     }
     used += fd_ulong_align_up( sz, 64UL );
   }
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; goto stage_fail; }
   tile->metrics.copied_bytes += used;
 
   __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
@@ -1639,10 +1698,15 @@ early_run_once( fd_exec_early_tile_t * tile,
   if( FD_LIKELY( out->accounts.is_setup ) ) {
     fd_accdb_release_ab( rt->accdb, rt->accounts.account_cnt, rt->accounts.account, rt->accounts.executable_cnt, rt->accounts.executable );
   }
+  if( FD_LIKELY( ws_mask ) ) fd_wavestate_unstage( rt->accdb );
   rt->accounts.account_cnt    = 0UL;
   rt->accounts.executable_cnt = 0UL;
   out->accounts.is_setup      = 0;
   return id;
+
+stage_fail:
+  if( FD_LIKELY( ws_mask ) ) fd_wavestate_unstage( rt->accdb );
+  return ULONG_MAX;
 }
 
 /* early_run is early_run_once, twice if need be. */

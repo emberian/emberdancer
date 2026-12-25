@@ -6,6 +6,7 @@
 #include "../../disco/fd_txn_p.h"
 #include "../../disco/store/fd_store.h" /* for fd_store_fec_t */
 #include "../../flamenco/accdb/fd_accdb.h"
+#include "../../flamenco/accdb/fd_wavestate.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../ballet/lthash/fd_lthash.h"
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
@@ -825,6 +826,13 @@ fd_sched_set_lthash_txn_writers_max( fd_sched_t * sched, ulong lthash_txn_writer
    should not use this. */
 void
 fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_max );
+
+/* fd_sched_set_wavestate attaches a WaveState instance to the scheduler:
+   blocks open/close their sliding window on it, transactions intern their
+   account keys at parse time, and out-of-band LtHash is deferred to
+   WaveState block-delta settlement at BLOCK_END. */
+void
+fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws );
 
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx );

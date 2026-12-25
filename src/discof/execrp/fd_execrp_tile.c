@@ -12,6 +12,7 @@
 #include "../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
 #include "../../flamenco/runtime/fd_exec_early.h"
+#include "../../flamenco/accdb/fd_wavestate.h"
 #include "../jit/fd_jit_tile.h"
 #include "../../flamenco/vm/fd_vm_trjitt.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
@@ -27,6 +28,7 @@
 #include "../../flamenco/events/fd_event_runtime.h"
 
 #include <time.h>
+#include <sys/mman.h>
 #include <linux/futex.h>
 #include "generated/fd_execrp_tile_seccomp.h"
 
@@ -71,10 +73,12 @@ struct fd_execrp_tile {
   fd_dump_proto_ctx_t * dump_proto_ctx;
   fd_txn_dump_ctx_t *   txn_dump_ctx;
 
-  fd_banks_t *    banks;
-  fd_bank_t *     bank;
-  fd_accdb_t *    accdb;
-  fd_txncache_t * txncache;
+  fd_banks_t *     banks;
+  fd_bank_t *      bank;
+  fd_accdb_t *     accdb;
+  fd_wavestate_t * ws;
+  void *           ws_stage;
+  fd_txncache_t *  txncache;
   fd_progcache_t  progcache[1];
   fd_bpf_frames_t * bpf_frames;
 
@@ -350,6 +354,9 @@ static void
 execute_txn( fd_execrp_tile_t *  ctx,
              fd_stem_context_t * stem,
              ulong               txn_idx ) {
+  if( FD_LIKELY( ctx->ws && txn_idx<ctx->ws->txn_max ) ) {
+    fd_wavestate_expect( ctx->accdb, fd_wavestate_txn( ctx->ws, txn_idx ) );
+  }
   if( FD_LIKELY( ctx->early ) ) fd_exec_early_execute( ctx->early, ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
   else                          fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
 
@@ -521,6 +528,97 @@ lthash_batch( fd_execrp_tile_t *     ctx,
   fd_accdb_release( ctx->accdb, cnt, acc );
 }
 
+/* lthash_delta_slice computes ADD(current) - SUB(baseline) for dirty
+   WaveState entries [dirty_lo, dirty_hi), skipping accounts whose
+   end-of-block state equals their pre-block baseline, hashing small
+   accounts directly from pinned WaveState lines, adopting REC_DIRTY
+   records into fd_accdb in parallel, and releasing baseline pins. */
+
+static void
+lthash_delta_slice( fd_execrp_tile_t *  ctx,
+                    fd_bank_t const *   bank,
+                    ulong               dirty_lo,
+                    ulong               dirty_hi,
+                    fd_lthash_value_t * sum ) {
+  fd_wavestate_t *       ws = ctx->ws;
+  fd_wavestate_dirty_t * dl = fd_wavestate_dirty( ws );
+
+  fd_lthash_value_t sub_sum[ 1 ];
+  fd_lthash_value_t add_sum[ 1 ];
+  fd_lthash_zero( sub_sum );
+  fd_lthash_zero( add_sum );
+
+  fd_acct_addr_t sub_fb[ LTHASH_ACQUIRE_MAX ];
+  fd_acct_addr_t add_fb[ LTHASH_ACQUIRE_MAX ];
+  ulong          chg   [ 64 ];
+
+  for( ulong base_k=dirty_lo; base_k<dirty_hi; base_k+=64UL ) {
+    ulong end_k   = fd_ulong_min( base_k+64UL, dirty_hi );
+    ulong chg_cnt = 0UL;
+
+    for( ulong k=base_k; k<end_k; k++ ) {
+      if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, &dl[ k ] ) ) {
+        fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, &dl[ k ] );
+        fd_wavestate_dirty_entry_release( ctx->accdb, &dl[ k ] );
+        fd_wavestate_metrics( ctx->accdb )->delta_skipped++;
+      } else {
+        chg[ chg_cnt++ ] = k;
+      }
+    }
+    if( !chg_cnt ) continue;
+
+    /* Pass 1: SUB pre-block baselines */
+    ulong sub_fb_cnt = 0UL;
+    for( ulong c=0UL; c<chg_cnt; c++ ) {
+      fd_wavestate_dirty_t const * d   = &dl[ chg[ c ] ];
+      fd_wavestate_rec_t const *   rec = fd_wavestate_rec( ws, d->rec );
+      if( FD_UNLIKELY( !d->base_lamports ) ) continue;
+      if( FD_LIKELY( d->base_data_len<=LTHASH_SMALL_MAX && ( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
+        uchar const * data = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL;
+        fd_lthash_adder_push_solana_account( ctx->lthash_adder, sub_sum, rec->key, data, d->base_data_len, d->base_lamports, d->base_executable, d->base_owner );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += d->base_data_len;
+      } else {
+        fd_memcpy( sub_fb[ sub_fb_cnt++ ].b, rec->key, 32UL );
+        if( FD_UNLIKELY( sub_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
+          lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
+          sub_fb_cnt = 0UL;
+        }
+      }
+    }
+    if( sub_fb_cnt ) lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
+    fd_lthash_adder_flush( ctx->lthash_adder, sub_sum );
+
+    /* Pass 2: flush REC_DIRTY, release baseline pins, ADD current state */
+    ulong add_fb_cnt = 0UL;
+    for( ulong c=0UL; c<chg_cnt; c++ ) {
+      fd_wavestate_dirty_t *     d   = &dl[ chg[ c ] ];
+      fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, d->rec );
+      fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
+      fd_wavestate_dirty_entry_release( ctx->accdb, d );
+      fd_wavestate_metrics( ctx->accdb )->delta_hashed++;
+      if( FD_UNLIKELY( !rec->lamports ) ) continue;
+      if( FD_LIKELY( rec->data_len<=LTHASH_SMALL_MAX && ( !rec->data_len || rec->line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
+        uchar const * data = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL;
+        fd_lthash_adder_push_solana_account( ctx->lthash_adder, add_sum, rec->key, data, rec->data_len, rec->lamports, (uchar)!!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ), rec->owner );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += rec->data_len;
+      } else {
+        fd_memcpy( add_fb[ add_fb_cnt++ ].b, rec->key, 32UL );
+        if( FD_UNLIKELY( add_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
+          lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
+          add_fb_cnt = 0UL;
+        }
+      }
+    }
+    if( add_fb_cnt ) lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
+    fd_lthash_adder_flush( ctx->lthash_adder, add_sum );
+  }
+
+  fd_lthash_sub( add_sum, sub_sum );
+  *sum = *add_sum;
+}
+
 static inline void
 after_credit( fd_execrp_tile_t *  ctx,
               fd_stem_context_t * stem,
@@ -533,6 +631,7 @@ after_credit( fd_execrp_tile_t *  ctx,
     ctx->bank = NULL;
   }
   if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
+  else if( FD_LIKELY( ctx->ws && fd_wavestate_work( ctx->accdb ) ) ) *charge_busy = 1;
   else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
@@ -634,20 +733,26 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         long  tick_start = fd_tickcount();
         ulong kind       = sig>>32;
         fd_execrp_lthash_msg_t * msg = fd_chunk_to_laddr( ctx->replay_in->mem, chunk );
-        FD_CHECK_CRIT( msg->cnt && msg->cnt<=FD_EXECRP_LTHASH_BATCH_MAX, "invalid lthash batch" );
         fd_bank_t * bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
         FD_TEST( bank );
-        fd_accdb_fork_id_t fork_id = kind==FD_EXECRP_TT_LTHASH_SUB ? bank->parent_accdb_fork_id : bank->accdb_fork_id;
-        FD_TEST( fork_id.val!=USHORT_MAX );
         fd_execrp_task_done_msg_t * out_msg = fd_chunk_to_laddr( ctx->execrp_replay_out->mem, ctx->execrp_replay_out->chunk );
         out_msg->bank_idx    = msg->bank_idx;
-        out_msg->lthash->cnt = msg->cnt;
         fd_lthash_value_t * sum = &ctx->result->lthash;
         fd_lthash_zero( sum );
-        for( ulong i=0UL; i<msg->cnt; i+=LTHASH_ACQUIRE_MAX ) {
-          lthash_batch( ctx, fork_id, msg->acct+i, fd_ulong_min( msg->cnt-i, LTHASH_ACQUIRE_MAX ), sum );
+        if( FD_LIKELY( kind==FD_EXECRP_TT_LTHASH_ADD && msg->cnt==0UL ) ) {
+          FD_CHECK_CRIT( ctx->ws && msg->dirty_lo<=msg->dirty_hi, "invalid wavestate lthash delta slice" );
+          out_msg->lthash->cnt = (ulong)( msg->dirty_hi - msg->dirty_lo );
+          lthash_delta_slice( ctx, bank, (ulong)msg->dirty_lo, (ulong)msg->dirty_hi, sum );
+        } else {
+          FD_CHECK_CRIT( msg->cnt && msg->cnt<=FD_EXECRP_LTHASH_BATCH_MAX, "invalid lthash batch" );
+          fd_accdb_fork_id_t fork_id = kind==FD_EXECRP_TT_LTHASH_SUB ? bank->parent_accdb_fork_id : bank->accdb_fork_id;
+          FD_TEST( fork_id.val!=USHORT_MAX );
+          out_msg->lthash->cnt = msg->cnt;
+          for( ulong i=0UL; i<msg->cnt; i+=LTHASH_ACQUIRE_MAX ) {
+            lthash_batch( ctx, fork_id, msg->acct+i, fd_ulong_min( msg->cnt-i, LTHASH_ACQUIRE_MAX ), sum );
+          }
+          fd_lthash_adder_flush( ctx->lthash_adder, sum );
         }
-        fd_lthash_adder_flush( ctx->lthash_adder, sum );
         out_msg->lthash->slot       = bank->f.slot;
         out_msg->lthash->tick_start = tick_start;
         out_msg->lthash->tick_end   = fd_tickcount();
@@ -685,6 +790,16 @@ privileged_init( fd_topo_t const *      topo,
   if( FD_LIKELY( early_obj_id!=ULONG_MAX ) ) {
     ctx->early = fd_exec_early_tile_new( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), tile->kind_id );
     if( FD_UNLIKELY( !ctx->early ) ) FD_LOG_ERR(( "no address space for early runs" ));
+  }
+
+  ctx->ws       = NULL;
+  ctx->ws_stage = NULL;
+  ulong ws_obj_id = fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX );
+  if( FD_LIKELY( ws_obj_id!=ULONG_MAX ) ) {
+    ctx->ws = fd_wavestate_join( fd_topo_obj_laddr( topo, ws_obj_id ) );
+    FD_TEST( ctx->ws );
+    ctx->ws_stage = mmap( NULL, FD_WAVESTATE_STAGE_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
+    FD_TEST( ctx->ws_stage!=MAP_FAILED );
   }
 
   ctx->fission = NULL;
@@ -783,6 +898,10 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_sleep_t * accdb_sleep = topo->sleep_obj_id!=ULONG_MAX ? fd_sleep_join( fd_topo_obj_laddr( topo, topo->sleep_obj_id ) ) : NULL;
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, 0UL, NULL, accdb_sleep, fd_topo_find_tile( topo, "accdb", 0UL ), 0 ) );
   FD_TEST( ctx->accdb );
+  if( FD_LIKELY( ctx->ws ) ) {
+    fd_wavestate_attach( ctx->accdb, ctx->ws );
+    fd_wavestate_set_stage( ctx->accdb, ctx->ws_stage, 0 );
+  }
 
   /* First find and setup the in-link from replay to exec. */
   ctx->replay_in->idx = fd_topo_find_tile_in_link( topo, tile, "replay_execrp", ctx->tile_idx );

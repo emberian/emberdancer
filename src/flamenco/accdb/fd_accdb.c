@@ -3559,7 +3559,7 @@ acquire_inner( fd_accdb_t *             accdb,
   int          writable[ ACQUIRE_MAX ];  /* only for accounts falling back to db */
   ulong        stage_cnt = 0UL;
   ulong        db_cnt    = 0UL;
-  int          mode      = found ? accdb->ws_open : ws_enter( accdb, fork_id );
+  int          mode      = ( found && accdb->ws_open ) ? ( accdb->ws_cur.fork==fork_id.val ? 1 : 2 ) : ws_enter( accdb, fork_id );
   int          look      = !found;
   uint         acc     [ ACQUIRE_MAX ];
   uint         map_idx [ ACQUIRE_MAX ];
@@ -4205,13 +4205,41 @@ ws_dirty_record( fd_accdb_t *         accdb,
   d->settled         = 0;
   if( rec->lamports ) fd_memcpy( d->base_owner, rec->owner, 32UL );
   else                memset   ( d->base_owner, 0,          32UL );
-  if( d->base_data_len ) {
-    if( FD_LIKELY( rec->line!=FD_WAVESTATE_REC_NOLINE && ws_pin_add( accdb, rec->line ) ) ) {
-      d->base_line = rec->line;
-    } else {
-      d->base_line = FD_WAVESTATE_REC_NOLINE;
-      FD_VOLATILE( ws->dirty_overflow ) = 1U;
-    }
+  if( d->base_data_len && rec->line!=FD_WAVESTATE_REC_NOLINE && ws_pin_add( accdb, rec->line ) ) {
+    d->base_line = rec->line;
+  } else {
+    d->base_line = FD_WAVESTATE_REC_NOLINE;
+  }
+  rec->dirty_step   = cur.step;
+  rec->dirty_idx    = (uint)idx;
+  rec->dirty_chunks = 0UL;
+}
+
+static void
+ws_dirty_record_from_acc( fd_accdb_t *         accdb,
+                          uint                 r,
+                          fd_wavestate_rec_t * rec,
+                          fd_wavestate_cur_t   cur,
+                          fd_acc_t const *     a ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_LIKELY( rec->dirty_step==cur.step ) ) return;
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( ws->dirty_overflow ) ) ) return;
+  ulong idx = FD_ATOMIC_FETCH_AND_ADD( &ws->dirty_cnt, 1UL );
+  if( FD_UNLIKELY( idx>=FD_WAVESTATE_DIRTY_MAX ) ) {
+    FD_VOLATILE( ws->dirty_overflow ) = 1U;
+    return;
+  }
+  fd_wavestate_dirty_t * d = &fd_wavestate_dirty( ws )[ idx ];
+  d->rec             = r;
+  d->base_lamports   = a->prior_lamports;
+  d->base_data_len   = a->prior_lamports ? (uint)a->prior_data_len : 0U;
+  d->base_executable = a->prior_lamports ? (uchar)!!a->prior_executable : 0;
+  d->settled         = 0;
+  if( a->prior_lamports ) fd_memcpy( d->base_owner, a->prior_owner, 32UL );
+  else                    memset   ( d->base_owner, 0,              32UL );
+  if( d->base_data_len && d->base_data_len<=FD_WAVESTATE_STORE_MAX &&
+      a->_cidx!=FD_ACCDB_ACC_CIDX_INVAL && ws_pin_add( accdb, a->_cidx ) ) {
+    d->base_line = a->_cidx;
   } else {
     d->base_line = FD_WAVESTATE_REC_NOLINE;
   }
@@ -4221,10 +4249,10 @@ ws_dirty_record( fd_accdb_t *         accdb,
 }
 
 /* ws_hold coordinates a direct fd_accdb commit (a->_rec==REC_NULL) with
-   any WaveState record for key on the active fork.  Returns:
-     1  rec locked (out_rec/out_ver set); caller must call ws_commit
-     0  not in WaveState or not active fork
-    -1  concurrent fill holds rec->ver; VER_REDO was set so fill retries */
+   WaveState on the active fork.  Interns key if needed and acquires
+   rec->ver LOCK (setting VER_REDO if a concurrent fill holds LOCK and
+   waiting for it to yield) so every commit on cur.fork is captured in
+   ws->dirty[].  Returns 1 if rec is locked, 0 if not on active fork. */
 
 static int
 ws_hold( fd_accdb_t *  accdb,
@@ -4236,16 +4264,21 @@ ws_hold( fd_accdb_t *  accdb,
   if( FD_LIKELY( !ws ) ) return 0;
   if( FD_UNLIKELY( accdb->ws_open!=1 || accdb->ws_cur.fork!=fork_val ) ) return 0;
   uint r = fd_wavestate_find( ws, key );
-  if( FD_LIKELY( r==FD_WAVESTATE_REC_NULL ) ) return 0;
+  if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) {
+    r = fd_wavestate_make( ws, key, accdb->ws_metrics );
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) {
+      FD_VOLATILE( ws->dirty_overflow ) = 1U;
+      return 0;
+    }
+  }
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
   for(;;) {
     ulong v = FD_VOLATILE_CONST( rec->ver );
     if( FD_UNLIKELY( v & FD_WAVESTATE_VER_LOCK ) ) {
-      if( v & FD_WAVESTATE_VER_REDO ) { accdb->ws_metrics->commit_redo++; return -1; }
-      if( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_REDO )==v ) {
-        accdb->ws_metrics->commit_redo++;
-        return -1;
+      if( !( v & FD_WAVESTATE_VER_REDO ) ) {
+        if( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_REDO )==v ) accdb->ws_metrics->commit_redo++;
       }
+      FD_SPIN_PAUSE();
       continue;
     }
     if( FD_LIKELY( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_LOCK )==v ) ) {
@@ -4265,31 +4298,31 @@ ws_commit( fd_accdb_t *     accdb,
   fd_wavestate_t *     ws  = accdb->ws;
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
   fd_wavestate_cur_t   cur = accdb->ws_cur;
-  if( FD_LIKELY( rec->era==cur.era ) ) {
-    ws_dirty_record( accdb, r, rec, cur );
-    int was_dirty = !!( rec->flags & FD_WAVESTATE_REC_DIRTY );
-    uchar pd_bit  = ( rec->step==cur.step ? ( rec->flags & FD_WAVESTATE_REC_PD_WRITE ) : 0 )
-                  | ( a->pd_write ? FD_WAVESTATE_REC_PD_WRITE : 0 );
-    rec->lamports = a->lamports;
-    rec->data_len = a->lamports ? (uint)a->data_len : 0U;
-    if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
-    else              memset   ( rec->owner, 0,        32UL );
-    rec->flags    = ( a->lamports && a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit;
-    rec->step     = cur.step;
-    rec->kind     = ws_kind( a->lamports, a->owner, a->data, a->data_len );
-    rec->pd       = rec->kind==FD_WAVESTATE_KIND_PROGRAM
-                  ? fd_wavestate_make( ws, a->data+4UL, accdb->ws_metrics )
-                  : FD_WAVESTATE_REC_NULL;
-    rec->dirty_chunks = ~0UL;
-    uint new_line = FD_WAVESTATE_REC_NOLINE;
-    if( a->lamports && a->data_len && a->data_len<=FD_WAVESTATE_STORE_MAX &&
-        line!=FD_ACCDB_ACC_CIDX_INVAL && ws_pin_add( accdb, line ) ) {
-      new_line = line;
-    }
-    ws_pin_replace( accdb, rec, new_line );
-    if( FD_UNLIKELY( was_dirty ) ) ws->going[ accdb->join_idx ].stored++;
-    accdb->ws_metrics->commit_kept++;
+  if( FD_LIKELY( rec->era==cur.era ) ) ws_dirty_record( accdb, r, rec, cur );
+  else                                 ws_dirty_record_from_acc( accdb, r, rec, cur, a );
+  int was_dirty = ( rec->era==cur.era ) && !!( rec->flags & FD_WAVESTATE_REC_DIRTY );
+  uchar pd_bit  = ( rec->era==cur.era && rec->step==cur.step ? ( rec->flags & FD_WAVESTATE_REC_PD_WRITE ) : 0 )
+                | ( a->pd_write ? FD_WAVESTATE_REC_PD_WRITE : 0 );
+  rec->lamports = a->lamports;
+  rec->data_len = a->lamports ? (uint)a->data_len : 0U;
+  if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
+  else              memset   ( rec->owner, 0,        32UL );
+  rec->flags    = ( a->lamports && a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit;
+  rec->step     = cur.step;
+  rec->era      = cur.era;
+  rec->kind     = ws_kind( a->lamports, a->owner, a->data, a->data_len );
+  rec->pd       = rec->kind==FD_WAVESTATE_KIND_PROGRAM
+                ? fd_wavestate_make( ws, a->data+4UL, accdb->ws_metrics )
+                : FD_WAVESTATE_REC_NULL;
+  rec->dirty_chunks = ~0UL;
+  uint new_line = FD_WAVESTATE_REC_NOLINE;
+  if( a->lamports && a->data_len && a->data_len<=FD_WAVESTATE_STORE_MAX &&
+      line!=FD_ACCDB_ACC_CIDX_INVAL && ws_pin_add( accdb, line ) ) {
+    new_line = line;
   }
+  ws_pin_replace( accdb, rec, new_line );
+  if( FD_UNLIKELY( was_dirty ) ) ws->going[ accdb->join_idx ].stored++;
+  accdb->ws_metrics->commit_kept++;
   ws_unlock( rec, v );
 }
 
@@ -4982,11 +5015,14 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
                      uchar *            out_data,
                      ulong *            out_data_len ) {
   /* Zero-flush WaveState fast path: read immutable pinned cache line
-     directly without settling REC_DIRTY records back to fd_accdb. */
+     directly on the active fork (ws_mode==1) without settling REC_DIRTY
+     records back to fd_accdb.  Non-active forks (including parent forks)
+     fall through to fd_accdb so fork-specific own-version bits remain
+     exact even across linear step advances. */
   if( FD_LIKELY( accdb->ws ) ) {
     int ws_was_open = accdb->ws_open;
     int ws_mode     = ws_enter( accdb, fork_id );
-    if( FD_LIKELY( ws_mode ) ) {
+    if( FD_LIKELY( ws_mode==1 ) ) {
       fd_wavestate_t *   ws  = accdb->ws;
       fd_wavestate_cur_t cur = accdb->ws_cur;
       uint               r   = fd_wavestate_find( ws, pubkey );
@@ -5011,7 +5047,6 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
           FD_COMPILER_MFENCE();
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
           if( FD_UNLIKELY( era!=cur.era ) ) break;
-          if( FD_UNLIKELY( ws_mode==2 && step==cur.step ) ) break;
           if( FD_UNLIKELY( lamports && data_len && line==FD_WAVESTATE_REC_NOLINE ) ) break;
           if( FD_UNLIKELY( lamports && data_len>data_max ) ) {
             *out_name       = FD_ACCDB_NAME_NONE;
@@ -5028,7 +5063,7 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
             accdb->metrics->bytes_copied += data_len;
           }
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
-          int own = ( ws_mode==1 && step==cur.step );
+          int own = ( step==cur.step );
           *out_name       = ( !lamports && !own ) ? FD_ACCDB_NAME_NONE : fd_wavestate_name_of( r, v );
           *out_lamports   = lamports;
           *out_executable = lamports ? !!( flags & FD_WAVESTATE_REC_EXECUTABLE ) : 0;
@@ -5038,8 +5073,8 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
           return 1;
         }
       }
-      if( !ws_was_open ) ws_exit( accdb );
     }
+    if( ws_mode && !ws_was_open ) ws_exit( accdb );
   }
 
   /* The epoch keeps the accmeta and its record alive */
@@ -5330,7 +5365,7 @@ batch_meta( fd_accdb_t *        accdb,
     ulong n       = fd_ulong_min( cnt-off, FD_ACCDB_MAX_ACQUIRE_CNT );
     ulong db_need = 0UL;
 
-    if( FD_LIKELY( ws_mode ) ) {
+    if( FD_LIKELY( ws_mode==1 ) ) {
       fd_wavestate_t *   ws  = accdb->ws;
       fd_wavestate_cur_t cur = accdb->ws_cur;
       for( ulong i=0UL; i<n; i++ ) {
@@ -5350,9 +5385,8 @@ batch_meta( fd_accdb_t *        accdb,
           FD_COMPILER_MFENCE();
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
           if( FD_LIKELY( era==cur.era &&
-                         ( ws_mode==1 || step!=cur.step ) &&
                          ( !lamports || !data_len || line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
-            int   own  = ( ws_mode==1 && step==cur.step );
+            int   own  = ( step==cur.step );
             ulong name = ( !lamports && !own ) ? FD_ACCDB_NAME_NONE : fd_wavestate_name_of( r, v );
             if( out_lamports ) out_lamports[ off+i ] = lamports;
             if( out_data_len ) out_data_len[ off+i ] = data_len;
@@ -6434,7 +6468,7 @@ static int
 ws_sweep( fd_accdb_t * accdb ) {
   fd_wavestate_t * ws = accdb->ws;
   ulong init = fd_ulong_min( FD_VOLATILE_CONST( ws->rec_init ), ws->rec_max );
-  if( FD_LIKELY( init<ws->rec_max/2UL && FD_VOLATILE_CONST( ws->free_cnt )>ws->rec_max/8UL ) ) return 0;
+  if( FD_LIKELY( init<ws->rec_max/2UL || FD_VOLATILE_CONST( ws->free_cnt )>ws->rec_max/8UL ) ) return 0;
   if( FD_ATOMIC_CAS( &ws->sweeping, 0U, 1U )!=0U ) return 0;
 
   int                dropped = 0;
@@ -6453,8 +6487,11 @@ ws_sweep( fd_accdb_t * accdb ) {
     if( v & FD_WAVESTATE_VER_LOCK ) continue;
     if( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_LOCK )!=v ) continue;
     v |= FD_WAVESTATE_VER_LOCK;
-    if( FD_VOLATILE_CONST( use[ r ] )!=u ) { ws_unlock_keep_ver( rec, v ); continue; }
     if( ( rec->flags & FD_WAVESTATE_REC_DIRTY ) && rec->era==cur.era && cur.fork!=USHORT_MAX ) {
+      ws_unlock_keep_ver( rec, v );
+      continue;
+    }
+    if( FD_ATOMIC_CAS( &use[ r ], u, FD_WAVESTATE_USE_GONE )!=u ) {
       ws_unlock_keep_ver( rec, v );
       continue;
     }
@@ -6646,7 +6683,7 @@ fd_wavestate_stage_batch( fd_accdb_t *               accdb,
 
     uchar * ldata = cand_line[ i ]!=FD_WAVESTATE_REC_NOLINE
                   ? (uchar *)( line_at( accdb, cand_line[ i ] )+1UL ) : NULL;
-    a->prior_data  = ldata;
+    a->prior_data  = ldata ? ldata : lamports ? a->prior_owner : NULL;
     a->_own        = own_base ? ( own_base + i*own_stride ) : NULL;
     if( ldata && a->_own ) {
       a->data  = ldata;
@@ -6750,6 +6787,22 @@ fd_wavestate_dirty_entry_release( fd_accdb_t *           accdb,
       ws_pin_sub( accdb, d->base_line );
     }
   }
+}
+
+void
+fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
+                                fd_accdb_fork_id_t           fork_id,
+                                fd_wavestate_dirty_t const * d ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return;
+  fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, d->rec );
+  if( FD_LIKELY( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) ) return;
+  int ws_was_open = accdb->ws_open;
+  if( FD_LIKELY( ws_enter( accdb, fork_id )==1 ) ) {
+    ws_flush( accdb, d->rec, accdb->ws_cur );
+  }
+  if( !ws_was_open ) ws_exit( accdb );
+  if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
 }
 
 uchar const *

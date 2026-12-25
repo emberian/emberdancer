@@ -65,6 +65,10 @@ fd_topo_obj_t *
 setup_topo_exec_early( fd_topo_t *         topo,
                        fd_config_t const * config );
 
+fd_topo_obj_t *
+setup_topo_wavestate( fd_topo_t *         topo,
+                      fd_config_t const * config );
+
 /* Smallest program_cache_size that setup_topo_progcache accepts: a huge-page
    multiple that is locked exactly.  0 if txn_max is invalid. */
 ulong

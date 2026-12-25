@@ -270,7 +270,7 @@ fd_wavestate_unlink( fd_wavestate_t * ws,
   }
   fd_racesan_hook( "wavestate_unlink:post" );
   FD_COMPILER_MFENCE();
-  FD_ATOMIC_XCHG( &rec->ver, ver + FD_WAVESTATE_VER_ONE );
+  FD_ATOMIC_XCHG( &rec->ver, ( ver & ~(FD_WAVESTATE_VER_LOCK | FD_WAVESTATE_VER_REDO) ) + FD_WAVESTATE_VER_ONE );
   ws_rec_free( ws, r );
 }
 
