@@ -357,6 +357,30 @@ FD_UNIT_TEST( use_holds ) {
   fd_progcache_rec_t * e = USE( 1, next );
   FD_TEST( e && d->lock.value==0 && e->lock.value==1 );
   fd_progcache_unuse( cache, e );
+
+  /* Unsupported progdata_ro fails cleanly without evicting the held record */
+  test_account_t bad_acc;
+  test_account_init( &bad_acc, &key[ 1 ], &fd_solana_system_program_id, 0, valid_program_data, 8UL );
+  FD_TEST( !fd_progcache_use( cache, next, &key[ 1 ], &load_env, bad_acc.entry ) );
+  FD_TEST( e->lock.value==1 );
+
+  /* Upgradeable v3 program redeployed with a newer deploy_slot replaces
+     the held record and drops the old record's read lock */
+  static uchar   v3_buf1[ 65536 ], v3_buf2[ 65536 ];
+  fd_pubkey_t    v3_key = test_key( 777UL );
+  test_account_t v3_pd1, v3_pd2;
+  test_account_init_v3_data( &v3_pd1, v3_buf1, sizeof(v3_buf1), &v3_key, valid_program_data, valid_program_data_sz, 10UL );
+  test_account_init_v3_data( &v3_pd2, v3_buf2, sizeof(v3_buf2), &v3_key, valid_program_data, valid_program_data_sz, 11UL );
+  fd_progcache_rec_t * r1 = fd_progcache_use( cache, next, &v3_key, &load_env, v3_pd1.entry );
+  FD_TEST( r1 && r1->deploy_slot==10UL && r1->lock.value==1 );
+  fd_progcache_unuse( cache, r1 );
+  FD_TEST( r1->lock.value==1 );
+  fd_progcache_fork_id_t next2 = fd_progcache_attach_child( cache->join, next );
+  FD_TEST( fd_progcache_use( cache, next2, &v3_key, &load_env, v3_pd1.entry )==r1 );
+  fd_progcache_unuse( cache, r1 );
+  fd_progcache_rec_t * r2 = fd_progcache_use( cache, next2, &v3_key, &load_env, v3_pd2.entry );
+  FD_TEST( r2 && r2!=r1 && r2->deploy_slot==11UL && r1->lock.value==0 && r2->lock.value==1 );
+  fd_progcache_unuse( cache, r2 );
 # undef USE
 
   fd_progcache_unhold( cache );

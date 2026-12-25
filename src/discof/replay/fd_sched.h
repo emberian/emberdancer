@@ -778,6 +778,13 @@ void
 fd_sched_set_avoid( fd_sched_t *  sched,
                     ulong const * avoid );
 
+/* fd_sched_set_idle names a word updated by the scheduler with the
+   bitset of completely idle exec tiles (bit i: tile i has no in-flight
+   task of any kind).  NULL, the default, for none. */
+void
+fd_sched_set_idle( fd_sched_t * sched,
+                   ulong *      idle );
+
 /* fd_sched_set_parsed makes the scheduler tell of every transaction as
    it is parsed, in the order of the block.  resolved is 0 if its lookup
    tables did not resolve (yet).  NULL, the default, for not at all. */

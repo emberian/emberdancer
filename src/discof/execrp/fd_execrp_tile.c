@@ -528,6 +528,10 @@ after_credit( fd_execrp_tile_t *  ctx,
               int *               charge_busy ) {
   (void)opt_poll_in;
   fd_vm_trjitt_flush();
+  if( FD_UNLIKELY( ctx->bank && FD_VOLATILE_CONST( ctx->bank->state )!=FD_BANK_STATE_REPLAYABLE ) ) {
+    fd_progcache_unhold( ctx->progcache );
+    ctx->bank = NULL;
+  }
   if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
   else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );

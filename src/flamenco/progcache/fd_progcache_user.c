@@ -655,14 +655,20 @@ fd_progcache_use( fd_progcache_t *           cache,
     cache->held_fork = fork_id;
   }
 
+  fd_prog_info_t info[1];
+  if( FD_UNLIKELY( !fd_prog_info( info, progdata_ro ) ) ) {
+    fd_progcache_load_fork( cache, fork_id );
+    cache->metrics->lookup_cnt++;
+    return NULL;
+  }
+
   /* The read lock keeps the record what it was when it was found: this
      program, loaded for these features from this deployment, on the
      fork's lineage. */
   fd_progcache_held_t * h = fd_progcache_held( cache, prog_addr );
-  fd_prog_info_t        info[1];
   if( FD_LIKELY( h->rec && h->fork_id==fork_id && fd_pubkey_eq( &h->rec->pair.prog, prog_addr ) &&
                  h->rec->feature_slot==env->feature_slot &&
-                 fd_prog_info( info, progdata_ro ) && h->rec->deploy_slot==info->deploy_slot ) ) {
+                 h->rec->deploy_slot==info->deploy_slot ) ) {
     h->use++;
     cache->metrics->lookup_cnt++;
     cache->metrics->hit_cnt++;

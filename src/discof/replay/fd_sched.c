@@ -713,6 +713,7 @@ struct fd_sched {
   fd_sched_parsed_fn_t      parsed;
   void *                    parsed_ctx;
   ulong const *             avoid;
+  ulong *                   idle;
   txn_bitset_t          exec_done_set[ txn_bitset_word_cnt ];      /* Indexed by txn_idx. */
   txn_bitset_t          sigverify_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
   txn_bitset_t          poh_mixin_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
@@ -1185,6 +1186,22 @@ pick_tile( fd_sched_t const * sched,
            ulong              ready ) {
   ulong good = sched->avoid ? ready & ~FD_VOLATILE_CONST( *sched->avoid ) : ready;
   return fd_ulong_find_lsb( good ? good : ready );
+}
+
+static inline int
+pick_tile_msb( fd_sched_t const * sched,
+               ulong              ready ) {
+  ulong good = sched->avoid ? ready & ~FD_VOLATILE_CONST( *sched->avoid ) : ready;
+  return fd_ulong_find_msb( good ? good : ready );
+}
+
+static inline void
+sync_idle( fd_sched_t const * sched ) {
+  if( FD_LIKELY( sched->idle ) ) {
+    FD_VOLATILE( *sched->idle ) = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] &
+                                  sched->footer_ready_bitset[ 0 ]    & sched->lthash_ready_bitset[ 0 ] &
+                                  sched->txn_exec_ready_bitset[ 0 ];
+  }
 }
 
 /* How many idle exec tiles a poll leaves free for the critical path
@@ -2106,7 +2123,7 @@ lthash_dispatch_sub( fd_sched_t *       sched,
   if( FD_UNLIKELY( !block->sub_queued_cnt ) ) return 0;
   if( FD_UNLIKELY( fd_ulong_popcnt( ready_bitset )<=threshold ) ) return 0;
 
-  int   exec_tile_idx = fd_ulong_find_msb( ready_bitset );
+  int   exec_tile_idx = pick_tile_msb( sched, ready_bitset );
   ulong lane          = block->staging_lane;
   fd_sched_lthash_batch_t * batch = sched->lthash_inflight+exec_tile_idx;
   lthash_batch_init( block, batch, bank_idx, FD_SCHED_TT_LTHASH_SUB );
@@ -2173,7 +2190,7 @@ lthash_speculate( fd_sched_t *       sched,
   if( FD_LIKELY( idx==ptxn_idx ) ) {
     fd_sched_lthash_entry_t * e = lthash_surface( sched, block, bank_idx, idx );
     FD_TEST( e );
-    lthash_dispatch_one_add( sched, block, bank_idx, e, idx, fd_ulong_find_msb( ready_bitset ), out );
+    lthash_dispatch_one_add( sched, block, bank_idx, e, idx, pick_tile_msb( sched, ready_bitset ), out );
     return 1;
   }
   if( FD_UNLIKELY( idx ) ) FD_LOG_CRIT(( "invariant violation: fd_rdisp_get_next_ready returned 0x%lx instead of pseudo transaction 0x%lx of block %lu:%lu", idx, ptxn_idx, block->slot, bank_idx ));
@@ -2531,6 +2548,7 @@ fd_sched_footer_dispatch( fd_sched_t * sched,
     block->footer_in_flight_cnt++;
   }
   sched->footer_ready_bitset[ 0 ] &= ~claimed;
+  sync_idle( sched );
   return claimed;
 }
 
@@ -2870,7 +2888,7 @@ cert_dispatch( fd_sched_t *       sched,
                fd_sched_task_t *  out ) {
   if( FD_LIKELY( !block->footer_seen || block->cert_next>=block->cert_cnt || block->block_end_signaled ) ) return 0;
   if( FD_UNLIKELY( (ulong)fd_ulong_popcnt( ready_bitset )<=(ulong)reserve ) ) return 0;
-  int t = fd_ulong_find_msb( ready_bitset );
+  int t = pick_tile_msb( sched, ready_bitset );
   sched->footer_ready_bitset[ 0 ] = fd_ulong_clear_bit( sched->footer_ready_bitset[ 0 ], t );
   sched->tile_to_bank_idx[ t ]    = bank_idx;
   block->footer_in_flight_cnt++;
@@ -3063,8 +3081,8 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
 
   /* Transactions, PoH and sigverify take the lowest idle tile.  LtHash
      batches take the highest. */
-  ulong exec_tile_idx0 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)pick_tile( sched, exec_fully_ready_bitset ), ULONG_MAX );
-  ulong exec_tile_idx1 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)fd_ulong_find_msb( exec_fully_ready_bitset ), ULONG_MAX );
+  ulong exec_tile_idx0 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)pick_tile    ( sched, exec_fully_ready_bitset ), ULONG_MAX );
+  ulong exec_tile_idx1 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)pick_tile_msb( sched, exec_fully_ready_bitset ), ULONG_MAX );
   ulong idle_cnt       = (ulong)fd_ulong_popcnt( exec_fully_ready_bitset );
 
   /* Every task but a transaction leaves reserve tiles idle, a hash
@@ -3438,6 +3456,7 @@ ulong
 fd_sched_task_next_ready( fd_sched_t * sched, fd_sched_task_t * out ) {
   ulong bank_idx = sched->active_bank_idx;
   ulong ret      = task_next_ready( sched, out, 1 );
+  if( ret ) sync_idle( sched );
   if( FD_LIKELY( bank_idx!=ULONG_MAX ) ) slot_state_eval( sched, block_pool_ele( sched, bank_idx ) );
   return ret;
 }
@@ -3552,6 +3571,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
         sched->chain_open = fd_ulong_clear_bit( sched->chain_open, exec_tile_idx );
         block->txn_exec_in_flight_cnt--;
         sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx );
+        sync_idle( sched );
       }
       sched->metrics->txn_exec_done_cnt++;
       txn_bitset_insert( sched->exec_done_set, txn_idx );
@@ -3595,6 +3615,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       block->sigverify_task_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->sigverify_ready_bitset[ 0 ], exec_tile_idx ) );
       sched->sigverify_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->sigverify_ready_bitset[ 0 ], exec_tile_idx );
+      sync_idle( sched );
       long now = fd_tickcount();
       for( ulong i=0UL; i<task->cnt; i++ ) {
         ulong sv_txn_idx = task->txn_idx[ i ];
@@ -3622,6 +3643,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       block->poh_hashing_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->poh_ready_bitset[ 0 ], exec_tile_idx ) );
       sched->poh_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->poh_ready_bitset[ 0 ], exec_tile_idx );
+      sync_idle( sched );
       fd_execrp_poh_hash_done_msg_t * msg = fd_type_pun( data );
       FD_TEST( msg->cnt && msg->cnt<=FD_EXECRP_POH_PARA );
       fd_sched_poh_hash_t const * task = sched->poh_inflight+exec_tile_idx;
@@ -3654,6 +3676,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       block->footer_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->footer_ready_bitset[ 0 ], exec_tile_idx ) );
       sched->footer_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->footer_ready_bitset[ 0 ], exec_tile_idx );
+      sync_idle( sched );
       if( FD_UNLIKELY( block_is_done( block ) ) ) slot_state_close( sched, block );
       break;
     }
@@ -3731,6 +3754,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
       block->lthash_in_flight_cnt--;
       FD_TEST( !fd_ulong_extract_bit( sched->lthash_ready_bitset[ 0 ], exec_tile_idx ) );
       sched->lthash_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->lthash_ready_bitset[ 0 ], exec_tile_idx );
+      sync_idle( sched );
       break;
     }
   }
@@ -4057,6 +4081,14 @@ fd_sched_set_avoid( fd_sched_t *  sched,
                     ulong const * avoid ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->avoid = avoid;
+}
+
+void
+fd_sched_set_idle( fd_sched_t * sched,
+                   ulong *      idle ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->idle = idle;
+  sync_idle( sched );
 }
 
 void

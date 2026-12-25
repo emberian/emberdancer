@@ -2241,6 +2241,7 @@ replay_block_finalize( fd_replay_tile_t *  ctx,
       bank->refcnt++;
 
       task_timing_start( ctx, t, bank->idx, FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_VOTE_REWARDS, 1UL, NULL, 0UL, 0U );
+      if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, t );
       fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_REWARDS<<32) | t, exec_out->chunk, sizeof(fd_execrp_rewards_msg_t), 0UL, 0UL, 0UL );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*msg), exec_out->chunk0, exec_out->wmark );
     }
@@ -3186,7 +3187,14 @@ dispatch_task( fd_replay_tile_t *  ctx,
       fd_replay_out_link_t *     exec_out = &ctx->exec_out[ exec->exec_idx ];
       fd_execrp_txn_exec_msg_t * exec_msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
       exec_msg->bank_idx = exec->bank_idx;
-      if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, exec->exec_idx );
+      if( FD_LIKELY( ctx->early ) ) {
+        fd_execrp_chain_t const * ch = &ctx->execrp_chain[ exec->exec_idx ];
+        fd_exec_early_dispatched( ctx->early, exec->bank_idx, ch->ele[ 0 ].index_in_slot );
+        for( ulong i=1UL; i<cnt; i++ ) {
+          if( FD_UNLIKELY( ch->ele[ i ].on_path ) ) fd_exec_early_dispatched( ctx->early, exec->bank_idx, ch->ele[ i ].index_in_slot );
+        }
+        fd_exec_early_stop( ctx->early, exec->exec_idx );
+      }
       fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32) | exec->exec_idx, exec_out->chunk, sizeof(*exec_msg), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*exec_msg), exec_out->chunk0, exec_out->wmark );
       break;
@@ -5466,6 +5474,7 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_TEST( (ctx->early = fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) )) );
     fd_sched_set_parsed( ctx->sched, early_parsed, ctx->early );
     fd_sched_set_avoid ( ctx->sched, fd_exec_early_running( ctx->early ) );
+    fd_sched_set_idle  ( ctx->sched, fd_exec_early_idle   ( ctx->early ) );
   }
   ulong fission_obj_id = fd_pod_query_ulong( topo->props, "fission", ULONG_MAX );
   ctx->fission = NULL;

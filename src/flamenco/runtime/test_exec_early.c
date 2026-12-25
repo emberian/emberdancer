@@ -243,9 +243,11 @@ test_twice( void ) {
   ulong payer_now;
   FD_TEST( result_holds( g_mini->runtime->accdb, bank->accdb_fork_id, r, &payer_now )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
 
+  ulong dup0 = T->metrics.stale_dup;
   fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 1UL };
   g_out.err.is_committable = 1;
   FD_TEST( !fd_exec_early_execute( T, g_mini->runtime, bank, &in, &g_out ) );
+  FD_TEST( T->metrics.stale_dup==dup0+1UL );
   FD_TEST( !g_out.err.is_committable && g_out.err.txn_err==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
   fd_runtime_cancel_txn( g_mini->runtime, bank, &in, &g_out );
   fd_exec_early_committed( T, g_mini->runtime );
@@ -295,12 +297,79 @@ test_late( void ) {
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
-  FD_TEST( !find_new( b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN );
-  FD_TEST( find_new( b )==ULONG_MAX );
+  FD_TEST( !find_new( 1UL, b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
+  FD_TEST( find_new( 1UL, b )==ULONG_MAX );
+  early->running = 2UL;
+  H->shm->stop   = 0U;
   ulong before = T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ];
   FD_TEST( !turn( T, bank, 0UL ) );
+  FD_TEST( H->shm->stop==1U ); /* turn arriving on ENT_RUN_AT(1) immediately stops tile 1 */
+  early->running = 0UL;
   FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ]==before+1UL && b->ent[ 0 ].state==ENT_TURN );
   FD_TEST( !poll( H ) );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* Suspect checks that still hold do not skip find_new, and ENT_DONE /
+   ENT_SKIP stragglers do not blind the 64-slot lookahead window. */
+static void
+test_window_and_suspect_fallthrough( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+
+  /* tx 0 moves fee payer 0 -> 1; tx 1 moves 0 -> 2 (still holds via
+     payer balance move!); tx 2 moves 3 -> 4 (not yet run early).
+     After tx 0 commits, tx 1 is suspect & still holds: a single poll(H)
+     must BOTH re-verify tx 1 AND run tx 2 via find_new! */
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, 1000000UL, 0 );
+  transfer( &g_txn[ 2 ], &bh, 3UL, 4UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 ); /* ready: skipped */
+  fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+  FD_TEST( poll( H ) ); /* runs tx 1, advances b->low past ENT_SKIP tx 0 */
+  FD_TEST( b->low==1U && ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+
+  /* Now commit tx 0 (marks tx 1 suspect) and publish tx 2 */
+  FD_TEST( !turn( T, bank, 0UL ) );
+  turn( NULL, ref, 0UL );
+  T->quiet_until = H->quiet_until = 0L;
+  fd_exec_early_publish( early, bank->idx, 2UL, &g_txn[ 2 ], 1 );
+  ulong looked0 = H->metrics.looked;
+  FD_TEST( poll( H ) );
+  FD_TEST( H->metrics.looked==looked0+1UL && ENT_ST( b->ent[ 2 ].state )==ENT_DONE );
+
+  FD_TEST( turn( T, bank, 1UL ) && turn( T, bank, 2UL ) );
+  turn( NULL, ref, 1UL ); turn( NULL, ref, 2UL );
+  same_state( bank, ref );
+
+  /* More than FD_EXEC_EARLY_WINDOW ENT_DONE entries do not blind find_new,
+     and fd_exec_early_dispatched transitions ENT_NONE -> ENT_SKIP while
+     leaving ENT_DONE intact. */
+  fd_exec_early_close( early, bank->idx );
+  ulong const many = FD_EXEC_EARLY_WINDOW+8UL;
+  static fd_txn_p_t many_txns[ FD_EXEC_EARLY_WINDOW+16UL ];
+  bank = bank_new( root, 3UL, &bh );
+  for( ulong i=0UL; i<many+2UL; i++ ) {
+    transfer( &many_txns[ i ], &bh, i%ACCTS, (i+1UL)%ACCTS, 1000UL+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &many_txns[ i ], 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  b = &early->block[ ( early->open&255UL )-1UL ];
+  fd_exec_early_dispatched( early, bank->idx, many ); /* ENT_NONE -> ENT_SKIP */
+  FD_TEST( ENT_ST( b->ent[ many ].state )==ENT_SKIP );
+  ulong ran_cnt = 0UL;
+  while( poll( H ) ) ran_cnt++;
+  FD_TEST( ran_cnt==many+1UL ); /* all except the 1 ENT_SKIP entry, well past 64! */
+  FD_TEST( ENT_ST( b->ent[ many+1UL ].state )==ENT_DONE );
+  fd_exec_early_dispatched( early, bank->idx, many+1UL ); /* leaves ENT_DONE intact */
+  FD_TEST( ENT_ST( b->ent[ many+1UL ].state )==ENT_DONE );
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -460,6 +529,7 @@ main( int     argc,
   test_twice();
   test_again();
   test_late();
+  test_window_and_suspect_fallthrough();
   test_stop();
   test_differs();
   test_blocks();

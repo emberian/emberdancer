@@ -5,6 +5,7 @@
 #include "fd_executor.h"
 #include "fd_exec_payer.h"
 #include "fd_system_ids.h"
+#include "../progcache/fd_progcache_user.h"
 #include "program/fd_bpf_loader_program.h"
 #include "sysvar/fd_sysvar_cache.h"
 #include "../../ballet/base58/fd_base58.h"
@@ -44,19 +45,23 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 #define TRACK_SZ_MIN    (32768UL)
 #define TRACK_SHIFT_MIN (12U)
 
-/* A transaction's state, in the low bits of ent.state.  With DONE, the
-   other bits say where the result is: ( id<<8 | tile )<<3.
-   NONE -> RUN -> DONE -> RUN ... by execution tiles that are ahead, and
-   from any state to TURN by the tile that has the transaction's turn. */
+/* A transaction's state, in the low bits of ent.state.  With RUN, the
+   tile running it is at tile<<3; with DONE, where the result is:
+   ( id<<8 | tile )<<3.
+   NONE -> RUN -> DONE -> RUN ... by execution tiles that are ahead,
+   NONE -> SKIP when already ready or dispatched, and from any state to
+   TURN by the tile that has the transaction's turn. */
 #define ENT_NONE (0UL) /* nobody has run it */
 #define ENT_RUN  (1UL) /* somebody is */
 #define ENT_DONE (2UL) /* there is a result */
 #define ENT_BAD  (3UL) /* not to be run (again) */
 #define ENT_TURN (4UL) /* its turn has come */
-#define ENT_ST( w )           ( (w)&7UL )
+#define ENT_SKIP (5UL) /* already ready or dispatched; never run early */
+#define ENT_ST( w )             ( (w)&7UL )
+#define ENT_RUN_AT( tile )      ( ( (tile)<<3 ) | ENT_RUN )
 #define ENT_DONE_AT( tile, id ) ( ( ( (id)<<8 ) | (tile) )<<3 | ENT_DONE )
-#define ENT_TILE( w )         ( ( (w)>>3 )&255UL )
-#define ENT_ID( w )           ( (w)>>11 )
+#define ENT_TILE( w )           ( ( (w)>>3 )&255UL )
+#define ENT_ID( w )             ( (w)>>11 )
 
 /* Who read an account: TAG_CNT sets of transactions, chosen by the
    account's address.  Transaction i is bit i%TAG_SPAN, so only that many
@@ -174,8 +179,9 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
      open, and waits after a fence until no tile has it in on. */
   ulong open __attribute__((aligned(128)));
 
+  ulong idle    __attribute__((aligned(128))); /* see fd_exec_early_idle */
   ulong running __attribute__((aligned(128))); /* see fd_exec_early_running */
-  ulong running_max; /* tiles that may be in a run at a time, or a few more */
+  ulong running_max; /* tiles that may be in a run at a time */
   ulong quiet_ns;    /* see QUIET_NS */
 
   early_block_t block[ FD_EXEC_EARLY_BLOCK_MAX ];
@@ -199,6 +205,7 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
      is done, and must not find the tile in an early run. */
   long quiet_until;
   long quiet_ticks;
+  ulong last_open;
 
   early_block_t * turn_block;  /* of the transaction whose turn it is, NULL if not known */
 
@@ -243,8 +250,9 @@ fd_exec_early_new( void * mem,
   early->tile_cnt = tile_cnt;
   early->mode     = mode;
   early->open     = 0UL;
+  early->idle     = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
   early->running  = 0UL;
-  early->running_max = tile_cnt>2UL ? tile_cnt-2UL : 1UL; /* one has the chain, and one is free for what it releases */
+  early->running_max = tile_cnt>1UL ? tile_cnt-1UL : 1UL;
   early->quiet_ns = QUIET_NS;
   for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
     early->block[ i ].bank_idx = ULONG_MAX;
@@ -271,6 +279,11 @@ fd_exec_early_join( void * mem ) {
 ulong const *
 fd_exec_early_running( fd_exec_early_t const * early ) {
   return &early->running;
+}
+
+ulong *
+fd_exec_early_idle( fd_exec_early_t * early ) {
+  return &early->idle;
 }
 
 void
@@ -334,12 +347,23 @@ fd_exec_early_publish( fd_exec_early_t *  early,
   memcpy( (uchar *)p+desc_at, desc, desc_sz );
 
   early_ent_t * e = &b->ent[ index_in_slot ];
-  e->state = able ? ENT_NONE : ENT_BAD;
+  e->state = !able ? ENT_BAD : able<0 ? ENT_SKIP : ENT_NONE;
   e->off   = b->mem_used;
   e->tries = 0U;
   b->mem_used += (uint)sz;
   FD_COMPILER_MFENCE();  /* the transaction before its count */
   FD_VOLATILE( b->txn_cnt ) = (uint)index_in_slot+1U;
+}
+
+void
+fd_exec_early_dispatched( fd_exec_early_t * early,
+                          ulong             bank_idx,
+                          ulong             index_in_slot ) {
+  if( FD_UNLIKELY( index_in_slot>=FD_EXEC_EARLY_TXN_MAX ) ) return;
+  early_block_t * b = block_query( early, bank_idx );
+  if( FD_UNLIKELY( !b || index_in_slot>=FD_VOLATILE_CONST( b->txn_cnt ) ) ) return;
+  early_ent_t * e = &b->ent[ index_in_slot ];
+  if( FD_VOLATILE_CONST( e->state )==ENT_NONE ) FD_ATOMIC_CAS( &e->state, ENT_NONE, ENT_SKIP );
 }
 
 void
@@ -370,6 +394,10 @@ fd_exec_early_close( fd_exec_early_t * early,
     FD_VOLATILE( early->open ) = 0UL;
     FD_HW_MFENCE();  /* StoreLoad: closed before we look who is on it */
     long t0 = fd_tickcount();
+    for( ulong i=0UL; i<early->tile_cnt; i++ ) {
+      early_tile_shm_t * t = tile_shm( early, i );
+      if( FD_UNLIKELY( FD_VOLATILE_CONST( t->on )==open ) ) FD_VOLATILE( t->stop ) = 1U;
+    }
     for( ulong i=0UL; i<early->tile_cnt; i++ ) {
       early_tile_shm_t const * t = tile_shm( early, i );
       while( FD_VOLATILE_CONST( t->on )==open ) FD_SPIN_PAUSE();
@@ -693,11 +721,13 @@ early_run_once( fd_exec_early_tile_t * tile,
   tile->bind.stopped          = 0;
   ulong used = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
     if( !tile->is_own[ i ] ) continue;
     ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used );
     if( FD_UNLIKELY( sz==ULONG_MAX ) ) return ULONG_MAX;
     used += fd_ulong_align_up( sz, 64UL );
   }
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
   tile->metrics.copied_bytes += used;
 
   __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
@@ -891,29 +921,41 @@ find_suspect( fd_exec_early_tile_t * tile,
       if( FD_UNLIKELY( !--left ) ) break;
       continue;
     }
-    if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, word, ENT_RUN )!=word ) ) continue; /* its turn has come */
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, word, ENT_RUN_AT( tile->tile_idx ) )!=word ) ) continue; /* its turn has come */
     FD_ATOMIC_CAS( &res->state, kept, ( id<<2 )|RES_FREE );
     return idx;
   }
   return ULONG_MAX;
 }
 
-/* find_new claims the first transaction nobody has run yet */
+/* Terminal states that hold no early result and have no bits in tag or
+   suspect, so b->low may advance past them. */
+static inline int
+ent_settled( ulong st ) {
+  return st==ENT_TURN || st==ENT_BAD || st==ENT_SKIP;
+}
+
+/* find_new claims the first eligible transaction nobody has run yet */
 static ulong
-find_new( early_block_t * b ) {
+find_new( ulong           tile_idx,
+          early_block_t * b ) {
   ulong cnt = FD_VOLATILE_CONST( b->txn_cnt );
   ulong low = FD_VOLATILE_CONST( b->low );
   FD_COMPILER_MFENCE();  /* the count before the transactions */
   ulong first = low;
-  while( first<cnt && ENT_ST( FD_VOLATILE_CONST( b->ent[ first ].state ) )==ENT_TURN ) first++;
+  while( first<cnt && ent_settled( ENT_ST( FD_VOLATILE_CONST( b->ent[ first ].state ) ) ) ) first++;
   if( first!=low ) FD_VOLATILE( b->low ) = (uint)first;
   ulong left = FD_EXEC_EARLY_WINDOW;
+  ulong run  = ENT_RUN_AT( tile_idx );
   cnt = fd_ulong_min( cnt, first+TAG_SPAN );
   for( ulong i=first; i<cnt && left; i++ ) {
     ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
-    left -= (ulong)( st!=ENT_TURN );
-    if( FD_LIKELY( st!=ENT_NONE ) ) continue;
-    if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ i ].state, ENT_NONE, ENT_RUN )==ENT_NONE ) ) return i;
+    if( st==ENT_NONE ) {
+      if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ i ].state, ENT_NONE, run )==ENT_NONE ) ) return i;
+      st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
+    }
+    /* Already-completed ENT_DONE results must not blind the window */
+    left -= (ulong)( st==ENT_NONE || st==ENT_RUN );
   }
   return ULONG_MAX;
 }
@@ -925,14 +967,39 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                     fd_txn_out_t *         txn_out ) {
   fd_exec_early_t * early = tile->early;
   ulong             open  = FD_VOLATILE_CONST( early->open );
+  if( FD_UNLIKELY( tile->last_open && tile->last_open!=open ) ) {
+    tile->last_open = 0UL;
+    if( rt->progcache ) fd_progcache_unhold( rt->progcache );
+  }
   if( FD_LIKELY( !open || early->mode==FD_EXEC_EARLY_SELF ) ) return 0;
   if( FD_LIKELY( fd_tickcount()<tile->quiet_until ) ) return 0;
-  if( FD_LIKELY( (ulong)fd_ulong_popcnt( FD_VOLATILE_CONST( early->running ) )>=early->running_max ) ) return 0;
+
+  /* Reserve our slot in early->running (and clear stop before publishing
+     running) ahead of find_suspect/find_new, always leaving at least one
+     idle tile outside early->running so ready critical-path tasks land
+     immediately on an unencumbered tile without aborting an early run. */
+  ulong bit = 1UL<<tile->tile_idx;
+  FD_VOLATILE( tile->shm->stop ) = 0U;
+  for(;;) {
+    ulong idle = FD_VOLATILE_CONST( early->idle );
+    if( FD_UNLIKELY( !( idle & bit ) ) ) return 0;
+    ulong idle_cnt = (ulong)fd_ulong_popcnt( idle );
+    ulong cap      = fd_ulong_min( early->running_max, early->tile_cnt==1UL ? 1UL : ( idle_cnt>1UL ? idle_cnt-1UL : 0UL ) );
+    ulong cur      = FD_VOLATILE_CONST( early->running );
+    if( FD_LIKELY( (ulong)fd_ulong_popcnt( cur )>=cap ) ) return 0;
+    if( FD_LIKELY( FD_ATOMIC_CAS( &early->running, cur, cur|bit )==cur ) ) break;
+    FD_SPIN_PAUSE();
+  }
+  if( FD_UNLIKELY( !( FD_VOLATILE_CONST( early->idle ) & bit ) ) ) {
+    FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
+    return 0;
+  }
   early_block_t * b = &early->block[ ( open&255UL )-1UL ];
 
   FD_VOLATILE( tile->shm->on ) = open;
   FD_HW_MFENCE();  /* StoreLoad: we are on it before we look whether it is still open */
   if( FD_UNLIKELY( FD_VOLATILE_CONST( early->open )!=open ) ) {
+    FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
     FD_VOLATILE( tile->shm->on ) = 0UL;
     return 0;
   }
@@ -941,24 +1008,29 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
   fd_bank_t * bank = fd_banks_bank_query( banks, b->bank_idx );
   if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
                  !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
-    long  t0    = fd_tickcount();
-    ulong idx   = find_suspect( tile, rt, bank, b, &busy );
-    int   again = idx!=ULONG_MAX;
-    if( !again && !busy ) idx = find_new( b );
-    long  t1    = fd_tickcount();
+    long  t0     = fd_tickcount();
+    int   looked = 0;
+    ulong idx    = find_suspect( tile, rt, bank, b, &looked );
+    int   again  = idx!=ULONG_MAX;
+    if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile->tile_idx, b );
+    busy = looked || idx!=ULONG_MAX;
+    long  t1     = fd_tickcount();
     tile->metrics.check_ticks += (ulong)( t1-t0 );
     if( idx!=ULONG_MAX ) {
-      busy = 1;
-      ulong bit = 1UL<<tile->tile_idx;
-      FD_VOLATILE( tile->shm->stop ) = 0U;
-      FD_ATOMIC_FETCH_AND_OR( &early->running, bit );
-      tile->metrics.again += (ulong)again;
-      txn_unpack( tile, b, idx );
+      tile->last_open = open;
+      ulong run_word  = ENT_RUN_AT( tile->tile_idx );
       early_ent_t * e = &b->ent[ idx ];
       int   why;
-      tile->turns = FD_VOLATILE_CONST( b->turns );
-      FD_COMPILER_MFENCE();  /* turns before the names */
-      ulong id   = early_run( tile, rt, bank, &tile->txn_in, txn_out, &why );
+      ulong id = ULONG_MAX;
+      if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+        why = FD_EXEC_EARLY_RUN_STOPPED;
+      } else {
+        tile->metrics.again += (ulong)again;
+        txn_unpack( tile, b, idx );
+        tile->turns = FD_VOLATILE_CONST( b->turns );
+        FD_COMPILER_MFENCE();  /* turns before the names */
+        id = early_run( tile, rt, bank, &tile->txn_in, txn_out, &why );
+      }
       ulong next;
       if( FD_LIKELY( id!=ULONG_MAX ) ) {
         why  = FD_EXEC_EARLY_RUN_KEPT;
@@ -968,7 +1040,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
         int hopeless = why==FD_EXEC_EARLY_RUN_LOADER || why==FD_EXEC_EARLY_RUN_LOOKUP || ( why!=FD_EXEC_EARLY_RUN_STOPPED && ++e->tries>=4U );
         next = hopeless ? ENT_BAD : ENT_NONE;
       }
-      if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, ENT_RUN, next )!=ENT_RUN ) ) {
+      if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, run_word, next )!=run_word ) ) {
         if( id!=ULONG_MAX ) {
           FD_VOLATILE( tile->shm->res[ id%RES_MAX ].state ) = ( id<<2 )|RES_FREE; /* nobody was told */
           why = FD_EXEC_EARLY_RUN_LATE;
@@ -979,10 +1051,10 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
       }
       tile->metrics.run[ why ]++;
       tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
-      FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
     }
   }
 
+  FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
   FD_COMPILER_MFENCE();  /* all we did before we are off it */
   FD_VOLATILE( tile->shm->on ) = 0UL;
   return busy;
@@ -1176,7 +1248,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   ulong               taken     = 0UL;
   ulong               payer_now = 0UL;
   switch( ENT_ST( word ) ) {
-  case ENT_RUN: turn = FD_EXEC_EARLY_TURN_RUNNING; break;
+  case ENT_RUN:
+    fd_exec_early_stop( early, ENT_TILE( word ) );
+    turn = FD_EXEC_EARLY_TURN_RUNNING;
+    break;
   case ENT_BAD: turn = FD_EXEC_EARLY_TURN_REFUSED; break;
   case ENT_DONE: {
     early_tile_shm_t * at = tile_shm( early, ENT_TILE( word ) );
@@ -1197,7 +1272,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     turn = result_holds( rt->accdb, bank->accdb_fork_id, r, &payer_now );
     /* The same message may have come before in the block */
     if( FD_LIKELY( turn_takes( turn ) && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
-      if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) turn = FD_EXEC_EARLY_TURN_STALE;
+      if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) {
+        tile->metrics.stale_dup++;
+        turn = FD_EXEC_EARLY_TURN_STALE;
+      }
     }
   }
   tile->metrics.turn[ turn ]++;

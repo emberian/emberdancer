@@ -127,6 +127,7 @@ struct fd_exec_early_metrics {
   ulong check_ticks;  /* spent looking whether results are stale */
   ulong copied_bytes; /* account data copied for early runs */
   ulong kept_bytes;   /* account data in results */
+  ulong stale_dup;    /* results rejected at the turn because the message was already processed */
 };
 typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
 
@@ -152,8 +153,9 @@ fd_exec_early_join( void * mem );
 /* ---- replay tile ---- */
 
 /* fd_exec_early_publish leaves transaction index_in_slot of the bank's
-   block for early runs, unless able is 0.  All of a block's transactions
-   have to come, in order. */
+   block for early runs: able>0 when eligible, able<0 when skipped by
+   early runs, and 0 when its lookup tables did not resolve.  All of a
+   block's transactions have to come, in order. */
 
 void
 fd_exec_early_publish( fd_exec_early_t *  early,
@@ -161,6 +163,16 @@ fd_exec_early_publish( fd_exec_early_t *  early,
                        ulong              index_in_slot,
                        fd_txn_p_t const * txn,
                        int                able );
+
+/* fd_exec_early_dispatched notes that transaction index_in_slot of the
+   bank's block has been dispatched for its turn, so idle tiles do not
+   begin a new early run on it, while any result already kept stays
+   available for the turn. */
+
+void
+fd_exec_early_dispatched( fd_exec_early_t * early,
+                          ulong             bank_idx,
+                          ulong             index_in_slot );
 
 /* fd_exec_early_open lets execution tiles run transactions of the
    bank's block early.  Everything that is constant during its
@@ -190,6 +202,13 @@ fd_exec_early_close( fd_exec_early_t * early,
 
 ulong const *
 fd_exec_early_running( fd_exec_early_t const * early );
+
+/* fd_exec_early_idle returns where the set of completely idle tiles is
+   kept by the scheduler (bit i: tile i), so early runs always leave at
+   least one idle tile poised for ready critical-path tasks. */
+
+ulong *
+fd_exec_early_idle( fd_exec_early_t * early );
 
 /* fd_exec_early_stop makes a tile give up the early run it is in, if it
    is in one, at the next instruction or call: a transaction whose turn
