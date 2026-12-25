@@ -1,0 +1,448 @@
+#ifndef HEADER_fd_src_flamenco_accdb_fd_wavestate_h
+#define HEADER_fd_src_flamenco_accdb_fd_wavestate_h
+
+/* fd_wavestate is a shared-memory per-block account state substrate for
+   speculative and in-turn transaction execution.
+
+   One flat table of 128-byte records (fd_wavestate_rec_t) maps active
+   account pubkeys across a sliding window of live blocks (N..N+3) to
+   dense 32-bit record IDs (rec_id), interned once at parse time.
+
+   Core invariants:
+
+     1. Immutable data lines: every cache line referenced by a record's
+        rec->line (or a block's pre-block dirty baseline) carries a
+        non-zero pin_cnt on fd_accdb_cache_line_t, forbidding both
+        eviction and in-place overwrites.  Commits always allocate a
+        fresh line and retire the previous line through fd_accdb's
+        hazard-scanned orphan path.  Speculative runs therefore bind
+        account data zero-copy directly to rec->line (protected by one
+        batched cache_hazard fence) with CoW-on-first-store
+        (FD_ACCDB_LAZY_UNOWN).
+
+     2. Exact monotonic versions: rec->ver (62-bit counter in bits
+        [63:2], with LOCK/REDO in bits [1:0]) increments on every fill,
+        commit, and unlink and never resets or aliases across accounts.
+        WaveState names occupy a disjoint bit pattern from fd_accdb
+        index names and FD_ACCDB_NAME_NONE, so fd_accdb_names and
+        fd_accdb_read_named read WaveState directly with zero flush.
+
+     3. Block-delta LtHash & deferred db writeback: on the first write
+        to a record in block step S, the pre-block state (and a pin on
+        its baseline cache line) is captured in ws->dirty[].  At block
+        end, parallel tiles hash only records whose end-of-block state
+        differs from their pre-block baseline and adopt each modified
+        record's final cache line into fd_accdb once. */
+
+#include "fd_accdb_base.h"
+#include "fd_accdb_shmem.h"
+#include "fd_accdb.h"
+#include "../fd_flamenco_base.h"
+#include "../../ballet/txn/fd_txn.h"
+
+#define FD_WAVESTATE_ALIGN (128UL)
+#define FD_WAVESTATE_MAGIC (0xf17eda2ce7a7e501UL)
+
+#define FD_WAVESTATE_REC_NULL   (UINT_MAX)
+#define FD_WAVESTATE_REC_NOLINE (UINT_MAX)
+
+/* fd_wavestate_rec_t.flags */
+#define FD_WAVESTATE_REC_EXECUTABLE ((uchar)1)
+#define FD_WAVESTATE_REC_DIRTY      ((uchar)2) /* fd_accdb index does not have this version yet */
+#define FD_WAVESTATE_REC_PD_WRITE   ((uchar)4) /* sticky within block step; see fd_acc_t.pd_write */
+
+/* Accounts below this size commit to WaveState and flush once at block
+   end (or on demand); larger writable accounts commit directly to
+   fd_accdb to preserve partial dirty-chunk writes. */
+#define FD_WAVESTATE_STORE_MAX (32768UL)
+
+/* Per-tile virtual staging space for writable accounts acquired through
+   WaveState (backed lazily on first store; +1 slot for verify mode). */
+#define FD_WAVESTATE_STAGE_CNT    (MAX_TX_ACCOUNT_LOCKS)
+#define FD_WAVESTATE_STAGE_STRIDE ((10UL<<20)+4096UL+17UL*64UL)
+#define FD_WAVESTATE_STAGE_SZ     ((FD_WAVESTATE_STAGE_CNT+1UL)*FD_WAVESTATE_STAGE_STRIDE)
+
+/* Maximum unique modified accounts tracked per block for block-delta
+   LtHash.  If exceeded, dirty_overflow is set and callers fall back to
+   full fork-list / db settlement. */
+#define FD_WAVESTATE_DIRTY_MAX (131072UL)
+
+/* fd_wavestate_rec_t.ver: upper 62 bits are monotonic version */
+#define FD_WAVESTATE_VER_LOCK (1UL)
+#define FD_WAVESTATE_VER_REDO (2UL) /* only with LOCK: concurrent db commit invalidated in-progress fill */
+#define FD_WAVESTATE_VER_ONE  (4UL)
+
+/* Account kind classification (computed once on fill/commit). */
+#define FD_WAVESTATE_KIND_NONE        ((uchar)0)
+#define FD_WAVESTATE_KIND_PLAIN       ((uchar)1)
+#define FD_WAVESTATE_KIND_PROGRAM     ((uchar)2)
+#define FD_WAVESTATE_KIND_PROGRAMDATA ((uchar)3)
+#define FD_WAVESTATE_KIND_LOADER      ((uchar)4)
+#define FD_WAVESTATE_KIND_NATIVE      ((uchar)5)
+#define FD_WAVESTATE_KIND_SYSVAR      ((uchar)6)
+#define FD_WAVESTATE_KIND_VOTE        ((uchar)7)
+#define FD_WAVESTATE_KIND_STAKE       ((uchar)8)
+
+/* Two cache lines per interned account:
+   Line 0 holds every hot read/speculation/acquire field.
+   Line 1 holds identity, hash chain link, and per-block delta metadata. */
+
+struct __attribute__((aligned(128))) fd_wavestate_rec {
+  /* Cache line 0 (bytes 0..63) */
+  ulong  ver;
+  ulong  lamports;
+  uint   data_len;
+  uint   line;        /* pinned fd_accdb cache line cidx, or FD_WAVESTATE_REC_NOLINE */
+  uint   step;        /* 32-bit block step when last written */
+  ushort era;         /* == ws->cur.era iff filled; 0 when unfilled */
+  uchar  kind;        /* FD_WAVESTATE_KIND_* */
+  uchar  flags;       /* FD_WAVESTATE_REC_* */
+  uchar  owner[ 32 ];
+
+  /* Cache line 1 (bytes 64..127) */
+  uchar  key[ 32 ];
+  ulong  dirty_chunks;/* 64-bit mask of data chunks modified during current block step */
+  uint   next;        /* hash chain link or free-stack link */
+  uint   pd;          /* ProgramData rec_id if kind==PROGRAM, else REC_NULL */
+  uint   dirty_step;  /* == ws->cur.step iff captured in ws->dirty[] */
+  uint   dirty_idx;   /* index in ws->dirty[] when dirty_step==ws->cur.step */
+  ulong  _pad1;
+};
+typedef struct fd_wavestate_rec fd_wavestate_rec_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_rec_t)==128UL, wavestate_rec_layout );
+FD_STATIC_ASSERT( offsetof(fd_wavestate_rec_t, key)==64UL, wavestate_rec_split );
+
+/* Interned record IDs for a transaction in scheduler slot txn_idx. */
+
+struct fd_wavestate_txn {
+  uint cnt;
+  uint rec[ MAX_TX_ACCOUNT_LOCKS ];
+};
+typedef struct fd_wavestate_txn fd_wavestate_txn_t;
+
+/* Pre-block baseline snapshot captured on the first write to a record
+   within the current block step, used for block-delta LtHash. */
+
+struct __attribute__((aligned(64))) fd_wavestate_dirty {
+  uint  rec;
+  uint  base_data_len;
+  uint  base_line;       /* pinned pre-block cache line (owns 1 pin_cnt), or NOLINE */
+  uchar base_executable;
+  uchar settled;         /* 1 once base_line pin has been released */
+  uchar _pad[ 2 ];
+  ulong base_lamports;
+  uchar base_owner[ 32 ];
+};
+typedef struct fd_wavestate_dirty fd_wavestate_dirty_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_dirty_t)==64UL, wavestate_dirty_layout );
+
+/* Active fork, 32-bit block step, and 16-bit era packed in one atomic word. */
+
+union fd_wavestate_cur {
+  struct {
+    uint   step; /* monotonic block step within era (never wraps in normal runs) */
+    ushort era;  /* non-zero */
+    ushort fork; /* active accdb fork_id, or USHORT_MAX if none */
+  };
+  ulong u;
+};
+typedef union fd_wavestate_cur fd_wavestate_cur_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_cur_t)==sizeof(ulong), wavestate_cur_layout );
+
+#define FD_WAVESTATE_USE_GONE (UINT_MAX)
+#define FD_WAVESTATE_JOIN_MAX (256UL)
+
+struct __attribute__((aligned(128))) fd_wavestate {
+  ulong magic;
+  ulong rec_max;    /* power of 2 */
+  ulong txn_max;
+  ulong block_max;
+  ulong chain_cnt;  /* power of 2 */
+  ulong seed;
+  ulong rec_off;
+  ulong chain_off;
+  ulong use_off;
+  ulong queued_off;
+  ulong ring_off;
+  ulong txn_off;
+  ulong block_off;
+  ulong dirty_off;
+
+  /* Replay-tile controlled active fork/era/step and block horizon */
+  ulong cur __attribute__((aligned(128))); /* fd_wavestate_cur_t */
+  uint  horizon;
+
+  uint  now __attribute__((aligned(128)));
+
+  ulong ring_prod __attribute__((aligned(128)));
+  ulong ring_cons __attribute__((aligned(128)));
+
+  /* Record pool allocation and free stack (ABA-tagged) */
+  ulong rec_init __attribute__((aligned(128)));
+  ulong free     __attribute__((aligned(128)));
+  ulong free_cnt;
+  uint  sweeping __attribute__((aligned(128)));
+  ulong sweep_at;
+
+  /* Per-block dirty baseline list for block-delta LtHash */
+  ulong dirty_cnt      __attribute__((aligned(128)));
+  uint  dirty_overflow;
+
+  /* Pinned cache lines per fd_accdb size class (unique pinned lines, not refcount) */
+  struct __attribute__((aligned(64))) { ulong val; } pin[ FD_ACCDB_CACHE_CLASS_CNT ];
+
+  /* Per-join active cur word and deferred dirty/stored counts */
+  struct __attribute__((aligned(64))) {
+    ulong val;
+    ulong dirtied;
+    ulong stored;
+  } going[ FD_WAVESTATE_JOIN_MAX ];
+
+  /* Non-zero: commits flush immediately to fd_accdb (e.g. in-band blocks
+     or post-settle end-of-block rewards/sysvars). */
+  int write_through __attribute__((aligned(64)));
+};
+typedef struct fd_wavestate fd_wavestate_t;
+
+struct fd_wavestate_metrics {
+  ulong made;
+  ulong full;
+  ulong dropped;
+  ulong filled;
+  ulong filled_nodata;
+  ulong fill_read;
+  ulong fill_redone;
+  ulong fill_given_up;
+  ulong commit_kept;
+  ulong commit_redo;
+  ulong era;
+  ulong acquired;
+  ulong acquired_parent;
+  ulong acquired_db;
+  ulong turn_fill;
+  ulong staged_zero_copy;
+  ulong commit;
+  ulong commit_db;
+  ulong store;
+  ulong store_copied;
+  ulong store_late;
+  ulong delta_skipped;
+  ulong delta_hashed;
+};
+typedef struct fd_wavestate_metrics fd_wavestate_metrics_t;
+
+FD_PROTOTYPES_BEGIN
+
+FD_FN_CONST ulong
+fd_wavestate_align( void );
+
+FD_FN_CONST ulong
+fd_wavestate_footprint( ulong rec_max,
+                        ulong txn_max,
+                        ulong block_max );
+
+void *
+fd_wavestate_new( void * shmem,
+                  ulong  rec_max,
+                  ulong  txn_max,
+                  ulong  block_max,
+                  ulong  seed );
+
+fd_wavestate_t *
+fd_wavestate_join( void * shws );
+
+static inline fd_wavestate_rec_t *
+fd_wavestate_rec( fd_wavestate_t * ws,
+                  uint             r ) {
+  return (fd_wavestate_rec_t *)( (ulong)ws + ws->rec_off ) + r;
+}
+
+static inline fd_wavestate_txn_t *
+fd_wavestate_txn( fd_wavestate_t * ws,
+                  ulong            txn_idx ) {
+  return (fd_wavestate_txn_t *)( (ulong)ws + ws->txn_off ) + txn_idx;
+}
+
+static inline fd_wavestate_dirty_t *
+fd_wavestate_dirty( fd_wavestate_t * ws ) {
+  return (fd_wavestate_dirty_t *)( (ulong)ws + ws->dirty_off );
+}
+
+static inline uint *
+fd_wavestate_use( fd_wavestate_t * ws ) {
+  return (uint *)( (ulong)ws + ws->use_off );
+}
+
+static inline fd_wavestate_cur_t
+fd_wavestate_cur( fd_wavestate_t const * ws ) {
+  return (fd_wavestate_cur_t){ .u = FD_VOLATILE_CONST( ws->cur ) };
+}
+
+/* Disjoint name encoding for WaveState records:
+   Every fd_accdb index name has either (low32 == 0) [inherited] or
+   (bit 31 == 1) [own]; FD_ACCDB_NAME_NONE has all bits 1 (bit 31 == 1).
+   WaveState names set bit 31 == 0 and low 31 bits in [1, 2^31-1], so
+   they can never collide with any fd_accdb name or FD_ACCDB_NAME_NONE. */
+static inline ulong
+fd_wavestate_name_of( uint  r,
+                      ulong ver ) {
+  uint v = (uint)( (ver>>2) & 0x7FFFFFFFUL );
+  return ( (ulong)r<<32 ) | (ulong)( v ? v : 1U );
+}
+
+/* Lock-free hash index operations (fd_wavestate.c). */
+
+uint
+fd_wavestate_find( fd_wavestate_t * ws,
+                   uchar const *    key );
+
+uint
+fd_wavestate_make( fd_wavestate_t *         ws,
+                   uchar const *            key,
+                   fd_wavestate_metrics_t * metrics );
+
+void
+fd_wavestate_block_open( fd_wavestate_t * ws,
+                         ulong            block_idx );
+
+void
+fd_wavestate_block_close( fd_wavestate_t * ws,
+                          ulong            block_idx );
+
+void
+fd_wavestate_intern_txn( fd_wavestate_t *         ws,
+                         ulong                    txn_idx,
+                         fd_acct_addr_t const *   imms,
+                         ulong                    imm_cnt,
+                         fd_acct_addr_t const *   alts,
+                         ulong                    alt_cnt,
+                         fd_wavestate_metrics_t * metrics );
+
+uint
+fd_wavestate_asked( fd_wavestate_t * ws );
+
+void
+fd_wavestate_unlink( fd_wavestate_t * ws,
+                     uint             r,
+                     ulong            ver );
+
+/* Operations requiring an fd_accdb_t join (implemented in fd_accdb.c). */
+
+void
+fd_wavestate_attach( fd_accdb_t *     accdb,
+                     fd_wavestate_t * ws );
+
+fd_wavestate_t *
+fd_wavestate_attached( fd_accdb_t * accdb );
+
+fd_wavestate_metrics_t *
+fd_wavestate_metrics( fd_accdb_t * accdb );
+
+void
+fd_wavestate_follow( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id,
+                     fd_accdb_fork_id_t parent_id );
+
+int
+fd_wavestate_fill( fd_accdb_t * accdb,
+                   uint         r );
+
+int
+fd_wavestate_work( fd_accdb_t * accdb );
+
+int
+fd_wavestate_read( fd_accdb_t *         accdb,
+                   uint                 r,
+                   fd_wavestate_rec_t * out,
+                   uchar const **       out_data );
+
+int
+fd_wavestate_check( fd_accdb_t *     accdb,
+                    uint             r,
+                    fd_acc_t const * acc );
+
+void
+fd_wavestate_set_stage( fd_accdb_t * accdb,
+                        void *       stage,
+                        int          verify );
+
+void
+fd_wavestate_expect( fd_accdb_t *               accdb,
+                     fd_wavestate_txn_t const * txn );
+
+/* fd_wavestate_stage_batch binds up to cnt<=64 accounts from WaveState
+   zero-copy into out_accs[] (pointing data/prior_data directly at each
+   record's immutable pinned cache line, with _lazy=FD_ACCDB_LAZY_UNOWN
+   and _own=own_base + i*own_stride), protected by one batched
+   cache_hazard fence on accdb.  Sets bit i of *out_staged_mask for each
+   account bound; sets out_names[i] and out_own[i] for bound accounts.
+   Caller must release hazard holds either via fd_accdb_release_ab (when
+   execution completes) or fd_wavestate_unstage (on early abort). */
+
+ulong
+fd_wavestate_stage_batch( fd_accdb_t *               accdb,
+                          fd_accdb_fork_id_t         fork_id,
+                          ulong                      cnt,
+                          fd_pubkey_t const *        keys,
+                          fd_wavestate_txn_t const * hint,
+                          ulong *                    out_names,
+                          uchar *                    out_own,
+                          fd_acc_t *                 out_accs,
+                          uchar *                    own_base,
+                          ulong                      own_stride );
+
+void
+fd_wavestate_unstage( fd_accdb_t * accdb );
+
+void
+fd_wavestate_store( fd_accdb_t *           accdb,
+                    fd_accdb_fork_id_t     fork_id,
+                    fd_acct_addr_t const * keys,
+                    ulong                  cnt );
+
+/* fd_wavestate_settle flushes all remaining dirty records of fork_id to
+   fd_accdb, releases all pre-block baseline pins in ws->dirty[], and
+   sets write_through=1 for end-of-block writers. */
+
+void
+fd_wavestate_settle( fd_accdb_t *       accdb,
+                     fd_accdb_fork_id_t fork_id );
+
+/* Block-delta inspection / settlement helpers for parallel block-end
+   LtHash: returns the count of dirty baseline entries (or ULONG_MAX if
+   dirty_overflow occurred and caller must use standard LtHash). */
+
+ulong
+fd_wavestate_dirty_cnt( fd_wavestate_t const * ws );
+
+/* fd_wavestate_dirty_entry_is_unchanged returns 1 if record d->rec's
+   current state equals its pre-block baseline d (same lamports,
+   executable, owner, data_len, and data bytes).  Caller must ensure no
+   concurrent writes to fork_id are in flight. */
+
+int
+fd_wavestate_dirty_entry_is_unchanged( fd_accdb_t *                 accdb,
+                                       fd_wavestate_dirty_t const * d );
+
+/* fd_wavestate_dirty_entry_release releases d->base_line's pin (if any)
+   and marks d->settled = 1.  Safe to call once per entry from parallel
+   block-end workers. */
+
+void
+fd_wavestate_dirty_entry_release( fd_accdb_t *           accdb,
+                                  fd_wavestate_dirty_t * d );
+
+/* fd_wavestate_dirty_entry_data returns pointers to the baseline and
+   current data bytes of dirty entry d (NULL when data_len==0 or the
+   line is unpinned). */
+
+uchar const *
+fd_wavestate_line_data( fd_accdb_t * accdb,
+                        uint         cidx );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_accdb_fd_wavestate_h */

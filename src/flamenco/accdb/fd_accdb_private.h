@@ -414,9 +414,12 @@ fd_accdb_acc_xchg_offset( fd_accdb_accmeta_t * acc,
               holder waits until it ends (SHARED again, or unbound).
 
    A reader holds a line by an entry in its join's hazard list, never
-   by a count on the line.  seq is odd while the bytes are unstable
-   (from a take until they are filled, and around an in-place commit),
-   for readers that copy without holding the line. */
+   by a count on the line.  A line with pin_cnt>0 is pinned by
+   WaveState (forbidding eviction and in-place overwrite); only a holder
+   increments pin_cnt, and evictors check pin_cnt after scanning the
+   hazard lists.  seq is odd while the bytes are unstable (from a take
+   until they are filled, and around an in-place commit), for readers
+   that copy without holding the line. */
 
 struct fd_accdb_cache_line {
   uint  acc_idx;
@@ -425,7 +428,9 @@ struct fd_accdb_cache_line {
   uchar state;
   uchar hot;      /* CLOCK hint: set by hits (only if clear), spent by the sweep */
   uchar listed;   /* 1 from before the line is put into that list until after it is taken out */
-  uchar _pad1[ 13 ];
+  uchar pin_cnt;  /* WaveState pin refcount (rec->line and/or dirty[].base_line) */
+  uchar pin_dead; /* 1 if its accmeta was retired while pin_cnt>0; unpinning to 0 frees via orphan_note */
+  uchar _pad1[ 11 ];
   uchar owner[ 32UL ];
 };
 

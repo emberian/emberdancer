@@ -1,0 +1,370 @@
+#include "fd_wavestate.h"
+#include "../../util/fd_hash32.h"
+#include "../../util/racesan/fd_racesan_target.h"
+
+/* Lock-free hash index for active account records across live blocks.
+   Each bucket head packs (removal_seq << 32) | first_rec_id.  Inserts
+   CAS onto the head; removals (single sweeper at a time) bump
+   removal_seq after splicing out while keeping the removed record's
+   key and next intact until after the head count changes. */
+
+struct ws_layout {
+  ulong rec, chain, use, queued, ring, txn, block, dirty, footprint, chain_cnt;
+};
+typedef struct ws_layout ws_layout_t;
+
+static int
+ws_layout( ws_layout_t * out,
+           ulong         rec_max,
+           ulong         txn_max,
+           ulong         block_max ) {
+  if( FD_UNLIKELY( !fd_ulong_is_pow2( rec_max ) || rec_max<2UL || rec_max>(1UL<<30) ||
+                   !txn_max || txn_max>(1UL<<30) || !block_max || block_max>(1UL<<30) ) ) return 0;
+  out->chain_cnt = rec_max;
+  ulong l = fd_ulong_align_up( sizeof(fd_wavestate_t), FD_WAVESTATE_ALIGN );
+# define PUT( name, cnt, type ) do { out->name = l; l = fd_ulong_align_up( l+(cnt)*sizeof(type), FD_WAVESTATE_ALIGN ); } while(0)
+  PUT( rec,    rec_max,                fd_wavestate_rec_t   );
+  PUT( chain,  out->chain_cnt,         ulong                );
+  PUT( use,    rec_max,                uint                 );
+  PUT( queued, rec_max,                uint                 );
+  PUT( ring,   rec_max,                uint                 );
+  PUT( txn,    txn_max,                fd_wavestate_txn_t   );
+  PUT( block,  block_max,              uint                 );
+  PUT( dirty,  FD_WAVESTATE_DIRTY_MAX, fd_wavestate_dirty_t );
+# undef PUT
+  out->footprint = l;
+  return 1;
+}
+
+ulong
+fd_wavestate_align( void ) {
+  return FD_WAVESTATE_ALIGN;
+}
+
+ulong
+fd_wavestate_footprint( ulong rec_max,
+                        ulong txn_max,
+                        ulong block_max ) {
+  ws_layout_t l[ 1 ];
+  return ws_layout( l, rec_max, txn_max, block_max ) ? l->footprint : 0UL;
+}
+
+void *
+fd_wavestate_new( void * shmem,
+                  ulong  rec_max,
+                  ulong  txn_max,
+                  ulong  block_max,
+                  ulong  seed ) {
+  if( FD_UNLIKELY( !shmem || !fd_ulong_is_aligned( (ulong)shmem, FD_WAVESTATE_ALIGN ) ) ) {
+    FD_LOG_WARNING(( "NULL or misaligned shmem" ));
+    return NULL;
+  }
+  ws_layout_t l[ 1 ];
+  if( FD_UNLIKELY( !ws_layout( l, rec_max, txn_max, block_max ) ) ) {
+    FD_LOG_WARNING(( "invalid wavestate size (%lu records, %lu transactions, %lu blocks)", rec_max, txn_max, block_max ));
+    return NULL;
+  }
+
+  fd_wavestate_t * ws = shmem;
+  memset( ws, 0, l->footprint );
+  ws->rec_max    = rec_max;
+  ws->txn_max    = txn_max;
+  ws->block_max  = block_max;
+  ws->chain_cnt  = l->chain_cnt;
+  ws->seed       = seed;
+  ws->rec_off    = l->rec;
+  ws->chain_off  = l->chain;
+  ws->use_off    = l->use;
+  ws->queued_off = l->queued;
+  ws->ring_off   = l->ring;
+  ws->txn_off    = l->txn;
+  ws->block_off  = l->block;
+  ws->dirty_off  = l->dirty;
+  ws->cur        = ( (fd_wavestate_cur_t){ .step = 0U, .era = 1U, .fork = USHORT_MAX } ).u;
+  ws->free       = (ulong)FD_WAVESTATE_REC_NULL;
+
+  ulong * chain = (ulong *)( (ulong)ws + ws->chain_off );
+  for( ulong i=0UL; i<ws->chain_cnt; i++ ) chain[ i ] = (ulong)FD_WAVESTATE_REC_NULL;
+  memset( (uchar *)ws + ws->use_off,   0xFF, rec_max  *sizeof(uint) ); /* GONE */
+  memset( (uchar *)ws + ws->block_off, 0xFF, block_max*sizeof(uint) ); /* closed */
+  for( uint r=0U; r<(uint)rec_max; r++ ) {
+    fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
+    rec->line       = FD_WAVESTATE_REC_NOLINE;
+    rec->pd         = FD_WAVESTATE_REC_NULL;
+    rec->dirty_idx  = UINT_MAX;
+    rec->dirty_step = 0U;
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( ws->magic ) = FD_WAVESTATE_MAGIC;
+  FD_COMPILER_MFENCE();
+  return shmem;
+}
+
+fd_wavestate_t *
+fd_wavestate_join( void * shws ) {
+  if( FD_UNLIKELY( !shws || !fd_ulong_is_aligned( (ulong)shws, FD_WAVESTATE_ALIGN ) ) ) {
+    FD_LOG_WARNING(( "NULL or misaligned shws" ));
+    return NULL;
+  }
+  fd_wavestate_t * ws = shws;
+  if( FD_UNLIKELY( ws->magic!=FD_WAVESTATE_MAGIC ) ) {
+    FD_LOG_WARNING(( "bad magic" ));
+    return NULL;
+  }
+  return ws;
+}
+
+static inline ulong *
+ws_chain_of( fd_wavestate_t * ws,
+             uchar const *    key ) {
+  return (ulong *)( (ulong)ws + ws->chain_off ) + ( fd_hash32( key, ws->seed ) & ( ws->chain_cnt-1UL ) );
+}
+
+static inline uint
+ws_walk( fd_wavestate_t * ws,
+         ulong const *    chain,
+         uchar const *    key,
+         ulong *          out_head ) {
+  for(;;) {
+    ulong head = FD_VOLATILE_CONST( *chain );
+    FD_COMPILER_MFENCE();  /* head before records */
+    uint r = (uint)head;
+    for(;;) {
+      uint next  = FD_WAVESTATE_REC_NULL;
+      int  found = r==FD_WAVESTATE_REC_NULL;
+      if( FD_LIKELY( !found ) ) {
+        fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
+        found = !memcmp( rec->key, key, 32UL );
+        next  = FD_VOLATILE_CONST( rec->next );
+      }
+      fd_racesan_hook( "wavestate_walk:next" );
+      FD_COMPILER_MFENCE();  /* key and link before removal count */
+      if( FD_UNLIKELY( ( FD_VOLATILE_CONST( *chain )^head )>>32 ) ) break;
+      if( FD_LIKELY( found ) ) {
+        *out_head = head;
+        return r;
+      }
+      r = next;
+    }
+    FD_SPIN_PAUSE();
+  }
+}
+
+uint
+fd_wavestate_find( fd_wavestate_t * ws,
+                   uchar const *    key ) {
+  ulong head;
+  return ws_walk( ws, ws_chain_of( ws, key ), key, &head );
+}
+
+static uint
+ws_rec_alloc( fd_wavestate_t * ws ) {
+  if( FD_LIKELY( FD_VOLATILE_CONST( ws->rec_init )<ws->rec_max ) ) {
+    ulong r = FD_ATOMIC_FETCH_AND_ADD( &ws->rec_init, 1UL );
+    if( FD_LIKELY( r<ws->rec_max ) ) return (uint)r;
+    FD_ATOMIC_FETCH_AND_SUB( &ws->rec_init, 1UL );
+  }
+  for(;;) {
+    ulong head = FD_VOLATILE_CONST( ws->free );
+    uint  r    = (uint)head;
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return r;
+    FD_COMPILER_MFENCE();
+    uint next = FD_VOLATILE_CONST( fd_wavestate_rec( ws, r )->next );
+    if( FD_LIKELY( FD_ATOMIC_CAS( &ws->free, head, ( ( ( head>>32 )+1UL )<<32 ) | (ulong)next )==head ) ) {
+      FD_ATOMIC_FETCH_AND_SUB( &ws->free_cnt, 1UL );
+      return r;
+    }
+    FD_SPIN_PAUSE();
+  }
+}
+
+static void
+ws_rec_free( fd_wavestate_t * ws,
+             uint             r ) {
+  for(;;) {
+    ulong head = FD_VOLATILE_CONST( ws->free );
+    FD_VOLATILE( fd_wavestate_rec( ws, r )->next ) = (uint)head;
+    FD_COMPILER_MFENCE();
+    if( FD_LIKELY( FD_ATOMIC_CAS( &ws->free, head, ( ( ( head>>32 )+1UL )<<32 ) | (ulong)r )==head ) ) break;
+    FD_SPIN_PAUSE();
+  }
+  FD_ATOMIC_FETCH_AND_ADD( &ws->free_cnt, 1UL );
+}
+
+static inline int
+ws_use_mark( fd_wavestate_t * ws,
+             uint             r ) {
+  uint * use = fd_wavestate_use( ws ) + r;
+  uint   now = FD_VOLATILE_CONST( ws->now );
+  for(;;) {
+    uint u = FD_VOLATILE_CONST( *use );
+    if( FD_LIKELY( u==now ) ) return 1;
+    if( FD_UNLIKELY( u==FD_WAVESTATE_USE_GONE ) ) return 0;
+    if( FD_LIKELY( FD_ATOMIC_CAS( use, u, now )==u ) ) return 1;
+  }
+}
+
+uint
+fd_wavestate_make( fd_wavestate_t *         ws,
+                   uchar const *            key,
+                   fd_wavestate_metrics_t * metrics ) {
+  ulong * chain = ws_chain_of( ws, key );
+  uint    mine  = FD_WAVESTATE_REC_NULL;
+  for(;;) {
+    ulong head;
+    uint  r = ws_walk( ws, chain, key, &head );
+    if( FD_LIKELY( r!=FD_WAVESTATE_REC_NULL ) ) {
+      fd_racesan_hook( "wavestate_make:pre_use" );
+      if( FD_UNLIKELY( !ws_use_mark( ws, r ) ) ) { FD_SPIN_PAUSE(); continue; }
+      FD_COMPILER_MFENCE();
+      if( FD_UNLIKELY( memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) continue;
+      if( FD_UNLIKELY( mine!=FD_WAVESTATE_REC_NULL ) ) ws_rec_free( ws, mine );
+      return r;
+    }
+    if( mine==FD_WAVESTATE_REC_NULL ) {
+      mine = ws_rec_alloc( ws );
+      if( FD_UNLIKELY( mine==FD_WAVESTATE_REC_NULL ) ) { metrics->full++; return mine; }
+      fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, mine );
+      memcpy( rec->key, key, 32UL );
+      rec->pd         = FD_WAVESTATE_REC_NULL;
+      rec->dirty_step = 0U;
+      rec->dirty_idx  = UINT_MAX;
+    }
+    FD_VOLATILE( fd_wavestate_rec( ws, mine )->next ) = (uint)head;
+    FD_COMPILER_MFENCE();
+    fd_racesan_hook( "wavestate_make:pre_cas" );
+    if( FD_LIKELY( FD_ATOMIC_CAS( chain, head, ( head & ~(ulong)UINT_MAX ) | (ulong)mine )==head ) ) {
+      FD_VOLATILE( fd_wavestate_use( ws )[ mine ] ) = FD_VOLATILE_CONST( ws->now );
+      metrics->made++;
+      return mine;
+    }
+  }
+}
+
+void
+fd_wavestate_unlink( fd_wavestate_t * ws,
+                     uint             r,
+                     ulong            ver ) {
+  fd_wavestate_rec_t * rec   = fd_wavestate_rec( ws, r );
+  ulong *              chain = ws_chain_of( ws, rec->key );
+  uint                 next  = FD_VOLATILE_CONST( rec->next );
+  for(;;) {
+    ulong head = FD_VOLATILE_CONST( *chain );
+    if( (uint)head==r ) {
+      if( FD_LIKELY( FD_ATOMIC_CAS( chain, head, ( ( ( head>>32 )+1UL )<<32 ) | (ulong)next )==head ) ) break;
+      continue;
+    }
+    uint prev = (uint)head;
+    for( uint n; (n=FD_VOLATILE_CONST( fd_wavestate_rec( ws, prev )->next ))!=r; ) {
+      FD_TEST( n!=FD_WAVESTATE_REC_NULL );
+      prev = n;
+    }
+    FD_VOLATILE( fd_wavestate_rec( ws, prev )->next ) = next;
+    FD_COMPILER_MFENCE();
+    for(;;) {
+      head = FD_VOLATILE_CONST( *chain );
+      if( FD_LIKELY( FD_ATOMIC_CAS( chain, head, head+(1UL<<32) )==head ) ) break;
+    }
+    break;
+  }
+  fd_racesan_hook( "wavestate_unlink:post" );
+  FD_COMPILER_MFENCE();
+  FD_ATOMIC_XCHG( &rec->ver, ver + FD_WAVESTATE_VER_ONE );
+  ws_rec_free( ws, r );
+}
+
+static void
+ws_horizon_update( fd_wavestate_t * ws ) {
+  uint const * block = (uint const *)( (ulong)ws + ws->block_off );
+  uint         min   = ws->now + 1U;
+  for( ulong i=0UL; i<ws->block_max; i++ ) min = fd_uint_min( min, block[ i ] );
+  FD_VOLATILE( ws->horizon ) = min;
+}
+
+void
+fd_wavestate_block_open( fd_wavestate_t * ws,
+                         ulong            block_idx ) {
+  FD_TEST( block_idx<ws->block_max );
+  uint now = ws->now + 1U;
+  FD_TEST( now<FD_WAVESTATE_USE_GONE-1U );
+  ( (uint *)( (ulong)ws + ws->block_off ) )[ block_idx ] = now;
+  FD_VOLATILE( ws->now ) = now;
+}
+
+void
+fd_wavestate_block_close( fd_wavestate_t * ws,
+                          ulong            block_idx ) {
+  FD_TEST( block_idx<ws->block_max );
+  uint * block = (uint *)( (ulong)ws + ws->block_off ) + block_idx;
+  if( FD_UNLIKELY( *block==UINT_MAX ) ) return;
+  *block = UINT_MAX;
+  ws_horizon_update( ws );
+}
+
+void
+fd_wavestate_intern_txn( fd_wavestate_t *         ws,
+                         ulong                    txn_idx,
+                         fd_acct_addr_t const *   imms,
+                         ulong                    imm_cnt,
+                         fd_acct_addr_t const *   alts,
+                         ulong                    alt_cnt,
+                         fd_wavestate_metrics_t * metrics ) {
+  FD_TEST( txn_idx<ws->txn_max );
+  fd_wavestate_txn_t * out = fd_wavestate_txn( ws, txn_idx );
+  imm_cnt = fd_ulong_min( imm_cnt, MAX_TX_ACCOUNT_LOCKS );
+  alt_cnt = fd_ulong_min( alt_cnt, MAX_TX_ACCOUNT_LOCKS-imm_cnt );
+  ulong cnt = imm_cnt + alt_cnt;
+
+  uchar const * key  [ MAX_TX_ACCOUNT_LOCKS ];
+  ulong *       chain[ MAX_TX_ACCOUNT_LOCKS ];
+  for( ulong i=0UL; i<cnt; i++ ) {
+    key  [ i ] = i<imm_cnt ? imms[ i ].b : alts[ i-imm_cnt ].b;
+    chain[ i ] = ws_chain_of( ws, key[ i ] );
+    __builtin_prefetch( chain[ i ], 0, 3 );
+  }
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uint r = (uint)FD_VOLATILE_CONST( *chain[ i ] );
+    if( FD_LIKELY( r!=FD_WAVESTATE_REC_NULL ) ) {
+      __builtin_prefetch( fd_wavestate_rec( ws, r )->key, 0, 3 );
+      __builtin_prefetch( fd_wavestate_use( ws ) + r, 1, 3 );
+    }
+  }
+
+  uint   era    = fd_wavestate_cur( ws ).era;
+  uint * queued = (uint *)( (ulong)ws + ws->queued_off );
+  uint * ring   = (uint *)( (ulong)ws + ws->ring_off );
+  ulong  prod   = ws->ring_prod;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong made = metrics->made;
+    uint  r    = fd_wavestate_make( ws, key[ i ], metrics );
+    out->rec[ i ] = r;
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) continue;
+    if( FD_LIKELY( queued[ r ]==era && metrics->made==made ) ) continue;
+    queued[ r ] = era;
+    if( FD_UNLIKELY( prod - FD_VOLATILE_CONST( ws->ring_cons ) >= ws->rec_max ) ) continue;
+    FD_VOLATILE( ring[ prod & ( ws->rec_max-1UL ) ] ) = r;
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( ws->ring_prod ) = ++prod;
+  }
+  out->cnt = (uint)cnt;
+}
+
+uint
+fd_wavestate_asked( fd_wavestate_t * ws ) {
+  uint const * ring = (uint const *)( (ulong)ws + ws->ring_off );
+  for(;;) {
+    ulong cons = FD_VOLATILE_CONST( ws->ring_cons );
+    if( FD_LIKELY( cons==FD_VOLATILE_CONST( ws->ring_prod ) ) ) return FD_WAVESTATE_REC_NULL;
+    FD_COMPILER_MFENCE();
+    uint r = FD_VOLATILE_CONST( ring[ cons & ( ws->rec_max-1UL ) ] );
+    if( FD_LIKELY( FD_ATOMIC_CAS( &ws->ring_cons, cons, cons+1UL )==cons ) ) return r;
+    FD_SPIN_PAUSE();
+  }
+}
+
+ulong
+fd_wavestate_dirty_cnt( fd_wavestate_t const * ws ) {
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( ws->dirty_overflow ) ) ) return ULONG_MAX;
+  return fd_ulong_min( FD_VOLATILE_CONST( ws->dirty_cnt ), FD_WAVESTATE_DIRTY_MAX );
+}

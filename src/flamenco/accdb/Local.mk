@@ -1,5 +1,5 @@
-$(call add-hdrs,fd_accdb.h fd_accdb_base.h fd_accdb_cache.h fd_accdb_shmem.h fd_accdb_wal.h)
-$(call add-objs,fd_accdb fd_accdb_cache fd_accdb_shmem fd_accdb_wal,fd_flamenco)
+$(call add-hdrs,fd_accdb.h fd_accdb_base.h fd_accdb_cache.h fd_accdb_shmem.h fd_accdb_wal.h fd_wavestate.h)
+$(call add-objs,fd_accdb fd_accdb_cache fd_accdb_shmem fd_accdb_wal fd_wavestate,fd_flamenco)
 $(call add-objs,fd_accdb_tile,fd_disco) # TODO: MOVE TO DISCOF
 
 ifdef FD_HAS_HOSTED
@@ -8,6 +8,9 @@ $(call run-unit-test,test_accdb)
 
 $(call make-unit-test,test_accdb_cache,test_accdb_cache,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accdb_cache)
+
+$(call make-unit-test,test_wavestate,test_wavestate,fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_wavestate)
 
 $(call make-unit-test,test_accdb_wal,test_accdb_wal,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accdb_wal)

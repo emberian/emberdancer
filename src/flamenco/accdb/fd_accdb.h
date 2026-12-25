@@ -51,6 +51,9 @@ struct fd_accdb_entry {
   uint    _cidx;
   uint    _staging;
 
+  /* WaveState record ID if acquired from fd_wavestate, else UINT_MAX. */
+  uint    _rec;
+
   /* FD_ACCDB_LAZY_*, and where the copy goes that fd_accdb_acc_own
      makes */
   int     _lazy;
@@ -467,6 +470,8 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
 struct fd_accdb_found {
   uint  _acc;      /* the version (UINT_MAX if none) */
   uint  _map_idx;
+  uint  _rec;      /* WaveState record ID if found in WaveState, else UINT_MAX */
+  ulong _rec_ver;  /* WaveState version snapshot when found on parent fork */
   ulong lamports;
   ulong data_len;
 };
