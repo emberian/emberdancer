@@ -281,6 +281,8 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MHIST_COPY( REPLAY, STORE_QUERY_DURATION_NANOS,     ctx->metrics.store_query_work        );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_QUERIED,              ctx->metrics.store_query_cnt         );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_QUERY_MISSED,        ctx->metrics.store_query_missing_cnt );
+  FD_MCNT_SET  ( REPLAY, FEC_PARSE_SLICED,              ctx->metrics.fec_parse_sliced_cnt );
+  FD_MCNT_SET  ( REPLAY, FEC_PARSE_YIELDED,             ctx->metrics.fec_parse_yielded_cnt );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_SPILLED,          store_fec_spilled                    );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_SPILLED_BYTES,      store_fec_spill_bytes                );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_SPILL_READ,       store_fec_spill_reads                );
@@ -3074,6 +3076,9 @@ FD_STATIC_ASSERT( FD_SCHED_CHAIN_MAX==FD_EXECRP_CHAIN_MAX, chain_max );
    before the next one is there. */
 #define REPLAY_CHAIN_AHEAD (2UL)
 
+/* How long to parse before looking whether something can be handed out */
+#define REPLAY_PARSE_SLICE_NS (4000.0)
+
 static ulong
 chain_class( void *             admit,
              fd_txn_p_t const * txn,
@@ -3839,6 +3844,72 @@ try_prune_bank( fd_replay_tile_t * ctx ) {
   }
 }
 
+/* Returns 1 if an exec tile has reported something that is not processed
+   yet. */
+static int
+exec_done_waits( fd_replay_tile_t const *  ctx,
+                 fd_stem_context_t const * stem ) {
+  if( FD_UNLIKELY( !stem->in ) ) return 0;
+  for( ulong i=0UL; i<ctx->in_cnt; i++ ) {
+    fd_stem_tile_in_t const * in = &stem->in[ i ];
+    if( ctx->in_kind[ in->idx ]!=IN_KIND_EXECRP ) continue;
+    if( fd_seq_diff( in->seq, FD_VOLATILE_CONST( in->mline->seq ) )<=0L ) return 1;
+  }
+  return 0;
+}
+
+static void
+alut_ctx_init( fd_replay_tile_t *    ctx,
+               fd_sched_alut_ctx_t * alut_ctx ) {
+  alut_ctx->fork_id = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx )->accdb_fork_id;
+  alut_ctx->accdb   = ctx->accdb;
+  alut_ctx->els     = ctx->published_root_slot;
+}
+
+/* Deals with what became of a FEC set of this bank that the scheduler has
+   parsed further, for which it returned ok. */
+static void
+fec_parsed( fd_replay_tile_t *  ctx,
+            fd_stem_context_t * stem,
+            ulong               bank_idx,
+            int                 ok ) {
+  if( FD_UNLIKELY( !ok ) ) {
+    int dr = sched_block_dead_reason_to_event( ctx, bank_idx );
+    int ar = dr==FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD ? FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED
+                                                               : FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
+    mark_bank_dead( ctx, stem, bank_idx, dr, ar, NULL );
+    return;
+  }
+  if( FD_UNLIKELY( fd_sched_fec_pending( ctx->sched )!=ULONG_MAX ) ) return;
+  fd_histf_sample( ctx->metrics.store_query_work, ctx->fec_work_ticks );
+  ctx->execrp_idle_cnt = 0UL;
+}
+
+/* Goes on with a FEC set for a few microseconds, but no further than to
+   the next transaction once an exec tile has reported something: what
+   waits for that is more urgent.  What is parsed is handed out before
+   this goes on.  Returns 1 if there was something to parse. */
+static int
+try_parse( fd_replay_tile_t *  ctx,
+           fd_stem_context_t * stem ) {
+  ulong bank_idx = fd_sched_fec_pending( ctx->sched );
+  if( FD_LIKELY( bank_idx==ULONG_MAX ) ) return 0;
+  fd_sched_alut_ctx_t alut_ctx[ 1 ];
+  alut_ctx_init( ctx, alut_ctx );
+  long start = fd_tickcount();
+  long now;
+  int  ok;
+  do {
+    ok  = fd_sched_fec_parse( ctx->sched, alut_ctx );
+    now = fd_tickcount();
+    if( FD_UNLIKELY( exec_done_waits( ctx, stem ) ) ) { ctx->metrics.fec_parse_yielded_cnt++; break; }
+  } while( ok && fd_sched_fec_pending( ctx->sched )!=ULONG_MAX && now-start<ctx->parse_slice_ticks );
+  ctx->metrics.fec_parse_sliced_cnt++;
+  ctx->fec_work_ticks += (ulong)( now-start );
+  fec_parsed( ctx, stem, bank_idx, ok );
+  return 1;
+}
+
 static void
 after_credit( fd_replay_tile_t *  ctx,
               fd_stem_context_t * stem,
@@ -3863,7 +3934,9 @@ after_credit( fd_replay_tile_t *  ctx,
         advance the storage root once old references drain.
      4. Replay.  If there is work to do for replay, do it.  This is
         more important than ingesting more FEC sets.
-     5. If replay has nothing to do, ingest more FEC sets.
+     5. Line up what exec tiles at work can go on with.
+     6. If replay has nothing to do, parse the FEC set it has, in slices,
+        and then ingest more.
      WARNING: The ordering here is VERY load bearing and it should not
      be changed without extreme caution. */
 
@@ -3911,12 +3984,18 @@ after_credit( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( try_replay( ctx, stem ) ) ) {
     *charge_busy = 1;
-    *opt_poll_in = 0;
+    /* More may be ready, but what a completion releases may be better. */
+    *opt_poll_in = exec_done_waits( ctx, stem );
     return;
   }
 
   /* Nothing can start now.  Line up what can start next. */
   if( FD_LIKELY( try_chain( ctx ) ) ) {
+    *charge_busy = 1;
+    return;
+  }
+
+  if( FD_UNLIKELY( try_parse( ctx, stem ) ) ) {
     *charge_busy = 1;
     return;
   }
@@ -4285,9 +4364,7 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
   sched_fec->starts_at_update_parent = sched_fec->is_first_in_block && fec->update_parent_fec_idx!=0U; /* the feature is checked at BLOCK_START, after the bank is cloned */
   sched_fec->fec               = store_fec;
   sched_fec->data              = data_view->data;
-  sched_fec->alut_ctx->fork_id = fd_banks_bank_query( ctx->banks, ctx->published_root_bank_idx )->accdb_fork_id;
-  sched_fec->alut_ctx->accdb   = ctx->accdb;
-  sched_fec->alut_ctx->els     = ctx->published_root_slot;
+  alut_ctx_init( ctx, sched_fec->alut_ctx );
   sched_fec->completed_ns      = fec->fec_completed_ts_nanos;
 
   if( sched_fec->is_first_in_block ) {
@@ -4298,17 +4375,8 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
   int ingested = fd_sched_fec_ingest( ctx->sched, sched_fec );
   fd_store_fec_data_view_release( ctx->store, data_view );
 
-  if( FD_UNLIKELY( !ingested ) ) {
-    int dr = sched_block_dead_reason_to_event( ctx, sched_fec->bank_idx );
-    int ar = dr==FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD ? FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED
-                                                               : FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED;
-    mark_bank_dead( ctx, stem, sched_fec->bank_idx, dr, ar, NULL );
-    return;
-  }
-
-  fd_histf_sample( ctx->metrics.store_query_work, (ulong)( fd_tickcount() - work ) );
-  ctx->execrp_idle_cnt = 0UL;
-  return;
+  ctx->fec_work_ticks = (ulong)( fd_tickcount()-work );
+  fec_parsed( ctx, stem, sched_fec->bank_idx, ingested );
 }
 
 static void
@@ -4742,6 +4810,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
       /* process rotor incoming FECs. 1 to keep frag for retry, returning 0 consumes it. */
 
       fd_repair_out_fec_t * fec = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
+      if( FD_LIKELY( fd_sched_fec_pending( ctx->sched )!=ULONG_MAX ) ) return 1; /* the one before is not parsed yet, retry */
       if( FD_UNLIKELY( !( ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader ) ) ) return 1; /* pace behind exec notifications, retry */
 
       /* Rare case where we replayed a slot completely, but on re-delivery
@@ -5170,7 +5239,9 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->in_cnt          = tile->in_cnt;
   ctx->execrp_idle_cnt = 0UL;
-
+  ctx->fec_work_ticks    = 0UL;
+  ctx->parse_slice_ticks = (long)( REPLAY_PARSE_SLICE_NS*fd_tempo_tick_per_ns( NULL ) );
+  fd_sched_set_parse_max( ctx->sched, 1UL );
 
   ctx->footer_end            = footer_end_mem;
   ctx->rewards_in_flight_cnt = 0UL;
@@ -5450,10 +5521,12 @@ during_housekeeping( fd_replay_tile_t * ctx ) {
    next leader, root advanced) or try_fini_leader chaining into the
    next leader slot (slot completed, next leader, became leader).
    returnable_frag publishes the most on a completed sigverify task:
-   slot dead plus one txn_executed per transaction.  Every
-   after_credit path that publishes returns nonzero, which skips the
-   input poll, except REPLAY_SIG_SLOT_STATES, which adds one to each. */
-#define STEM_BURST (fd_ulong_max( 5UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
+   slot dead plus one txn_executed per transaction.  An after_credit path
+   that publishes skips the input poll, except for two that may be
+   followed by what an exec tile has reported: a task that was handed
+   out, with up to 3 for a block's end, and a slot dead from parsing.
+   REPLAY_SIG_SLOT_STATES adds one to each. */
+#define STEM_BURST (5UL+fd_ulong_max( 5UL, FD_EXECRP_SIGVERIFY_SIG_PARA+2UL ))
 
 /* Housekeeping interval in nanoseconds, tuned independently of output-link
    depths. */

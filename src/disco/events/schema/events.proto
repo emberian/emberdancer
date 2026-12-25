@@ -12138,6 +12138,10 @@ message MetricsReplay {
   MetricsReplayAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 169;
   // Cache lines freed because a commit moved their account to another line
   uint64 accdb_cache_line_orphaned = 170;
+  // Times a FEC set was parsed a few microseconds further
+  uint64 fec_parse_sliced = 453169500;
+  // Times parsing a FEC set stopped because an execrp tile had reported a task
+  uint64 fec_parse_yielded = 272404438;
 }
 
 // Metrics of one rotor tile instance, one row per sweep

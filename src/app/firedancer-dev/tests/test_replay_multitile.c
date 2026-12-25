@@ -1618,6 +1618,8 @@ main( int     argc,
 # undef TASK
   FD_LOG_NOTICE(( "chains: %lu transactions given to a tile that still executed what they wait for, %lu came too late for that",
                   tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAINED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAIN_MISSED_OFF ) ));
+  FD_LOG_NOTICE(( "parsing: %lu slices, %lu cut short because an execution tile had reported something",
+                  tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_PARSE_SLICED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_PARSE_YIELDED_OFF ) ));
   FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF )>>20,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ) ));

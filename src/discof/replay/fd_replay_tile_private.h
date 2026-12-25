@@ -290,6 +290,8 @@ struct fd_replay_tile {
   fd_exec_fission_admit_t * fission_admit;
   ulong        in_cnt;
   ulong        execrp_idle_cnt;
+  ulong        fec_work_ticks;    /* spent so far on the FEC set ingested last */
+  long         parse_slice_ticks;
 
   fd_bank_lthash_rec_t lthash_rec[ 1 ];
   fd_execrp_result_t * execrp_result; /* One entry per exec tile. */
@@ -686,6 +688,8 @@ struct fd_replay_tile {
     fd_histf_t store_query_work[1];
     ulong      store_query_cnt;
     ulong      store_query_missing_cnt;
+    ulong      fec_parse_sliced_cnt;  /* times that a FEC set was parsed further */
+    ulong      fec_parse_yielded_cnt; /* ... and stopped because an exec tile had reported something */
 
     ulong slots_total;
     ulong transactions_total;

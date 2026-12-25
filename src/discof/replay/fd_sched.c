@@ -637,6 +637,10 @@ struct fd_sched {
   uchar                 fec_buf[ FD_SCHED_MAX_FEC_BUF_SZ ]; /* Parse buffer.  It holds the residual followed by the new FEC set. */
   uint                  fec_buf_sz;   /* Size of the fec_buf in bytes. */
   uint                  fec_buf_soff; /* Starting offset into fec_buf for unparsed transactions. */
+  ulong                 parse_bank_idx;         /* Block whose FEC set is in fec_buf and not parsed to its end, ULONG_MAX if none. */
+  int                   parse_is_last_in_batch; /* Of that FEC set. */
+  int                   parse_is_last_in_block;
+  ulong                 parse_txn_max;          /* Transactions to parse in one call. */
   uchar                 txn[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t)))); /* The transaction being parsed out. */
   ulong                 max_shreds_per_block; /* Immutable. */
   ulong                 max_txn_per_slot;     /* Immutable. */
@@ -739,7 +743,7 @@ add_block( fd_sched_t * sched,
            ulong        parent_bank_idx );
 
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx, int * more );
 
 FD_WARN_UNUSED static int
 fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx );
@@ -2335,6 +2339,8 @@ fd_sched_new( void *     mem,
   sched->cert_dispatch          = 1;
   sched->chain_class            = NULL;
   sched->chain_ctx              = NULL;
+  sched->parse_bank_idx         = ULONG_MAX;
+  sched->parse_txn_max          = ULONG_MAX;
   sched->chain_open             = 0UL;
   sched->chain_look             = 0UL;
   sched->chain_ahead            = 0UL;
@@ -2478,13 +2484,13 @@ fd_sched_fec_waits_for_lane( fd_sched_t * sched,
 int
 fd_sched_is_drained( fd_sched_t * sched ) {
   int nothing_inflight = sched->exec_cnt==(ulong)fd_ulong_popcnt( sched->txn_exec_ready_bitset[ 0 ]&sched->sigverify_ready_bitset[ 0 ]&sched->poh_ready_bitset[ 0 ]&sched->footer_ready_bitset[ 0 ]&sched->lthash_ready_bitset[ 0 ] );
-  int nothing_queued = sched->active_bank_idx==ULONG_MAX;
+  int nothing_queued = sched->active_bank_idx==ULONG_MAX && sched->parse_bank_idx==ULONG_MAX;
   return nothing_inflight && nothing_queued;
 }
 
 int
 fd_sched_owes_poll( fd_sched_t * sched ) {
-  if( FD_UNLIKELY( sched->lthash_draining_cnt ) ) return 1;
+  if( FD_UNLIKELY( sched->lthash_draining_cnt || sched->parse_bank_idx!=ULONG_MAX ) ) return 1;
   if( FD_UNLIKELY( sched->active_bank_idx==ULONG_MAX ) ) return 0;
 
   ulong exec_fully_ready_bitset = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] &
@@ -2521,6 +2527,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
   FD_TEST( fec->bank_idx<sched->block_cnt_max );
   FD_TEST( fec->parent_bank_idx<sched->block_cnt_max );
   FD_TEST( ref_q_empty( sched->ref_q ) );
+  FD_TEST( sched->parse_bank_idx==ULONG_MAX );
 
   fd_sched_block_t * block = block_pool_ele( sched, fec->bank_idx );
 
@@ -2669,7 +2676,6 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
   sched->metrics->bytes_ingested_cnt += fec->fec->data_sz;
 
   block->fec_eob = fec->is_last_in_batch;
-  block->fec_eos = fec->is_last_in_block;
 
   ulong tracked_shred_cnt = fd_ulong_min( fec->shred_cnt, FD_FEC_SHRED_CNT );
   uint  tracked_data_sz   = 0U;
@@ -2704,17 +2710,61 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
   }
 
   block->fec_completed_ns = fec->completed_ns;
-  sched->chain_look       = ULONG_MAX;
 
-  int err = fd_sched_parse( sched, block, fec->alut_ctx );
+  sched->parse_bank_idx         = fec->bank_idx;
+  sched->parse_is_last_in_batch = fec->is_last_in_batch;
+  sched->parse_is_last_in_block = fec->is_last_in_block;
+  return fd_sched_fec_parse( sched, fec->alut_ctx );
+}
+
+ulong
+fd_sched_fec_pending( fd_sched_t const * sched ) {
+  return sched->parse_bank_idx;
+}
+
+/* Starts the microblocks that wait for transactions parsed since. */
+static int
+mixin_all( fd_sched_t * sched, fd_sched_block_t * block ) {
+  int mixin_res;
+  while( (mixin_res=maybe_mixin( sched, block )) ) {
+    if( FD_UNLIKELY( mixin_res==-1 ) ) {
+      handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_ENTRY_HASH_MISMATCH_INGEST );
+      return 0;
+    }
+    FD_TEST( mixin_res==1||mixin_res==2 );
+  }
+  return 1;
+}
+
+FD_WARN_UNUSED int
+fd_sched_fec_parse( fd_sched_t *          sched,
+                    fd_sched_alut_ctx_t * alut_ctx ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  if( FD_UNLIKELY( sched->parse_bank_idx==ULONG_MAX ) ) return 1;
+  fd_sched_block_t * block = block_pool_ele( sched, sched->parse_bank_idx );
+  FD_TEST( block->in_sched && block->in_rdisp && !block->dying );
+  sched->chain_look = ULONG_MAX;
+
+  int more = 0;
+  int err  = fd_sched_parse( sched, block, alut_ctx, &more );
 
   if( FD_UNLIKELY( err!=FD_SCHED_DEAD_REASON_NONE ) ) {
-    handle_bad_block( sched, block, err );
-    sched->metrics->bytes_dropped_cnt += sched->fec_buf_sz-sched->fec_buf_soff;
+    handle_bad_block( sched, block, err ); /* drops the rest of the FEC set */
     return 0;
   }
 
-  if( FD_UNLIKELY( (fec->is_last_in_batch||fec->is_last_in_block) && (block->txns_rem||block->mblks_rem||block->fec_eob) ) ) {
+  if( more ) {
+    if( FD_UNLIKELY( !mixin_all( sched, block ) ) ) return 0;
+    slot_state_eval( sched, block );
+    check_or_set_active_block( sched );
+    return 1;
+  }
+
+  /* That was all of it.  Only now can the block end. */
+  sched->parse_bank_idx = ULONG_MAX;
+  block->fec_eos        = !!sched->parse_is_last_in_block;
+
+  if( FD_UNLIKELY( (sched->parse_is_last_in_batch||sched->parse_is_last_in_block) && (block->txns_rem||block->mblks_rem||block->fec_eob) ) ) {
     /* A malformed block that fails to parse out exactly as many
        transactions and microblocks as it should.
 
@@ -2756,7 +2806,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
      content.  Instead of crashing, we consider the block invalid. */
   uint residual_sz = sched->fec_buf_sz-sched->fec_buf_soff;
   if( FD_UNLIKELY( residual_sz>FD_SCHED_MAX_RESIDUAL_SZ ) ) {
-    FD_LOG_INFO(( "bad block: UNPARSEABLE_CONTENT, residual_sz %u, slot %lu, parent slot %lu", residual_sz, fec->slot, fec->parent_slot ));
+    FD_LOG_INFO(( "bad block: UNPARSEABLE_CONTENT, residual_sz %u, slot %lu, parent slot %lu", residual_sz, block->slot, block->parent_slot ));
     handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_UNPARSEABLE_CONTENT );
     sched->metrics->bytes_dropped_cnt += residual_sz;
     return 0;
@@ -2776,19 +2826,12 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
      to drain it at dispatch time, when we are about to dispatch the end
      of block signal, right before the check for whether block should
      end. */
-  int mixin_res;
-  while( (mixin_res=maybe_mixin( sched, block )) ) {
-    if( FD_UNLIKELY( mixin_res==-1 ) ) {
-      handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_ENTRY_HASH_MISMATCH_INGEST );
-      return 0;
-    }
-    FD_TEST( mixin_res==1||mixin_res==2 );
-  }
+  if( FD_UNLIKELY( !mixin_all( sched, block ) ) ) return 0;
 
   /* Every account the block intends to write has now been observed.
      Each gets a pseudo transaction for its LtHash addition, created by
      polls that find nothing to dispatch. */
-  if( FD_UNLIKELY( fec->is_last_in_block ) ) lthash_drain_later( sched, block );
+  if( FD_UNLIKELY( sched->parse_is_last_in_block ) ) lthash_drain_later( sched, block );
 
   slot_state_eval( sched, block );
 
@@ -3176,7 +3219,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
          dispatched.  This has a good chance to lead to lthash
          speculations finishing well after the last transaction of the
          FEC has returned, which is not ideal. */
-      if( FD_LIKELY( block_may_speculate( sched, block, 1UL ) ) ) {
+      if( FD_LIKELY( sched->parse_bank_idx!=bank_idx && block_may_speculate( sched, block, 1UL ) ) ) {
         int spec = lthash_speculate( sched, block, bank_idx, exec_fully_ready_bitset, out );
         if( FD_LIKELY( spec>=0 ) ) {
           if( FD_LIKELY( spec ) ) {
@@ -3274,6 +3317,10 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   /* Same as above, make some progress on a pending drain and poll once
      more for what the chunk created. */
   if( may_drain && lthash_drain_chunk( sched ) ) return task_next_ready( sched, out, 0 );
+
+  /* The rest of the FEC set that is being parsed comes first.  It may
+     well write again what we would guess to be final. */
+  if( FD_UNLIKELY( sched->parse_bank_idx==bank_idx ) ) return 0UL;
 
   /* Absolutely nothing else left to dispatch.  If the block is still
      receiving FEC sets and owes additions, we will spend the idle tiles
@@ -3978,6 +4025,13 @@ fd_sched_set_bypass_alut_resolution( fd_sched_t * sched, int bypass_alut_resolut
 }
 
 void
+fd_sched_set_parse_max( fd_sched_t * sched, ulong txn_max ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( txn_max );
+  sched->parse_txn_max = txn_max;
+}
+
+void
 fd_sched_set_chain_ahead( fd_sched_t * sched, ulong ahead ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( ahead<FD_SCHED_CHAIN_MAX );
@@ -4537,11 +4591,16 @@ fd_sched_block_verify_ticks( fd_sched_t * sched,
    bounded.
 
    Trailing bytes within a batch are dropped immediately.  These
-   trailing bytes can span arbitrarily many FEC sets. */
+   trailing bytes can span arbitrarily many FEC sets.
+
+   Stops with *more set before a transaction if it has parsed as many as
+   one call should. */
 FD_WARN_UNUSED static int
-fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
+fd_sched_parse( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx, int * more ) {
+  ulong txn_cnt = 0UL;
   while( 1 ) {
     while( block->txns_rem>0UL ) {
+      if( FD_UNLIKELY( txn_cnt++>=sched->parse_txn_max ) ) { *more = 1; return FD_SCHED_DEAD_REASON_NONE; }
       int err = fd_sched_parse_txn( sched, block, alut_ctx );
       if( FD_UNLIKELY( -1==err ) ) return FD_SCHED_DEAD_REASON_NONE;
       else if( FD_UNLIKELY( err ) ) return err;
@@ -4925,7 +4984,8 @@ sigverify_queue_push( fd_sched_t * sched, fd_sched_block_t * block, uint txn_idx
    sched->sigverify_group; a transaction with more signatures than a
    group goes alone.  If neither queue has enough for a group, they wait
    for more transactions, unless none can come (the block is fully
-   ingested) or nothing of the block is in flight to wait on.  Then a
+   ingested) or nothing of the block is in flight or being parsed to wait
+   on.  Then a
    task takes what there is from both.  Returns whether a task was
    dispatched. */
 static int
@@ -4938,7 +4998,7 @@ dispatch_sigverify( fd_sched_t * sched, fd_sched_block_t * block, ulong bank_idx
   int first = 1, last = 0; /* the queues to take from */
   if(      block->sigverify_queue[ 1 ].sig_cnt>=group ) last  = 1;
   else if( block->sigverify_queue[ 0 ].sig_cnt>=group ) first = 0;
-  else if( FD_UNLIKELY( !block->fec_eos && block_in_flight_cnt( block ) ) ) return 0;
+  else if( FD_UNLIKELY( !block->fec_eos && ( block_in_flight_cnt( block ) || sched->parse_bank_idx==bank_idx ) ) ) return 0;
 
   for( int q=first; q>=last; q-- ) {
     while( block->sigverify_queue[ q ].head && sig_cnt<group ) {
@@ -5410,6 +5470,10 @@ subtree_mark_and_maybe_prune_rdisp( fd_sched_t * sched, fd_sched_block_t * block
 
   /* Setting the flag is non-optional and can happen more than once. */
   block->dying = 1;
+  if( FD_UNLIKELY( sched->parse_bank_idx==block_to_idx( sched, block ) ) ) {
+    sched->metrics->bytes_dropped_cnt += sched->fec_buf_sz-sched->fec_buf_soff;
+    sched->parse_bank_idx = ULONG_MAX;
+  }
   slot_state_close( sched, block );
   lthash_release_held_batch( sched, block );
 
@@ -5547,6 +5611,7 @@ subtree_prune( fd_sched_t * sched, ulong bank_idx, ulong except_idx ) {
   while( head ) {
     FD_TEST( !head->refcnt );
     FD_TEST( head->in_sched );
+    FD_TEST( block_to_idx( sched, head )!=sched->parse_bank_idx );
     head->in_sched = 0;
     slot_state_close( sched, head );
     if( FD_UNLIKELY( block_to_idx( sched, head )==sched->last_active_bank_idx ) ) sched->last_active_bank_idx = ULONG_MAX; /* Don't count a lane switch if the last active block has been pruned. */

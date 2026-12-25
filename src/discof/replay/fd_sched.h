@@ -457,9 +457,29 @@ fd_sched_join( void * mem );
    caller should generally call fd_sched_fec_can_ingest() first.
 
    Returns 1 on success, 0 if the block is bad and should be marked
-   dead. */
+   dead.
+
+   The data is copied, but not all of it is parsed if there are more than
+   the transactions that fd_sched_set_parse_max allows for one call.
+   fd_sched_fec_pending then returns the block's bank_idx, and
+   fd_sched_fec_parse goes on with as many again and returns what
+   fd_sched_fec_ingest does.  This is as if the FEC set had come in
+   pieces: any other call may come in between, except for another FEC
+   set's, and what was parsed is handed out.  If the block is abandoned,
+   nothing is pending any more.  fd_sched_fec_pending returns ULONG_MAX if
+   nothing is. */
 FD_WARN_UNUSED int
 fd_sched_fec_ingest( fd_sched_t * sched, fd_sched_fec_t * fec );
+
+ulong
+fd_sched_fec_pending( fd_sched_t const * sched );
+
+FD_WARN_UNUSED int
+fd_sched_fec_parse( fd_sched_t * sched, fd_sched_alut_ctx_t * alut_ctx );
+
+/* The default is ULONG_MAX, for all at once. */
+void
+fd_sched_set_parse_max( fd_sched_t * sched, ulong txn_max );
 
 /* Check if there is enough space in the scheduler to ingest the data in
    the FEC set.  Returns 1 if there is, 0 otherwise.  This is a cheap

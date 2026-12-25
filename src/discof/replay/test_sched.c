@@ -20,6 +20,19 @@ static fd_wksp_t * test_wksp;
    root block, TEST_ROOT_SLOT at bank index 1, added as done.  Its
    memory comes from the test workspace and goes back with
    delete_sched. */
+/* How many transactions to parse at once.  All cases run with everything
+   at once and with one at a time, which must not make a difference. */
+static ulong test_parse_max = ULONG_MAX;
+
+static int
+test_fec_ingest( fd_sched_t *     sched,
+                 fd_sched_fec_t * fec ) {
+  int ok = fd_sched_fec_ingest( sched, fec );
+  while( ok && fd_sched_fec_pending( sched )!=ULONG_MAX ) ok = fd_sched_fec_parse( sched, fec->alut_ctx );
+  FD_TEST( fd_sched_fec_pending( sched )==ULONG_MAX );
+  return ok;
+}
+
 static fd_sched_t *
 new_sched_ext( ulong depth,
                ulong block_cnt_max,
@@ -36,6 +49,7 @@ new_sched_ext( ulong depth,
   /* One sigverify task per transaction; the sigverify cases set the
      group they exercise. */
   fd_sched_set_sigverify_group( sched, 1UL );
+  fd_sched_set_parse_max( sched, test_parse_max );
   fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
   return sched;
 }
@@ -234,7 +248,7 @@ ingest_ag_component( fd_sched_t * sched,
     .is_first_in_block = !!first,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  return fd_sched_fec_ingest( sched, fec );
+  return test_fec_ingest( sched, fec );
 }
 
 static void
@@ -347,7 +361,7 @@ run_interleaved_fec_residual_case( void ) {
       .shred_cnt         = 1U,
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
   }
 
   /* Only the first half of each txn has arrived, so both blocks wait
@@ -380,7 +394,7 @@ run_interleaved_fec_residual_case( void ) {
       .is_last_in_batch = 1U,
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
   }
 
   /* PoH bypass skips the mixin compare only, so the alpentick chains
@@ -473,7 +487,7 @@ run_unparseable_residual_case( void ) {
     .shred_cnt       = 1U,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( !fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( !test_fec_ingest( sched, fec ) );
   FD_TEST( fd_sched_get_dead_reason( sched, 2UL )==FD_SCHED_DEAD_REASON_UNPARSEABLE_CONTENT );
 
   while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
@@ -513,7 +527,7 @@ run_shred_window_overflow_case( void ) {
     .is_last_in_batch = 1U,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
   FD_TEST( fd_sched_get_shred_cnt( sched, 2UL )==301U ); /* one from the header */
 
   int seen = 0;
@@ -607,7 +621,7 @@ run_ag_structure_case_up( fd_hash_t const * start_poh,
         .starts_at_update_parent = !i && !off && starts_at_update_parent,
       }};
       FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-      ingest_ok = !!fd_sched_fec_ingest( sched, fec );
+      ingest_ok = !!test_fec_ingest( sched, fec );
       if( FD_LIKELY( ingest_ok && !i && !off ) ) {
         fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
         fd_sched_set_flh_active( sched, 2UL, ag_flh_active );
@@ -835,7 +849,7 @@ run_many_entries_case( ulong entry_cnt,
       .is_last_in_batch = 1U, .is_first_in_block = 1U,
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
     first = 0U;
   }
 
@@ -854,7 +868,7 @@ run_many_entries_case( ulong entry_cnt,
       .is_first_in_block = !!first,
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-    int ok = !!fd_sched_fec_ingest( sched, fec );
+    int ok = !!test_fec_ingest( sched, fec );
     if( FD_LIKELY( first ) ) {
       fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, prev_hash );
     }
@@ -915,7 +929,7 @@ add_live_block( fd_sched_t * sched,
     .is_first_in_block = 1U
   }};
   while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
-  return fd_sched_fec_ingest( sched, fec );
+  return test_fec_ingest( sched, fec );
 }
 
 /* Hands out and completes tasks of tick-only blocks until the
@@ -1138,7 +1152,7 @@ run_zero_hashcnt_mblk_case( void ) {
     .shred_cnt         = 1U,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
 
   /* Drain everything the first FEC made available. */
   ulong exec_cnt = 0UL;
@@ -1198,7 +1212,7 @@ run_zero_hashcnt_mblk_case( void ) {
   fec->fec  = store_fec1;
   fec->data = fec1;
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
 
   /* The microblock dispatches with nothing to hash, and retiring it
      exhausts the block.  Deactivation happens in fd_sched_task_done, so
@@ -1231,7 +1245,7 @@ run_zero_hashcnt_mblk_case( void ) {
   fec->fec  = store_fec2;
   fec->data = fec2;
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
 
   FD_TEST( fd_sched_task_next_ready( sched, task ) );
   FD_TEST( task->task_type==FD_SCHED_TT_TXN_EXEC );
@@ -1277,7 +1291,7 @@ run_entry_hash_mismatch_case( void ) {
     .is_last_in_batch = 1U,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
 
   int poh_dead = 0;
   fd_sched_task_t task[ 1 ];
@@ -1406,7 +1420,7 @@ ingest_multisig_block( fd_sched_t *  sched,
     .is_last_in_batch  = 1U,
   }};
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( test_fec_ingest( sched, fec ) );
 }
 
 /* model_sigverify_cnt is the transaction count of the sigverify task
@@ -1704,18 +1718,18 @@ run_runtime_limit_case( void ) {
       .shred_cnt         = 2U,
       .is_first_in_block = 1U
     }};
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
     FD_TEST( fd_sched_get_shred_cnt( sched, 2UL )==2U );
 
     fec->is_first_in_block = 0U;
     fec->shred_cnt         = 1U;
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
     FD_TEST( fd_sched_get_shred_cnt( sched, 2UL )==3U );
 
     fec->bank_idx          = 3UL;
     fec->shred_cnt         = 3U;
     fec->is_first_in_block = 1U;
-    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( test_fec_ingest( sched, fec ) );
     FD_TEST( fd_sched_get_shred_cnt( sched, 3UL )==3U );
 
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
@@ -1749,7 +1763,7 @@ run_runtime_limit_case( void ) {
       .shred_cnt         = 1U,
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-    FD_TEST( !fd_sched_fec_ingest( sched, fec ) );
+    FD_TEST( !test_fec_ingest( sched, fec ) );
     FD_TEST( fd_sched_get_dead_reason( sched, 2UL )==FD_SCHED_DEAD_REASON_TOO_MANY_TXNS );
 
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
@@ -1783,7 +1797,7 @@ run_runtime_limit_case( void ) {
     }};
     FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
     int too_many = mblk_cnt>2UL*FD_SCHED_MAX_MBLK_PER_SLOT;
-    FD_TEST( (!fd_sched_fec_ingest( sched, fec ))==too_many );
+    FD_TEST( (!test_fec_ingest( sched, fec ))==too_many );
     FD_TEST( (fd_sched_get_dead_reason( sched, 2UL )==FD_SCHED_DEAD_REASON_TOO_MANY_MICROBLOCKS)==too_many );
 
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
@@ -2281,6 +2295,8 @@ encode_lthash_batch( uchar *               encoded,
 /* Ingests one FEC set holding a whole batch of block bank_idx and
    returns the scheduler's verdict, 0 if the FEC set ruled the block
    invalid. */
+static int test_leave_pending = 0; /* does not parse on after the first call */
+
 static int
 try_ingest_lthash_component( fd_sched_t * sched,
                              ulong        bank_idx,
@@ -2311,7 +2327,7 @@ try_ingest_lthash_component( fd_sched_t * sched,
   }};
   while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
-  return fd_sched_fec_ingest( sched, fec );
+  return test_leave_pending ? fd_sched_fec_ingest( sched, fec ) : test_fec_ingest( sched, fec );
 }
 
 /* Ingests the header marker as block bank_idx's first FEC set and
@@ -4070,7 +4086,14 @@ run_chain_ahead_case( ulong seed,
   ulong sz = encode_lthash_batch( encoded, txns, txn_sz, AHEAD_TXN_CNT );
   FD_TEST( sz<=sizeof(encoded) );
   fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x2c3d4e5f60718293UL );
-  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  FD_TEST( try_ingest_lthash_header( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT ) );
+  ulong parse_max = 1UL+fd_rng_ulong_roll( rng, 7UL );
+  fd_sched_set_parse_max( sched, parse_max );
+  test_leave_pending = 1;
+  FD_TEST( try_ingest_lthash_component( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 0, 0 ) );
+  test_leave_pending = 0;
+  ulong parsed = parse_max;
+  int   whole  = 0;
   fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
 
   static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
@@ -4081,6 +4104,20 @@ run_chain_ahead_case( ulong seed,
   for( ulong step=0UL; !ended; step++ ) {
     FD_TEST( step<100000UL );
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    if( !whole && !fd_rng_uint_roll( rng, 6U ) ) {
+      if( fd_sched_fec_pending( sched )!=ULONG_MAX ) {
+        FD_TEST( parsed<AHEAD_TXN_CNT && fd_sched_fec_pending( sched )==2UL );
+        fd_sched_alut_ctx_t alut_ctx[ 1 ] = {0};
+        FD_TEST( fd_sched_fec_parse( sched, alut_ctx ) );
+        parsed = fd_ulong_min( parsed+parse_max, AHEAD_TXN_CNT );
+      } else {
+        FD_TEST( parsed==AHEAD_TXN_CNT );
+        fd_hash_t h[ 1 ]; hash_from_seed( h, TEST_LTHASH_ENTRY_SEED );
+        FD_TEST( try_ingest_lthash_end( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, h ) );
+        whole = 1;
+      }
+      continue;
+    }
     if( fd_rng_uint_roll( rng, 3U ) ) {
       fd_sched_task_t task[ 1 ];
       if( fd_sched_task_next_ready( sched, task ) ) {
@@ -4097,7 +4134,7 @@ run_chain_ahead_case( ulong seed,
           for( ulong o=0UL; o<me; o++ ) FD_TEST( !( writes[ o ]&writes[ me ] ) || state[ o ]==2 );
           continue;
         }
-        if( task->task_type==FD_SCHED_TT_BLOCK_END ) ended = 1;
+        if( task->task_type==FD_SCHED_TT_BLOCK_END ) { FD_TEST( whole ); ended = 1; }
         lthash_drive_task( sched, task, ctx );
         continue;
       }
@@ -4117,7 +4154,7 @@ run_chain_ahead_case( ulong seed,
         FD_TEST( here );
       }
       /* Nobody else could start now */
-      for( ulong i=0UL; i<AHEAD_TXN_CNT; i++ ) {
+      for( ulong i=0UL; i<parsed; i++ ) {
         int waits = state[ i ]!=0;
         for( ulong o=0UL; o<i; o++ ) waits |= ( writes[ o ]&writes[ i ] ) && state[ o ]!=2;
         FD_TEST( waits );
@@ -4211,6 +4248,64 @@ run_chain_ahead_limit_case( int abandon ) {
     FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx[ done++ ], tile, NULL ) );
   }
   FD_TEST( next_tag==txn_cnt && dispatched==2UL ); /* the second chain begins where the first was full */
+  delete_sched( sched );
+}
+
+/* A block that dies while its FEC set is parsed takes the rest along,
+   whether it is abandoned or a transaction turns out to be bad, and the
+   scheduler takes the next block's FEC set. */
+static void
+run_parse_dies_case( int bad ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_parse_max( sched, 1UL );
+  fd_pubkey_t acct[ 6 ]; for( ulong i=0UL; i<6UL; i++ ) fd_memset( acct[ i ].uc, (int)(0x81UL+i), sizeof(fd_pubkey_t) );
+  static uchar  payload[ 6 ][ FD_TXN_MTU ];
+  uchar const * txns   [ 6 ];
+  ulong         txn_sz [ 6 ];
+  for( ulong i=0UL; i<6UL; i++ ) {
+    txns  [ i ] = payload[ i ];
+    txn_sz[ i ] = build_legacy_test_txn( payload[ i ], acct+i, bad && i==3UL ? acct+i : NULL, bad && i==3UL, (uchar)i ); /* names its payer twice */
+  }
+  uchar encoded[ 8192 ];
+  ulong sz = encode_lthash_batch( encoded, txns, txn_sz, 6UL );
+  FD_TEST( try_ingest_lthash_header( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT ) );
+  test_leave_pending = 1;
+  FD_TEST( try_ingest_lthash_component( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, sz, 0, 0 ) );
+  test_leave_pending = 0;
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x2c3d4e5f60718293UL );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+  fd_sched_alut_ctx_t alut_ctx[ 1 ] = {0};
+  FD_TEST( fd_sched_fec_pending( sched )==2UL && !fd_sched_is_drained( sched ) );
+
+  /* The first one is on a tile when it happens */
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t task[ 1 ];
+  FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_BLOCK_START );
+  lthash_drive_task( sched, task, ctx );
+  FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_TXN_EXEC );
+  FD_TEST( fd_sched_fec_parse( sched, alut_ctx ) );
+  FD_TEST( fd_sched_fec_parse( sched, alut_ctx ) );
+  if( bad ) {
+    FD_TEST( !fd_sched_fec_parse( sched, alut_ctx ) );
+    FD_TEST( fd_sched_get_dead_reason( sched, 2UL )==FD_SCHED_DEAD_REASON_DUPLICATE_ACCOUNT );
+  } else {
+    fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
+  }
+  FD_TEST( fd_sched_fec_pending( sched )==ULONG_MAX );
+  FD_TEST( fd_sched_fec_parse( sched, alut_ctx ) ); /* nothing to do */
+  FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
+  FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, task->txn_exec->txn_idx, task->txn_exec->exec_idx, NULL ) );
+  FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+
+  for( ulong i=0UL; i<6UL; i++ ) txn_sz[ i ] = build_legacy_test_txn( payload[ i ], acct+i, NULL, 0UL, (uchar)i );
+  sz = encode_lthash_batch( encoded, txns, txn_sz, 6UL );
+  ingest_lthash_fec( sched, 3UL, 1UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT, encoded, sz, 1, 1 );
+  fd_sched_set_poh_params( sched, 3UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+  fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  lthash_drive( sched, ctx, 200UL );
+  FD_TEST( ctx->block_end_cnt==1UL && ctx->txn_exec_cnt==6UL );
   delete_sched( sched );
 }
 
@@ -5862,18 +5957,8 @@ run_lthash_writer_bound_full_case( void ) {
   delete_sched( sched );
 }
 
-int
-main( int     argc,
-      char ** argv ) {
-  fd_boot( &argc, &argv );
-
-  char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, "gigantic"               );
-  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 3UL                      );
-  ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, fd_shmem_numa_idx( 0UL ) );
-  test_wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
-  FD_TEST( test_wksp );
-
-  test_sched_footprint();
+static void
+run_cases( void ) {
   run_ag_structure_cases();
   run_many_entries_cases();
   run_interleaved_fec_residual_case();
@@ -5943,6 +6028,25 @@ main( int     argc,
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_batch_case( 8UL ); /* the group is capped at FD_ED25519_VERIFIER_GROUP */
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_known_case();
   run_sigverify_abandon_case();
+}
+
+int
+main( int     argc,
+      char ** argv ) {
+  fd_boot( &argc, &argv );
+
+  char const * _page_sz = fd_env_strip_cmdline_cstr ( &argc, &argv, "--page-sz",  NULL, "gigantic"               );
+  ulong        page_cnt = fd_env_strip_cmdline_ulong( &argc, &argv, "--page-cnt", NULL, 3UL                      );
+  ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, fd_shmem_numa_idx( 0UL ) );
+  test_wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
+  FD_TEST( test_wksp );
+
+  test_sched_footprint();
+  run_cases();
+  run_parse_dies_case( 0 );
+  run_parse_dies_case( 1 );
+  test_parse_max = 1UL;
+  run_cases();
 
   fd_wksp_delete_anonymous( test_wksp );
   FD_LOG_NOTICE(( "pass" ));

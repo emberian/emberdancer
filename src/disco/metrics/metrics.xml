@@ -1061,6 +1061,8 @@ deliberate exception with lint-allow="<rule id>")
     </histogram>
     <counter name="StoreFecQueried" summary="FEC sets queried from the store" />
     <counter name="StoreFecQueryMissed" summary="FEC set store queries that found no entry" />
+    <counter name="FecParseSliced" summary="Times a FEC set was parsed a few microseconds further" />
+    <counter name="FecParseYielded" summary="Times parsing a FEC set stopped because an execrp tile had reported a task" />
     <counter name="StoreFecSpilled" summary="FEC payloads spilled from the store RAM cache to disk" />
     <counter name="StoreFecSpilledBytes" summary="FEC payload bytes spilled from the store RAM cache to disk" />
     <counter name="StoreFecSpillRead" summary="Spilled FEC payloads read from disk" />

@@ -106,6 +106,9 @@ static ulong          mock_sched_task_done_alts_cnt;   /* copied out of the fd_s
 static fd_acct_addr_t const * mock_sched_task_done_alts_addrs;
 
 static fd_sched_chain_next_t mock_sched_chain;
+static ulong          mock_sched_fec_parse_left; /* calls that it takes to parse the pending FEC set */
+static ulong          mock_sched_fec_parse_bank;
+static ushort         mock_sched_fec_parse_fork;
 static int            mock_sched_chain_res;
 static int            mock_sched_chain_joined;
 
@@ -141,6 +144,12 @@ ulong mock_sched_states_fn      ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_slot_
 void  mock_sched_metrics_fn     ( fd_sched_t * s FD_PARAM_UNUSED, fd_clock_tile_t const * c FD_PARAM_UNUSED ) {}
 void  mock_sched_poh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, ulong b FD_PARAM_UNUSED, ulong c FD_PARAM_UNUSED, fd_hash_t const * d FD_PARAM_UNUSED ) {}
 void  mock_sched_flh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, int b FD_PARAM_UNUSED ) {}
+ulong mock_sched_fec_pending_fn ( fd_sched_t const * s FD_PARAM_UNUSED ) { return mock_sched_fec_parse_left ? mock_sched_fec_parse_bank : ULONG_MAX; }
+int   mock_sched_fec_parse_fn   ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_alut_ctx_t * a ) {
+  FD_TEST( mock_sched_fec_parse_left && a->fork_id.val==mock_sched_fec_parse_fork );
+  mock_sched_fec_parse_left--;
+  return 1;
+}
 int   mock_sched_chain_next_fn  ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_chain_next_t * o ) {
   *o = mock_sched_chain;
   int res = mock_sched_chain_res;
@@ -204,6 +213,8 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_set_flh_active    mock_sched_flh_fn
 #define fd_sched_task_next_ready   mock_sched_task_next_fn
 #define fd_sched_chain_next        mock_sched_chain_next_fn
+#define fd_sched_fec_pending       mock_sched_fec_pending_fn
+#define fd_sched_fec_parse         mock_sched_fec_parse_fn
 #define fd_sched_chain_joined      mock_sched_chain_joined_fn
 #define fd_sched_root_notify       mock_sched_root_notify_fn
 #define fd_sched_task_done         mock_sched_task_done_fn
@@ -979,6 +990,53 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
   bank->cost_tracker_fork_id = USHORT_MAX;
 
   FD_LOG_NOTICE(( "pass: test_lthash_oob_routing" ));
+}
+
+/* A FEC set is parsed until it is done if nothing else happens, and only
+   up to the next transaction once an exec tile has reported something.
+   No other FEC set is taken meanwhile. */
+static void
+test_parse_yields( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  setup_ctx( ctx, wksp );
+  ctx->in_cnt       = 2UL;
+  ctx->in_kind[ 0 ] = IN_KIND_REPAIR;
+  ctx->in_kind[ 1 ] = IN_KIND_EXECRP;
+  ctx->in[ 0 ].mem    = wksp;
+  ctx->in[ 0 ].chunk0 = 0UL;
+  ctx->in[ 0 ].wmark  = ULONG_MAX;
+  ctx->in[ 0 ].mtu    = ULONG_MAX;
+  ctx->parse_slice_ticks = LONG_MAX;
+  fd_bank_t * bank = fd_banks_root( ctx->banks );
+  ctx->published_root_bank_idx = bank->idx;
+
+  /* The stem shuffles its ins */
+  fd_frag_meta_t    line[ 2 ]; memset( line, 0, sizeof(line) );
+  fd_stem_tile_in_t in  [ 2 ]; memset( in,   0, sizeof(in)   );
+  in[ 0 ].idx = 1U; in[ 0 ].seq = 5UL; in[ 0 ].mline = &line[ 1 ]; line[ 1 ].seq = 4UL; /* nothing yet */
+  in[ 1 ].idx = 0U; in[ 1 ].seq = 9UL; in[ 1 ].mline = &line[ 0 ]; line[ 0 ].seq = 9UL; /* the next FEC set */
+  fd_stem_context_t stem[ 1 ] = { *test_stem };
+  stem->in = in;
+
+  mock_sched_fec_parse_bank = bank->idx;
+  mock_sched_fec_parse_fork = bank->accdb_fork_id.val;
+  FD_TEST( !try_parse( ctx, stem ) );
+  mock_sched_fec_parse_left = 10UL;
+  ctx->execrp_idle_cnt      = 1000UL;
+  FD_TEST( 1==returnable_frag( ctx, 0UL, 9UL, REPAIR_SIG_FEC, fd_laddr_to_chunk( wksp, wksp ), 0UL, 0UL, 0UL, 0UL, stem ) );
+  FD_TEST( !exec_done_waits( ctx, stem ) );
+  line[ 1 ].seq = 5UL;
+  FD_TEST( exec_done_waits( ctx, stem ) );
+  FD_TEST( try_parse( ctx, stem ) && mock_sched_fec_parse_left==9UL );
+  FD_TEST( ctx->metrics.fec_parse_yielded_cnt==1UL && ctx->execrp_idle_cnt==1000UL );
+  in[ 0 ].seq = 6UL;
+  FD_TEST( try_parse( ctx, stem ) && !mock_sched_fec_parse_left );
+  FD_TEST( ctx->metrics.fec_parse_yielded_cnt==1UL && ctx->metrics.fec_parse_sliced_cnt==2UL && !ctx->execrp_idle_cnt );
+  mock_sched_fec_parse_left = 10UL;
+  ctx->parse_slice_ticks    = 0L;
+  FD_TEST( try_parse( ctx, stem ) && mock_sched_fec_parse_left==9UL );
+  mock_sched_fec_parse_left = 0UL;
+  FD_LOG_NOTICE(( "pass: test_parse_yields" ));
 }
 
 /* Exec tile tasks other than transactions are recorded one entry each,
@@ -5785,6 +5843,7 @@ main( int     argc,
 
   test_txn_completion_publish( wksp );              fd_wksp_reset( wksp, 42U );
   test_lthash_oob_routing( wksp );                  fd_wksp_reset( wksp, 42U );
+  test_parse_yields( wksp );                        fd_wksp_reset( wksp, 42U );
   test_task_timing( wksp );                         fd_wksp_reset( wksp, 42U );
   test_task_timing_dispatch_order( wksp );          fd_wksp_reset( wksp, 42U );
   test_task_timing_demotion( wksp );                fd_wksp_reset( wksp, 42U );

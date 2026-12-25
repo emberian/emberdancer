@@ -552,6 +552,8 @@
                 "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "accdb_cache_line_orphaned":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" }
+        "accdb_cache_line_orphaned":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" },
+        "fec_parse_sliced":                        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times a FEC set was parsed a few microseconds further", "field_number": 453169500 },
+        "fec_parse_yielded":                       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times parsing a FEC set stopped because an execrp tile had reported a task", "field_number": 272404438 }
     }
 }

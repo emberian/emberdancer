@@ -1143,6 +1143,8 @@
 | <span class="metrics-name">replay_&#8203;store_&#8203;query_&#8203;duration_&#8203;nanos</span> | histogram | Duration of ingesting one queried FEC set into the scheduler |
 | <span class="metrics-name">replay_&#8203;store_&#8203;fec_&#8203;queried</span> | counter | FEC sets queried from the store |
 | <span class="metrics-name">replay_&#8203;store_&#8203;fec_&#8203;query_&#8203;missed</span> | counter | FEC set store queries that found no entry |
+| <span class="metrics-name">replay_&#8203;fec_&#8203;parse_&#8203;sliced</span> | counter | Times a FEC set was parsed a few microseconds further |
+| <span class="metrics-name">replay_&#8203;fec_&#8203;parse_&#8203;yielded</span> | counter | Times parsing a FEC set stopped because an execrp tile had reported a task |
 | <span class="metrics-name">replay_&#8203;store_&#8203;fec_&#8203;spilled</span> | counter | FEC payloads spilled from the store RAM cache to disk |
 | <span class="metrics-name">replay_&#8203;store_&#8203;fec_&#8203;spilled_&#8203;bytes</span> | counter | FEC payload bytes spilled from the store RAM cache to disk |
 | <span class="metrics-name">replay_&#8203;store_&#8203;fec_&#8203;spill_&#8203;read</span> | counter | Spilled FEC payloads read from disk |
