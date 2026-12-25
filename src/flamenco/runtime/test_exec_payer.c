@@ -114,6 +114,38 @@ main( int     argc,
   fd_exec_payer_end();
   FD_TEST( p->least==100UL && p->most==100UL && p->seen==FD_EXEC_PAYER_SEEN_PROGRAM );
 
+  /* Generalized Tier-2 multi-account balance rooms (e.g. tip / vault accounts) */
+  fd_acc_t              vault[ 1 ] = {0};
+  fd_borrowed_account_t bv   [ 1 ] = {{ .acc = vault }};
+  vault->lamports = 5000UL;
+  acc->lamports   = 1000UL;
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_watch( acc );
+  fd_exec_payer_watch_extra( vault, 3U );
+  FD_TEST( p->extra_cnt==1UL && p->extra[ 0 ].txn_idx==3U );
+  /* Debit payer by 200, credit vault by 200 (like a tip transfer) */
+  fd_exec_payer_ask( acc, acc->lamports, 200UL );
+  acc->lamports -= 200UL;
+  fd_exec_payer_ask( vault, vault->lamports, 0UL-200UL );
+  vault->lamports += 200UL;
+  fd_exec_payer_end();
+  ulong vlo = trjitt_early_least_end( p->extra[ 0 ].least, p->extra[ 0 ].start, vault->lamports );
+  ulong vhi = trjitt_early_most_end ( p->extra[ 0 ].most,  p->extra[ 0 ].start, vault->lamports );
+  FD_TEST( trjitt_early_room_ok( vlo, vhi, 5000UL ) );
+  FD_TEST( trjitt_early_room_ok( vlo, vhi, 9999999UL ) );
+  FD_TEST( !trjitt_early_room_ok( vlo, vhi, ULONG_MAX-100UL ) );
+  FD_TEST( trjitt_early_balance( 5000UL, 5200UL, 9999999UL )==10000199UL );
+
+  /* Selective show_mask exposes only the specified extra slot */
+  vault->lamports = 5000UL;
+  fd_exec_payer_begin_mask( p, 1U<<1 );
+  fd_exec_payer_watch( acc );
+  fd_exec_payer_watch_extra( vault, 3U );
+  fd_exec_payer_end();
+  FD_TEST( p->least==0UL && p->most==ULONG_MAX && !p->seen );
+  FD_TEST( p->extra[ 0 ].least==5000UL && p->extra[ 0 ].most==5000UL && p->extra[ 0 ].seen==FD_EXEC_PAYER_SEEN_PROGRAM );
+  (void)bv;
+
   FD_LOG_NOTICE(( "%lu other balances in the room, %lu next to it", moved, edges ));
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

@@ -44,26 +44,46 @@
 #define FD_EXEC_PAYER_SEEN_INTERP  (4) /* a program that was interpreted */
 #define FD_EXEC_PAYER_SEEN_PROGRAM (8) /* native code, in the run before */
 
-#define FD_EXEC_PAYER_VM_MAX (16UL)    /* programs that call each other */
+#define FD_EXEC_PAYER_VM_MAX    (16UL) /* programs that call each other */
+#define FD_EXEC_PAYER_EXTRA_MAX (7UL)  /* additional plain zero-data accounts watched per txn */
+#define FD_EXEC_PAYER_ROOM_MAX  (1UL + FD_EXEC_PAYER_EXTRA_MAX)
 
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
 
+struct fd_exec_payer_room {
+  fd_acc_t const * acc;
+  ushort           txn_idx;
+  uchar            pad_[ 2 ];
+  int              seen;
+  ulong            start;
+  ulong            least;
+  ulong            most;
+};
+typedef struct fd_exec_payer_room fd_exec_payer_room_t;
+
 struct fd_exec_payer {
-  fd_acc_t const * acc;   /* NULL until its balance is known */
+  fd_acc_t const * acc;   /* NULL until its balance is known (slot 0: fee payer) */
   int              show;
-  int              fault; /* out: run it again with show */
-  int              seen;  /* out: FD_EXEC_PAYER_SEEN_*, for counting */
+  int              fault; /* out: run it again with show_mask updated */
+  int              seen;  /* out: FD_EXEC_PAYER_SEEN_*, for counting (slot 0) */
+  uint             show_mask;  /* bit 0 = payer, bit (1+e) = extra[e] */
+  uint             fault_mask; /* out: bitmask of slots that faulted in native code */
   ulong            start; /* out: the balance before the fee */
   ulong            least; /* out: the result stands for balances from least to most */
   ulong            most;
 
-  /* Where the programs that are running have the balance */
+  ulong                extra_cnt;
+  fd_exec_payer_room_t extra[ FD_EXEC_PAYER_EXTRA_MAX ];
+
+  /* Where the programs that are running have watched balances */
   ulong            vm_cnt;
   struct {
-    ulong haddr;  /* 0: this one has not got it */
-    ulong vaddr;
-    uint  region; /* of the input regions */
+    uint  cnt;
+    uint  slot  [ FD_EXEC_PAYER_ROOM_MAX ];
+    uint  region[ FD_EXEC_PAYER_ROOM_MAX ];
+    ulong haddr [ FD_EXEC_PAYER_ROOM_MAX ];
+    ulong vaddr [ FD_EXEC_PAYER_ROOM_MAX ];
   } vm[ FD_EXEC_PAYER_VM_MAX ];
 };
 typedef struct fd_exec_payer fd_exec_payer_t;
@@ -84,6 +104,10 @@ fd_exec_payer_begin( fd_exec_payer_t * payer,
                      int               show );
 
 void
+fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
+                          uint              show_mask );
+
+void
 fd_exec_payer_end( void );
 
 /* fd_exec_payer_of returns the run that is watched if acc is its fee
@@ -95,19 +119,6 @@ fd_exec_payer_of( fd_acc_t const * acc ) {
   return FD_LIKELY( !p || p->acc!=acc ) ? NULL : p;
 }
 
-/* fd_exec_payer_ask is to be called when it matters whether acc, which
-   has now lamports, has at least x. */
-
-static inline void
-fd_exec_payer_ask( fd_acc_t const * acc,
-                   ulong            now,
-                   ulong            x ) {
-  fd_exec_payer_t * p = fd_exec_payer_of( acc );
-  if( FD_LIKELY( !p ) ) return;
-  p->least = trjitt_early_least( p->least, p->start, now, x );
-  p->most  = trjitt_early_most ( p->most,  p->start, now, x );
-}
-
 static inline void
 fd_exec_payer_saw( fd_exec_payer_t * p,
                    int               who ) {
@@ -116,9 +127,57 @@ fd_exec_payer_saw( fd_exec_payer_t * p,
 }
 
 static inline void
+fd_exec_payer_saw_slot( fd_exec_payer_t * p,
+                        uint              slot,
+                        int               who ) {
+  if( FD_LIKELY( !slot ) ) {
+    fd_exec_payer_saw( p, who );
+  } else {
+    ulong e = (ulong)( slot-1U );
+    if( FD_LIKELY( e<p->extra_cnt ) ) {
+      p->extra[ e ].least = p->extra[ e ].most = p->extra[ e ].start;
+      p->extra[ e ].seen |= who;
+    }
+  }
+}
+
+/* fd_exec_payer_ask is to be called when it matters whether acc, which
+   has now lamports, has at least x. */
+
+static inline void
+fd_exec_payer_ask( fd_acc_t const * acc,
+                   ulong            now,
+                   ulong            x ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p ) ) return;
+  if( p->acc==acc ) {
+    p->least = trjitt_early_least( p->least, p->start, now, x );
+    p->most  = trjitt_early_most ( p->most,  p->start, now, x );
+    return;
+  }
+  for( ulong e=0UL; e<p->extra_cnt; e++ ) {
+    if( p->extra[ e ].acc==acc ) {
+      p->extra[ e ].least = trjitt_early_least( p->extra[ e ].least, p->extra[ e ].start, now, x );
+      p->extra[ e ].most  = trjitt_early_most ( p->extra[ e ].most,  p->extra[ e ].start, now, x );
+      return;
+    }
+  }
+}
+
+static inline void
 fd_exec_payer_see( fd_acc_t const * acc ) {
-  fd_exec_payer_t * p = fd_exec_payer_of( acc );
-  if( FD_UNLIKELY( p ) ) fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_RUNTIME );
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p ) ) return;
+  if( p->acc==acc ) {
+    fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_RUNTIME );
+    return;
+  }
+  for( ulong e=0UL; e<p->extra_cnt; e++ ) {
+    if( p->extra[ e ].acc==acc ) {
+      fd_exec_payer_saw_slot( p, (uint)( e+1UL ), FD_EXEC_PAYER_SEEN_RUNTIME );
+      return;
+    }
+  }
 }
 
 /* fd_exec_payer_watch is called with the fee payer before anything is
@@ -132,7 +191,28 @@ fd_exec_payer_watch( fd_acc_t const * acc ) {
   p->start = acc->lamports;
   p->least = 0UL;
   p->most  = ULONG_MAX;
-  if( p->show ) fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_PROGRAM );
+  if( p->show_mask & 1U ) fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_PROGRAM );
+}
+
+/* fd_exec_payer_watch_extra registers an additional plain zero-data
+   account (txn_idx > 0) for generalized Tier-2 [least, most] tracking. */
+
+static inline void
+fd_exec_payer_watch_extra( fd_acc_t const * acc,
+                           ushort           txn_idx ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p || !acc || acc==p->acc || p->extra_cnt>=FD_EXEC_PAYER_EXTRA_MAX ) ) return;
+  for( ulong e=0UL; e<p->extra_cnt; e++ ) if( FD_UNLIKELY( p->extra[ e ].acc==acc ) ) return;
+  ulong e = p->extra_cnt++;
+  p->extra[ e ].acc     = acc;
+  p->extra[ e ].txn_idx = txn_idx;
+  p->extra[ e ].seen    = 0;
+  p->extra[ e ].start   = acc->lamports;
+  p->extra[ e ].least   = 0UL;
+  p->extra[ e ].most    = ULONG_MAX;
+  if( ( p->show_mask>>( e+1UL ) ) & 1U ) {
+    fd_exec_payer_saw_slot( p, (uint)( e+1UL ), FD_EXEC_PAYER_SEEN_PROGRAM );
+  }
 }
 
 /* fd_exec_payer_vm_enter and _leave enclose the execution of a program
@@ -145,17 +225,61 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
 static inline void
 fd_exec_payer_vm_leave( fd_exec_payer_t * p ) { p->vm_cnt--; }
 
+static inline int
+fd_exec_payer_slot_hidden( fd_exec_payer_t const * p,
+                           uint                    slot ) {
+  if( !slot ) return p->least!=p->most;
+  ulong e = (ulong)( slot-1U );
+  return e<p->extra_cnt && p->extra[ e ].least!=p->extra[ e ].most;
+}
+
 /* fd_exec_payer_hidden returns whether the program that is running has
-   the balance and has not seen it, and where. */
+   the fee payer's balance hidden, and where (legacy single-hole helper). */
 
 static inline int
 fd_exec_payer_hidden( fd_exec_payer_t const * p,
                       uint *                  region,
                       ulong *                 vaddr ) {
-  if( FD_LIKELY( !p || !p->vm_cnt || p->least==p->most || !p->vm[ p->vm_cnt-1UL ].haddr ) ) return 0;
-  *region = p->vm[ p->vm_cnt-1UL ].region;
-  *vaddr  = p->vm[ p->vm_cnt-1UL ].vaddr;
-  return 1;
+  if( FD_LIKELY( !p || !p->vm_cnt ) ) return 0;
+  ulong k = p->vm_cnt-1UL;
+  for( uint i=0U; i<p->vm[ k ].cnt; i++ ) {
+    if( p->vm[ k ].slot[ i ]==0U && fd_exec_payer_slot_hidden( p, 0U ) ) {
+      *region = p->vm[ k ].region[ i ];
+      *vaddr  = p->vm[ k ].vaddr [ i ];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* fd_exec_payer_hidden_all populates all hidden watched balance holes in
+   the active VM frame, sorted by ascending vaddr.  Returns the count. */
+
+static inline uint
+fd_exec_payer_hidden_all( fd_exec_payer_t const * p,
+                          uint                    region[ FD_EXEC_PAYER_ROOM_MAX ],
+                          ulong                   vaddr [ FD_EXEC_PAYER_ROOM_MAX ],
+                          uint                    slot  [ FD_EXEC_PAYER_ROOM_MAX ] ) {
+  if( FD_LIKELY( !p || !p->vm_cnt ) ) return 0U;
+  ulong k   = p->vm_cnt-1UL;
+  uint  cnt = 0U;
+  for( uint i=0U; i<p->vm[ k ].cnt; i++ ) {
+    uint s = p->vm[ k ].slot[ i ];
+    if( !fd_exec_payer_slot_hidden( p, s ) ) continue;
+    uint  r = p->vm[ k ].region[ i ];
+    ulong v = p->vm[ k ].vaddr [ i ];
+    uint  pos = cnt++;
+    while( pos>0U && vaddr[ pos-1U ]>v ) {
+      region[ pos ] = region[ pos-1U ];
+      vaddr [ pos ] = vaddr [ pos-1U ];
+      slot  [ pos ] = slot  [ pos-1U ];
+      pos--;
+    }
+    region[ pos ] = r;
+    vaddr [ pos ] = v;
+    slot  [ pos ] = s;
+  }
+  return cnt;
 }
 
 /* fd_exec_payer_interpreted is called before a program is interpreted. */
@@ -163,7 +287,12 @@ fd_exec_payer_hidden( fd_exec_payer_t const * p,
 static inline void
 fd_exec_payer_interpreted( void ) {
   fd_exec_payer_t * p = fd_exec_payer_tls;
-  if( FD_UNLIKELY( p && p->vm_cnt && p->vm[ p->vm_cnt-1UL ].haddr ) ) fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_INTERP );
+  if( FD_UNLIKELY( p && p->vm_cnt ) ) {
+    ulong k = p->vm_cnt-1UL;
+    for( uint i=0U; i<p->vm[ k ].cnt; i++ ) {
+      fd_exec_payer_saw_slot( p, p->vm[ k ].slot[ i ], FD_EXEC_PAYER_SEEN_INTERP );
+    }
+  }
 }
 
 FD_PROTOTYPES_END

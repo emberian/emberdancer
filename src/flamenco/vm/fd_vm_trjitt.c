@@ -1979,8 +1979,10 @@ struct fd_vm_trjitt_inv {
   uint              mem_direct;    /* memory syscalls may be answered from the region table: see trjitt_mem_syscall */
   uint              mem_hint[ 3 ]; /* input region each operand of the last memory syscall was in */
   uint              has_split;     /* an account may be in pieces: see trjitt_publish_regions */
-  uint              hole_region;   /* input region that has the fee payer's balance, which native code may not touch, or UINT_MAX: see fd_exec_payer.h */
-  ulong             hole_vaddr;
+  uint              hole_cnt;      /* number of hidden lamport balance holes (see fd_exec_payer.h) */
+  uint              hole_region[ FD_EXEC_PAYER_ROOM_MAX ];
+  uint              hole_slot  [ FD_EXEC_PAYER_ROOM_MAX ];
+  ulong             hole_vaddr [ FD_EXEC_PAYER_ROOM_MAX ];
   TrjittExtRegion * regions;  /* regions[i] describes input region i; FD_TRJITT_REGION_LEAD entries precede it */
   TrjittExtRegion   inline_regions[ FD_TRJITT_REGION_LEAD + FD_TRJITT_INLINE_REGIONS_MAX ];
   TrjittExtRegion   split[ FD_TRJITT_SPLIT_MAX ];
@@ -2263,6 +2265,29 @@ trjitt_log_layout( fd_vm_trjitt_inv_t const * inv ) {
   funlockfile( f );
 }
 
+static inline int
+trjitt_has_hole_in_region( fd_vm_trjitt_inv_t const * inv,
+                           uint                       region ) {
+  for( uint h = 0U; h < inv->hole_cnt; h++ ) {
+    if( inv->hole_region[ h ] == region ) return 1;
+  }
+  return 0;
+}
+
+static inline uint
+trjitt_find_hole_hit( fd_vm_trjitt_inv_t const * inv,
+                      ulong                      vaddr,
+                      ulong                      len ) {
+  for( uint h = 0U; h < inv->hole_cnt; h++ ) {
+    if( inv->hole_region[ h ] != UINT_MAX &&
+        vaddr < inv->hole_vaddr[ h ] + 8UL &&
+        inv->hole_vaddr[ h ] < vaddr + len ) {
+      return h;
+    }
+  }
+  return UINT_MAX;
+}
+
 /* Points native code at the region table: inv->regions, or a copy of it
    that has accounts of which some chunks can be stored to in pieces */
 static void
@@ -2281,23 +2306,45 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
       for( uint i = 0U; i < lead; i++ ) inv->split[ cnt++ ] = inv->regions[ (int)i - (int)lead ];
     }
     for( uint j = skip; j < n; j++ ) {
-      if( FD_UNLIKELY( j == inv->hole_region ) ) {
-        TrjittExtRegion const * r   = &inv->regions[ j ];
-        ulong                   off = inv->hole_vaddr - r->vm_addr;
-        if( FD_LIKELY( fits && cnt + 1U + ( n - j ) <= FD_TRJITT_SPLIT_MAX && off && off + 8UL < r->len ) ) {
-          TrjittExtRegion * out = inv->split + cnt;
-          out[ 0 ]           = out[ 1 ] = *r;
-          out[ 0 ].len       = off;
-          out[ 1 ].vm_addr  += off + 8UL;
-          out[ 1 ].host_ptr += off + 8UL;
-          out[ 1 ].len      -= off + 8UL;
-          cnt               += 2U;
-          inv->has_split     = 1U;
+      if( FD_UNLIKELY( inv->hole_cnt && trjitt_has_hole_in_region( inv, j ) ) ) {
+        TrjittExtRegion const * r = &inv->regions[ j ];
+        uint h_idx[ FD_EXEC_PAYER_ROOM_MAX ];
+        uint h_cnt = 0U;
+        for( uint h = 0U; h < inv->hole_cnt; h++ ) {
+          if( inv->hole_region[ h ] == j ) h_idx[ h_cnt++ ] = h;
+        }
+        int ok = fits && cnt + h_cnt + 1U + ( n - j - 1U ) <= FD_TRJITT_SPLIT_MAX;
+        ulong prev_end = 0UL;
+        for( uint k = 0U; k < h_cnt && ok; k++ ) {
+          ulong off = inv->hole_vaddr[ h_idx[ k ] ] - r->vm_addr;
+          if( inv->hole_vaddr[ h_idx[ k ] ] < r->vm_addr || off <= prev_end || off + 8UL >= r->len ) ok = 0;
+          prev_end = off + 8UL;
+        }
+        if( FD_LIKELY( ok ) ) {
+          ulong at = 0UL;
+          for( uint k = 0U; k < h_cnt; k++ ) {
+            ulong off = inv->hole_vaddr[ h_idx[ k ] ] - r->vm_addr;
+            TrjittExtRegion * piece = &inv->split[ cnt++ ];
+            *piece           = *r;
+            piece->vm_addr  += at;
+            piece->host_ptr += at;
+            piece->len       = off - at;
+            at               = off + 8UL;
+          }
+          TrjittExtRegion * tail = &inv->split[ cnt++ ];
+          *tail           = *r;
+          tail->vm_addr  += at;
+          tail->host_ptr += at;
+          tail->len       = r->len - at;
+          inv->has_split  = 1U;
           continue;
         }
-        /* No room: it may see the balance */
-        fd_exec_payer_saw( fd_exec_payer_tls, FD_EXEC_PAYER_SEEN_RUNTIME );
-        inv->hole_region = UINT_MAX;
+        /* No room: it may see the balances in this region */
+        for( uint k = 0U; k < h_cnt; k++ ) {
+          uint h = h_idx[ k ];
+          fd_exec_payer_saw_slot( fd_exec_payer_tls, inv->hole_slot[ h ], FD_EXEC_PAYER_SEEN_RUNTIME );
+          inv->hole_region[ h ] = UINT_MAX;
+        }
       }
       fd_acc_t * acc = trjitt_tracked_acc( v, j );
       if( FD_LIKELY( !acc ) ) {
@@ -2346,7 +2393,7 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
     if( FD_UNLIKELY( FD_TRJITT_SPLIT && (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
   }
 
-  if( FD_UNLIKELY( inv->hole_region != UINT_MAX ) ) inv->has_split = 1U;
+  if( FD_UNLIKELY( inv->hole_cnt ) ) inv->has_split = 1U;
 
   c->input_ptr  = NULL;
   c->input_wptr = NULL;
@@ -2360,7 +2407,7 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   if( FD_LIKELY( n ) ) {
     TrjittExtRegion const * r0 = &inv->regions[ 0 ];
     if( FD_LIKELY( r0->vm_addr == FD_VM_MEM_MAP_INPUT_REGION_START &&
-                   !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) && inv->hole_region ) ) {
+                   !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) && !trjitt_has_hole_in_region( inv, 0U ) ) ) {
       c->input_ptr  = r0->host_ptr;
       c->input_wptr = r0->host_ptr;
       c->input_len  = r0->len;
@@ -2513,8 +2560,12 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
     }
     ulong rel = va - r->vm_addr;
     if( FD_UNLIKELY( va < r->vm_addr || sz > r->len || rel > r->len - sz ) ) return NULL;
-    if( FD_UNLIKELY( r->region_index == inv->hole_region && va < inv->hole_vaddr + 8UL && inv->hole_vaddr < va + sz ) ) {
-      fd_exec_payer_saw( fd_exec_payer_tls, FD_EXEC_PAYER_SEEN_SYSCALL );
+    if( FD_UNLIKELY( inv->hole_cnt ) ) {
+      for( uint h = 0U; h < inv->hole_cnt; h++ ) {
+        if( inv->hole_region[ h ] == r->region_index && va < inv->hole_vaddr[ h ] + 8UL && inv->hole_vaddr[ h ] < va + sz ) {
+          fd_exec_payer_saw_slot( fd_exec_payer_tls, inv->hole_slot[ h ], FD_EXEC_PAYER_SEEN_SYSCALL );
+        }
+      }
     }
     if( store && FD_UNLIKELY( (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != TRJITT_EXT_REGION_WRITABLE ) ) {
       fd_acc_t * acc = trjitt_tracked_acc( inv->vm, r->region_index );
@@ -2669,7 +2720,7 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
                    c->fault_kind == TRJITT_FAULT_LOAD_AV ) ) {
     v->cu = (ulong)c->cu;
     if( (c->fault_vaddr >> 32) != FD_VM_INPUT_REGION ||
-        ( inv->hole_region != UINT_MAX && c->fault_vaddr < inv->hole_vaddr + 8UL && inv->hole_vaddr < c->fault_vaddr + (ulong)c->fault_len ) ||
+        trjitt_find_hole_hit( inv, c->fault_vaddr, (ulong)c->fault_len ) != UINT_MAX ||
         !fd_vm_find_input_mem_region(
             v, (ulong)(uint)c->fault_vaddr, (ulong)c->fault_len,
             (uchar)(c->fault_kind == TRJITT_FAULT_STORE_AV), 0UL ) ) {
@@ -3053,9 +3104,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.fault_len          = 0U;
   inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
 
-  inv.hole_region = UINT_MAX;
-  inv.hole_vaddr  = 0UL;
-  (void)fd_exec_payer_hidden( fd_exec_payer_tls, &inv.hole_region, &inv.hole_vaddr );
+  inv.hole_cnt = fd_exec_payer_hidden_all( fd_exec_payer_tls, inv.hole_region, inv.hole_vaddr, inv.hole_slot );
   trjitt_refresh_all_regions( &inv );
   if( FD_UNLIKELY( g_trjitt.layout_log ) ) trjitt_log_layout( &inv );
 
@@ -3206,8 +3255,12 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     v->segv_access_type = (inv.ctx.fault_kind == TRJITT_FAULT_STORE_AV)
                             ? FD_VM_ACCESS_TYPE_ST
                             : FD_VM_ACCESS_TYPE_LD;
-    if( FD_UNLIKELY( inv.hole_region != UINT_MAX && v->segv_vaddr < inv.hole_vaddr + 8UL && inv.hole_vaddr < v->segv_vaddr + v->segv_access_len ) ) {
-      fd_exec_payer_tls->fault = 1;
+    if( FD_UNLIKELY( inv.hole_cnt ) ) {
+      uint h = trjitt_find_hole_hit( &inv, v->segv_vaddr, v->segv_access_len );
+      if( FD_UNLIKELY( h != UINT_MAX ) ) {
+        fd_exec_payer_tls->fault_mask |= 1U << inv.hole_slot[ h ];
+        fd_exec_payer_tls->fault       = 1;
+      }
     }
     return fd_vm_generate_access_violation( v->segv_vaddr, v->sbpf_version );
   case TRJITT_HOST_EXIT_CALL_DEPTH:

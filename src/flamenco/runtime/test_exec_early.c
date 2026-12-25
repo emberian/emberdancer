@@ -296,15 +296,43 @@ test_again( void ) {
   same_state( bank, ref );
   fd_exec_early_close( early, bank->idx );
 
-  /* Now skip tx 0 (mutates fresh account 6, not yet hot in wprob):
-     tx 1..3 run on pre-tx-0 state, become stale when tx 0 commits, and
-     are re-run via find_suspect. */
+  /* Now skip tx 0 (credits funded account 6, not yet hot in wprob):
+     tx 1..3 run on pre-tx-0 state, and hold via Tier-2 generalized
+     recipient balance rooms without needing any re-run! */
   memset( early->wprob, 0, sizeof(early->wprob) );
   root = reset();
   bank = bank_new( root, 3UL, &bh );
   ref  = bank_new( root, 3UL, &bh );
   for( ulong i=0UL; i<4UL; i++ ) {
     transfer( &g_txn[ i ], &bh, 2UL+i, 6UL, 1000000UL+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i==0UL ? -1 : 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  again = H->metrics.again;
+  ulong moved0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+  FD_TEST( !turn( T, bank, 0UL ) );
+  turn( NULL, ref, 0UL );
+  T->quiet_until = H->quiet_until = 0L;
+  while( poll( H ) ) {}
+  FD_TEST( H->metrics.again-again==0UL );
+  for( ulong i=1UL; i<4UL; i++ ) {
+    FD_TEST( turn( T, bank, i ) );
+    turn( NULL, ref, i );
+  }
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-moved0>=1UL );
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+
+  /* Now skip tx 0 creating a fresh 0-lamport account ACCTS (0 -> non-zero
+     changes loaded_accounts_data_size, leaving room [0, 0]): tx 1..3
+     become genuinely stale and are re-run via find_suspect. */
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  root = reset();
+  bank = bank_new( root, 4UL, &bh );
+  ref  = bank_new( root, 4UL, &bh );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, 2UL+i, ACCTS, 1000000UL+i, 0 );
     fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i==0UL ? -1 : 1 );
   }
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
@@ -501,9 +529,13 @@ test_differs( void ) {
   fd_txn_in_t in = { .txn = &g_txn[ 0 ], .index_in_slot = 0UL };
   g_out.err.is_committable = 1;
   fd_runtime_prepare_and_execute_txn( g_mini->runtime, bank, &in, &g_out );
-  FD_TEST( !result_differs( r, r->payer_start, &g_out ) );
-# define DIFFERS( field ) do { (field)++; FD_TEST( result_differs( r, r->payer_start, &g_out ) ); (field)--; } while(0)
-  FD_TEST( result_differs( r, r->payer_start+1UL, &g_out ) );
+  ulong room_now[ FD_EXEC_PAYER_ROOM_MAX ] = {0};
+  for( uchar m=0U; m<r->room_cnt; m++ ) room_now[ m ] = r->room[ m ].start;
+  FD_TEST( !result_differs( r, room_now, &g_out ) );
+# define DIFFERS( field ) do { (field)++; FD_TEST( result_differs( r, room_now, &g_out ) ); (field)--; } while(0)
+  room_now[ 0 ]++;
+  FD_TEST( result_differs( r, room_now, &g_out ) );
+  room_now[ 0 ]--;
   DIFFERS( st[ 0 ].lamports );
   DIFFERS( st[ 1 ].lamports );
   DIFFERS( st[ 1 ].owner[ 7 ] );
@@ -516,7 +548,7 @@ test_differs( void ) {
   DIFFERS( r->err.txn_err );
   DIFFERS( r->is_writable[ 2 ] );
 # undef DIFFERS
-  FD_TEST( !result_differs( r, r->payer_start, &g_out ) );
+  FD_TEST( !result_differs( r, room_now, &g_out ) );
   fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
   fd_exec_early_close( early, bank->idx );
 }

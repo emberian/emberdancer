@@ -211,6 +211,20 @@ struct early_ov_in {
 };
 typedef struct early_ov_in early_ov_in_t;
 
+/* Generalized Tier-2 balance room for a plain zero-data account (slot 0
+   is always the fee payer; slots 1..room_cnt-1 are non-payer accounts
+   such as tip accounts, SOL fee vaults, or signers). */
+struct early_room {
+  ushort idx;
+  uchar  executable;
+  uchar  pad_[ 5 ];
+  ulong  start;
+  ulong  least;
+  ulong  most;
+  uchar  owner[ 32UL ];
+};
+typedef struct early_room early_room_t;
+
 struct __attribute__((aligned(128))) early_out {
   __typeof__(((fd_txn_out_t *)0)->err)     err;
   __typeof__(((fd_txn_out_t *)0)->details) details;
@@ -222,15 +236,11 @@ struct __attribute__((aligned(128))) early_out {
   uint   store_cnt;
   ushort ov_in_cnt; /* overlay-fed inputs verified by trjitt_early_changed_ov */
   uchar  is_guess;  /* 1 if produced by a cross-block guess run */
-  uchar  pad_;
+  uchar  room_cnt;  /* 1..FD_EXEC_PAYER_ROOM_MAX (room[0] is fee payer) */
   ulong  nonce_idx;
   ulong  nonce_rollback_data_len;
   ulong  fee_payer_rollback_lamports;
-  ulong  payer_start;  /* the fee payer's balance before the fee, and the ones that would have done */
-  ulong  payer_least;
-  ulong  payer_most;
-  uchar  payer_owner[ 32UL ];
-  int    payer_executable;
+  early_room_t room[ FD_EXEC_PAYER_ROOM_MAX ];
   uint   key_off;   /* offsets from this struct; [0, nonce_off) has everything result_holds needs */
   uint   name_off;
   uint   ov_in_off;
@@ -287,8 +297,9 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
 
   ulong idle    __attribute__((aligned(128))); /* see fd_exec_early_idle */
   ulong running __attribute__((aligned(128))); /* see fd_exec_early_running */
-  ulong running_max; /* tiles that may be in a run at a time */
-  ulong quiet_ns;    /* see QUIET_NS */
+  ulong running_max;  /* tiles that may be in a run at a time */
+  ulong frontier_cnt; /* low-numbered tiles reserved strictly for in-turn frontier work */
+  ulong quiet_ns;     /* see QUIET_NS */
 
   early_wprob_t wprob[ WPROB_CNT ] __attribute__((aligned(128)));
   early_guess_t guess_state __attribute__((aligned(128)));
@@ -429,7 +440,8 @@ fd_exec_early_new( void * mem,
   early->guess_mispredict_cnt = 0UL;
   early->idle                 = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
   early->running              = 0UL;
-  early->running_max          = tile_cnt>1UL ? tile_cnt-1UL : 1UL;
+  early->frontier_cnt         = tile_cnt>=6UL ? 2UL : tile_cnt>=4UL ? 1UL : 0UL;
+  early->running_max          = tile_cnt>early->frontier_cnt ? tile_cnt-early->frontier_cnt : 1UL;
   early->quiet_ns             = QUIET_NS;
   memset( early->wprob,        0, sizeof(early->wprob)       );
   memset( &early->guess_state, 0, sizeof(early->guess_state) );
@@ -1380,18 +1392,43 @@ result_keep( fd_exec_early_tile_t * tile,
   r->store_cnt                   = (uint)store_cnt;
   r->ov_in_cnt                   = (ushort)tile->ov_in_cnt;
   r->is_guess                    = (uchar)!!is_guess;
-  r->pad_                        = 0U;
   r->nonce_idx                   = out->accounts.nonce_idx_in_txn;
   r->nonce_rollback_data_len     = out->accounts.nonce_rollback_data_len;
   r->fee_payer_rollback_lamports = out->accounts.fee_payer_rollback_lamports;
+
+  /* Room 0: fee payer (always present, closed against underflow/overflow). */
   fd_acc_t const * payer = out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
   int              plain = payer && !payer->prior_data_len; /* one with data is a nonce account, and has to stay as it was */
-  r->payer_start                 = plain ? tile->payer.start : 0UL;
-  r->payer_least                 = plain ? tile->payer.least : 1UL;
-  r->payer_most                  = plain ? tile->payer.most  : 0UL;
-  r->payer_executable            = plain && payer->prior_executable;
-  memset( r->payer_owner, 0, 32UL );
-  if( FD_LIKELY( plain ) ) memcpy( r->payer_owner, payer->prior_owner, 32UL );
+  ulong payer_post = out->err.txn_err ? out->accounts.fee_payer_rollback_lamports : ( payer ? payer->lamports : 0UL );
+  r->room[ 0 ].idx        = (ushort)FD_FEE_PAYER_TXN_IDX;
+  r->room[ 0 ].executable = (uchar)( plain && payer->prior_executable );
+  r->room[ 0 ].start      = plain ? tile->payer.start : 0UL;
+  r->room[ 0 ].least      = plain ? trjitt_early_least_end( tile->payer.least, tile->payer.start, payer_post ) : 1UL;
+  r->room[ 0 ].most       = plain ? trjitt_early_most_end ( tile->payer.most,  tile->payer.start, payer_post ) : 0UL;
+  memset( r->room[ 0 ].owner, 0, 32UL );
+  if( FD_LIKELY( plain ) ) memcpy( r->room[ 0 ].owner, payer->prior_owner, 32UL );
+
+  /* Rooms 1..room_cnt-1: generalized Tier-2 balance rooms for plain
+     zero-data non-payer accounts (tip accounts, fee vaults, signers). */
+  uchar room_cnt = 1U;
+  for( ulong e=0UL; e<tile->payer.extra_cnt && room_cnt<FD_EXEC_PAYER_ROOM_MAX; e++ ) {
+    fd_exec_payer_room_t const * er = &tile->payer.extra[ e ];
+    if( er->txn_idx>=cnt || (ulong)er->txn_idx==out->accounts.nonce_idx_in_txn ) continue;
+    fd_acc_t const * acc = out->accounts.account[ er->txn_idx ];
+    if( !acc || acc->prior_data_len || acc->data_len || acc->prior_executable || acc->executable ) continue;
+    ulong post = out->err.txn_err ? er->start : acc->lamports;
+    ulong lo   = trjitt_early_least_end( er->least, er->start, post );
+    ulong hi   = trjitt_early_most_end ( er->most,  er->start, post );
+    if( lo>hi || ( lo==er->start && hi==er->start ) ) continue;
+    early_room_t * dst = &r->room[ room_cnt++ ];
+    dst->idx        = er->txn_idx;
+    dst->executable = 0U;
+    dst->start      = er->start;
+    dst->least      = lo;
+    dst->most       = hi;
+    memcpy( dst->owner, acc->prior_owner, 32UL );
+  }
+  r->room_cnt = room_cnt;
   r->key_off                     = (uint)key_off;
   r->name_off                    = (uint)name_off;
   r->ov_in_off                   = (uint)ov_in_off;
@@ -1476,7 +1513,7 @@ early_run_once( fd_exec_early_tile_t * tile,
                 early_guess_t const *  guess,
                 fd_txn_in_t const *    in,
                 fd_txn_out_t *         out,
-                int                    show_payer,
+                uint                   show_mask,
                 int *                  why ) {
   fd_txn_t const *   txn      = TXN( in->txn );
   fd_accdb_fork_id_t fork_id  = bank->accdb_fork_id;
@@ -1655,7 +1692,7 @@ early_run_once( fd_exec_early_tile_t * tile,
   if( FD_UNLIKELY( is_guess ) ) rt->status_cache = NULL; /* re-queried on child fork at fd_exec_early_execute */
   out->err.is_committable = 1;
   fd_exec_spec_tls_bind = &tile->bind;
-  fd_exec_payer_begin( &tile->payer, show_payer );
+  fd_exec_payer_begin_mask( &tile->payer, show_mask );
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
   fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
@@ -1719,12 +1756,15 @@ early_run( fd_exec_early_tile_t * tile,
            fd_txn_in_t const *    in,
            fd_txn_out_t *         out,
            int *                  why ) {
-  ulong id = early_run_once( tile, rt, bank, b, guess, in, out, 0, why );
-  if( FD_UNLIKELY( *why==FD_EXEC_EARLY_RUN_CNT ) ) {
+  uint  show_mask = 0U;
+  ulong id        = early_run_once( tile, rt, bank, b, guess, in, out, show_mask, why );
+  for( int retry=0; retry<2 && FD_UNLIKELY( *why==FD_EXEC_EARLY_RUN_CNT ); retry++ ) {
     tile->metrics.payer_again++;
-    id = early_run_once( tile, rt, bank, b, guess, in, out, 1, why );
-    FD_TEST( *why!=FD_EXEC_EARLY_RUN_CNT );
+    uint fm = tile->payer.fault_mask;
+    show_mask |= ( retry==1 || !fm ) ? ~0U : fm;
+    id = early_run_once( tile, rt, bank, b, guess, in, out, show_mask, why );
   }
+  FD_TEST( *why!=FD_EXEC_EARLY_RUN_CNT );
   if( FD_LIKELY( id!=ULONG_MAX ) ) {
     int seen = tile->payer.seen;
     tile->metrics.payer[ !seen                             ? FD_EXEC_EARLY_PAYER_UNSEEN  :
@@ -1796,10 +1836,11 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
 
 /* result_holds returns FD_EXEC_EARLY_TURN_TAKEN if all of the result's
    accounts hold (by version name or overlay witness via the proved
-   trjitt_early_changed_ov kernel), _TAKEN_MOVED if only the fee payer
-   changed and its balance is inside the proved room, and _STALE_PAYER
-   or _STALE otherwise.  payer_now is that balance if it moved, and else
-   the one the run began with. */
+   trjitt_early_changed_ov kernel), _TAKEN_MOVED if every changed
+   account is a plain zero-data account whose balance lies inside its
+   proved [least, most] room (trjitt_early_room_ok), and _STALE_PAYER
+   or _STALE otherwise.  room_now[m] receives the current balance for
+   each room m (or r->room[m].start if unchanged). */
 static int
 result_holds( fd_exec_early_tile_t * tile,
               fd_accdb_t *           accdb,
@@ -1807,20 +1848,20 @@ result_holds( fd_exec_early_tile_t * tile,
               early_block_t *        b,
               early_out_t const *    r,
               int                    at_turn,
-              ulong *                payer_now ) {
+              ulong                  room_now[ FD_EXEC_PAYER_ROOM_MAX ] ) {
   ulong               cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
   ulong const *       name = fd_type_pun_const( (uchar const *)r+r->name_off );
   fd_pubkey_t const * key  = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
   ulong now[ 2UL*ACCT_MAX ];
   uchar own[ 2UL*ACCT_MAX ];
-  *payer_now = r->payer_start;
+  for( uchar m=0; m<r->room_cnt; m++ ) room_now[ m ] = r->room[ m ].start;
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
 
+  ulong ov_eq[ 2UL*ACCT_MAX ];
   ulong changed;
   if( FD_LIKELY( !r->ov_in_cnt ) ) {
     changed = trjitt_early_changed( name, now, cnt );
   } else {
-    ulong ov_eq[ 2UL*ACCT_MAX ];
     early_ov_in_t const * ovs = (early_ov_in_t const *)( (uchar const *)r+r->ov_in_off );
     for( ushort m=0; m<r->ov_in_cnt; m++ ) {
       ulong i = ovs[ m ].idx;
@@ -1830,17 +1871,32 @@ result_holds( fd_exec_early_tile_t * tile,
   }
 
   if( FD_LIKELY( changed==ULONG_MAX ) ) return FD_EXEC_EARLY_TURN_TAKEN;
-  if( FD_LIKELY( changed            ) ) return FD_EXEC_EARLY_TURN_STALE;
-  if( FD_UNLIKELY( r->payer_least>r->payer_most ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
 
-  /* What an account without data is in full */
-  ulong got, lamports, data_len;
-  int   executable;
-  uchar owner[ 32UL ], data[ 1 ];
-  if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key[ FD_FEE_PAYER_TXN_IDX ].uc, 0UL, &got, &lamports, &executable, owner, data, &data_len ) ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
-  uchar same = (uchar)( !data_len && !!executable==!!r->payer_executable && !memcmp( owner, r->payer_owner, 32UL ) );
-  if( FD_UNLIKELY( !trjitt_early_payer( same, r->payer_least, r->payer_most, lamports ) ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
-  *payer_now = lamports;
+  /* Tier-2 generalized balance-room validation: verify every changed
+     account against its proved [least, most] room. */
+  int only_payer_changed = ( changed==0UL );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    uchar ov_arg = ( r->ov_in_cnt && name[ i ]==NAME_OVERLAY ) ? (uchar)ov_eq[ i ] : 0U;
+    uchar ok_ver = trjitt_early_ver_ok( name[ i ], now[ i ], ov_arg );
+    if( FD_LIKELY( ok_ver ) ) continue;
+    if( FD_UNLIKELY( i>=r->acct_cnt ) ) return FD_EXEC_EARLY_TURN_STALE;
+    uchar m = 0U;
+    for( ; m<r->room_cnt; m++ ) if( r->room[ m ].idx==(ushort)i ) break;
+    if( FD_UNLIKELY( m>=r->room_cnt || r->room[ m ].least>r->room[ m ].most ) ) {
+      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    }
+    ulong got, lamports, data_len;
+    int   executable;
+    uchar owner[ 32UL ], data[ 1 ];
+    if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key[ i ].uc, 0UL, &got, &lamports, &executable, owner, data, &data_len ) ) ) {
+      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    }
+    uchar same = (uchar)( !data_len && !!executable==!!r->room[ m ].executable && !memcmp( owner, r->room[ m ].owner, 32UL ) );
+    if( FD_UNLIKELY( !same || !trjitt_early_room_ok( r->room[ m ].least, r->room[ m ].most, lamports ) ) ) {
+      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    }
+    room_now[ m ] = lamports;
+  }
   return FD_EXEC_EARLY_TURN_TAKEN_MOVED;
 }
 
@@ -1923,8 +1979,8 @@ find_suspect( fd_exec_early_tile_t * tile,
 
     *looked = 1;
     tile->metrics.looked++;
-    ulong payer_now;
-    if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, &payer_now ) ) ) ) {
+    ulong room_now[ FD_EXEC_PAYER_ROOM_MAX ];
+    if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, room_now ) ) ) ) {
       tags_enter( b, idx, (fd_pubkey_t const *)( tile->look_ov+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
       if( FD_UNLIKELY( !--left ) ) break;
       continue;
@@ -2030,6 +2086,9 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                     fd_banks_t *           banks,
                     fd_txn_out_t *         txn_out ) {
   fd_exec_early_t * early = tile->early;
+  /* Asymmetric Frontier vs Wavefront roles: low-numbered frontier tiles
+     stay dedicated to in-turn execution/commit with 0 preemption jitter. */
+  if( FD_UNLIKELY( tile->tile_idx<early->frontier_cnt ) ) return 0;
   ulong             open  = FD_VOLATILE_CONST( early->open );
   ulong             guess = FD_VOLATILE_CONST( early->guess );
   if( FD_UNLIKELY( tile->last_open && tile->last_open!=open && tile->last_open!=( guess|ON_GUESS_BIT ) ) ) {
@@ -2040,22 +2099,22 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
   if( FD_LIKELY( fd_tickcount()<tile->quiet_until ) ) return 0;
 
   /* Reserve our slot in early->running (and clear stop before publishing
-     running) ahead of find_suspect/find_new, always leaving at least one
-     idle tile outside early->running so ready critical-path tasks land
-     immediately on an unencumbered tile without aborting an early run. */
+     running) ahead of find_suspect/find_new. */
   ulong bit = 1UL<<tile->tile_idx;
   FD_VOLATILE( tile->shm->stop ) = 0U;
   for(;;) {
     ulong idle = FD_VOLATILE_CONST( early->idle );
     if( FD_UNLIKELY( !( idle & bit ) ) ) return 0;
     ulong idle_cnt = (ulong)fd_ulong_popcnt( idle );
-    /* On multi-tile validators (tile_cnt>2), only speculate when enough
-       tiles are idle (tail chains & BLOCK_END) and leave 2 tiles poised
-       for instant critical-path dispatch, capping speculative bandwidth
-       so L3/DRAM stays clean for active parallel work. */
     ulong cap;
     if( FD_UNLIKELY( early->tile_cnt<=2UL ) ) {
       cap = fd_ulong_min( early->running_max, early->tile_cnt==1UL ? 1UL : ( idle_cnt>1UL ? idle_cnt-1UL : 0UL ) );
+    } else if( FD_LIKELY( early->frontier_cnt ) ) {
+      /* Frontier tiles [0, frontier_cnt) never enter early->running; leave
+         2 idle tiles outside early->running so critical-path bursts and
+         memory bandwidth stay uncontended. */
+      ulong avail = idle_cnt>2UL ? idle_cnt-2UL : 0UL;
+      cap = fd_ulong_min( fd_ulong_min( early->running_max, 4UL ), avail );
     } else {
       ulong reserve = 2UL;
       ulong avail   = idle_cnt>reserve+1UL ? idle_cnt-reserve : 0UL;
@@ -2220,14 +2279,27 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
  * Execution tile: the turn
  * ============================================================================ */
 
+static inline ulong
+room_shifted_balance( early_out_t const * r,
+                      ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+                      ulong               acct_idx,
+                      ulong               post_lamports ) {
+  for( uchar m=0U; m<r->room_cnt; m++ ) {
+    if( r->room[ m ].idx==(ushort)acct_idx ) {
+      return trjitt_early_balance( r->room[ m ].start, post_lamports, room_now[ m ] );
+    }
+  }
+  return post_lamports;
+}
+
 /* result_apply leaves in rt and out what the execution would have left
-   there, with the accounts to store acquired.  payer_now is from
+   there, with the accounts to store acquired.  room_now is from
    result_holds. */
 static void
 result_apply( fd_runtime_t *      rt,
               fd_bank_t *         bank,
               early_out_t const * r,
-              ulong               payer_now,
+              ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
               fd_txn_out_t *      out,
               long                start ) {
   uchar const * base = (uchar const *)r;
@@ -2253,7 +2325,7 @@ result_apply( fd_runtime_t *      rt,
   memcpy( out->accounts.vote_update,  r->vote_update,  cnt );
   out->accounts.nonce_idx_in_txn            = r->nonce_idx;
   out->accounts.nonce_rollback_data_len     = r->nonce_rollback_data_len;
-  out->accounts.fee_payer_rollback_lamports = trjitt_early_balance( r->payer_start, r->fee_payer_rollback_lamports, payer_now );
+  out->accounts.fee_payer_rollback_lamports = room_shifted_balance( r, room_now, FD_FEE_PAYER_TXN_IDX, r->fee_payer_rollback_lamports );
   memcpy( out->accounts.nonce_rollback_data, base+r->nonce_off, r->nonce_rollback_data_len );
 
   early_store_t const * st       = (early_store_t const *)( base+r->store_off );
@@ -2273,7 +2345,7 @@ result_apply( fd_runtime_t *      rt,
     out->accounts.account_acquired[ i ] = 1;
     out->accounts.touched         [ i ] = 1;
     if( FD_UNLIKELY( r->err.txn_err ) ) continue; /* the commit rolls them back */
-    acc->lamports   = i==FD_FEE_PAYER_TXN_IDX ? trjitt_early_balance( r->payer_start, st[ k ].lamports, payer_now ) : st[ k ].lamports;
+    acc->lamports   = room_shifted_balance( r, room_now, i, st[ k ].lamports );
     acc->executable = st[ k ].executable;
     memcpy( acc->owner, st[ k ].owner, 32UL );
     uchar const * data = base+st[ k ].data_off;
@@ -2303,7 +2375,7 @@ result_apply( fd_runtime_t *      rt,
    just made of the same transaction, or returns NULL. */
 static char const *
 result_differs( early_out_t const * r,
-                ulong               payer_now,
+                ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
                 fd_txn_out_t *      out ) {
   uchar const * base = (uchar const *)r;
   ulong         cnt  = r->acct_cnt;
@@ -2324,7 +2396,7 @@ result_differs( early_out_t const * r,
   if( out->accounts.nonce_idx_in_txn!=r->nonce_idx ) return "the nonce account";
   if( out->err.txn_err ) {
     if( out->err.is_noop ) return NULL;
-    if( out->accounts.fee_payer_rollback_lamports!=trjitt_early_balance( r->payer_start, r->fee_payer_rollback_lamports, payer_now ) ) return "the balance of the fee payer";
+    if( out->accounts.fee_payer_rollback_lamports!=room_shifted_balance( r, room_now, FD_FEE_PAYER_TXN_IDX, r->fee_payer_rollback_lamports ) ) return "the balance of the fee payer";
     if( r->nonce_idx!=ULONG_MAX && ( out->accounts.nonce_rollback_data_len!=r->nonce_rollback_data_len ||
                                      memcmp( out->accounts.nonce_rollback_data, base+r->nonce_off, r->nonce_rollback_data_len ) ) ) return "the nonce";
     return NULL;
@@ -2346,7 +2418,7 @@ result_differs( early_out_t const * r,
     if( FD_UNLIKELY( k==r->store_cnt || st[ k ].idx!=i ) ) return "which accounts change";
     early_store_t const * s = &st[ k++ ];
     if( !!su!=!!r->stake_update[ i ] || !!vu!=!!r->vote_update[ i ] ) return "the stake and vote updates";
-    if( ( i==FD_FEE_PAYER_TXN_IDX ? trjitt_early_balance( r->payer_start, s->lamports, payer_now ) : s->lamports )!=acc->lamports ) return "a balance";
+    if( room_shifted_balance( r, room_now, i, s->lamports )!=acc->lamports ) return "a balance";
     if( s->data_len!=acc->data_len || s->executable!=!!acc->executable || memcmp( s->owner, acc->owner, 32UL ) ) return "an owner, a size or a flag";
     uchar const * data = base+s->data_off;
     ulong         at   = 0UL; /* everything before is equal */
@@ -2409,7 +2481,7 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   early_res_t *       res       = NULL;
   early_out_t const * r         = NULL;
   ulong               taken     = 0UL;
-  ulong               payer_now = 0UL;
+  ulong               room_now[ FD_EXEC_PAYER_ROOM_MAX ] = {0};
   switch( ENT_ST( word ) ) {
   case ENT_RUN:
     fd_exec_early_stop( early, ENT_TILE( word ) );
@@ -2441,7 +2513,7 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     }
   }
   if( FD_LIKELY( matched ) ) {
-    turn = result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 1 /* at_turn */, &payer_now );
+    turn = result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 1 /* at_turn */, room_now );
     /* The same message may have come before in the block (or parent) */
     if( FD_LIKELY( turn_takes( turn ) && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
       if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) {
@@ -2458,11 +2530,11 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   }
 
   int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;
-  if( FD_LIKELY( took ) ) result_apply( rt, bank, r, payer_now, txn_out, start );
+  if( FD_LIKELY( took ) ) result_apply( rt, bank, r, room_now, txn_out, start );
   else                    fd_runtime_prepare_and_execute_txn( rt, bank, txn_in, txn_out );
 
   if( FD_UNLIKELY( turn_takes( turn ) && early->mode==FD_EXEC_EARLY_VERIFY ) ) {
-    char const * differs = result_differs( r, payer_now, txn_out );
+    char const * differs = result_differs( r, room_now, txn_out );
     if( FD_UNLIKELY( differs ) ) {
       FD_BASE58_ENCODE_64_BYTES( txn_in->txn->payload+TXN( txn_in->txn )->signature_off, sig );
       FD_LOG_ERR(( "slot %lu transaction %lu (%s): an early run (guess=%u ov=%u) and the one at its turn differ in %s",

@@ -3091,12 +3091,12 @@ lookahead_dispatch( fd_sched_t *       sched,
     fd_sched_block_t * cand       = block_pool_ele( sched, cand_idx );
     ulong              poh_queued = cand->mblk_cnt - cand->poh_mblk_in_flight_cnt - cand->poh_hashing_done_cnt;
     if( cand->poh_seeded && poh_queued>0UL ) {
-      dispatch_poh( sched, cand, cand_idx, pick_tile( sched, ready_bitset ), out );
+      dispatch_poh( sched, cand, cand_idx, pick_tile_msb( sched, ready_bitset ), out );
       return 1;
     }
     ulong sig_queued = cand->txn_parsed_cnt - cand->txn_sigverify_in_flight_cnt - cand->txn_sigverify_done_cnt;
     if( sig_queued>0UL ) {
-      if( dispatch_sigverify( sched, cand, cand_idx, pick_tile( sched, ready_bitset ), out ) ) return 1;
+      if( dispatch_sigverify( sched, cand, cand_idx, pick_tile_msb( sched, ready_bitset ), out ) ) return 1;
     }
   }
   return 0;
@@ -3275,13 +3275,13 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
         FD_LOG_CRIT(( "invariant violation: no ready transaction found but block->txn_exec_in_flight_cnt==0" ));
       }
 
-      /* Next up are PoH tasks.  Same dispatching policy as sigverify
-         tasks. */
+      /* Next up are PoH tasks.  Prefer high-numbered wavefront tiles so
+         low-numbered frontier tiles stay focused on critical-path txns. */
       ulong poh_ready_bitset = exec_fully_ready_bitset;
       ulong poh_hashing_queued_cnt = block->mblk_cnt-block->poh_mblk_in_flight_cnt-block->poh_hashing_done_cnt;
       int   poh_threshold = reserve;
       if( FD_LIKELY( poh_hashing_queued_cnt>0UL && fd_ulong_popcnt( poh_ready_bitset )>poh_threshold ) ) {
-        dispatch_poh( sched, block, bank_idx, pick_tile( sched, poh_ready_bitset ), out );
+        dispatch_poh( sched, block, bank_idx, pick_tile_msb( sched, poh_ready_bitset ), out );
         sched->next_ready_last_tick     = fd_tickcount();
         sched->next_ready_last_bank_idx = bank_idx;
         return 1UL;
@@ -3292,7 +3292,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
       ulong sigverify_ready_bitset = exec_fully_ready_bitset;
       ulong sigverify_queued_cnt = block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt;
       if( FD_LIKELY( sigverify_queued_cnt>0UL && fd_ulong_popcnt( sigverify_ready_bitset )>reserve ) ) {
-        if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile( sched, sigverify_ready_bitset ), out ) ) ) {
+        if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile_msb( sched, sigverify_ready_bitset ), out ) ) ) {
           sched->next_ready_last_tick     = fd_tickcount();
           sched->next_ready_last_bank_idx = bank_idx;
           return 1UL;
@@ -3397,12 +3397,12 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   /* At this point txn_queued_cnt==0.  Any unsurfaced addition waits on
      an in-flight writer or a serializing transaction. */
 
-  /* Next up are PoH tasks.  Same dispatching policy as sigverify. */
+  /* Next up are PoH tasks.  Prefer high-numbered wavefront tiles. */
   ulong poh_ready_bitset = exec_fully_ready_bitset;
   ulong poh_hashing_queued_cnt = block->mblk_cnt-block->poh_mblk_in_flight_cnt-block->poh_hashing_done_cnt;
   int   poh_threshold = reserve;
   if( FD_LIKELY( poh_hashing_queued_cnt>0UL && fd_ulong_popcnt( poh_ready_bitset )>poh_threshold ) ) {
-    dispatch_poh( sched, block, bank_idx, pick_tile( sched, poh_ready_bitset ), out );
+    dispatch_poh( sched, block, bank_idx, pick_tile_msb( sched, poh_ready_bitset ), out );
     sched->next_ready_last_tick     = fd_tickcount();
     sched->next_ready_last_bank_idx = bank_idx;
     return 1UL;
@@ -3412,7 +3412,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   ulong sigverify_ready_bitset = exec_fully_ready_bitset;
   ulong sigverify_queued_cnt = block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt;
   if( FD_LIKELY( sigverify_queued_cnt>0UL && fd_ulong_popcnt( sigverify_ready_bitset )>reserve ) ) {
-    if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile( sched, sigverify_ready_bitset ), out ) ) ) {
+    if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile_msb( sched, sigverify_ready_bitset ), out ) ) ) {
       sched->next_ready_last_tick     = fd_tickcount();
       sched->next_ready_last_bank_idx = bank_idx;
       return 1UL;

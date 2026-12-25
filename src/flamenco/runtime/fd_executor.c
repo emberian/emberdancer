@@ -1339,6 +1339,24 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
     if( !found ) txn_out->accounts.account_acquired[ i ] = 1U;
   }
 
+  /* Watch plain zero-data non-payer accounts for generalized Tier-2
+     [least, most] balance-room shifts (writable accounts first: tip
+     accounts, SOL vaults, transfer targets; then read-only signers).
+     Ask >= 1 immediately because zero vs non-zero lamports changes
+     loaded_accounts_data_size by TRANSACTION_ACCOUNT_BASE_SIZE (64 B). */
+  if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    for( int pass=0; pass<2; pass++ ) {
+      for( ulong i=1UL; i<txn_out->accounts.cnt; i++ ) {
+        if( (!txn_out->accounts.is_writable[ i ]) != pass ) continue;
+        fd_acc_t const * a = txn_out->accounts.account[ i ];
+        if( a && !a->prior_data_len && !a->prior_executable ) {
+          fd_exec_payer_watch_extra( a, (ushort)i );
+          fd_exec_payer_ask( a, a->lamports, 1UL );
+        }
+      }
+    }
+  }
+
   txn_out->accounts.is_setup         = 1;
   txn_out->accounts.nonce_idx_in_txn = ULONG_MAX;
 }
@@ -1642,6 +1660,24 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   }
   runtime->accounts.executable_cnt += pd_cnt;
 
+  /* Watch plain zero-data non-payer accounts for generalized Tier-2
+     [least, most] balance-room shifts (writable accounts first: tip
+     accounts, SOL vaults, transfer targets; then read-only signers).
+     Ask >= 1 immediately because zero vs non-zero lamports changes
+     loaded_accounts_data_size by TRANSACTION_ACCOUNT_BASE_SIZE (64 B). */
+  if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    for( int pass=0; pass<2; pass++ ) {
+      for( ulong i=1UL; i<txn_out->accounts.cnt; i++ ) {
+        if( (!txn_out->accounts.is_writable[ i ]) != pass ) continue;
+        fd_acc_t const * a = txn_out->accounts.account[ i ];
+        if( a && !a->prior_data_len && !a->prior_executable ) {
+          fd_exec_payer_watch_extra( a, (ushort)i );
+          fd_exec_payer_ask( a, a->lamports, 1UL );
+        }
+      }
+    }
+  }
+
   txn_out->accounts.is_setup         = 1;
   txn_out->accounts.nonce_idx_in_txn = ULONG_MAX;
   txn_out->accounts.executable_cnt   = pd_cnt;
@@ -1702,9 +1738,9 @@ fd_executor_txn_check( fd_bank_t *    bank,
     ulong starting_lamports = i!=FD_FEE_PAYER_TXN_IDX ? txn_out->accounts.starting_lamports[ i ]
                                                       : txn_out->accounts.fee_payer_rollback_lamports;
 
-    /* What is asked below about the balance of the fee payer, and that
-       it does not end below zero (see fd_exec_payer.h) */
-    if( FD_UNLIKELY( i==FD_FEE_PAYER_TXN_IDX && fd_exec_payer_tls ) ) {
+    /* What is asked below about the balance of any watched account, and
+       that it does not end below zero (see fd_exec_payer.h) */
+    if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
       ulong min_pre  = fd_rent_exempt_minimum_balance( &bank->f.rent, txn_out->accounts.starting_data_len[ i ] );
       ulong min_post = fd_rent_exempt_minimum_balance( &bank->f.rent, acc->data_len );
       fd_exec_payer_ask( acc, starting_lamports, 1UL      );
