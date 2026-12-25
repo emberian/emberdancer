@@ -3424,15 +3424,22 @@ dirty_copy( fd_accdb_t *     accdb,
 
    In which line a version is cached, and whether, plays no part.
 
-   Many versions share a counter, so names can differ without need.  A
-   version of an older fork is never rewritten, and is named without it. */
+   Versions separated by a multiple of FD_ACCDB_OVERWRITES_MAX share a
+   counter, so names can differ without need only across pools larger
+   than that.  Multiplying by an odd constant and masking the low bits
+   is a bijection on any contiguous window of FD_ACCDB_OVERWRITES_MAX
+   accmeta indices while still spreading adjacent indices across cache
+   lines.  A version of an older fork is never rewritten and is named
+   without a counter; a zero-lamport tombstone of an older fork has
+   FD_ACCDB_NAME_NONE so background unlinking after rooting never causes
+   a spurious name change. */
 
 #define NAME_OWN (1U<<31)
 
 static inline uint *
 overwrites_of( fd_accdb_t * accdb,
                uint         acc_idx ) {
-  return &accdb->shmem->overwrites[ ( acc_idx*0x9E3779B1U )>>( 32-FD_ACCDB_OVERWRITES_LG ) ];
+  return &accdb->shmem->overwrites[ ( acc_idx*0x9E3779B1U ) & (uint)( FD_ACCDB_OVERWRITES_MAX-1UL ) ];
 }
 
 static inline ulong
@@ -3440,7 +3447,9 @@ name_of( fd_accdb_t *               accdb,
          fd_accdb_fork_t const *    fork,
          uint                       acc_idx,
          int *                      own ) {
-  *own = accdb->acc_pool[ acc_idx ].key.generation==fork->shmem->generation;
+  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc_idx ];
+  *own = m->key.generation==fork->shmem->generation;
+  if( FD_UNLIKELY( !*own && !FD_VOLATILE_CONST( m->lamports ) ) ) return FD_ACCDB_NAME_NONE;
   return ( (ulong)acc_idx<<32 ) | (ulong)( *own ? FD_VOLATILE_CONST( *overwrites_of( accdb, acc_idx ) ) | NAME_OWN : 0U );
 }
 
