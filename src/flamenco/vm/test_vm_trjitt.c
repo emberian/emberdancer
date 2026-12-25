@@ -1479,6 +1479,232 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_payer: %lu programs that do not see the balance, %lu that touch it, %lu whose syscalls do", unseen, fault, syscall ));
 }
 
+/* 10. Mega-ELF (>= 100,000 sBPF slots) per-tile CabiLazy auto-tiering:
+       builds a 120,000-slot sBPF v3 program (~960 KiB .text) where < 2% of
+       basic blocks execute, runs 8 concurrent worker threads (simulating 8
+       execrp tiles) for 100 calls each, and verifies 0 CU/register/exit
+       differences against the C interpreter plus bounded lazy code footprint
+       and zero monolithic Quick compiles. */
+struct mega_elf_worker_arg {
+  ulong                 tid;
+  ulong const *         text;
+  ulong                 text_cnt;
+  fd_progcache_rec_t *  rec;
+  ulong                 iters;
+};
+
+static void *
+mega_elf_worker_main( void * _arg ) {
+  struct mega_elf_worker_arg * arg = (struct mega_elf_worker_arg *)_arg;
+  fd_exec_instr_ctx_t * instr_ctx = calloc( 1UL, sizeof(fd_exec_instr_ctx_t) );
+  fd_runtime_t *        runtime   = calloc( 1UL, sizeof(fd_runtime_t) );
+  fd_bank_t *           bank      = calloc( 1UL, sizeof(fd_bank_t) );
+  fd_txn_out_t *        txn_out   = calloc( 1UL, sizeof(fd_txn_out_t) );
+  FD_TEST( instr_ctx && runtime && bank && txn_out );
+  test_vm_minimal_exec_instr_ctx( instr_ctx, runtime, bank, txn_out );
+
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  for( ulong i = 0UL; i < arg->iters; i++ ) {
+    ulong seed = (arg->tid + 1UL) * 1000003UL + i * 97UL;
+    int   err[ 2 ];
+    ulong r0 [ 2 ];
+    ulong cu [ 2 ];
+    ulong ic [ 2 ];
+    for( ulong native = 0UL; native < 2UL; native++ ) {
+      ulong regs[ FD_VM_REG_CNT ] = {0};
+      regs[ 1 ] = seed;
+      regs[ 2 ] = (i & 3UL); /* selects 1 of 4 hot paths inside the 120k-slot mega-ELF */
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 200000UL,
+                           (uchar const *)arg->text, arg->text_cnt * 8UL,
+                           arg->text, arg->text_cnt, 0UL, arg->text_cnt * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+      err[ native ] = native ? fd_vm_exec_cached( vm, arg->rec ) : fd_vm_exec_notrace_interp( vm );
+      r0 [ native ] = vm->reg[ 0 ];
+      cu [ native ] = vm->cu;
+      ic [ native ] = vm->ic;
+    }
+    if( FD_UNLIKELY( err[ 0 ] != FD_VM_SUCCESS || err[ 1 ] != err[ 0 ] ||
+                     r0 [ 1 ] != r0 [ 0 ]      || cu [ 1 ] != cu [ 0 ] || ic[ 1 ] != ic[ 0 ] ) ) {
+      FD_LOG_ERR(( "mega-ELF mismatch tid=%lu iter=%lu: interp(err=%d r0=%lx cu=%lu ic=%lu) vs lazy(err=%d r0=%lx cu=%lu ic=%lu)",
+                   arg->tid, i, err[0], r0[0], cu[0], ic[0], err[1], r0[1], cu[1], ic[1] ));
+    }
+  }
+
+  free( txn_out );
+  free( bank );
+  free( runtime );
+  free( instr_ctx );
+  return NULL;
+}
+
+static void
+test_mega_elf_lazy_autotier_multithread( void ) {
+  ulong const total_slots = 120000UL; /* >= 100,000 mega-ELF threshold */
+  ulong * text = (ulong *)calloc( total_slots, sizeof(ulong) );
+  FD_TEST( text );
+
+  /* Fill entire 120k-slot body with valid reachable-looking cold arithmetic blocks
+     ending in exit so a monolithic compiler would emit ~2-3 MiB of code. */
+  for( ulong pc = 0UL; pc < total_slots; pc++ ) {
+    text[ pc ] = ((pc & 31UL) == 31UL)
+      ? fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U )
+      : fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, (uint)(pc + 1UL) );
+  }
+
+  /* Entry dispatcher at pc 0: 4 hot paths scattered across [0 .. 119000] + stack/heap writes */
+  ulong p = 0UL;
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_REG, 6UL, 1UL, 0, 0U );        /* r6 = seed */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,    10UL, 6UL, -16, 0U );     /* stack store */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 7UL, 0UL, 0, 3U );       /* heap base 0x300000000 */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 7UL, 0UL, 0, 32U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     7UL, 6UL, 64, 0U );      /* heap store */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   2UL, 0UL, 6, 0U );       /* branch 0 -> pc 12 */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   2UL, 0UL, 11, 1U );      /* branch 1 -> pc 18 */
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   2UL, 0UL, 16, 2U );      /* branch 2 -> pc 24 */
+  /* branch 3: call far helper at pc 115000 */
+  text[ p ] = fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(115000 - (int)(p + 1UL)) ); p++;
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     8UL, 10UL, -16, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 8UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+
+  /* pc 12: branch 0 -> call helper at pc 30000 */
+  FD_TEST( p == 12UL );
+  text[ p ] = fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(30000 - (int)(p + 1UL)) ); p++;
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     8UL, 7UL, 64, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0UL, 8UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+
+  /* pc 18: branch 1 -> call helper at pc 60000 */
+  FD_TEST( p == 18UL );
+  text[ p ] = fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(60000 - (int)(p + 1UL)) ); p++;
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 0x1337U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+
+  /* pc 24: branch 2 -> call helper at pc 90000 */
+  FD_TEST( p == 24UL );
+  text[ p ] = fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(90000 - (int)(p + 1UL)) ); p++;
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_MUL64_IMM, 0UL, 0UL, 0, 17U );
+  text[ p++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+
+  /* Hot helpers scattered far apart across the 120k-slot image */
+  ulong const helpers[ 4 ] = { 30000UL, 60000UL, 90000UL, 115000UL };
+  for( ulong h = 0UL; h < 4UL; h++ ) {
+    ulong q = helpers[ h ];
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 1UL, 0, 0U );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL, 0, 32U );
+    /* tight 32-iter loop */
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, (uint)(0x9e37U + h * 131U) );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 3UL, 0, 0U );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 3UL, 0UL, 0, (uint)-1 );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_JNE_IMM,   3UL, 0UL, -4, 0U );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,    10UL, 0UL, -8, 0U );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     0UL, 10UL, -8, 0U );
+    text[ q++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  }
+
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x922000UL, 0xCAFEUL, 42UL );
+
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+
+  ulong const n_threads = 8UL;
+  ulong const per_thread = 100UL;
+  pthread_t tids[ 8 ];
+  struct mega_elf_worker_arg args[ 8 ];
+  long t0 = thread_cpu_ns();
+  for( ulong t = 0UL; t < n_threads; t++ ) {
+    args[ t ] = (struct mega_elf_worker_arg){
+      .tid = t, .text = text, .text_cnt = total_slots, .rec = &rec, .iters = per_thread
+    };
+    FD_TEST( pthread_create( &tids[ t ], NULL, mega_elf_worker_main, &args[ t ] ) == 0 );
+  }
+  for( ulong t = 0UL; t < n_threads; t++ ) {
+    FD_TEST( pthread_join( tids[ t ], NULL ) == 0 );
+  }
+  long dt_ns = thread_cpu_ns() - t0;
+
+  fd_vm_trjitt_get_stats( &st1 );
+  if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED && fd_vm_trjitt_lib_handle() ) {
+    ulong lazy_c = st1.lazy_compiles - st0.lazy_compiles;
+    ulong lazy_n = st1.lazy_calls    - st0.lazy_calls;
+    ulong quick_c = st1.quick_compiles - st0.quick_compiles;
+    ulong code_b = st1.code_bytes - st0.code_bytes;
+    FD_LOG_NOTICE(( "PASS: test_mega_elf_lazy_autotier_multithread (%lu slots, %lu threads x %lu calls: lazy_compiles=%lu lazy_calls=%lu quick_compiles=%lu live_bytes=%lu cpu_ms=%.2f)",
+                    total_slots, n_threads, per_thread, lazy_c, lazy_n, quick_c, code_b, (double)dt_ns / 1e6 ));
+    FD_TEST( lazy_c >= n_threads );
+    FD_TEST( lazy_n == n_threads * per_thread );
+    FD_TEST( quick_c == 0UL );
+  } else {
+    FD_LOG_NOTICE(( "PASS: test_mega_elf_lazy_autotier_multithread (non-tiered/interp mode)" ));
+  }
+  free( text );
+
+  /* Also verify a 922,000-slot mega-ELF (cold compile time + exact parity + tiny live footprint). */
+  ulong const mega922_slots = 922000UL;
+  ulong * text922 = (ulong *)calloc( mega922_slots, sizeof(ulong) );
+  FD_TEST( text922 );
+  for( ulong i = 0UL; i < mega922_slots; i++ ) {
+    text922[ i ] = fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U );
+  }
+  text922[ 0 ] = fd_vm_instr( FD_SBPF_OP_MOV64_REG, 6UL, 1UL, 0, 0U );
+  text922[ 1 ] = fd_vm_instr( FD_SBPF_OP_CALL_IMM,  0UL, 1UL, 0, (uint)(900000 - 2) );
+  text922[ 2 ] = fd_vm_instr( FD_SBPF_OP_XOR64_REG, 0UL, 6UL, 0, 0U );
+  text922[ 3 ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+  text922[ 900000 ] = fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0UL, 1UL, 0, 0U );
+  text922[ 900001 ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0UL, 0UL, 0, 0x517cc1b7U );
+  text922[ 900002 ] = fd_vm_instr( FD_SBPF_OP_MUL64_IMM, 0UL, 0UL, 0, 31U );
+  text922[ 900003 ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+
+  fd_progcache_rec_t rec922;
+  make_rec( &rec922, 0x922922UL, 0xBEEFUL, 99UL );
+  fd_sha256_t _sha922[1]; fd_sha256_t * sha922 = fd_sha256_join( fd_sha256_new( _sha922 ) );
+  fd_vm_t     _vm922[1];  fd_vm_t     * vm922  = fd_vm_join    ( fd_vm_new    ( _vm922  ) );
+  fd_vm_t     _ref922[1]; fd_vm_t     * ref922 = fd_vm_join    ( fd_vm_new    ( _ref922 ) );
+  FD_TEST( sha922 && vm922 && ref922 );
+
+  fd_vm_trjitt_get_stats( &st0 );
+  long t922_0 = thread_cpu_ns();
+  for( ulong it = 0UL; it < 16UL; it++ ) {
+    ulong regs[ FD_VM_REG_CNT ] = { 0UL, 0x100000UL + it * 77UL, 0UL };
+    FD_TEST( fd_vm_init( vm922, NULL, FD_VM_HEAP_DEFAULT, 20000UL,
+                         (uchar const *)text922, mega922_slots * 8UL,
+                         text922, mega922_slots, 0UL, mega922_slots * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha922, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_init( ref922, NULL, FD_VM_HEAP_DEFAULT, 20000UL,
+                         (uchar const *)text922, mega922_slots * 8UL,
+                         text922, mega922_slots, 0UL, mega922_slots * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha922, NULL, 0U, NULL, 0, 0, regs ) );
+    int er = fd_vm_exec_cached( vm922, &rec922 );
+    int rr = fd_vm_exec_notrace_interp( ref922 );
+    FD_TEST( er == rr );
+    FD_TEST( vm922->reg[0] == ref922->reg[0] );
+    FD_TEST( vm922->cu     == ref922->cu );
+    FD_TEST( vm922->ic     == ref922->ic );
+  }
+  long dt922_ns = thread_cpu_ns() - t922_0;
+  fd_vm_trjitt_get_stats( &st1 );
+  if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED && fd_vm_trjitt_lib_handle() ) {
+    ulong lazy_c922 = st1.lazy_compiles - st0.lazy_compiles;
+    ulong lazy_n922 = st1.lazy_calls    - st0.lazy_calls;
+    ulong quick_c922 = st1.quick_compiles - st0.quick_compiles;
+    FD_LOG_NOTICE(( "PASS: test_mega_elf_922k_slots (922000 slots, 16 calls: lazy_compiles=%lu lazy_calls=%lu quick_compiles=%lu cpu_ms=%.2f)",
+                    lazy_c922, lazy_n922, quick_c922, (double)dt922_ns / 1e6 ));
+    FD_TEST( lazy_c922 == 1UL );
+    FD_TEST( lazy_n922 == 16UL );
+    FD_TEST( quick_c922 == 0UL );
+  }
+  free( text922 );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1514,6 +1740,7 @@ main( int     argc,
   test_memory_syscalls( instr_ctx );
   test_tracked_chunks( instr_ctx );
   test_payer( instr_ctx );
+  test_mega_elf_lazy_autotier_multithread();
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

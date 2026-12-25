@@ -152,6 +152,7 @@ typedef int64_t     (*fn_trjitt_exec_t)( TrjittHostProgram const * prog, TrjittN
 typedef trjitt_fn_t (*fn_trjitt_fn_ptr_t)( TrjittHostProgram const * prog );
 typedef void        (*fn_trjitt_free_t)( TrjittHostProgram * prog );
 typedef uint64_t (*fn_trjitt_code_len_t)( TrjittHostProgram const * prog );
+typedef uint64_t (*fn_trjitt_live_code_len_t)( TrjittHostProgram const * prog );
 typedef uint8_t const * (*fn_trjitt_code_ptr_t)( TrjittHostProgram const * prog );
 typedef int32_t  (*fn_trjitt_active_preset_t)( TrjittHostProgram const * prog );
 typedef int      (*fn_trjitt_enable_inline_mem_t)( TrjittNativeCtx * ctx );
@@ -238,6 +239,31 @@ typedef struct fd_vm_trjitt_open_memo fd_vm_trjitt_open_memo_t;
 #define FD_TRJITT_DIGEST_MEMO_MASK (FD_TRJITT_DIGEST_MEMO_SETS - 1U)
 #define FD_TRJITT_DIGEST_MEMO_WAYS (4U)
 
+/* Per-tile (per-TLS) CabiLazy cache for mega-ELFs (>= lazy_slot_threshold
+   sBPF slots).  Each executor tile owns its own CabiLazy instances so cold
+   fragment traps compile on-demand with zero cross-tile lock contention,
+   zero cross-tile data/instruction races, and L2-hot code locality. */
+#define FD_TRJITT_TLS_LAZY_CAP     (16U)
+#define FD_TRJITT_LAZY_SLOTS_DEF   (100000UL)
+
+struct fd_vm_trjitt_tls_lazy {
+  uchar               code_sha256[ 32 ];
+  ulong               text_sz;
+  ulong               text_off;
+  ulong               entry_pc;
+  ulong               sbpf_version;
+  uint                syscall_set;
+  uint                max_call_depth;
+  uchar               check_align;
+  uchar               check_size;
+  uchar               valid;
+  uchar               rejected;
+  uint                in_use;
+  ulong               last_use;
+  TrjittHostProgram * prog;
+};
+typedef struct fd_vm_trjitt_tls_lazy fd_vm_trjitt_tls_lazy_t;
+
 struct fd_vm_trjitt_entry;
 
 struct fd_vm_trjitt_digest_memo {
@@ -287,12 +313,15 @@ struct fd_vm_trjitt_tls {
   ulong                       stat_total_calls;
   ulong                       stat_tier0_interp_calls;
   ulong                       stat_native_calls;
+  ulong                       stat_lazy_calls;
   ulong                       stat_scratch_clean_ticks; /* re-zeroing scratch stack/heap after native calls */
   ulong                       stat_digest_ticks;        /* SHA-256 of program code on a digest-memo miss    */
   ulong                       stat_scratch_bytes;       /* scratch bytes looked at by the re-zeroing        */
   ulong                       stat_store_extends;       /* times a store went past the open part            */
   ulong                       stat_mem_verified;        /* memory syscalls checked by trjitt_mem_verify     */
   ulong                       stat_mem_refused;         /* and those that were not eligible for the short path */
+  ulong                       lazy_clock;
+  fd_vm_trjitt_tls_lazy_t     lazy_cache[ FD_TRJITT_TLS_LAZY_CAP ];
   fd_vm_trjitt_open_memo_t    open_memo[ FD_TRJITT_OPEN_MEMO_CNT ];
   uchar                       memo_hand[ FD_TRJITT_DIGEST_MEMO_SETS ];
   fd_vm_trjitt_digest_memo_t  digest_memo[ FD_TRJITT_DIGEST_MEMO_SETS ][ FD_TRJITT_DIGEST_MEMO_WAYS ];
@@ -509,6 +538,9 @@ struct fd_vm_trjitt_global {
   FILE *                        layout_log;    /* EMBERDANCER_LAYOUT_LOG: see trjitt_log_layout */
   uint                          frame_base;    /* fd_vm_jitcode_t::frame_{base,sz} of the library in this process */
   uint                          frame_sz;
+  uint                          lazy_frame_base; /* probed call-frame geometry for CabiLazy / Compact execution */
+  uint                          lazy_frame_sz;
+  ulong                         lazy_slot_threshold; /* EMBERDANCER_LAZY_SLOTS: mega-ELF auto-tier threshold (0 = off) */
   ulong                         max_cpi_depth;
   ulong                         tier2_cu_threshold;
   ulong                         tier2_calls_threshold;
@@ -525,6 +557,7 @@ struct fd_vm_trjitt_global {
   fn_trjitt_fn_ptr_t            fn_fn_ptr;
   fn_trjitt_free_t              fn_free;
   fn_trjitt_code_len_t          fn_code_len;
+  fn_trjitt_live_code_len_t     fn_live_code_len;
   fn_trjitt_code_ptr_t          fn_code_ptr;
   fn_trjitt_active_preset_t     fn_active_preset;
   fn_trjitt_enable_inline_mem_t fn_enable_inline_mem;
@@ -563,6 +596,7 @@ struct fd_vm_trjitt_global {
   ulong                         stat_total_calls;
   ulong                         stat_tier0_interp_calls;
   ulong                         stat_native_calls;
+  ulong                         stat_lazy_calls;
   ulong                         stat_scratch_clean_ticks; /* always 0: kept per thread, summed by TRJITT_STAT_SUM */
   ulong                         stat_digest_ticks;        /* likewise */
   ulong                         stat_scratch_bytes;       /* likewise */
@@ -571,6 +605,7 @@ struct fd_vm_trjitt_global {
   ulong                         stat_mem_refused;         /* likewise */
   ulong                         stat_quick_compiles;
   ulong                         stat_full_compiles;
+  ulong                         stat_lazy_compiles;
   ulong                         stat_other_compiles;
   ulong                         stat_tier2_promotions;
   ulong                         stat_queue_drops;
@@ -682,6 +717,13 @@ trjitt_tls_destructor( void * ptr ) {
   tls->rcu_depth = 0UL;
   tls->depth     = 0UL;
   memset( tls->digest_memo, 0, sizeof(tls->digest_memo) );
+  for( uint i = 0U; i < FD_TRJITT_TLS_LAZY_CAP; i++ ) {
+    if( tls->lazy_cache[ i ].prog && g_trjitt.fn_free ) {
+      g_trjitt.fn_free( tls->lazy_cache[ i ].prog );
+    }
+    tls->lazy_cache[ i ].prog  = NULL;
+    tls->lazy_cache[ i ].valid = 0U;
+  }
   ulong s = __atomic_load_n( &tls->qs_seq, __ATOMIC_RELAXED );
   if( s & 1UL ) __atomic_store_n( &tls->qs_seq, s + 1UL, __ATOMIC_RELEASE );
 
@@ -1317,6 +1359,7 @@ trjitt_init_once( void ) {
   g_trjitt.max_cpi_depth         = trjitt_env_ulong( "EMBERDANCER_MAX_CPI_DEPTH",  64UL, 9UL, 1024UL );
   g_trjitt.tier2_cu_threshold    = trjitt_env_ulong( "EMBERDANCER_TIER2_CU",       2000000UL, 1UL, ULONG_MAX );
   g_trjitt.tier2_calls_threshold = trjitt_env_ulong( "EMBERDANCER_TIER2_CALLS",    64UL, 1UL, ULONG_MAX );
+  g_trjitt.lazy_slot_threshold   = trjitt_env_ulong( "EMBERDANCER_LAZY_SLOTS",     FD_TRJITT_LAZY_SLOTS_DEF, 0UL, ULONG_MAX );
 }
 
 /* Loads the JIT library (or finds it linked into the process) and
@@ -1345,6 +1388,7 @@ trjitt_load_lib( char const * lib_path ) {
   LOAD( fn_exec,              "trjitt_host_exec"                    );
   LOAD( fn_free,              "trjitt_host_free"                    );
   LOAD( fn_code_len,          "trjitt_host_code_len"                );
+  (void)trjitt_load_sym( &g_trjitt.fn_live_code_len, sizeof(g_trjitt.fn_live_code_len), handle, "trjitt_host_live_code_len" );
   LOAD( fn_code_ptr,          "trjitt_host_code_ptr"                );
   LOAD( fn_active_preset,     "trjitt_host_active_preset"           );
   LOAD( fn_enable_inline_mem, "trjitt_host_enable_inline_mem"       );
@@ -1356,8 +1400,8 @@ trjitt_load_lib( char const * lib_path ) {
   if( FD_UNLIKELY( g_trjitt.fn_ctx_size()!=sizeof(TrjittNativeCtx) ) )
     FD_LOG_ERR(( "this program needs another trjitt library: the context of %s has %lu bytes, here it has %lu", name, (ulong)g_trjitt.fn_ctx_size(), sizeof(TrjittNativeCtx) ));
 
-  g_trjitt.dl_handle  = handle;
-  g_trjitt.lib_loaded = 1;
+  g_trjitt.dl_handle = handle;
+  __atomic_store_n( &g_trjitt.lib_loaded, 1, __ATOMIC_RELEASE );
 }
 
 static void
@@ -1418,23 +1462,36 @@ trjitt_teardown( void ) {
   if( getenv( "EMBERDANCER_VM_REPORT" ) != NULL ) {
     ulong compiles = __atomic_load_n( &g_trjitt.stat_quick_compiles, __ATOMIC_RELAXED ) +
                      __atomic_load_n( &g_trjitt.stat_full_compiles,  __ATOMIC_RELAXED ) +
+                     __atomic_load_n( &g_trjitt.stat_lazy_compiles,  __ATOMIC_RELAXED ) +
                      __atomic_load_n( &g_trjitt.stat_other_compiles, __ATOMIC_RELAXED );
     fprintf( stderr,
-             "native calls %lu interp_tier0 %lu scratch_clean_ticks %lu digest_ticks %lu "
-             "compiles %lu (quick %lu full %lu promo %lu drops %lu) bytes %lu\n",
+             "native calls %lu (lazy %lu) interp_tier0 %lu scratch_clean_ticks %lu digest_ticks %lu "
+             "compiles %lu (quick %lu full %lu lazy %lu promo %lu drops %lu) bytes %lu\n",
              TRJITT_STAT_SUM( stat_native_calls ),
+             TRJITT_STAT_SUM( stat_lazy_calls ),
              TRJITT_STAT_SUM( stat_tier0_interp_calls ),
              TRJITT_STAT_SUM( stat_scratch_clean_ticks ),
              TRJITT_STAT_SUM( stat_digest_ticks ),
              compiles,
              __atomic_load_n( &g_trjitt.stat_quick_compiles,     __ATOMIC_RELAXED ),
              __atomic_load_n( &g_trjitt.stat_full_compiles,      __ATOMIC_RELAXED ),
+             __atomic_load_n( &g_trjitt.stat_lazy_compiles,      __ATOMIC_RELAXED ),
              __atomic_load_n( &g_trjitt.stat_tier2_promotions,   __ATOMIC_RELAXED ),
              __atomic_load_n( &g_trjitt.stat_queue_drops,        __ATOMIC_RELAXED ),
              __atomic_load_n( &g_trjitt.stat_code_bytes,         __ATOMIC_RELAXED ) );
   }
 
   trjitt_reap_retired_rcu();
+  for( fd_vm_trjitt_tls_t * t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE );
+       t != NULL; t = t->rcu_next ) {
+    for( uint i = 0U; i < FD_TRJITT_TLS_LAZY_CAP; i++ ) {
+      if( t->lazy_cache[ i ].prog && g_trjitt.fn_free ) {
+        g_trjitt.fn_free( t->lazy_cache[ i ].prog );
+        t->lazy_cache[ i ].prog  = NULL;
+        t->lazy_cache[ i ].valid = 0U;
+      }
+    }
+  }
   for( uint i = 0U; i < FD_TRJITT_TABLE_CAP; i++ ) {
     fd_vm_trjitt_entry_t * e = &g_trjitt.table[i];
     if( e->active_prog && g_trjitt.fn_free ) {
@@ -2929,8 +2986,12 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
      frame is not at a fixed place, or if the layout of native call
      frames is not known. */
 #if defined(__x86_64__)
-  uint const frame_sz   = prog ? g_trjitt.frame_sz   : __atomic_load_n( &g_trjitt.shared_code->frame_sz, __ATOMIC_ACQUIRE );
-  uint const frame_base = prog ? g_trjitt.frame_base : g_trjitt.shared_code->frame_base;
+  uint const frame_sz   = direct_fn
+                            ? (prog ? g_trjitt.frame_sz   : __atomic_load_n( &g_trjitt.shared_code->frame_sz, __ATOMIC_ACQUIRE ))
+                            : __atomic_load_n( &g_trjitt.lazy_frame_sz, __ATOMIC_ACQUIRE );
+  uint const frame_base = direct_fn
+                            ? (prog ? g_trjitt.frame_base : g_trjitt.shared_code->frame_base)
+                            : g_trjitt.lazy_frame_base;
   int  const bounded    = sc && frame_sz && !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( v->sbpf_version );
 #else
   int  const bounded    = 0;
@@ -3193,6 +3254,159 @@ trjitt_rcu_leave_and_maybe_reap( fd_vm_trjitt_tls_t * tls ) {
   }
 }
 
+static TrjittHostProgram *
+trjitt_compile_vm_lazy( fd_vm_t const * v,
+                        uint            max_call_depth ) {
+  if( FD_UNLIKELY( !v->text || !v->text_sz || (v->text_sz & 7UL) != 0UL ) ) return NULL;
+
+  uint sys_keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
+  uint sys_cnt = 0U;
+  for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
+    fd_vm_syscall_t const * s = fd_vm_syscall_tbl + k;
+    if( s->gate & v->syscall_set ) sys_keys[ sys_cnt++ ] = s->key;
+  }
+
+  uint * fp_tmp = NULL;
+  ulong  fp_cnt = 0UL;
+  if( v->sbpf_version < 3UL ) {
+    ulong cap_pairs = 1UL + (v->calldests ? fd_sbpf_calldests_cnt( v->calldests ) : 0UL);
+    fp_tmp = (uint *)malloc( (size_t)(2UL * cap_pairs * sizeof(uint)) );
+    if( FD_UNLIKELY( !fp_tmp ) ) return NULL;
+    ulong m = 0UL;
+    fp_tmp[ m++ ] = FD_SBPF_ENTRYPOINT_HASH;
+    fp_tmp[ m++ ] = (uint)v->entry_pc;
+    if( v->calldests ) {
+      for( ulong pc = fd_sbpf_calldests_const_iter_init( v->calldests );
+           !fd_sbpf_calldests_const_iter_done( pc );
+           pc = fd_sbpf_calldests_const_iter_next( v->calldests, pc ) ) {
+        if( FD_LIKELY( pc < v->text_cnt && (m / 2UL) < cap_pairs ) ) {
+          fp_tmp[ m++ ] = fd_pchash( (uint)pc );
+          fp_tmp[ m++ ] = (uint)pc;
+        }
+      }
+    }
+    fp_cnt = m / 2UL;
+  }
+
+  TrjittHostConfig cfg = {
+    .text_vaddr              = FD_VM_MEM_MAP_PROGRAM_REGION_START + v->text_off,
+    .max_call_depth          = max_call_depth,
+    .stack_frame_size        = (uint32_t)FD_VM_STACK_FRAME_SZ,
+    .enable_stack_frame_gaps = 0U,
+    .flags                   = TRJITT_HOST_FLAG_LAZY,
+    .order                   = NULL,
+  };
+
+  TrjittHostProgram * prog = NULL;
+  int64_t rc = g_trjitt.fn_compile_reg(
+      (uchar const *)v->text,
+      v->text_sz,
+      v->entry_pc,
+      (uint32_t)v->sbpf_version,
+      &cfg,
+      sys_cnt ? sys_keys : NULL,
+      (uint64_t)sys_cnt,
+      fp_cnt ? fp_tmp : NULL,
+      (uint64_t)fp_cnt,
+      &prog );
+  free( fp_tmp );
+  return (rc == 0 && prog != NULL) ? prog : NULL;
+}
+
+/* Executes a mega-ELF (>= lazy_slot_threshold sBPF slots) using a strictly
+   thread-private CabiLazy handle cached in tls->lazy_cache.  Zero cross-tile
+   locks, zero cross-tile data/instruction races, and zero monolithic 20+ MB
+   Quick/Full compiles.  Returns 1 if handled (result in *out_err), 0 to fall
+   back to the normal path. */
+static int
+trjitt_tls_lazy_exec( fd_vm_trjitt_tls_t * tls,
+                      fd_vm_t *            v,
+                      uchar const          code_sha256[ static 32 ],
+                      uint                 max_call_depth,
+                      int *                out_err ) {
+  if( FD_UNLIKELY( !tls || !__atomic_load_n( &g_trjitt.lib_loaded, __ATOMIC_ACQUIRE ) ||
+                   g_trjitt.sealed || !g_trjitt.fn_compile_reg || !g_trjitt.fn_exec ) ) {
+    return 0;
+  }
+
+  uchar const chk_align = (uchar)!v->is_deprecated;
+  uchar const chk_size  = (uchar)!v->is_deprecated;
+  fd_vm_trjitt_tls_lazy_t * hit = NULL;
+  fd_vm_trjitt_tls_lazy_t * victim = NULL;
+  ulong victim_age = ULONG_MAX;
+
+  for( uint i = 0U; i < FD_TRJITT_TLS_LAZY_CAP; i++ ) {
+    fd_vm_trjitt_tls_lazy_t * slot = &tls->lazy_cache[ i ];
+    if( slot->valid &&
+        slot->text_sz        == v->text_sz      &&
+        slot->text_off       == v->text_off     &&
+        slot->entry_pc       == v->entry_pc     &&
+        slot->sbpf_version   == v->sbpf_version &&
+        slot->syscall_set    == v->syscall_set  &&
+        slot->max_call_depth == max_call_depth  &&
+        slot->check_align    == chk_align       &&
+        slot->check_size     == chk_size        &&
+        !memcmp( slot->code_sha256, code_sha256, 32UL ) ) {
+      hit = slot;
+      break;
+    }
+    if( !slot->valid ) {
+      if( !victim || victim->valid ) victim = slot;
+    } else if( slot->in_use == 0U && slot->last_use < victim_age ) {
+      if( !victim || victim->valid ) {
+        victim     = slot;
+        victim_age = slot->last_use;
+      }
+    }
+  }
+
+  if( FD_UNLIKELY( !hit ) ) {
+    if( FD_UNLIKELY( !victim ) ) return 0; /* all 16 slots actively on CPI stack */
+    if( victim->valid && victim->prog && g_trjitt.fn_free ) {
+      g_trjitt.fn_free( victim->prog );
+    }
+    memset( victim, 0, sizeof(*victim) );
+    memcpy( victim->code_sha256, code_sha256, 32UL );
+    victim->text_sz        = v->text_sz;
+    victim->text_off       = v->text_off;
+    victim->entry_pc       = v->entry_pc;
+    victim->sbpf_version   = v->sbpf_version;
+    victim->syscall_set    = v->syscall_set;
+    victim->max_call_depth = max_call_depth;
+    victim->check_align    = chk_align;
+    victim->check_size     = chk_size;
+    victim->valid          = 1U;
+
+    TrjittHostProgram * prog = trjitt_compile_vm_lazy( v, max_call_depth );
+    if( FD_LIKELY( prog != NULL ) ) {
+      victim->prog = prog;
+      __atomic_fetch_add( &g_trjitt.stat_lazy_compiles, 1UL, __ATOMIC_RELAXED );
+    } else {
+      victim->rejected = 1U;
+    }
+    hit = victim;
+  }
+
+  hit->last_use = ++tls->lazy_clock;
+  if( FD_UNLIKELY( hit->rejected || !hit->prog ) ) {
+    TRJITT_COUNT( tls, stat_tier0_interp_calls );
+    *out_err = fd_vm_exec_notrace_interp( v );
+    return 1;
+  }
+
+  ulong before_bytes = g_trjitt.fn_live_code_len ? g_trjitt.fn_live_code_len( hit->prog ) : 0UL;
+  hit->in_use++;
+  int err = trjitt_exec_native_prog( v, hit->prog, NULL, tls );
+  hit->in_use--;
+  ulong after_bytes  = g_trjitt.fn_live_code_len ? g_trjitt.fn_live_code_len( hit->prog ) : 0UL;
+  if( after_bytes > before_bytes ) {
+    __atomic_fetch_add( &g_trjitt.stat_code_bytes, after_bytes - before_bytes, __ATOMIC_RELAXED );
+  }
+  TRJITT_COUNT( tls, stat_lazy_calls );
+  *out_err = err;
+  return 1;
+}
+
 static int
 trjitt_dispatch_keyed( fd_vm_t *                       v,
                        struct fd_progcache_rec const * rec,
@@ -3212,12 +3426,29 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
     return fd_vm_exec_notrace_interp( v );
   }
 
+  /* Mega-ELF auto-tiering (>= EMBERDANCER_LAZY_SLOTS, default 100k slots):
+     bypass monolithic Quick/Full compilation and run via a thread-private
+     CabiLazy instance (zero cross-tile lock contention or I-cache races). */
+  uint const max_call_depth = (uint)FD_VM_MAX_CALL_DEPTH;
+  if( FD_UNLIKELY( mode == FD_VM_TRJITT_MODE_TIERED &&
+                   g_trjitt.lazy_slot_threshold > 0UL &&
+                   v->text_cnt >= g_trjitt.lazy_slot_threshold &&
+                   !g_trjitt.sealed && tls != NULL ) ) {
+    uchar code_sha256[ 32 ];
+    fd_vm_trjitt_entry_t * dummy_entry = NULL;
+    ulong                  dummy_gen   = 0UL;
+    (void)trjitt_compute_code_sha256( v, rec, tls, max_call_depth, code_sha256, &dummy_entry, &dummy_gen );
+    int lazy_err = FD_VM_SUCCESS;
+    if( FD_LIKELY( trjitt_tls_lazy_exec( tls, v, code_sha256, max_call_depth, &lazy_err ) ) ) {
+      return lazy_err;
+    }
+  }
+
   /* The RCU reader epoch is entered before the table lookup and before
      e->active_prog is read, and left only after native execution
      returns, so a retired mapping cannot be freed under a running call. */
   trjitt_rcu_read_enter( tls );
 
-  uint const max_call_depth = (uint)FD_VM_MAX_CALL_DEPTH;
   ulong                  e_gen = 0UL;
   fd_vm_trjitt_entry_t * e     = trjitt_table_find_or_insert(
       prog_key, rec, tls, deploy_slot, feature_slot, v, max_call_depth, &e_gen );
@@ -3412,6 +3643,27 @@ trjitt_exec_shared( fd_vm_t *                  v,
   if( FD_UNLIKELY( !tls || !trjitt_join_shared( tls ) || rec_idx >= pc->rec.max || !trjitt_can_run_native( v ) ) ) {
     TRJITT_COUNT( tls, stat_tier0_interp_calls );
     return fd_vm_exec_notrace_interp( v );
+  }
+
+  /* In multi-tile unsandboxed / threaded mode where the JIT library is
+     loaded in-process, mega-ELFs (>= lazy_slot_threshold slots) auto-tier
+     to per-tile CabiLazy instances rather than stalling jit tiles on a
+     20+ MB monolithic Quick compile in the shared code arena.  In sandboxed
+     multi-process execrp tiles g_trjitt.lib_loaded is 0, preserving the
+     strict seccomp boundary untouched. */
+  if( FD_UNLIKELY( g_trjitt.lazy_slot_threshold > 0UL &&
+                   v->text_cnt >= g_trjitt.lazy_slot_threshold &&
+                   __atomic_load_n( &g_trjitt.lib_loaded, __ATOMIC_ACQUIRE ) &&
+                   !g_trjitt.sealed ) ) {
+    uint const max_call_depth = (uint)FD_VM_MAX_CALL_DEPTH;
+    uchar code_sha256[ 32 ];
+    fd_vm_trjitt_entry_t * dummy_entry = NULL;
+    ulong                  dummy_gen   = 0UL;
+    (void)trjitt_compute_code_sha256( v, rec, tls, max_call_depth, code_sha256, &dummy_entry, &dummy_gen );
+    int lazy_err = FD_VM_SUCCESS;
+    if( FD_LIKELY( trjitt_tls_lazy_exec( tls, v, code_sha256, max_call_depth, &lazy_err ) ) ) {
+      return lazy_err;
+    }
   }
 
   fd_vm_jitcode_exec_t * jc    = tls->jitcode;
@@ -3812,6 +4064,11 @@ fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
     compiler->frame_base = base;
     compiler->frame_sz   = sz;
   }
+  uint lbase = 0U, lsz = 0U;
+  if( FD_LIKELY( trjitt_probe_frames( TRJITT_HOST_FLAG_LAZY, TRJITT_HOST_FLAG_LAZY, &lbase, &lsz ) ) ) {
+    g_trjitt.lazy_frame_base = lbase;
+    __atomic_store_n( &g_trjitt.lazy_frame_sz, lsz, __ATOMIC_RELEASE );
+  }
 #endif
   return 1;
 }
@@ -3893,7 +4150,15 @@ fd_vm_trjitt_init( char const * lib_path,
       g_trjitt.frame_sz   = c.frame_sz;
       int const by_lib = mode == FD_VM_TRJITT_MODE_LAZY || mode == FD_VM_TRJITT_MODE_COMPACT;
 #if defined(__x86_64__)
-      if( by_lib && !trjitt_probe_frames( trjitt_mode_to_flags( mode ), trjitt_mode_to_flags( mode ), &g_trjitt.frame_base, &g_trjitt.frame_sz ) ) g_trjitt.frame_sz = 0U;
+      if( by_lib ) {
+        uint lbase = 0U, lsz = 0U;
+        if( trjitt_probe_frames( trjitt_mode_to_flags( mode ), trjitt_mode_to_flags( mode ), &lbase, &lsz ) ) {
+          g_trjitt.lazy_frame_base = lbase;
+          __atomic_store_n( &g_trjitt.lazy_frame_sz, lsz, __ATOMIC_RELEASE );
+        } else {
+          __atomic_store_n( &g_trjitt.lazy_frame_sz, 0U, __ATOMIC_RELEASE );
+        }
+      }
 #endif
       if( mode == FD_VM_TRJITT_MODE_TIERED ) trjitt_start_workers( workers );
       trjitt_prealloc_thread( by_lib ? FD_TRJITT_JSTACK_LIB_SZ : FD_TRJITT_JSTACK_SZ );
@@ -3928,7 +4193,9 @@ fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out ) {
   out->native_calls       = TRJITT_STAT_SUM( stat_native_calls );
   out->quick_compiles     = __atomic_load_n( &g_trjitt.stat_quick_compiles,     __ATOMIC_RELAXED );
   out->full_compiles      = __atomic_load_n( &g_trjitt.stat_full_compiles,      __ATOMIC_RELAXED );
+  out->lazy_compiles      = __atomic_load_n( &g_trjitt.stat_lazy_compiles,      __ATOMIC_RELAXED );
   out->other_compiles     = __atomic_load_n( &g_trjitt.stat_other_compiles,     __ATOMIC_RELAXED );
+  out->lazy_calls         = TRJITT_STAT_SUM( stat_lazy_calls );
   out->tier2_promotions   = __atomic_load_n( &g_trjitt.stat_tier2_promotions,   __ATOMIC_RELAXED );
   out->queue_drops        = __atomic_load_n( &g_trjitt.stat_queue_drops,        __ATOMIC_RELAXED );
   out->evictions          = __atomic_load_n( &g_trjitt.stat_evictions,          __ATOMIC_RELAXED );
@@ -3948,6 +4215,7 @@ fd_vm_trjitt_reset_stats( void ) {
   __atomic_store_n( &g_trjitt.stat_total_calls,        0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_native_calls,       0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_lazy_calls,         0UL, __ATOMIC_RELAXED );
   __atomic_store_n( &g_trjitt.stat_max_exec_stall_ns,  0UL, __ATOMIC_RELAXED );
   /* Racy against a thread that is executing right now, like every other
      reset of a live counter: call it between runs. */
@@ -3955,6 +4223,7 @@ fd_vm_trjitt_reset_stats( void ) {
     __atomic_store_n( &t->stat_total_calls,        0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_native_calls,       0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_lazy_calls,         0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_scratch_clean_ticks, 0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_digest_ticks,        0UL, __ATOMIC_RELAXED );
   }

@@ -28,7 +28,11 @@
                  C interpreter (0.00 us compile stall). Background worker threads
                  compile hot contracts in Quick mode first (ordered by CU/call
                  heat), publish atomically, and promote hot contracts (>= 2M CU
-                 or >= 64 calls) to Full in the background.
+                 or >= 64 calls) to Full in the background. Mega-ELFs with
+                 >= EMBERDANCER_LAZY_SLOTS (default 100,000) sBPF slots
+                 auto-tier to per-tile CabiLazy instances (0 cross-tile races,
+                 on-demand basic-block compilation without monolithic Quick/Full
+                 I-cache bloat).
    - "quick"   : Synchronous Quick compilation on first sight, cached thereafter.
    - "compact" : Synchronous Compact compilation on first sight, cached thereafter.
    - "lazy"    : Synchronous Lazy on-the-fly compilation on first sight.
@@ -53,7 +57,9 @@ struct fd_vm_trjitt_stats {
   ulong native_calls;
   ulong quick_compiles;
   ulong full_compiles;
+  ulong lazy_compiles;
   ulong other_compiles;
+  ulong lazy_calls;
   ulong tier2_promotions;
   ulong queue_drops;
   ulong evictions;
