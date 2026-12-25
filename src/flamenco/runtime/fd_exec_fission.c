@@ -123,6 +123,7 @@ struct fission_outcome {
   uchar executed;       /* it got as far as its instructions */
   uchar lookup_cnt;     /* lookup tables it names, each part of loaded_sz */
   ulong loaded_sz;      /* loaded accounts data size */
+  ulong named_sz;       /* the part of it that the accounts are which the transaction names (chains only) */
   ulong execution_fee;
   ulong priority_fee;
   ulong tips;
@@ -136,6 +137,8 @@ struct fission_txn {
   ulong family;         /* digest of its structure */
   uint  cu_limit;
   uint  loaded_limit;
+  ulong named_sz;       /* as in fission_outcome_t */
+  int   nonce;          /* no recent blockhash: it has a durable nonce, or it is not valid */
   fd_hash_t msg_hash;   /* as the status cache has it, if that was asked */
 };
 typedef struct fission_txn fission_txn_t;
@@ -735,10 +738,11 @@ fission_prepare_txn( fission_t *        f,
   uchar full = 0;
   if( FD_UNLIKELY( txn->transaction_version==FD_TXN_V1 && !host_rules ) ) full = 1;
   if( FD_UNLIKELY( fission_txn_static( f->bank, &txn_in, out ) ) ) full = 1;
-  /* A recent blockhash, or else it uses a nonce or is not valid */
-  if( FD_UNLIKELY( !fd_txn_blockhash_is_recent( f->bank, &txn_in ) ) ) full = 1;
+  x->named_sz = 0UL;
+  x->nonce    = !fd_txn_blockhash_is_recent( f->bank, &txn_in );
+  if( FD_UNLIKELY( x->nonce && !host_rules ) ) full = 1; /* a chain advances the nonce itself */
   if( FD_UNLIKELY( fission_msg_is_copy( f, tp ) ) ) return 0;
-  if( txncache && !full ) { /* the cache knows recent blockhashes only; else the runtime asks */
+  if( txncache && !full && !x->nonce ) { /* the cache knows recent blockhashes only; else the runtime asks */
     fd_hash_t const * bh = (fd_hash_t const *)( tp->payload+txn->recent_blockhash_off );
     fd_executor_txn_msg_hash( &txn_in, &out->details.blake_txn_msg_hash );
     if( FD_UNLIKELY( fd_txncache_query( txncache, f->bank->txncache_fork_id, bh->uc, out->details.blake_txn_msg_hash.uc ) ) ) return 0;
@@ -1338,6 +1342,8 @@ fission_settle_txn( fission_t *               f,
        many lookup tables. */
     loaded_sz += FD_ADDRESS_LOOKUP_TABLE_BASE_SIZE*(ulong)TXN( in.txn )->addr_table_lookup_cnt;
     loaded_sz -= FD_ADDRESS_LOOKUP_TABLE_BASE_SIZE*(ulong)o->lookup_cnt;
+    /* nor through accounts that no instruction but a nonce's names */
+    loaded_sz += x->named_sz-o->named_sz;
     if( FD_UNLIKELY( !o->executed || units>x->cu_limit || loaded_sz>x->loaded_limit || fee!=execution_fee+priority_fee || (!o->txn_err)!=ok ) ) return 0;
   } else {
     execution_fee = o->execution_fee;
@@ -1965,6 +1971,8 @@ struct fission_chains {
   uchar *           quit;        /* per node: the chain has been given up */
   ulong             chain_cnt;
   ulong             block_held;
+  ulong             block_nonce; /* of these, with a durable nonce */
+  ulong             run_nonce;   /* the same of the chain at hand */
   ulong             block_full;
   ulong             block_ns;
   ulong             stage_ns[ CHAIN_STAGE_CNT ];
@@ -2339,7 +2347,7 @@ fd_exec_fission_plan_chains( fd_exec_wave_pool_t *      pool,
     if( FD_UNLIKELY( !c->cap ) ) return 0UL;
   }
   f->block++;
-  c->chain_cnt = c->block_held = c->block_full = c->block_ns = 0UL;
+  c->chain_cnt = c->block_held = c->block_nonce = c->block_full = c->block_ns = 0UL;
   memset( c->stage_ns, 0, sizeof(c->stage_ns) );
 
   /* Which kinds are there enough of, and known to be on kept paths or
@@ -2635,6 +2643,48 @@ chain_can_pay( fission_t const *    f,
          payer->a.lamports>=fee && payer->a.lamports-fee>=fd_rent_exempt_minimum_balance( &f->bank->f.rent, 0UL );
 }
 
+/* Advances the durable nonce of transaction t as its first instruction
+   would, in the chain's copy of the account: paths start behind that.
+   Returns the account, whose data were *old before, or NULL if the
+   transaction is for the runtime to judge. */
+static chain_acct_t *
+chain_nonce_advance( fission_t *            f,
+                     fd_txn_out_t *         out,
+                     ulong                  t,
+                     uchar                  old[ static FD_SYSTEM_PROGRAM_NONCE_DLEN ] ) {
+  fd_exec_wave_txn_t const * m   = &f->meta[ t ];
+  fd_txn_in_t                in  = { .txn = &f->txns[ t ], .index_in_slot = t };
+  fd_txn_t const *           txn = TXN( in.txn );
+  if( FD_UNLIKELY( !txn->instr_cnt || txn->instr[ 0 ].acct_cnt<2 ) ) return NULL;
+  uchar const * idx = fd_txn_get_instr_accts( &txn->instr[ 0 ], in.txn->payload );
+  for( ulong i=0UL; i<txn->instr[ 0 ].acct_cnt; i++ ) {
+    if( FD_UNLIKELY( idx[ i ]>=m->acct_cnt ) ) return NULL;
+    out->accounts.keys       [ idx[ i ] ] = m->keys[ idx[ i ] ];
+    out->accounts.is_writable[ idx[ i ] ] = m->is_writable[ idx[ i ] ];
+  }
+  /* What the instruction asks for and the check of the transaction's age
+     does not */
+  if( FD_UNLIKELY( !fd_pubkey_eq( &m->keys[ idx[ 1 ] ], &fd_sysvar_recent_block_hashes_id ) ) ) return NULL;
+  chain_acct_t * r = chain_acct_query( f, &m->keys[ idx[ 0 ] ], NULL );
+  if( FD_UNLIKELY( !r || r->special || r->prog || r->a.data_len!=FD_SYSTEM_PROGRAM_NONCE_DLEN ) ) return NULL;
+  fd_acc_t acc[ 1 ] = {0};
+  acc->lamports = r->a.lamports;
+  acc->data     = (uchar *)r->a.data;
+  acc->data_len = r->a.data_len;
+  memcpy( acc->owner, r->owner, 32UL );
+  out->accounts.cnt                 = m->acct_cnt;
+  out->accounts.nonce_idx_in_txn    = ULONG_MAX;
+  out->accounts.account[ idx[ 0 ] ] = acc;
+  int err = fd_check_transaction_age( f->bank, &in, out );
+  out->accounts.account[ idx[ 0 ] ] = NULL;
+  int ok  = !err && out->accounts.nonce_idx_in_txn==idx[ 0 ] && out->accounts.nonce_rollback_data_len==FD_SYSTEM_PROGRAM_NONCE_DLEN;
+  out->accounts.nonce_idx_in_txn = ULONG_MAX;
+  if( FD_UNLIKELY( !ok ) ) return NULL;
+  memcpy( old,                 r->a.data,                          FD_SYSTEM_PROGRAM_NONCE_DLEN );
+  memcpy( (uchar *)r->a.data, out->accounts.nonce_rollback_data, FD_SYSTEM_PROGRAM_NONCE_DLEN );
+  return r;
+}
+
 /* Has this kind made enough use of its paths to get another one? */
 static int
 chain_kind_earned( fission_t *          f,
@@ -2743,7 +2793,8 @@ static void
 chain_job_submit( fission_t *            f,
                   chain_job_t *          j,
                   chain_acct_t * const * rec,
-                  fission_run_t const *  run ) {
+                  fission_run_t const *  run,
+                  ulong                  named_sz ) {
   fission_chains_t * c   = f->chains;
   ulong const        cnt = j->tx.static_accounts_len;
   for( ulong i=0UL; i<cnt; i++ ) {
@@ -2756,6 +2807,7 @@ chain_job_submit( fission_t *            f,
     j->post[ i ] = p;
   }
   j->outcome = f->outcome[ run->tag ];
+  j->outcome.named_sz = named_sz;
   j->err     = run->err;
   j->units   = run->units_consumed;
   j->fee     = 0UL; /* see chain_job_open */
@@ -2830,7 +2882,7 @@ chain_txn( fission_t *        f,
   long               tick0 = f->tile_result ? fd_tickcount() : 0L;
   if( FD_UNLIKELY( !fission_prepare_txn( f, k, out, rt->status_cache, t, 1 ) || f->full[ t ] ) ) return CHAIN_TXN_STOP;
   chain_lap( c, &lap, CHAIN_STAGE_PREPARE );
-  sim_tx_t const * s = &f->sim_tx[ t ];
+  sim_tx_t * s = &f->sim_tx[ t ];
   if( FD_UNLIKELY( !chain_load( f, k, rt->accdb, t ) ) ) return CHAIN_TXN_STOP;
 
   chain_acct_t * rec [ SIM_MAX_TX_ACCOUNTS ];
@@ -2856,6 +2908,7 @@ chain_txn( fission_t *        f,
       if( FD_UNLIKELY( state!=FISSION_PROG_READY ) ) return CHAIN_TXN_STOP;
       prog = r->prog->prog;
     }
+    if( FD_LIKELY( r->a.lamports ) ) f->tx[ t ].named_sz += FD_TRANSACTION_ACCOUNT_BASE_SIZE+r->a.data_len;
     acct[ j ] = (path_acct_t){ .lamports = &r->lam, .data = (uchar *)r->a.data, .owner = r->owner, .data_len = r->a.data_len, .program = prog, .executable = r->a.executable };
   }
   if( FD_UNLIKELY( queued ) ) {
@@ -2891,6 +2944,13 @@ chain_txn( fission_t *        f,
   ulong          tips  = 0UL;
   path_outcome_t o[ 1 ];
   int            held = 0;
+  uchar          nonce_old[ FD_SYSTEM_PROGRAM_NONCE_DLEN ];
+  chain_acct_t * nonce = NULL;
+  if( FD_UNLIKELY( f->tx[ t ].nonce && pays ) ) {
+    nonce = chain_nonce_advance( f, out, t, nonce_old );
+    if( FD_UNLIKELY( !nonce ) ) return CHAIN_TXN_STOP;
+    s->host_rules |= SIM_HOST_NONCE;
+  }
   if( FD_LIKELY( pays ) ) {
     payer->lam = payer->a.lamports-fee;
     held = f->lib.path_run( c->paths, s, acct, NULL, &c->clock, c->memo, o );
@@ -2927,16 +2987,21 @@ chain_txn( fission_t *        f,
     }
     payer->dirty      = 1;
     payer->a.lamports = payer->lam;
+    if( FD_UNLIKELY( nonce ) ) {
+      nonce->dirty = 1; /* also if the transaction failed */
+      c->run_nonce++;
+    }
     oc = &c->outcome[ o->tag ];
     (*_held)++;
   } else {
     chain_job_t * j = pays ? chain_job_open( f, t, s, rec, fee ) : NULL;
+    if( FD_UNLIKELY( nonce ) ) memcpy( (uchar *)nonce->a.data, nonce_old, FD_SYSTEM_PROGRAM_NONCE_DLEN ); /* the runtime does it itself */
     if( !ran ) RUN();
     int worth = run_ns>=CHAIN_WORTH_NS || g_fission_sync;
     c->not_worth |= !worth;
     if( FD_UNLIKELY( !ran ) ) { if( j ) chain_job_drop( f, j ); return CHAIN_TXN_STOP; }
     if( FD_UNLIKELY( !chain_take_over( f, k, s, rec, &c->run ) ) ) { if( j ) chain_job_drop( f, j ); return CHAIN_TXN_BAD; }
-    if( j ) { if( FD_LIKELY( worth && c->run.fee_lamports==fee ) ) chain_job_submit( f, j, rec, &c->run ); else chain_job_drop( f, j ); }
+    if( j ) { if( FD_LIKELY( worth && c->run.fee_lamports==fee ) ) chain_job_submit( f, j, rec, &c->run, f->tx[ t ].named_sz ); else chain_job_drop( f, j ); }
     oc = &f->outcome[ c->run.tag ];
     o->units_consumed = c->run.units_consumed;
     o->fee_lamports   = c->run.fee_lamports;
@@ -2953,7 +3018,7 @@ chain_txn( fission_t *        f,
   }
   k->tips += tips;
   if( f->tile_result ) f->tile_result[ t ].tips += tips;
-  if( FD_UNLIKELY( oc->has_nonce ) ) f->full[ t ] = 2; /* not for the status cache */
+  if( FD_UNLIKELY( f->tx[ t ].nonce ) ) f->full[ t ] = 2; /* not for the status cache */
   for( ulong j=0UL; j<cnt; j++ ) {
     if( j<(ulong)( s->num_required_signatures-s->num_readonly_signed ) || ( j>=s->num_required_signatures && j<(ulong)( s->static_accounts_len-s->num_readonly_unsigned ) ) ) rec[ j ]->cost += cost;
   }
@@ -2989,6 +3054,7 @@ chain_run( fission_t * f,
   c->acct_cnt = 0UL;
   c->pending  = 0;
   c->not_worth = 0;
+  c->run_nonce = 0UL;
 
   fd_runtime_sysvar_cache_refresh( rt, bank );
   fd_sol_sysvar_clock_t clock[ 1 ];
@@ -3043,10 +3109,12 @@ chain_run( fission_t * f,
       if( FD_UNLIKELY( f->full[ i ] ) ) continue;
       fd_txncache_insert( rt->status_cache, bank->txncache_fork_id, tp->payload+TXN( tp )->recent_blockhash_off, f->tx[ i ].msg_hash.uc );
     }
-    c->block_held += held;
+    c->block_held  += held;
+    c->block_nonce += c->run_nonce;
     c->block_full += full;
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chains,     1UL  );
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chain_held, held );
+    FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chain_nonce, c->run_nonce );
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chain_full, full );
   }
   chain_lap( c, &lap, CHAIN_STAGE_STORE );
@@ -3072,9 +3140,9 @@ fd_exec_fission_end_block( fd_exec_wave_pool_t * pool ) {
   g_fission_stats.paths     = st->n_published-st->n_dropped;
   g_fission_stats.record_ns = st->record_ns;
   if( FD_UNLIKELY( g_fission_report ) ) {
-    fprintf( stderr, "fission_chains slot %lu txns %lu chains %lu held %lu full %lu run_ms %.3f paths %lu structures %lu recorded %lu unproved %lu given_up %lu dropped %lu record_ms %.3f certify_ms %.3f "
+    fprintf( stderr, "fission_chains slot %lu txns %lu chains %lu held %lu full %lu nonce %lu run_ms %.3f paths %lu structures %lu recorded %lu unproved %lu given_up %lu dropped %lu record_ms %.3f certify_ms %.3f "
                      "prepare_ms %.3f load_ms %.3f path_ms %.3f full_ms %.3f settle_ms %.3f store_ms %.3f\n",
-             f->bank->f.slot, f->txn_cnt, c->chain_cnt, c->block_held, c->block_full, (double)c->block_ns/1e6,
+             f->bank->f.slot, f->txn_cnt, c->chain_cnt, c->block_held, c->block_full, c->block_nonce, (double)c->block_ns/1e6,
              st->n_paths, st->n_structures, st->n_recorded, st->n_unproved, st->n_given_up, st->n_dropped, (double)st->record_ns/1e6, (double)st->certify_ns/1e6,
              (double)c->stage_ns[ 0 ]/1e6, (double)c->stage_ns[ 1 ]/1e6, (double)c->stage_ns[ 2 ]/1e6, (double)c->stage_ns[ 3 ]/1e6, (double)c->stage_ns[ 4 ]/1e6, (double)c->stage_ns[ 5 ]/1e6 );
   }
@@ -3615,7 +3683,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
     if( FD_UNLIKELY( f->ruled_out ) ) chain_kind_news( f, chain_static_key( shm->seed, &txns[ begin ] ), f->block, 0, 1U );
   }
   f->outcome_cnt = 0UL;
-  c->block_held  = c->block_full = 0UL;
+  c->block_held  = c->block_nonce = c->block_full = 0UL;
 
   /* What the runtime does to a chain's own accounts is not logged */
   __typeof__(runtime->log)  log  = runtime->log;
@@ -3628,6 +3696,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   fission_tile_leave( tile );
   FD_ATOMIC_FETCH_AND_ADD( &shm->stats.held, c->block_held );
   FD_ATOMIC_FETCH_AND_ADD( &shm->stats.full, c->block_full );
+  FD_ATOMIC_FETCH_AND_ADD( &shm->stats.nonce, c->block_nonce );
   if( first==begin ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.chains, (ulong)( next>first ) );
   if( next<end ) FD_ATOMIC_FETCH_AND_ADD( &shm->stats.left, 1UL );
   return next;

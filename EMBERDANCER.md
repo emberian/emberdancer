@@ -651,8 +651,9 @@ own copy of the accounts and commits once.
 - **All versions, tips included.** The runtime takes the fee and works out
   the limits before it tries a path. So transactions that differ only in
   what they pay share paths, version 1 has them too, and what a tip
-  account gains is counted as the runtime does. Transactions with a nonce
-  do not run on paths.
+  account gains is counted as the runtime does. So do transactions with a
+  durable nonce: the tile checks and advances it with the runtime's own
+  code (`chain_nonce_advance`), and the path starts behind that.
 - **Programs are known by where their bytes are**
   (`fd_accdb_acc_version`). A tile used to compare the image of each
   program, up to 10 MiB, once per block. That was up to half of the time

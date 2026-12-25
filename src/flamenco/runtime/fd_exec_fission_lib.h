@@ -14,6 +14,7 @@
 #define SIM_MAX_TX_ACCOUNTS   (128U)
 #define SIM_HOST_LIMITS       (1U) /* the limits are in the transaction, not in its instructions */
 #define SIM_HOST_FEE          (2U) /* the fee has been taken */
+#define SIM_HOST_NONCE        (0x80000000U) /* the first instruction advances a nonce, and that has been done */
 #define SIM_HOST_CALL( h )    ((uint)(h)<<8) /* one instruction at this stack height, with all that it calls */
 #define SIM_OK                (0U)
 #define SIM_ERR_CUSTOM        (10U)

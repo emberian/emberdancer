@@ -18,7 +18,7 @@ fission_abi( void ) {
 static ulong
 fission_path_abi( void ) {
   ulong const size[] = { sizeof(path_receipt_t), sizeof(path_call_t), sizeof(path_acct_t), sizeof(path_outcome_t), sizeof(path_stats_t), sizeof(sim_tx_t), sizeof(sim_ix_t), sizeof(sim_clock_t), sizeof(sim_options_t) };
-  ulong h = 7UL; /* version */
+  ulong h = 8UL; /* version */
   for( ulong i=0UL; i<sizeof(size)/sizeof(ulong); i++ ) h = (h^size[ i ])*0x100000001B3UL;
   return h;
 }

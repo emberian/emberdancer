@@ -1685,8 +1685,8 @@ main( int     argc,
   if( paths ) {
     fd_exec_fission_shm_stats_t st[ 1 ];
     fd_exec_fission_shm_stats( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "fission", ULONG_MAX ) ), st );
-    FD_LOG_NOTICE(( "kept paths: %lu chains, %lu transactions on paths, %lu executed in full in a chain, %lu left to the ordinary executor; %lu paths recorded in %.1f ms, %lu confirmed, %lu attempts given up, renewed %lu times",
-                    st->chains, st->held, st->full, st->left, st->recorded, (double)st->record_ns/1e6, st->published, st->given_up, st->renewed ));
+    FD_LOG_NOTICE(( "kept paths: %lu chains, %lu transactions on paths (%lu with a nonce), %lu executed in full in a chain, %lu left to the ordinary executor; %lu paths recorded in %.1f ms, %lu confirmed, %lu attempts given up, renewed %lu times",
+                    st->chains, st->held, st->nonce, st->full, st->left, st->recorded, (double)st->record_ns/1e6, st->published, st->given_up, st->renewed ));
     /* How soon they are in use: the first one, and half as many per slot as in the second half of the run */
     ulong first = warm_cnt;
     while( first<good_cnt && !held[ first ] ) first++;

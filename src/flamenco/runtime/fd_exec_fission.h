@@ -145,6 +145,7 @@ struct fd_exec_fission_stats {
   ulong chains;        /* that ran as one node of the DAG */
   ulong chain_held;    /* their transactions on a kept path */
   ulong chain_full;    /* ... and those the runtime executed */
+  ulong chain_nonce;   /* of chain_held, those with a durable nonce */
   ulong paths;         /* kept paths in use */
   ulong record_ns;     /* time the recorder has taken for the store in use */
 };
@@ -244,7 +245,8 @@ typedef struct fd_exec_fission_txn_result fd_exec_fission_txn_result_t;
 struct fd_exec_fission_shm_stats {
   ulong chains;       /* tasks that were executed as chains at least in part */
   ulong held;         /* transactions on a kept path */
-  ulong full;         /* ... and those that the runtime executed on a chain's accounts */
+  ulong nonce;        /* ... of which with a durable nonce */
+  ulong full;         /* transactions that the runtime executed on a chain's accounts */
   ulong left;         /* ... and those that were executed like any other */
   ulong recorded;     /* paths recorded */
   ulong published;    /* ... of which the runtime confirmed */
