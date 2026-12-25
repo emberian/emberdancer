@@ -2295,15 +2295,12 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
       fd_bank_t * bank = fd_banks_bank_query( banks, b->bank_idx );
       if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
                      !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
-        if( FD_UNLIKELY( early->frontier_cnt && FD_VOLATILE_CONST( early->prewarm_pending ) && !FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
-          if( early_prewarm_one( early, rt, bank ) ) busy = 1;
-        }
         long  t0     = fd_tickcount();
         int   looked = 0;
-        ulong idx    = busy ? ULONG_MAX : find_suspect( tile, rt, bank, b, &looked );
+        ulong idx    = find_suspect( tile, rt, bank, b, &looked );
         int   again  = idx!=ULONG_MAX;
-        if( !busy && !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
-        busy = busy || looked || idx!=ULONG_MAX;
+        if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
+        busy = looked || idx!=ULONG_MAX;
         long  t1     = fd_tickcount();
         tile->metrics.check_ticks += (ulong)( t1-t0 );
         if( idx!=ULONG_MAX ) {
@@ -2341,6 +2338,9 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
           }
           tile->metrics.run[ why ]++;
           tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
+        } else if( FD_UNLIKELY( !busy && !FD_VOLATILE_CONST( early->guess ) && early->frontier_cnt &&
+                                FD_VOLATILE_CONST( early->prewarm_pending ) && !FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+          if( early_prewarm_one( early, rt, bank ) ) busy = 1;
         }
       }
     }
@@ -2419,6 +2419,9 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
             }
             tile->metrics.run[ why ]++;
             tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
+          } else if( FD_UNLIKELY( early->frontier_cnt && FD_VOLATILE_CONST( early->prewarm_pending ) &&
+                                  !FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+            if( early_prewarm_one( early, rt, parent ) ) busy = 1;
           }
         }
       }
