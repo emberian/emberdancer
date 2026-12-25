@@ -5957,6 +5957,92 @@ run_lthash_writer_bound_full_case( void ) {
   delete_sched( sched );
 }
 
+/* Cross-block lookahead drains staged child blocks' PoH hashing and
+   signature verification while the active parent block waits on an
+   in-flight transaction, and abandons cleanly if the parent dies while
+   a child lookahead task is still on a tile. */
+static void
+run_cross_block_lookahead_case( int abandon_parent ) {
+  fd_sched_t * sched = new_sched( 8UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+
+  fd_pubkey_t acct[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) { fd_memset( acct[ i ].uc, (int)(0x70+i), sizeof(fd_pubkey_t) ); }
+  uchar t0[ FD_TXN_MTU ]; ulong t0_sz = build_legacy_test_txn( t0, acct+0, NULL, 0UL, 0x01 );
+  uchar t1[ FD_TXN_MTU ]; ulong t1_sz = build_legacy_test_txn( t1, acct+1, acct+2, 1UL, 0x02 );
+  uchar t2[ FD_TXN_MTU ]; ulong t2_sz = build_legacy_test_txn( t2, acct+3, NULL, 0UL, 0x03 );
+  uchar const * txns2[ 1 ] = { t0 };       ulong szs2[ 1 ] = { t0_sz };
+  uchar const * txns3[ 2 ] = { t1, t2 };   ulong szs3[ 2 ] = { t1_sz, t2_sz };
+  uchar encoded2[ 8192 ]; ulong sz2 = encode_lthash_batch( encoded2, txns2, szs2, 1UL );
+  uchar encoded3[ 8192 ]; ulong sz3 = encode_lthash_batch( encoded3, txns3, szs3, 2UL );
+
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x51a2b3c4d5e6f708UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded2, sz2, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+  ingest_lthash_fec( sched, 3UL, 2UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT+1UL, encoded3, sz3, 1, 1 );
+  fd_sched_set_poh_params( sched, 3UL, TEST_ROOT_TICK_HEIGHT+1UL, TEST_ROOT_TICK_HEIGHT+2UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t task[ 1 ];
+  fd_sched_task_t held_t0[ 1 ];
+  fd_sched_task_t held_child_sv[ 1 ];
+  int have_t0 = 0, have_child_sv = 0;
+  ulong child_poh_cnt = 0UL, child_sv_cnt = 0UL;
+
+  FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_BLOCK_START && task->block_start->bank_idx==2UL );
+  lthash_drive_task( sched, task, ctx );
+
+  while( fd_sched_task_next_ready( sched, task ) ) {
+    if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
+      FD_TEST( task->txn_exec->bank_idx==2UL && !have_t0 );
+      *held_t0 = *task;
+      have_t0  = 1;
+      continue;
+    }
+    if( task->task_type==FD_SCHED_TT_POH_HASH && task->poh_hash->bank_idx==3UL ) {
+      child_poh_cnt++;
+    } else if( task->task_type==FD_SCHED_TT_TXN_SIGVERIFY && task->txn_sigverify->bank_idx==3UL ) {
+      child_sv_cnt++;
+      if( abandon_parent && !have_child_sv ) {
+        *held_child_sv = *task;
+        have_child_sv  = 1;
+        continue;
+      }
+    } else if( task->task_type==FD_SCHED_TT_BLOCK_START ) {
+      FD_LOG_CRIT(( "child block_start must not fire while parent is active" ));
+    }
+    lthash_drive_task( sched, task, ctx );
+  }
+  FD_TEST( have_t0 && child_poh_cnt>0UL && child_sv_cnt>0UL );
+
+  if( abandon_parent ) {
+    FD_TEST( have_child_sv );
+    fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
+    lthash_drive_task( sched, held_child_sv, ctx );
+    lthash_drive_task( sched, held_t0, ctx );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    FD_TEST( !fd_sched_task_next_ready( sched, task ) );
+    FD_TEST( fd_sched_is_drained( sched ) );
+    delete_sched( sched );
+    return;
+  }
+
+  /* Child block 3 already finished all PoH and sigverify while block 2
+     held T0, so after T0 completes and block 3 activates, block 3 issues
+     zero additional PoH or sigverify tasks. */
+  lthash_drive_task( sched, held_t0, ctx );
+  while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+  while( fd_sched_task_next_ready( sched, task ) ) {
+    if( task->task_type==FD_SCHED_TT_POH_HASH )      FD_TEST( task->poh_hash->bank_idx!=3UL );
+    if( task->task_type==FD_SCHED_TT_TXN_SIGVERIFY ) FD_TEST( task->txn_sigverify->bank_idx!=3UL );
+    lthash_drive_task( sched, task, ctx );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+  }
+  FD_TEST( ctx->txn_exec_cnt==3UL && ctx->block_end_cnt==2UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+  delete_sched( sched );
+}
+
 static void
 run_cases( void ) {
   run_ag_structure_cases();
@@ -6028,6 +6114,8 @@ run_cases( void ) {
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_batch_case( 8UL ); /* the group is capped at FD_ED25519_VERIFIER_GROUP */
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_known_case();
   run_sigverify_abandon_case();
+  run_cross_block_lookahead_case( 0 );
+  run_cross_block_lookahead_case( 1 );
 }
 
 int

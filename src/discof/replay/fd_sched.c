@@ -473,6 +473,7 @@ struct fd_sched_block {
      UpdateParent stands in for the header as the parent marker. */
   uint starts_at_update_parent : 1;
   uint flh_active              : 1; /* alpenglow_fast_leader_handover is active on the block's bank, set at BLOCK_START */
+  uint poh_seeded              : 1; /* first microblock's starting PoH hash is populated */
 };
 typedef struct fd_sched_block fd_sched_block_t;
 
@@ -1264,7 +1265,8 @@ exec_busy_check( fd_sched_t * sched, fd_sched_block_t * block ) {
     for( int l=0; l<(int)FD_SCHED_MAX_STAGING_LANES; l++ ) {
       if( fd_ulong_extract_bit( sched->staged_bitset, l ) ) {
         fd_sched_block_t * staged_block = block_pool_ele( sched, sched->staged_head_bank_idx[ l ] );
-        if( FD_UNLIKELY( block_is_in_flight( staged_block )&&!(staged_block==block||staged_block->dying) ) ) {
+        int lookahead_only = !staged_block->txn_exec_in_flight_cnt && !staged_block->lthash_in_flight_cnt && !staged_block->footer_in_flight_cnt;
+        if( FD_UNLIKELY( block_is_in_flight( staged_block )&&!(staged_block==block||staged_block->dying||lookahead_only) ) ) {
           sched->print_buf_sz = 0UL;
           print_all( sched, staged_block );
           FD_LOG_NOTICE(( "%s", sched->print_buf ));
@@ -2607,6 +2609,10 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
        unstaged parent that still has to run.  See the lane eviction
        comments in try_activate_block(). */
     fd_sched_block_t * parent_block = block_pool_ele( sched, fec->parent_bank_idx );
+    if( FD_LIKELY( !sched->bypass_poh_verify && !block->starts_at_update_parent && parent_block->fec_eos && parent_block->mblk_cnt ) ) {
+      memcpy( block->poh_hash, parent_block->poh_hash, sizeof(fd_hash_t) );
+      block->poh_seeded = 1;
+    }
     int needs_lane = parent_block->staged || !block_is_stageable( parent_block );
     if( FD_UNLIKELY( needs_lane && sched->staged_bitset==fd_ulong_mask_lsb( FD_SCHED_MAX_STAGING_LANES ) ) ) {
       /* Every lane is taken.  A demotable block is empty and waiting
@@ -3022,6 +3028,75 @@ fd_sched_chain_joined( fd_sched_t *                  sched,
   else                                                           sched->chain_look = fd_ulong_set_bit  ( sched->chain_look, t );
 }
 
+/* Zero-speculation cross-block lookahead: when the active block is
+   waiting on in-flight work and has no ready transaction, LtHash, cert,
+   PoH, or sigverify task of its own, use surplus idle tiles to drain
+   PoH hashing and signature verification of staged descendant blocks
+   (N+1..N+3), which have zero dependency on the active block's accdb. */
+static int
+lookahead_dispatch( fd_sched_t *       sched,
+                    fd_sched_block_t * active_block,
+                    ulong              active_bank_idx,
+                    ulong              ready_bitset,
+                    fd_sched_task_t *  out ) {
+  if( FD_UNLIKELY( !block_is_in_flight( active_block ) ) ) return 0;
+
+  ulong idle_cnt        = (ulong)fd_ulong_popcnt( ready_bitset );
+  ulong exec_queued_cnt = active_block->txn_parsed_cnt - active_block->txn_exec_in_flight_cnt - active_block->txn_exec_done_cnt;
+  ulong min_idle        = active_block->block_end_signaled ? 0UL
+                        : exec_queued_cnt                  ? ( sched->exec_cnt>2UL ? 2UL : (ulong)lthash_idle_reserve( sched ) )
+                        :                                    (ulong)lthash_idle_reserve( sched );
+  if( FD_LIKELY( idle_cnt<=min_idle ) ) return 0;
+  if( exec_queued_cnt ) {
+    ulong unavoided = sched->avoid ? ( ready_bitset & ~FD_VOLATILE_CONST( *sched->avoid ) ) : ready_bitset;
+    if( FD_LIKELY( (ulong)fd_ulong_popcnt( unavoided )<=1UL ) ) return 0;
+  }
+
+  ulong other_lanes = fd_ulong_clear_bit( sched->staged_bitset, (int)active_block->staging_lane );
+  if( FD_LIKELY( !other_lanes ) ) return 0;
+
+  ulong cand_idxs[ FD_SCHED_MAX_STAGING_LANES ];
+  ulong cand_cnt = 0UL;
+  for( ulong m=other_lanes; m; m=fd_ulong_pop_lsb( m ) ) {
+    int   lane     = fd_ulong_find_lsb( m );
+    ulong cand_idx = sched->staged_head_bank_idx[ lane ];
+    if( FD_UNLIKELY( cand_idx==ULONG_MAX || cand_idx==sched->parse_bank_idx ) ) continue;
+    fd_sched_block_t * cand = block_pool_ele( sched, cand_idx );
+    if( FD_UNLIKELY( !cand->staged || cand->dying || !cand->in_rdisp ) ) continue;
+
+    int is_desc = 0;
+    for( ulong p=cand->parent_idx, d=0UL; p!=ULONG_MAX && d<FD_SCHED_MAX_STAGING_LANES; d++ ) {
+      if( p==active_bank_idx ) { is_desc = 1; break; }
+      fd_sched_block_t const * pblk = block_pool_ele( sched, p );
+      if( pblk->dying ) break;
+      p = pblk->parent_idx;
+    }
+    if( !is_desc ) continue;
+
+    ulong pos = cand_cnt++;
+    while( pos>0UL && block_pool_ele( sched, cand_idxs[ pos-1UL ] )->slot > cand->slot ) {
+      cand_idxs[ pos ] = cand_idxs[ pos-1UL ];
+      pos--;
+    }
+    cand_idxs[ pos ] = cand_idx;
+  }
+
+  for( ulong i=0UL; i<cand_cnt; i++ ) {
+    ulong              cand_idx   = cand_idxs[ i ];
+    fd_sched_block_t * cand       = block_pool_ele( sched, cand_idx );
+    ulong              poh_queued = cand->mblk_cnt - cand->poh_mblk_in_flight_cnt - cand->poh_hashing_done_cnt;
+    if( cand->poh_seeded && poh_queued>0UL ) {
+      dispatch_poh( sched, cand, cand_idx, pick_tile( sched, ready_bitset ), out );
+      return 1;
+    }
+    ulong sig_queued = cand->txn_parsed_cnt - cand->txn_sigverify_in_flight_cnt - cand->txn_sigverify_done_cnt;
+    if( sig_queued>0UL ) {
+      if( dispatch_sigverify( sched, cand, cand_idx, pick_tile( sched, ready_bitset ), out ) ) return 1;
+    }
+  }
+  return 0;
+}
+
 /* If may_drain is set, allow one drain chunk once nothing else can be
    dispatched.  The re-entry the chunk earns passes 0, so a poll drains
    at most once. */
@@ -3231,6 +3306,11 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
         sched->next_ready_last_bank_idx = bank_idx;
         return 1UL;
       }
+      if( FD_UNLIKELY( lookahead_dispatch( sched, block, bank_idx, exec_fully_ready_bitset, out ) ) ) {
+        sched->next_ready_last_tick     = fd_tickcount();
+        sched->next_ready_last_bank_idx = bank_idx;
+        return 1UL;
+      }
       /* Nothing the block must do could go out, so let's make some
          progress on a pending drain.  A pseudo transaction the drain
          created may be ready, so poll once more. */
@@ -3342,6 +3422,11 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
     return 1UL;
   }
   if( FD_UNLIKELY( lthash_dispatch_sub( sched, block, bank_idx, exec_fully_ready_bitset, lthash_reserve, lthash_cap, out ) ) ) {
+    sched->next_ready_last_tick     = fd_tickcount();
+    sched->next_ready_last_bank_idx = bank_idx;
+    return 1UL;
+  }
+  if( FD_UNLIKELY( lookahead_dispatch( sched, block, bank_idx, exec_fully_ready_bitset, out ) ) ) {
     sched->next_ready_last_tick     = fd_tickcount();
     sched->next_ready_last_bank_idx = bank_idx;
     return 1UL;
@@ -3537,6 +3622,13 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
         handle_bad_block( sched, block, FD_SCHED_DEAD_REASON_SPURIOUS_UPDATE_PARENT );
         return FD_SCHED_DEAD_REASON_SPURIOUS_UPDATE_PARENT;
       }
+      if( block->poh_hashing_done_cnt && block->tick_height!=ULONG_MAX ) {
+        int tick_reason = verify_ticks_eager( block );
+        if( FD_UNLIKELY( tick_reason!=FD_SCHED_DEAD_REASON_NONE ) ) {
+          handle_bad_block( sched, block, tick_reason );
+          return tick_reason;
+        }
+      }
       break;
     }
     case FD_SCHED_TT_BLOCK_END: {
@@ -3663,7 +3755,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
         }
         dead_reason = poh_retire_mblk( sched, block, mblk_idx );
       }
-      if( FD_LIKELY( dead_reason==FD_SCHED_DEAD_REASON_NONE ) ) dead_reason = verify_ticks_eager( block );
+      if( FD_LIKELY( dead_reason==FD_SCHED_DEAD_REASON_NONE && block->tick_height!=ULONG_MAX ) ) dead_reason = verify_ticks_eager( block );
       if( FD_UNLIKELY( dead_reason!=FD_SCHED_DEAD_REASON_NONE ) ) {
         handle_bad_block( sched, block, dead_reason );
         return dead_reason;
@@ -3772,7 +3864,8 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
 
   slot_state_eval( sched, block );
 
-  if( FD_UNLIKELY( !block->dying && sched->active_bank_idx!=bank_idx ) ) {
+  int lookahead_ok = ( task_type==FD_SCHED_TT_TXN_SIGVERIFY || task_type==FD_SCHED_TT_POH_HASH ) && block->staged;
+  if( FD_UNLIKELY( !block->dying && sched->active_bank_idx!=bank_idx && !lookahead_ok ) ) {
     /* Block is not dead.  So we should be actively replaying it. */
     fd_sched_block_t * active_block = block_pool_ele( sched, sched->active_bank_idx );
     FD_LOG_CRIT(( "invariant violation: sched->active_bank_idx %lu, slot %lu, parent slot %lu, bank_idx %lu, slot %lu, parent slot %lu",
@@ -3781,6 +3874,7 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
   }
 
   maybe_switch_block( sched, bank_idx );
+  if( FD_UNLIKELY( sched->active_bank_idx==ULONG_MAX ) ) try_activate_block( sched );
 
   return 0;
 }
@@ -4026,17 +4120,19 @@ fd_sched_set_poh_params( fd_sched_t * sched, ulong bank_idx, ulong tick_height, 
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   block->tick_height = tick_height;
   block->max_tick_height = max_tick_height;
+  block->poh_seeded = 1;
   #if FD_SCHED_SKIP_POH
   /* No-op. */
   (void)start_poh;
   #else
   if( FD_LIKELY( block->mblk_cnt ) ) {
-    /* Fix up the first mblk's curr_hash. */
-    FD_TEST( block->mblk_unhashed_cnt );
-    FD_TEST( !mblk_slist_is_empty( block->mblks_unhashed, sched->mblk_pool ) );
-    FD_TEST( !block->mblk_freed_cnt );
-    fd_sched_mblk_t * first_mblk = sched->mblk_pool + mblk_slist_idx_peek_head( block->mblks_unhashed, sched->mblk_pool );
-    memcpy( first_mblk->curr_hash, start_poh, sizeof(fd_hash_t) );
+    if( !block->mblk_freed_cnt && !block->poh_mblk_in_flight_cnt && !block->poh_hashing_done_cnt ) {
+      /* Fix up the first mblk's curr_hash. */
+      FD_TEST( block->mblk_unhashed_cnt );
+      FD_TEST( !mblk_slist_is_empty( block->mblks_unhashed, sched->mblk_pool ) );
+      fd_sched_mblk_t * first_mblk = sched->mblk_pool + mblk_slist_idx_peek_head( block->mblks_unhashed, sched->mblk_pool );
+      memcpy( first_mblk->curr_hash, start_poh, sizeof(fd_hash_t) );
+    }
   } else {
     memcpy( block->poh_hash, start_poh, sizeof(fd_hash_t) );
   }
@@ -4392,6 +4488,7 @@ add_block( fd_sched_t * sched,
   block->alpentick_seen     = 0;
   block->starts_at_update_parent = 0;
   block->flh_active              = 0;
+  block->poh_seeded              = 0;
 
   block->mblks_rem        = 0UL;
   block->txns_rem         = 0UL;
