@@ -107,10 +107,10 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
 #define RESIDENT_MAX    (8UL)
 #define RESIDENT_SZ_MIN (4096UL)
 
-/* Accounts below LAZY_SZ_MIN are copied by acquire_ab, others by
-   fd_accdb_acc_own.  Where the copy is cheap, a VM should not have to
-   change the mapping of the account for it. */
-#define LAZY_SZ_MIN (1024UL)
+/* Accounts of at least LAZY_SZ_MIN are copied on first write by
+   fd_accdb_acc_own rather than eagerly by acquire_ab, so untouched
+   write-locked accounts pay zero copy bytes in-turn. */
+#define LAZY_SZ_MIN (1UL)
 
 /* Accounts of at least TRACK_SZ_MIN that acquire_ab hands out keep track
    of the chunks written (fd_accdb_acc_own_range).  Chunks have
@@ -3133,7 +3133,12 @@ ws_found( fd_accdb_t *       accdb,
           uint               r,
           fd_accdb_found_t * out ) {
   fd_wavestate_t * ws = accdb->ws;
-  if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL || memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) r = fd_wavestate_find( ws, key );
+  if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL || memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) {
+    r = fd_wavestate_find( ws, key );
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL && !accdb->lookup_open && !accdb->hazard_cnt ) ) {
+      r = fd_wavestate_make( ws, key, accdb->ws_metrics );
+    }
+  }
   if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return 0;
   fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
   if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver ) & FD_WAVESTATE_VER_LOCK ) ) SPIN_UNTIL( !( FD_VOLATILE_CONST( rec->ver ) & FD_WAVESTATE_VER_LOCK ), "wavestate:turn" );
@@ -3169,7 +3174,12 @@ ws_found_parent( fd_accdb_t *       accdb,
                  uint               r,
                  fd_accdb_found_t * out ) {
   fd_wavestate_t * ws = accdb->ws;
-  if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL || memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) r = fd_wavestate_find( ws, key );
+  if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL || memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) {
+    r = fd_wavestate_find( ws, key );
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL && !accdb->lookup_open && !accdb->hazard_cnt ) ) {
+      r = fd_wavestate_make( ws, key, accdb->ws_metrics );
+    }
+  }
   if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return 0;
   fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
   ulong ver = FD_VOLATILE_CONST( rec->ver );
@@ -3239,8 +3249,10 @@ ws_out( fd_accdb_t *       accdb,
     out->_lazy = FD_ACCDB_LAZY_UNOWN;
     out->data  = out->prior_data;
   } else {
-    if( FD_LIKELY( out->data_len ) ) fd_memcpy( stage, out->prior_data, out->data_len );
-    accdb->metrics->bytes_copied += out->data_len;
+    if( FD_LIKELY( out->data_len ) ) {
+      fd_memcpy( stage, out->prior_data, out->data_len );
+      accdb->metrics->bytes_copied += out->data_len;
+    }
     out->data = stage;
   }
   if( fork_id.val==accdb->ws_cur.fork ) accdb->ws_metrics->acquired++;
@@ -3878,7 +3890,7 @@ out:
         out->_own  = out->data;
         out->_lazy = FD_ACCDB_LAZY_UNOWN;
         out->data  = out->prior_data;
-      } else {
+      } else if( FD_LIKELY( out->data_len ) ) {
         fd_memcpy( out->data, l+1UL, out->data_len );
         accdb->metrics->bytes_copied += out->data_len;
       }
@@ -4728,12 +4740,14 @@ release_inner( fd_accdb_t * accdb,
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
         fd_memcpy( Ld->owner, a->owner, 32UL );
-        if( D!=s ) fd_memcpy( Ld+1UL, src, a->data_len );
+        if( D!=s ) {
+          fd_memcpy( Ld+1UL, src, a->data_len );
+          accdb->metrics->bytes_copied += a->data_len;
+        }
         Ld->acc_idx = a->_acc;
         line_seq_close( Ld );
         if(      D!=s && !unown ) resident_free( accdb, s, D, a->_acc, a->data_len );
         else if( D!=s           ) line_free( accdb, s );
-        accdb->metrics->bytes_copied += a->data_len;
       }
 
       /* Point the word at D, then mark it dirty */
@@ -4763,8 +4777,10 @@ release_inner( fd_accdb_t * accdb,
     } else {
       Ld = line_at( accdb, D );
       fd_memcpy( Ld->owner, a->owner, 32UL );
-      if( D!=s ) fd_memcpy( Ld+1UL, src, a->data_len );
-      accdb->metrics->bytes_copied += a->data_len;
+      if( D!=s ) {
+        fd_memcpy( Ld+1UL, src, a->data_len );
+        accdb->metrics->bytes_copied += a->data_len;
+      }
     }
 
     /* Fill a new accmeta (unreachable until the head CAS) */

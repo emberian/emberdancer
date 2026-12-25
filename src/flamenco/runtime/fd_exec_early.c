@@ -42,9 +42,9 @@
 #define ACCT_MAX    (FD_EXEC_SPEC_BIND_MAX)
 FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 
-/* Smaller accounts are given to a run with a copy to write to.  Larger
-   ones are copied on the first write, as fd_accdb_acquire_ab does it. */
-#define LAZY_SZ_MIN (1024UL)
+/* All non-empty writable accounts are copied on first write rather than
+   eagerly on staging, matching fd_accdb_acquire_ab. */
+#define LAZY_SZ_MIN (1UL)
 
 /* As in fd_accdb.c: from this size on, writers say which chunks they
    write */
@@ -2286,7 +2286,11 @@ result_apply( fd_runtime_t *      rt,
         data += 8UL+fd_ulong_align_up( sz, 8UL );
       }
     } else if( st[ k ].how==STORE_DATA_ALL && st[ k ].data_len ) {
-      fd_accdb_acc_own( acc );
+      if( FD_LIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) {
+        acc->data  = acc->_own;
+        acc->_lazy = FD_ACCDB_LAZY_NONE;
+      }
+      acc->_dirty_shift = 0U;
       memcpy( acc->data, data, st[ k ].data_len );
     }
     acc->data_len = st[ k ].data_len;
