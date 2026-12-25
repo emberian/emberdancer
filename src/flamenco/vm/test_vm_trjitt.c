@@ -1710,6 +1710,7 @@ main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
   FD_TEST( !setenv( "EMBERDANCER_JIT_SCRATCH_CHECK", "1", 1 ) );
+  FD_TEST( !setenv( "EMBERDANCER_LAZY_SLOTS", "100000", 0 ) );
   FD_TEST( !fd_vm_trjitt_init_from_env() );
 
   fd_exec_instr_ctx_t * instr_ctx = calloc( 1UL, sizeof(fd_exec_instr_ctx_t) );

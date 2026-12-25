@@ -46,6 +46,7 @@
 #define FD_VM_TRJITT_MODE_LAZY    (4)
 #define FD_VM_TRJITT_MODE_FULL    (5)
 
+struct fd_progcache;
 struct fd_progcache_rec;
 
 struct fd_vm_trjitt_stats {
@@ -103,6 +104,14 @@ fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
    there is still something else to do before the program runs. */
 void
 fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec );
+
+/* fd_vm_trjitt_prewarm submits rec for low-priority background native
+   compilation on shared jit tiles (no-op if already compiled, pending,
+   rejected, or exceeding the mega-ELF lazy threshold). */
+void
+fd_vm_trjitt_prewarm( struct fd_progcache const *     progcache,
+                      struct fd_progcache_rec const * rec,
+                      uint                            syscall_set );
 
 /* fd_vm_trjitt_flush flushes any thread-local buffered native execution
    heat to the shared jitcode control region. */

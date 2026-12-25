@@ -205,6 +205,7 @@ struct fd_vm_jitcode_need {
   uint  syscall_set;
   uint  text_cnt;
   uint  runs;         /* noted, or about to be */
+  uint  prewarm;      /* 1: low-priority lookahead compile request when jit tiles are idle */
   ulong run_head;     /* pos of the last one, ULONG_MAX: none */
   ulong cu;           /* interpreted while waiting, or run natively since the first compile */
 };
@@ -317,6 +318,14 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
                       ulong                  rec_idx,
                       uint                   syscall_set,
                       ulong *                out_idx );
+
+/* fd_vm_jitcode_prewarm enqueues rec for low-priority compilation when
+   a jit tile has no hotter interpreted or layout work pending. */
+void
+fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
+                       fd_progcache_rec_t *   rec,
+                       ulong                  rec_idx,
+                       uint                   syscall_set );
 
 /* fd_vm_jitcode_peek returns where the native code of rec's program
    begins, or NULL if it has none.  It needs no bracket, so the code may

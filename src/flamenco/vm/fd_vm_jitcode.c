@@ -173,6 +173,7 @@ request_first( fd_vm_jitcode_exec_t * exec,
   need->rec_idx     = (uint)rec_idx;
   need->syscall_set = syscall_set;
   need->text_cnt    = rec->text_cnt;
+  __atomic_store_n( &need->prewarm,  0U,        __ATOMIC_RELAXED );
   __atomic_store_n( &need->native,   pending,   __ATOMIC_RELAXED );
   __atomic_store_n( &need->runs,     0U,        __ATOMIC_RELAXED );
   __atomic_store_n( &need->run_head, ULONG_MAX, __ATOMIC_RELAXED );
@@ -240,6 +241,23 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
 
   *out_idx = idx;
   return (uchar const *)exec->code + code_off;
+}
+
+void
+fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
+                       fd_progcache_rec_t *   rec,
+                       ulong                  rec_idx,
+                       uint                   syscall_set ) {
+  if( FD_UNLIKELY( !exec || !rec || !rec->data_gaddr ) ) return;
+  uint native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
+  if( FD_LIKELY( native & FD_VM_JITCODE_NATIVE_TAG ) ) return;
+  ulong w = request_first( exec, rec, rec_idx, syscall_set, native );
+  if( FD_UNLIKELY( w==ULONG_MAX ) ) return;
+  fd_vm_jitcode_need_t * need = &exec->ctl->want[ w ].need;
+  if( FD_LIKELY( __atomic_load_n( &need->native, __ATOMIC_RELAXED )==__atomic_load_n( &rec->native, __ATOMIC_ACQUIRE ) ) ) {
+    __atomic_store_n( &need->prewarm, 1U, __ATOMIC_RELEASE );
+    need_changed( exec->ctl );
+  }
 }
 
 static inline void
@@ -1065,6 +1083,7 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
 
   for(;;) {
     ulong best = 0UL, best_i = ULONG_MAX;
+    ulong prewarm_sz = ULONG_MAX, prewarm_i = ULONG_MAX;
     int   layout = 0;
     /* Programs far from paying for a compile keep their places.  When
        places run out they are compiled all the same. */
@@ -1085,7 +1104,12 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
         return 1;
       }
       ulong score = need_score( need, FD_VM_JITCODE_FIRST_GAIN );
-      if( score>=least && ( best_i==ULONG_MAX || score>best ) ) { best = score; best_i = i; }
+      if( score>=least && ( best_i==ULONG_MAX || score>best ) ) {
+        best = score; best_i = i;
+      } else if( __atomic_load_n( &need->prewarm, __ATOMIC_RELAXED ) && (ulong)need->text_cnt<prewarm_sz ) {
+        prewarm_sz = (ulong)need->text_cnt;
+        prewarm_i  = i;
+      }
     }
     /* Executors write to these lines at every call: left alone unless
        there is something to find. */
@@ -1094,6 +1118,10 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
       if( FD_LIKELY( __atomic_load_n( &need->state, __ATOMIC_ACQUIRE )!=FD_VM_JITCODE_NEED_WAITING ) ) continue;
       ulong score = need_score( need, 1UL );
       if( best_i==ULONG_MAX || score>best ) { best = score; best_i = i; layout = 1; }
+    }
+    if( best_i==ULONG_MAX && prewarm_i!=ULONG_MAX ) {
+      best_i = prewarm_i;
+      layout = 0;
     }
     if( best_i==ULONG_MAX ) {
       __atomic_store_n( &svc->seen, seq, __ATOMIC_RELEASE ); /* what came after seq was read is looked at again */

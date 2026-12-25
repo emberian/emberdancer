@@ -153,16 +153,23 @@ struct early_guess {
 };
 typedef struct early_guess early_guess_t;
 
+/* Coming-block program prewarm queue (progcache + jitcode lookahead). */
+#define PREWARM_PROG_MAX      (64UL)
+#define PREWARM_BLOOM_WORDS   (32UL) /* 2048-bit seen-program filter */
+
 struct __attribute__((aligned(128))) early_block {
   ulong bank_idx;          /* ULONG_MAX if free */
   uint  txn_cnt;           /* transactions that can be looked at */
   uint  mem_used;
+  uint  prewarm_cnt;       /* unique programs queued for off-thread progcache/jit prewarm */
+  uint  prewarm_cursor;    /* next index in prewarm_prog to prewarm */
   uint  low __attribute__((aligned(128)));        /* every transaction before is settled.  A hint, may be too low. */
   uint  commit_low;        /* every transaction before has committed or is BAD */
   uint  turns;             /* transactions that had their turn and are committed */
   uint  prog_written;      /* non-zero if a loader/program write was seen in this block */
   ulong guess_seq;         /* guess_seq this block was pre-run under, or 0 */
   ulong guess_verified_seq;/* == guess_seq once verified byte-for-byte at block open */
+  fd_pubkey_t    prewarm_prog[ PREWARM_PROG_MAX ];
   ulong          suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
   early_ent_t    ent    [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
   ulong          tag    [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
@@ -300,6 +307,8 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
   ulong running_max;  /* tiles that may be in a run at a time */
   ulong frontier_cnt; /* low-numbered tiles reserved strictly for in-turn frontier work */
   ulong quiet_ns;     /* see QUIET_NS */
+  uint  prewarm_pending; /* approximate count of un-prewarmed coming-block programs */
+  ulong prewarm_seen[ PREWARM_BLOOM_WORDS ];
 
   early_wprob_t wprob[ WPROB_CNT ] __attribute__((aligned(128)));
   early_guess_t guess_state __attribute__((aligned(128)));
@@ -443,6 +452,8 @@ fd_exec_early_new( void * mem,
   early->frontier_cnt         = tile_cnt>=6UL ? 2UL : tile_cnt>=4UL ? 1UL : 0UL;
   early->running_max          = tile_cnt>early->frontier_cnt ? tile_cnt-early->frontier_cnt : 1UL;
   early->quiet_ns             = QUIET_NS;
+  early->prewarm_pending      = 0U;
+  memset( early->prewarm_seen, 0, sizeof(early->prewarm_seen) );
   memset( early->wprob,        0, sizeof(early->wprob)       );
   memset( &early->guess_state, 0, sizeof(early->guess_state) );
   early->guess_state.parent_bank_idx = ULONG_MAX;
@@ -517,6 +528,8 @@ block_new( fd_exec_early_t * early,
   if( FD_UNLIKELY( !b ) ) return NULL;
   b->txn_cnt            = 0U;
   b->mem_used           = 0U;
+  b->prewarm_cnt        = 0U;
+  b->prewarm_cursor     = 0U;
   b->low                = 0U;
   b->commit_low         = 0U;
   b->turns              = 0U;
@@ -577,6 +590,33 @@ fd_exec_early_publish( fd_exec_early_t *  early,
     }
     if( a && fd_txn_is_writable( desc, a ) ) {
       set_insert( b->wr_tag[ tag_idx_of( &accts[ a ] ) ], index_in_slot );
+    }
+  }
+
+  /* Record newly seen non-native static instruction programs for
+     off-thread progcache + jitcode pre-compile lookahead across N..N+3. */
+  if( FD_LIKELY( early->frontier_cnt && b->prewarm_cnt<PREWARM_PROG_MAX ) ) {
+    for( ushort k=0; k<desc->instr_cnt && b->prewarm_cnt<PREWARM_PROG_MAX; k++ ) {
+      uchar pid = desc->instr[ k ].program_id;
+      if( FD_UNLIKELY( pid>=desc->acct_addr_cnt ) ) continue;
+      fd_pubkey_t const * pk = &accts[ pid ];
+      if( FD_LIKELY( fd_pubkey_eq( pk, &fd_solana_system_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_compute_budget_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_vote_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_stake_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_ed25519_sig_verify_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_keccak_secp_256k_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_secp256r1_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_bpf_loader_upgradeable_program_id ) ||
+                     fd_pubkey_eq( pk, &fd_solana_bpf_loader_v4_program_id ) ) ) continue;
+      ulong h = pubkey_hash64( pk )>>53; /* 11 bits: 0..2047 */
+      ulong w = h>>6, bit = 1UL<<( h&63UL );
+      if( FD_LIKELY( early->prewarm_seen[ w ] & bit ) ) continue;
+      early->prewarm_seen[ w ] |= bit;
+      b->prewarm_prog[ b->prewarm_cnt ] = *pk;
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( b->prewarm_cnt ) = b->prewarm_cnt+1U;
+      FD_ATOMIC_FETCH_AND_ADD( &early->prewarm_pending, 1U );
     }
   }
 
@@ -886,10 +926,12 @@ fd_exec_early_close_block_end( fd_exec_early_t * early,
   if( FD_UNLIKELY( !b ) ) return 0UL;
   ulong ticks = 0UL;
   /* Propagate parent_prog_written to any armed child guess before freeing b */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( b->prog_written ) &&
-                   early->guess_state.parent_bank_idx==bank_idx ) ) {
-    early->guess_state.parent_prog_written = 1;
-    ticks += guess_close( early );
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( b->prog_written ) ) ) {
+    memset( early->prewarm_seen, 0, sizeof(early->prewarm_seen) );
+    if( early->guess_state.parent_bank_idx==bank_idx ) {
+      early->guess_state.parent_prog_written = 1;
+      ticks += guess_close( early );
+    }
   }
   if( FD_LIKELY( early->open && ( early->open&255UL )==(ulong)( b-early->block )+1UL ) ) {
     ulong open = early->open;
@@ -906,6 +948,17 @@ fd_exec_early_close_block_end( fd_exec_early_t * early,
     }
     FD_COMPILER_MFENCE();
     ticks += (ulong)( fd_tickcount()-t0 );
+  }
+  uint pw_cnt = FD_VOLATILE_CONST( b->prewarm_cnt );
+  uint pw_cur = FD_VOLATILE_CONST( b->prewarm_cursor );
+  if( pw_cur<pw_cnt ) {
+    uint rem = pw_cnt - pw_cur;
+    uint p   = FD_VOLATILE_CONST( early->prewarm_pending );
+    while( p ) {
+      uint next = p>rem ? p-rem : 0U;
+      if( FD_LIKELY( FD_ATOMIC_CAS( &early->prewarm_pending, p, next )==p ) ) break;
+      p = FD_VOLATILE_CONST( early->prewarm_pending );
+    }
   }
   FD_VOLATILE( b->bank_idx ) = ULONG_MAX;
   return ticks;
@@ -2080,6 +2133,32 @@ find_new( fd_exec_early_tile_t * tile,
   return ULONG_MAX;
 }
 
+/* Claims and prewarms one newly-seen program from any parsed block
+   (active block or coming N+1..N+3 blocks) into progcache + jitcode
+   off the replay thread.  Must be called while bank is pinned by on. */
+static int
+early_prewarm_one( fd_exec_early_t * early,
+                   fd_runtime_t *    rt,
+                   fd_bank_t *       bank ) {
+  if( FD_LIKELY( !FD_VOLATILE_CONST( early->prewarm_pending ) || !rt->progcache ) ) return 0;
+  for( ulong bi=0UL; bi<FD_EXEC_EARLY_BLOCK_MAX; bi++ ) {
+    early_block_t * wb = &early->block[ bi ];
+    if( FD_VOLATILE_CONST( wb->bank_idx )==ULONG_MAX ) continue;
+    uint cnt = FD_VOLATILE_CONST( wb->prewarm_cnt );
+    uint cur = FD_VOLATILE_CONST( wb->prewarm_cursor );
+    if( cur>=cnt ) continue;
+    uint pick = FD_ATOMIC_FETCH_AND_ADD( &wb->prewarm_cursor, 1U );
+    if( FD_UNLIKELY( pick>=cnt || pick>=PREWARM_PROG_MAX ) ) continue;
+    FD_COMPILER_MFENCE();
+    fd_pubkey_t prog = wb->prewarm_prog[ pick ];
+    uint p = FD_VOLATILE_CONST( early->prewarm_pending );
+    while( p && FD_ATOMIC_CAS( &early->prewarm_pending, p, p-1U )!=p ) p = FD_VOLATILE_CONST( early->prewarm_pending );
+    fd_bpf_loader_program_prewarm( rt, bank, &prog );
+    return 1;
+  }
+  return 0;
+}
+
 int
 fd_exec_early_poll( fd_exec_early_tile_t * tile,
                     fd_runtime_t *         rt,
@@ -2141,12 +2220,15 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
       fd_bank_t * bank = fd_banks_bank_query( banks, b->bank_idx );
       if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
                      !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
+        if( FD_UNLIKELY( early->frontier_cnt && FD_VOLATILE_CONST( early->prewarm_pending ) && !FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+          if( early_prewarm_one( early, rt, bank ) ) busy = 1;
+        }
         long  t0     = fd_tickcount();
         int   looked = 0;
-        ulong idx    = find_suspect( tile, rt, bank, b, &looked );
+        ulong idx    = busy ? ULONG_MAX : find_suspect( tile, rt, bank, b, &looked );
         int   again  = idx!=ULONG_MAX;
-        if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
-        busy = looked || idx!=ULONG_MAX;
+        if( !busy && !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
+        busy = busy || looked || idx!=ULONG_MAX;
         long  t1     = fd_tickcount();
         tile->metrics.check_ticks += (ulong)( t1-t0 );
         if( idx!=ULONG_MAX ) {

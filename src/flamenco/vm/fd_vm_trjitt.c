@@ -3776,6 +3776,20 @@ fd_vm_trjitt_prefetch( struct fd_progcache_rec const * rec ) {
 }
 
 void
+fd_vm_trjitt_prewarm( struct fd_progcache const *     progcache,
+                      struct fd_progcache_rec const * rec,
+                      uint                            syscall_set ) {
+  if( FD_UNLIKELY( !g_trjitt.shared_code || !progcache || !rec || !rec->data_gaddr || !rec->text_cnt ) ) return;
+  if( FD_UNLIKELY( g_trjitt.lazy_slot_threshold > 0UL && rec->text_cnt >= g_trjitt.lazy_slot_threshold ) ) return;
+  fd_progcache_join_t const * pc      = progcache->join;
+  ulong                       rec_idx = (ulong)( rec - pc->rec.ele );
+  if( FD_UNLIKELY( rec_idx >= pc->rec.max ) ) return;
+  fd_vm_trjitt_tls_t * tls = trjitt_get_tls();
+  if( FD_UNLIKELY( !tls || !trjitt_join_shared( tls ) ) ) return;
+  fd_vm_jitcode_prewarm( tls->jitcode, pc->rec.ele + rec_idx, rec_idx, syscall_set );
+}
+
+void
 fd_vm_trjitt_flush( void ) {
   fd_vm_trjitt_tls_t * tls = t_trjitt_tls;
   if( FD_LIKELY( tls && tls->jitcode_state==1 ) ) fd_vm_jitcode_flush( tls->jitcode );

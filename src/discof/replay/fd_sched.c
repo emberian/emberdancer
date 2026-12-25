@@ -12,6 +12,7 @@
 #include "../../disco/pack/fd_chkdup.h"
 #include "../../disco/shred/fd_shredder.h" /* FD_SHREDDER_CHAINED_FEC_SET_PAYLOAD_SZ */
 #include "../../flamenco/runtime/fd_runtime.h" /* for fd_runtime_load_txn_address_lookup_tables */
+#include "../../flamenco/runtime/fd_alut.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
 #include "../../flamenco/runtime/sysvar/fd_sysvar_slot_hashes.h" /* for ALUTs */
 
@@ -631,6 +632,18 @@ FD_STATIC_ASSERT( alignof(fd_sched_lthash_batch_t)==alignof(ulong), lthash_batch
 #define DEQUE_T    ulong
 #include "../../util/tmpl/fd_deque_dynamic.c"
 
+#define FD_SCHED_ALUT_CACHE_CNT (128UL)
+FD_STATIC_ASSERT( !( FD_SCHED_ALUT_CACHE_CNT & ( FD_SCHED_ALUT_CACHE_CNT-1UL ) ), alut_cache_pow2 );
+
+struct fd_sched_alut_cache_ent {
+  ulong       gen;
+  fd_pubkey_t key;
+  uint        data_len;
+  uchar       status; /* 0 = valid, 1 = not found, 2 = invalid owner, 3 = invalid data */
+  uchar       data[ FD_LOOKUP_TABLE_SZ_MAX ];
+};
+typedef struct fd_sched_alut_cache_ent fd_sched_alut_cache_ent_t;
+
 struct fd_sched {
   fd_acct_addr_t        aluts[ 256 ]; /* Resolve ALUT accounts into this buffer for more parallelism. */
   char                  print_buf[ FD_SCHED_MAX_PRINT_BUF_SZ ];
@@ -730,6 +743,19 @@ struct fd_sched {
 
   fd_wavestate_t *       ws;
   fd_wavestate_metrics_t ws_metrics[ 1 ];
+
+  /* Rooted SlotHashes + direct-mapped ALT cache: alut_ctx always queries
+     the immutable published_root fork, so caching across transactions of
+     the same rooted slot avoids per-txn 20 KiB SlotHashes copies and
+     repeated accdb reads/fences on the replay scheduling thread. */
+  fd_accdb_t *                alut_cache_accdb;
+  ushort                      alut_cache_fork_id;
+  ulong                       alut_cache_els;
+  ulong                       alut_cache_gen;
+  ulong                       slot_hashes_sz;
+  int                         have_slot_hashes;
+  uchar                       slot_hashes_buf[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ];
+  fd_sched_alut_cache_ent_t * alut_cache;
 };
 typedef struct fd_sched fd_sched_t;
 
@@ -2251,6 +2277,7 @@ fd_sched_footprint( ulong depth,
   l = FD_LAYOUT_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) ); /* lthash_spec_pool */
   l = FD_LAYOUT_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              ); /* lthash_spec_free */
   l = FD_LAYOUT_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            ); /* lthash_inflight, lthash_add_batch */
+  l = FD_LAYOUT_APPEND( l, alignof(fd_sched_alut_cache_ent_t), FD_SCHED_ALUT_CACHE_CNT*sizeof(fd_sched_alut_cache_ent_t) ); /* alut_cache */
   return FD_LAYOUT_FINI( l, fd_sched_align() );
 }
 
@@ -2326,11 +2353,20 @@ fd_sched_new( void *     mem,
   /* */                                  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) );
   uint *                _spec_free     = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              );
   void *                _lthash_batch  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            );
+  fd_sched_alut_cache_ent_t * _alut_cache = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_alut_cache_ent_t), FD_SCHED_ALUT_CACHE_CNT*sizeof(fd_sched_alut_cache_ent_t) );
   FD_SCRATCH_ALLOC_FINI( l, fd_sched_align() );
 
   sched->txn_pool      = _txn_pool;
   sched->txn_info_pool = _txn_info_pool;
   sched->mblk_pool     = _mblk_pool;
+  sched->alut_cache    = _alut_cache;
+  sched->alut_cache_accdb   = NULL;
+  sched->alut_cache_fork_id = USHORT_MAX;
+  sched->alut_cache_els     = ULONG_MAX;
+  sched->alut_cache_gen     = 1UL;
+  sched->slot_hashes_sz     = 0UL;
+  sched->have_slot_hashes   = 0;
+  for( ulong i=0UL; i<FD_SCHED_ALUT_CACHE_CNT; i++ ) _alut_cache[ i ].gen = 0UL;
 
   FD_TEST( fd_rdisp_new( _rdisp, depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA, fd_rng_ulong( rng ) ) );
 
@@ -4917,6 +4953,68 @@ get_acct( fd_txn_t const * txn, fd_acct_addr_t const * imms, fd_acct_addr_t cons
   return alts+(idx-txn->acct_addr_cnt);
 }
 
+static int
+sched_load_aluts( fd_sched_t *                sched,
+                  fd_txn_t const *            txn,
+                  uchar const *               payload,
+                  fd_sched_alut_ctx_t const * alut_ctx,
+                  fd_slot_hashes_t const *    hashes,
+                  fd_acct_addr_t *            out_accts_alt ) {
+  if( FD_LIKELY( txn->transaction_version!=FD_TXN_V0 ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
+
+  fd_alut_interp_t interp[1];
+  fd_alut_interp_new( interp, out_accts_alt, txn, payload, hashes, alut_ctx->els );
+
+  fd_txn_acct_addr_lut_t const * addr_luts = fd_txn_get_address_tables_const( txn );
+  ulong const                    gen       = sched->alut_cache_gen;
+  for( ulong i=0UL; i<txn->addr_table_lookup_cnt; i++ ) {
+    fd_txn_acct_addr_lut_t const * addr_lut = &addr_luts[ i ];
+    fd_pubkey_t addr_lut_acc = FD_LOAD( fd_pubkey_t, payload+addr_lut->addr_off );
+
+    ulong idx = ( ( addr_lut_acc.ul[ 0 ] ^ addr_lut_acc.ul[ 1 ] ^ addr_lut_acc.ul[ 2 ] ^ addr_lut_acc.ul[ 3 ] )*0x9E3779B97F4A7C15UL )>>57;
+    fd_sched_alut_cache_ent_t * ent = &sched->alut_cache[ idx & ( FD_SCHED_ALUT_CACHE_CNT-1UL ) ];
+    if( FD_UNLIKELY( ent->gen!=gen || !fd_pubkey_eq( &ent->key, &addr_lut_acc ) ) ) {
+      uchar owner[ 32 ];
+      ulong data_len = 0UL;
+      ent->key      = addr_lut_acc;
+      ent->gen      = gen;
+      ent->data_len = 0U;
+      if( FD_UNLIKELY( !fd_accdb_read_one_meta( alut_ctx->accdb, alut_ctx->fork_id, addr_lut_acc.uc, owner, &data_len ) ) ) {
+        ent->status = 1U;
+      } else if( FD_UNLIKELY( !fd_memeq( owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
+        ent->status = 2U;
+      } else if( FD_UNLIKELY( data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) {
+        ent->status = 3U;
+      } else {
+        fd_acc_t acc = fd_accdb_read_one( alut_ctx->accdb, alut_ctx->fork_id, addr_lut_acc.uc );
+        if( FD_UNLIKELY( !acc.lamports ) ) {
+          ent->status = 1U;
+        } else if( FD_UNLIKELY( !fd_memeq( acc.owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
+          ent->status = 2U;
+        } else if( FD_UNLIKELY( acc.data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) {
+          ent->status = 3U;
+        } else {
+          ent->status   = 0U;
+          ent->data_len = (uint)acc.data_len;
+          if( FD_LIKELY( acc.data_len ) ) fd_memcpy( ent->data, acc.data, acc.data_len );
+        }
+        fd_accdb_unread_one( alut_ctx->accdb, &acc );
+      }
+    }
+
+    if( FD_UNLIKELY( ent->status ) ) {
+      if( ent->status==1U ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+      if( ent->status==2U ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
+      return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+    }
+
+    int err = fd_alut_interp_next( interp, &addr_lut_acc, fd_solana_address_lookup_table_program_id.key, ent->data, ent->data_len );
+    if( FD_UNLIKELY( err ) ) return err;
+  }
+
+  return FD_RUNTIME_EXECUTE_SUCCESS;
+}
+
 FD_WARN_UNUSED static int
 fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_ctx_t * alut_ctx ) {
   fd_txn_t * txn = fd_type_pun( sched->txn );
@@ -4963,35 +5061,39 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   ulong imm_cnt = fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_IMM );
   ulong alt_cnt = fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALT );
 
-  /* Try to expand ALUTs. */
+  /* Try to expand ALUTs using the rooted SlotHashes + ALT cache. */
   int serializing = 0;
   if( alt_cnt>0UL ) {
     if( FD_UNLIKELY( sched->bypass_alut_resolution ) ) {
       /* test/fuzz: no accdb to query, so treat ALUT txns as serializing. */
       serializing = 1;
     } else {
-      /* Copy the slot hashes sysvar out and release the read BEFORE
-         resolving the ALTs.  fd_runtime_load_txn_address_lookup_tables
-         issues its own fd_accdb_read_one per lookup table, and the accdb
-         acquire state is a single non-nestable flag — holding this read
-         open across that call would trip the IDLE assertion in
-         fd_accdb_acquire.  The slot_hashes view aliases the record data,
-         so it must view the copy, not the released record. */
-      static uchar slot_hashes_buf[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ];
-      ulong        slot_hashes_sz = 0UL;
-      int          have_slot_hashes = 0;
-      fd_acc_t ro = fd_accdb_read_one( alut_ctx->accdb, alut_ctx->fork_id, fd_sysvar_slot_hashes_id.uc );
-      if( FD_LIKELY( ro.lamports && ro.data_len<=sizeof(slot_hashes_buf) ) ) {
-        fd_memcpy( slot_hashes_buf, ro.data, ro.data_len );
-        slot_hashes_sz   = ro.data_len;
-        have_slot_hashes = 1;
+      if( FD_UNLIKELY( alut_ctx->accdb!=sched->alut_cache_accdb ||
+                       alut_ctx->fork_id.val!=sched->alut_cache_fork_id ||
+                       alut_ctx->els!=sched->alut_cache_els ) ) {
+        sched->alut_cache_accdb   = alut_ctx->accdb;
+        sched->alut_cache_fork_id = alut_ctx->fork_id.val;
+        sched->alut_cache_els     = alut_ctx->els;
+        sched->alut_cache_gen++;
+        if( FD_UNLIKELY( !sched->alut_cache_gen ) ) {
+          sched->alut_cache_gen = 1UL;
+          for( ulong i=0UL; i<FD_SCHED_ALUT_CACHE_CNT; i++ ) sched->alut_cache[ i ].gen = 0UL;
+        }
+        sched->slot_hashes_sz   = 0UL;
+        sched->have_slot_hashes = 0;
+        fd_acc_t ro = fd_accdb_read_one( alut_ctx->accdb, alut_ctx->fork_id, fd_sysvar_slot_hashes_id.uc );
+        if( FD_LIKELY( ro.lamports && ro.data_len<=sizeof(sched->slot_hashes_buf) ) ) {
+          fd_memcpy( sched->slot_hashes_buf, ro.data, ro.data_len );
+          sched->slot_hashes_sz   = ro.data_len;
+          sched->have_slot_hashes = 1;
+        }
+        fd_accdb_unread_one( alut_ctx->accdb, &ro );
       }
-      fd_accdb_unread_one( alut_ctx->accdb, &ro );
 
       fd_slot_hashes_t slot_hashes_view[1];
-      if( FD_LIKELY( have_slot_hashes &&
-                     fd_sysvar_slot_hashes_view( slot_hashes_view, slot_hashes_buf, slot_hashes_sz ) ) ) {
-        serializing = !!fd_runtime_load_txn_address_lookup_tables( txn, payload, alut_ctx->accdb, alut_ctx->fork_id, alut_ctx->els, slot_hashes_view, sched->aluts );
+      if( FD_LIKELY( sched->have_slot_hashes &&
+                     fd_sysvar_slot_hashes_view( slot_hashes_view, sched->slot_hashes_buf, sched->slot_hashes_sz ) ) ) {
+        serializing = !!sched_load_aluts( sched, txn, payload, alut_ctx, slot_hashes_view, sched->aluts );
         sched->metrics->alut_success_cnt += (uint)!serializing;
       } else {
         serializing = 1;

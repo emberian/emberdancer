@@ -723,7 +723,10 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
     /* The program account holds the ELF itself. */
     fd_prog_load_env_from_bank( load_env, bank );
     fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &prog );
-    if( rec ) fd_progcache_rec_close( progcache, rec );
+    if( rec ) {
+      fd_vm_trjitt_prewarm( progcache, rec, fd_vm_syscall_set( bank->f.slot, &bank->f.features, 0 ) );
+      fd_progcache_rec_close( progcache, rec );
+    }
     fd_accdb_unread_one( accdb, &prog );
     return;
   }
@@ -753,7 +756,10 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
       pd_state->inner.program_data.slot<bank->f.slot ) {
     fd_prog_load_env_from_bank( load_env, bank );
     fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &programdata );
-    if( rec ) fd_progcache_rec_close( progcache, rec );
+    if( rec ) {
+      fd_vm_trjitt_prewarm( progcache, rec, fd_vm_syscall_set( bank->f.slot, &bank->f.features, 0 ) );
+      fd_progcache_rec_close( progcache, rec );
+    }
   }
   fd_accdb_unread_one( accdb, &programdata );
 }
