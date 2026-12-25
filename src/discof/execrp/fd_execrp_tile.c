@@ -702,12 +702,14 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         break;
       }
       case FD_EXECRP_TT_CERT_VERIFY: {
-        fd_execrp_cert_verify_msg_t * msg         = fd_chunk_to_laddr( ctx->replay_in->mem, chunk );
-        fd_bank_t const *             stakes_bank = fd_banks_bank_query( ctx->banks, msg->stakes_bank_idx );
+        fd_execrp_cert_verify_msg_t * msg             = fd_chunk_to_laddr( ctx->replay_in->mem, chunk );
+        ulong                         stakes_bank_idx = msg->has_stakes_bank ? msg->stakes_bank_idx : msg->bank_idx;
+        fd_bank_t const *             stakes_bank     = fd_banks_bank_query( ctx->banks, stakes_bank_idx );
         FD_TEST( stakes_bank );
         fd_execrp_task_done_msg_t * out_msg = fd_chunk_to_laddr( ctx->execrp_replay_out->mem, ctx->execrp_replay_out->chunk );
         out_msg->bank_idx                     = msg->bank_idx;
         out_msg->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
+        out_msg->cert_verify->has_stakes_bank = msg->has_stakes_bank;
         out_msg->cert_verify->err             = !!fd_alpenglow_cert_verify( stakes_bank, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &out_msg->cert_verify->hm );
         out_msg->cert_verify->has_hm = !msg->has_hm && !out_msg->cert_verify->err; /* hashed here */
         fd_stem_publish( stem, ctx->execrp_replay_out->idx, (FD_EXECRP_TT_CERT_VERIFY<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*out_msg), 0UL, 0UL, 0UL );

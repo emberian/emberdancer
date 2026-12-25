@@ -902,8 +902,10 @@ FD_UNIT_TEST( execrp_cert_verify ) {
   for( ulong bad=0UL; bad<13UL; bad++ ) {
     ulong in_chunk = env->execrp->replay_in->chunk0;
     fd_execrp_cert_verify_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
-    in_msg->bank_idx      = env->bank_idx;
-    in_msg->quorum        = 0UL; /* reward cert */
+    in_msg->bank_idx        = env->bank_idx;
+    in_msg->stakes_bank_idx = env->bank_idx;
+    in_msg->has_stakes_bank = 0;
+    in_msg->quorum          = 0UL; /* reward cert */
     in_msg->tag           = FD_VOTE_SERDE_TAG_NOTAR;
     in_msg->shred_version = sv;
     *in_msg->cert         = *good;

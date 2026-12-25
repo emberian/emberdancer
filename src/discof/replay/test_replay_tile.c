@@ -2891,11 +2891,12 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
     FD_TEST( parent->refcnt==p_ref0+1UL && child->refcnt==c_ref0+1UL && child->footer_task_cnt==1UL );
     fd_frag_meta_t const * m = test_stem_mcaches[ ctx->exec_out[ 0 ].idx ] + fd_mcache_line_idx( seq_before, test_stem_depths[ ctx->exec_out[ 0 ].idx ] );
     fd_execrp_cert_verify_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
-    FD_TEST( msg->bank_idx==child->idx && msg->stakes_bank_idx==parent->idx );
+    FD_TEST( msg->bank_idx==child->idx && msg->has_stakes_bank && msg->stakes_bank_idx==parent->idx );
     fd_bank_t const * stakes_bank = fd_banks_bank_query( ctx->banks, msg->stakes_bank_idx );
     fd_execrp_task_done_msg_t done[ 1 ];
     done->bank_idx                     = msg->bank_idx;
     done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
+    done->cert_verify->has_stakes_bank = msg->has_stakes_bank;
     done->cert_verify->err             = !!fd_alpenglow_cert_verify( stakes_bank, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
     done->cert_verify->has_hm          = !msg->has_hm && !done->cert_verify->err;
     FD_TEST( !done->cert_verify->err );
@@ -2999,6 +3000,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
           fd_execrp_task_done_msg_t done[1];
           done->bank_idx                     = b->idx;
           done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
+          done->cert_verify->has_stakes_bank = msg->has_stakes_bank;
           done->cert_verify->err = !!fd_alpenglow_cert_verify( b, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
           done->cert_verify->has_hm = !msg->has_hm && !done->cert_verify->err;
           FD_TEST( done->cert_verify->err==( bad && k==1UL && !slice_mode ) );
@@ -3079,6 +3081,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
       } else {
         fd_execrp_cert_verify_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
         done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
+        done->cert_verify->has_stakes_bank = msg->has_stakes_bank;
         done->cert_verify->err    = !!fd_alpenglow_cert_verify( b, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
         done->cert_verify->has_hm = !msg->has_hm && !done->cert_verify->err;
         FD_TEST( !done->cert_verify->err );

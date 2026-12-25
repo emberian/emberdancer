@@ -95,12 +95,13 @@ typedef struct fd_execrp_poh_hash_msg fd_execrp_poh_hash_msg_t;
 
 struct fd_execrp_cert_verify_msg {
   ulong                  bank_idx;
-  ulong                  stakes_bank_idx;
-  ulong                  quorum;        /* quorum numerator, 0 for a reward cert */
-  uint                   tag;           /* vote tag */
+  ulong                  stakes_bank_idx; /* valid iff has_stakes_bank!=0 (lookahead cert for an INIT child) */
+  ulong                  quorum;          /* quorum numerator, 0 for a reward cert */
+  uint                   tag;             /* vote tag */
   ushort                 shred_version;
-  int                    has_hm;        /* hm is the payload's H(m), from replay's memo */
-  fd_bls_hash_t         hm;
+  int                    has_stakes_bank; /* non-zero if stakes_bank_idx holds a separate pinned ancestor bank */
+  int                    has_hm;          /* hm is the payload's H(m), from replay's memo */
+  fd_bls_hash_t          hm;
   fd_block_footer_cert_t cert[ 1 ];
 };
 typedef struct fd_execrp_cert_verify_msg fd_execrp_cert_verify_msg_t;
@@ -218,6 +219,7 @@ typedef struct fd_execrp_poh_hash_done_msg fd_execrp_poh_hash_done_msg_t;
 
 struct fd_execrp_cert_verify_done_msg {
   ulong          stakes_bank_idx;
+  int            has_stakes_bank;
   int            err;
   int            has_hm; /* hm is the H(m) the tile hashed, for replay's memo */
   fd_bls_hash_t hm;

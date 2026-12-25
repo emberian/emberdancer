@@ -2171,6 +2171,7 @@ replay_cert_publish( fd_replay_tile_t *             ctx,
   fd_execrp_cert_verify_msg_t * msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
   msg->bank_idx        = bank->idx;
   msg->stakes_bank_idx = stakes_bank->idx;
+  msg->has_stakes_bank = stakes_bank!=bank;
   msg->quorum          = quorum;
   msg->tag             = tag;
   msg->shred_version   = ctx->shred_version;
@@ -4345,9 +4346,8 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
     }
     case FD_EXECRP_TT_CERT_VERIFY: {
       task_timing_done( ctx, exec_tile_idx, bank->idx );
-      ulong stakes_bank_idx = msg->cert_verify->stakes_bank_idx;
-      if( FD_UNLIKELY( stakes_bank_idx!=bank->idx ) ) {
-        fd_bank_t * stakes_bank = fd_banks_bank_query( ctx->banks, stakes_bank_idx );
+      if( FD_UNLIKELY( msg->cert_verify->has_stakes_bank ) ) {
+        fd_bank_t * stakes_bank = fd_banks_bank_query( ctx->banks, msg->cert_verify->stakes_bank_idx );
         FD_TEST( stakes_bank && stakes_bank->refcnt );
         stakes_bank->refcnt--;
       }
