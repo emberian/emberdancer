@@ -475,6 +475,9 @@ struct fd_sched_block {
   uint starts_at_update_parent : 1;
   uint flh_active              : 1; /* alpenglow_fast_leader_handover is active on the block's bank, set at BLOCK_START */
   uint poh_seeded              : 1; /* first microblock's starting PoH hash is populated */
+
+  ulong epoch_end_slot;             /* Last slot of this block's epoch, set at BLOCK_START (0 if unknown). */
+  ulong cert_max_slot;              /* Highest cert->slot in footer, set when footer marker is parsed. */
 };
 typedef struct fd_sched_block fd_sched_block_t;
 
@@ -671,6 +674,7 @@ struct fd_sched {
   uint                  bypass_poh_verify:1;      /* Test/fuzz: skip the PoH end_hash compare in maybe_mixin. */
   uint                  bypass_alut_resolution:1; /* Test/fuzz: skip ALUT resolution (no accdb). */
   uint                  cert_dispatch:1;          /* Set if footer certs can go out as tasks ahead of BLOCK_END.  Off when replay verifies them all at block end. */
+  uint                  parse_defer:1;            /* Set if fd_sched_fec_ingest leaves parsing to caller-driven fd_sched_fec_parse micro-quanta. */
   ulong                 signer[ FD_SCHED_SIGNER_MAX ]; /* See signers_known(). */
   ulong                 sigverify_group; /* Signature count a sigverify task collects, FD_ED25519_VERIFIER_GROUP in production */
   long                  txn_in_flight_last_tick;
@@ -1294,7 +1298,7 @@ exec_busy_check( fd_sched_t * sched, fd_sched_block_t * block ) {
     for( int l=0; l<(int)FD_SCHED_MAX_STAGING_LANES; l++ ) {
       if( fd_ulong_extract_bit( sched->staged_bitset, l ) ) {
         fd_sched_block_t * staged_block = block_pool_ele( sched, sched->staged_head_bank_idx[ l ] );
-        int lookahead_only = !staged_block->txn_exec_in_flight_cnt && !staged_block->lthash_in_flight_cnt && !staged_block->footer_in_flight_cnt;
+        int lookahead_only = !staged_block->txn_exec_in_flight_cnt && !staged_block->lthash_in_flight_cnt && ( !staged_block->footer_in_flight_cnt || !staged_block->block_start_signaled );
         if( FD_UNLIKELY( block_is_in_flight( staged_block )&&!(staged_block==block||staged_block->dying||lookahead_only) ) ) {
           sched->print_buf_sz = 0UL;
           print_all( sched, staged_block );
@@ -2408,6 +2412,7 @@ fd_sched_new( void *     mem,
   sched->bypass_poh_verify      = 0;
   sched->bypass_alut_resolution = 0;
   sched->cert_dispatch          = 1;
+  sched->parse_defer            = 0;
   sched->chain_class            = NULL;
   sched->chain_ctx              = NULL;
   sched->parse_bank_idx         = ULONG_MAX;
@@ -2793,6 +2798,7 @@ fd_sched_fec_ingest( fd_sched_t *     sched,
   sched->parse_bank_idx         = fec->bank_idx;
   sched->parse_is_last_in_batch = fec->is_last_in_batch;
   sched->parse_is_last_in_block = fec->is_last_in_block;
+  if( FD_LIKELY( sched->parse_defer ) ) return 1;
   return fd_sched_fec_parse( sched, fec->alut_ctx );
 }
 
@@ -3125,6 +3131,19 @@ lookahead_dispatch( fd_sched_t *       sched,
   for( ulong i=0UL; i<cand_cnt; i++ ) {
     ulong              cand_idx   = cand_idxs[ i ];
     fd_sched_block_t * cand       = block_pool_ele( sched, cand_idx );
+    /* Same-epoch footer certs (~1 ms each) depend only on the epoch's
+       immutable t-2..t-5 validator set, so dispatch them ahead of PoH
+       and sigverify while surplus tiles are idle. */
+    if( sched->cert_dispatch &&
+        active_block->block_start_done &&
+        active_block->epoch_end_slot &&
+        cand->footer_seen &&
+        cand->cert_next<cand->cert_cnt &&
+        !cand->block_end_signaled &&
+        cand->slot<=active_block->epoch_end_slot &&
+        cand->cert_max_slot<=active_block->epoch_end_slot ) {
+      if( cert_dispatch( sched, cand, cand_idx, ready_bitset, 0, out ) ) return 1;
+    }
     ulong              poh_queued = cand->mblk_cnt - cand->poh_mblk_in_flight_cnt - cand->poh_hashing_done_cnt;
     if( cand->poh_seeded && poh_queued>0UL ) {
       dispatch_poh( sched, cand, cand_idx, pick_tile_msb( sched, ready_bitset ), out );
@@ -3906,7 +3925,9 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
 
   slot_state_eval( sched, block );
 
-  int lookahead_ok = ( task_type==FD_SCHED_TT_TXN_SIGVERIFY || task_type==FD_SCHED_TT_POH_HASH ) && block->staged;
+  int lookahead_ok = ( task_type==FD_SCHED_TT_TXN_SIGVERIFY ||
+                       task_type==FD_SCHED_TT_POH_HASH ||
+                       ( task_type==FD_SCHED_TT_CERT_VERIFY && !block->block_start_signaled ) ) && block->staged;
   if( FD_UNLIKELY( !block->dying && sched->active_bank_idx!=bank_idx && !lookahead_ok ) ) {
     /* Block is not dead.  So we should be actively replaying it. */
     fd_sched_block_t * active_block = block_pool_ele( sched, sched->active_bank_idx );
@@ -4189,6 +4210,13 @@ fd_sched_set_flh_active( fd_sched_t * sched, ulong bank_idx, int flh_active ) {
 }
 
 void
+fd_sched_set_epoch_end_slot( fd_sched_t * sched, ulong bank_idx, ulong epoch_end_slot ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( bank_idx<sched->block_cnt_max );
+  block_pool_ele( sched, bank_idx )->epoch_end_slot = epoch_end_slot;
+}
+
+void
 fd_sched_set_bypass_poh_verify( fd_sched_t * sched, int bypass_poh_verify ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->bypass_poh_verify = !!bypass_poh_verify;
@@ -4205,6 +4233,12 @@ fd_sched_set_parse_max( fd_sched_t * sched, ulong txn_max ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( txn_max );
   sched->parse_txn_max = txn_max;
+}
+
+void
+fd_sched_set_parse_defer( fd_sched_t * sched, int defer ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->parse_defer = !!defer;
 }
 
 void
@@ -4538,6 +4572,8 @@ add_block( fd_sched_t * sched,
   block->starts_at_update_parent = 0;
   block->flh_active              = 0;
   block->poh_seeded              = 0;
+  block->epoch_end_slot          = 0UL;
+  block->cert_max_slot           = 0UL;
 
   block->mblks_rem        = 0UL;
   block->txns_rem         = 0UL;
@@ -4649,13 +4685,16 @@ on_marker( fd_sched_t *              sched,
       FD_LOG_INFO(( "bad block: MULTIPLE_BLOCK_FOOTERS, slot %lu, parent slot %lu", block->slot, block->parent_slot ));
       return FD_SCHED_DEAD_REASON_MULTIPLE_BLOCK_FOOTERS;
     }
-    block->footer      = marker->footer;
-    block->footer_seen = 1;
+    block->footer        = marker->footer;
+    block->footer_seen   = 1;
+    block->cert_max_slot = 0UL;
     if( FD_LIKELY( sched->cert_dispatch ) ) {
       fd_block_footer_cert_t const * cert  [ FD_ALPENGLOW_FOOTER_CERT_MAX ];
       uint                           tag   [ FD_ALPENGLOW_FOOTER_CERT_MAX ];
       ulong                          quorum[ FD_ALPENGLOW_FOOTER_CERT_MAX ];
-      block->cert_cnt = (uint)fd_alpenglow_footer_certs( &block->footer, cert, tag, quorum )&7U; /* The mask quiets the conversion warning. */
+      ulong cnt = fd_alpenglow_footer_certs( &block->footer, cert, tag, quorum );
+      block->cert_cnt = (uint)cnt&7U; /* The mask quiets the conversion warning. */
+      for( ulong i=0UL; i<cnt; i++ ) block->cert_max_slot = fd_ulong_max( block->cert_max_slot, cert[ i ]->slot );
     }
     return FD_SCHED_DEAD_REASON_NONE;
 

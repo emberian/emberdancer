@@ -905,6 +905,11 @@ replay_block_start( fd_replay_tile_t * ctx,
   bank->f.tick_height = bank->f.max_tick_height - 1UL;
   fd_sched_set_poh_params( ctx->sched, bank->idx, bank->f.tick_height, bank->f.max_tick_height, &parent_bank->f.poh );
   fd_sched_set_flh_active( ctx->sched, bank->idx, FD_FEATURE_ACTIVE_BANK( bank, alpenglow_fast_leader_handover ) );
+  {
+    ulong ep = fd_slot_to_epoch( &bank->f.epoch_schedule, slot, NULL );
+    ulong epoch_end_slot = fd_epoch_slot0( &bank->f.epoch_schedule, ep ) + fd_epoch_slot_cnt( &bank->f.epoch_schedule, ep ) - 1UL;
+    fd_sched_set_epoch_end_slot( ctx->sched, bank->idx, epoch_end_slot );
+  }
   if( FD_LIKELY( ctx->early && !lthash_inband ) ) {
     fd_exec_early_open_bank( ctx->early, ctx->accdb, bank, is_epoch_boundary );
     maybe_arm_early_guess( ctx, bank_idx );
@@ -2153,20 +2158,32 @@ replay_cert_publish( fd_replay_tile_t *             ctx,
 
   fd_bls_hash_t const * hm = fd_footer_cache_hash_query( ctx->footer_cache, ctx->cert_payload[ exec_idx ], ctx->cert_payload_sz[ exec_idx ] );
 
+  fd_bank_t * stakes_bank = bank;
+  if( FD_UNLIKELY( stakes_bank->state==FD_BANK_STATE_INIT ) ) {
+    while( stakes_bank && stakes_bank->state==FD_BANK_STATE_INIT ) {
+      stakes_bank = stakes_bank->parent_idx!=ULONG_MAX ? fd_banks_bank_query( ctx->banks, stakes_bank->parent_idx ) : NULL;
+    }
+    FD_TEST( stakes_bank && stakes_bank->vote_stakes_fork_id!=USHORT_MAX );
+    FD_TEST( fd_slot_to_epoch( &stakes_bank->f.epoch_schedule, cert->slot, NULL )<=stakes_bank->f.epoch );
+  }
+
   fd_replay_out_link_t * exec_out = &ctx->exec_out[ exec_idx ];
   fd_execrp_cert_verify_msg_t * msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
-  msg->bank_idx      = bank->idx;
-  msg->quorum        = quorum;
-  msg->tag           = tag;
-  msg->shred_version = ctx->shred_version;
-  msg->has_hm        = !!hm;
-  if( hm ) msg->hm   = *hm;
-  *msg->cert         = *cert;
+  msg->bank_idx        = bank->idx;
+  msg->stakes_bank_idx = stakes_bank->idx;
+  msg->quorum          = quorum;
+  msg->tag             = tag;
+  msg->shred_version   = ctx->shred_version;
+  msg->has_hm          = !!hm;
+  if( hm ) msg->hm     = *hm;
+  *msg->cert           = *cert;
 
   bank->refcnt++;
+  if( FD_UNLIKELY( stakes_bank!=bank ) ) stakes_bank->refcnt++;
   bank->footer_task_cnt++;
 
   task_timing_start( ctx, exec_idx, bank->idx, FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_CERT_VERIFY, 1UL, NULL, 0UL, 0U );
+  if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, exec_idx );
   fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_CERT_VERIFY<<32) | exec_idx, exec_out->chunk, sizeof(fd_execrp_cert_verify_msg_t), 0UL, 0UL, 0UL );
   exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*msg), exec_out->chunk0, exec_out->wmark );
 }
@@ -3195,7 +3212,7 @@ FD_STATIC_ASSERT( FD_SCHED_CHAIN_MAX==FD_EXECRP_CHAIN_MAX, chain_max );
 #define REPLAY_CHAIN_AHEAD (2UL)
 
 /* How long to parse before looking whether something can be handed out */
-#define REPLAY_PARSE_SLICE_NS (4000.0)
+#define REPLAY_PARSE_SLICE_NS (1500.0)
 
 static ulong
 chain_class( void *             admit,
@@ -4180,6 +4197,12 @@ after_credit( fd_replay_tile_t *  ctx,
     return;
   }
 
+  if( FD_UNLIKELY( fd_sched_fec_pending( ctx->sched )!=ULONG_MAX && exec_done_waits( ctx, stem ) ) ) {
+    ctx->metrics.fec_parse_yielded_cnt++;
+    *charge_busy = 1;
+    return;
+  }
+
   if( FD_UNLIKELY( try_parse( ctx, stem ) ) ) {
     *charge_busy = 1;
     return;
@@ -4322,6 +4345,12 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
     }
     case FD_EXECRP_TT_CERT_VERIFY: {
       task_timing_done( ctx, exec_tile_idx, bank->idx );
+      ulong stakes_bank_idx = msg->cert_verify->stakes_bank_idx;
+      if( FD_UNLIKELY( stakes_bank_idx!=bank->idx ) ) {
+        fd_bank_t * stakes_bank = fd_banks_bank_query( ctx->banks, stakes_bank_idx );
+        FD_TEST( stakes_bank && stakes_bank->refcnt );
+        stakes_bank->refcnt--;
+      }
       FD_TEST( bank->footer_task_cnt );
       bank->footer_task_cnt--;
       if( msg->cert_verify->has_hm ) fd_footer_cache_hash_insert( ctx->footer_cache, ctx->cert_payload[ exec_tile_idx ], ctx->cert_payload_sz[ exec_tile_idx ], &msg->cert_verify->hm );
@@ -5012,6 +5041,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
 
       fd_repair_out_fec_t * fec = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk );
       if( FD_LIKELY( fd_sched_fec_pending( ctx->sched )!=ULONG_MAX ) ) return 1; /* the one before is not parsed yet, retry */
+      if( FD_UNLIKELY( exec_done_waits( ctx, stem ) ) ) return 1; /* drain waiting execrp completions before ingesting */
       if( FD_UNLIKELY( !( ctx->execrp_idle_cnt>=2UL*ctx->in_cnt || ctx->is_leader ) ) ) return 1; /* pace behind exec notifications, retry */
 
       /* Rare case where we replayed a slot completely, but on re-delivery
@@ -5458,6 +5488,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->fec_work_ticks    = 0UL;
   ctx->parse_slice_ticks = (long)( REPLAY_PARSE_SLICE_NS*fd_tempo_tick_per_ns( NULL ) );
   fd_sched_set_parse_max( ctx->sched, 1UL );
+  fd_sched_set_parse_defer( ctx->sched, 1 );
 
   ctx->footer_end            = footer_end_mem;
   ctx->rewards_in_flight_cnt = 0UL;

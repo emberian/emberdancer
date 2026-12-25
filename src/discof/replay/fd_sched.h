@@ -482,6 +482,13 @@ fd_sched_fec_parse( fd_sched_t * sched, fd_sched_alut_ctx_t * alut_ctx );
 void
 fd_sched_set_parse_max( fd_sched_t * sched, ulong txn_max );
 
+/* When defer is non-zero, fd_sched_fec_ingest copies the FEC set into
+   the parse buffer and leaves fd_sched_fec_pending set to fec->bank_idx
+   without calling fd_sched_fec_parse synchronously.  The caller drives
+   parsing in micro-quanta via fd_sched_fec_parse.  Default is 0. */
+void
+fd_sched_set_parse_defer( fd_sched_t * sched, int defer );
+
 /* Check if there is enough space in the scheduler to ingest the data in
    the FEC set.  Returns 1 if there is, 0 otherwise.  This is a cheap
    and conservative check.  Staging lanes are a separate matter.  See
@@ -693,6 +700,13 @@ fd_sched_set_poh_params( fd_sched_t * sched, ulong bank_idx, ulong tick_height, 
    feature dies as SPURIOUS_UPDATE_PARENT when BLOCK_START is done. */
 void
 fd_sched_set_flh_active( fd_sched_t * sched, ulong bank_idx, int flh_active );
+
+/* fd_sched_set_epoch_end_slot records the last slot of bank_idx's epoch.
+   Called during BLOCK_START once the bank is cloned.  Cross-block
+   lookahead uses this to verify same-epoch descendants' footer certs
+   ahead of BLOCK_START without crossing an epoch boundary. */
+void
+fd_sched_set_epoch_end_slot( fd_sched_t * sched, ulong bank_idx, ulong epoch_end_slot );
 
 /* fd_sched_block_verify_ticks sets the tick window and verifies
    ticks on bank_idx (shred fuzz harness, no exec).  Returns

@@ -144,6 +144,8 @@ ulong mock_sched_states_fn      ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_slot_
 void  mock_sched_metrics_fn     ( fd_sched_t * s FD_PARAM_UNUSED, fd_clock_tile_t const * c FD_PARAM_UNUSED ) {}
 void  mock_sched_poh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, ulong b FD_PARAM_UNUSED, ulong c FD_PARAM_UNUSED, fd_hash_t const * d FD_PARAM_UNUSED ) {}
 void  mock_sched_flh_fn         ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, int b FD_PARAM_UNUSED ) {}
+void  mock_sched_epoch_end_fn   ( fd_sched_t * s FD_PARAM_UNUSED, ulong a FD_PARAM_UNUSED, ulong b FD_PARAM_UNUSED ) {}
+void  mock_sched_parse_defer_fn ( fd_sched_t * s FD_PARAM_UNUSED, int b FD_PARAM_UNUSED ) {}
 ulong mock_sched_fec_pending_fn ( fd_sched_t const * s FD_PARAM_UNUSED ) { return mock_sched_fec_parse_left ? mock_sched_fec_parse_bank : ULONG_MAX; }
 int   mock_sched_fec_parse_fn   ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_alut_ctx_t * a ) {
   FD_TEST( mock_sched_fec_parse_left && a->fork_id.val==mock_sched_fec_parse_fork );
@@ -211,6 +213,8 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_metrics_write     mock_sched_metrics_fn
 #define fd_sched_set_poh_params    mock_sched_poh_fn
 #define fd_sched_set_flh_active    mock_sched_flh_fn
+#define fd_sched_set_epoch_end_slot mock_sched_epoch_end_fn
+#define fd_sched_set_parse_defer   mock_sched_parse_defer_fn
 #define fd_sched_task_next_ready   mock_sched_task_next_fn
 #define fd_sched_chain_next        mock_sched_chain_next_fn
 #define fd_sched_fec_pending       mock_sched_fec_pending_fn
@@ -2869,6 +2873,40 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
 
   fd_bank_t * parent  = root;
   ulong       slot    = 1UL;
+
+  /* Lookahead CERT_VERIFY on an unstarted (FD_BANK_STATE_INIT) same-epoch
+     child resolves stakes_bank_idx to its prepared ancestor, pins both
+     banks until completion, and leaves the child in INIT when done. */
+  {
+    fd_bank_t * child = fd_banks_new_bank( ctx->banks, parent->idx, 0L, 0 );
+    FD_TEST( child && child->state==FD_BANK_STATE_INIT );
+    fd_block_footer_cert_t cert[ 1 ];
+    memset( cert, 0, sizeof(cert) );
+    cert_test_sign( cert, parent->f.slot, &parent->f.block_id );
+    ulong p_ref0 = parent->refcnt;
+    ulong c_ref0 = child->refcnt;
+    ulong seq_before = test_stem_seqs[ ctx->exec_out[ 0 ].idx ];
+    replay_cert_publish( ctx, test_stem, child, cert, 1U /* VOTE_TAG_NOTAR */, FD_VOTOR_STRONG_QUORUM_THRESHOLD_NUMER, 0UL );
+    FD_TEST( test_stem_seqs[ ctx->exec_out[ 0 ].idx ]==seq_before+1UL );
+    FD_TEST( parent->refcnt==p_ref0+1UL && child->refcnt==c_ref0+1UL && child->footer_task_cnt==1UL );
+    fd_frag_meta_t const * m = test_stem_mcaches[ ctx->exec_out[ 0 ].idx ] + fd_mcache_line_idx( seq_before, test_stem_depths[ ctx->exec_out[ 0 ].idx ] );
+    fd_execrp_cert_verify_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
+    FD_TEST( msg->bank_idx==child->idx && msg->stakes_bank_idx==parent->idx );
+    fd_bank_t const * stakes_bank = fd_banks_bank_query( ctx->banks, msg->stakes_bank_idx );
+    fd_execrp_task_done_msg_t done[ 1 ];
+    done->bank_idx                     = msg->bank_idx;
+    done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
+    done->cert_verify->err             = !!fd_alpenglow_cert_verify( stakes_bank, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
+    done->cert_verify->has_hm          = !msg->has_hm && !done->cert_verify->err;
+    FD_TEST( !done->cert_verify->err );
+    process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_CERT_VERIFY<<32) | 0UL );
+    FD_TEST( parent->refcnt==p_ref0 && child->refcnt==c_ref0 && !child->footer_task_cnt && child->state==FD_BANK_STATE_INIT );
+    ulong dead_cnt = 0UL;
+    fd_banks_mark_bank_dead( ctx->banks, child->idx, ctx->dead_idxs, &dead_cnt );
+    FD_TEST( dead_cnt==1UL );
+    fd_banks_prune_cancel_info_t cancel[ 1 ];
+    FD_TEST( fd_banks_prune_one_bank( ctx->banks, cancel ) );
+  }
   ulong       hm_cnt  = 0UL;
   ulong       out_idx = ctx->replay_out->idx;
   /* mode 0 two tiles, 1 one tile (one cert inline), 2 no idle tile, 3
@@ -2959,7 +2997,8 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
             hm_cnt++;
           }
           fd_execrp_task_done_msg_t done[1];
-          done->bank_idx         = b->idx;
+          done->bank_idx                     = b->idx;
+          done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
           done->cert_verify->err = !!fd_alpenglow_cert_verify( b, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
           done->cert_verify->has_hm = !msg->has_hm && !done->cert_verify->err;
           FD_TEST( done->cert_verify->err==( bad && k==1UL && !slice_mode ) );
@@ -3039,6 +3078,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
         process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_REWARDS<<32) | t );
       } else {
         fd_execrp_cert_verify_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
+        done->cert_verify->stakes_bank_idx = msg->stakes_bank_idx;
         done->cert_verify->err    = !!fd_alpenglow_cert_verify( b, msg->cert, msg->tag, msg->quorum, msg->shred_version, NULL, msg->has_hm ? &msg->hm : NULL, &done->cert_verify->hm );
         done->cert_verify->has_hm = !msg->has_hm && !done->cert_verify->err;
         FD_TEST( !done->cert_verify->err );

@@ -95,6 +95,7 @@ typedef struct fd_execrp_poh_hash_msg fd_execrp_poh_hash_msg_t;
 
 struct fd_execrp_cert_verify_msg {
   ulong                  bank_idx;
+  ulong                  stakes_bank_idx;
   ulong                  quorum;        /* quorum numerator, 0 for a reward cert */
   uint                   tag;           /* vote tag */
   ushort                 shred_version;
@@ -216,6 +217,7 @@ struct fd_execrp_poh_hash_done_msg {
 typedef struct fd_execrp_poh_hash_done_msg fd_execrp_poh_hash_done_msg_t;
 
 struct fd_execrp_cert_verify_done_msg {
+  ulong          stakes_bank_idx;
   int            err;
   int            has_hm; /* hm is the H(m) the tile hashed, for replay's memo */
   fd_bls_hash_t hm;

@@ -6043,6 +6043,201 @@ run_cross_block_lookahead_case( int abandon_parent ) {
   delete_sched( sched );
 }
 
+/* Deferred FEC parsing stages the buffer on ingest without parsing any
+   transaction synchronously, letting the caller interleave micro-quantum
+   fd_sched_fec_parse calls with task execution. */
+static void
+test_parse_defer( void ) {
+  fd_sched_t * sched = new_sched( 8UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_parse_max( sched, 1UL );
+  fd_sched_set_parse_defer( sched, 1 );
+
+  fd_pubkey_t acct[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) { fd_memset( acct[ i ].uc, (int)(0x80+i), sizeof(fd_pubkey_t) ); }
+  uchar t0[ FD_TXN_MTU ]; ulong t0_sz = build_legacy_test_txn( t0, acct+0, NULL, 0UL, 0x01 );
+  uchar t1[ FD_TXN_MTU ]; ulong t1_sz = build_legacy_test_txn( t1, acct+1, NULL, 0UL, 0x02 );
+  uchar t2[ FD_TXN_MTU ]; ulong t2_sz = build_legacy_test_txn( t2, acct+2, NULL, 0UL, 0x03 );
+  uchar const * txns[ 3 ] = { t0, t1, t2 };
+  ulong         szs [ 3 ] = { t0_sz, t1_sz, t2_sz };
+  uchar encoded[ 8192 ]; ulong sz = encode_lthash_batch( encoded, txns, szs, 3UL );
+
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x71a2b3c4d5e6f708UL );
+  /* Ingest header first and finish it via deferred parse. */
+  uchar hdr[ FD_BLOCK_MARKER_SER_MAX ] __attribute__((aligned(64)));
+  ulong hdr_sz = encode_ag_component( hdr, AG_COMP_HEADER, NULL );
+  fd_store_fec_t store_fec[ 1 ]; fd_memset( store_fec, 0, sizeof(store_fec) );
+  store_fec->data_sz = (uint)hdr_sz; store_fec->shred_sz[ 0 ] = (ushort)hdr_sz;
+  fd_sched_fec_t fec[ 1 ]; fd_memset( fec, 0, sizeof(fec) );
+  fec->bank_idx = 2UL; fec->parent_bank_idx = 1UL;
+  fec->slot = TEST_ROOT_SLOT+1UL; fec->parent_slot = TEST_ROOT_SLOT;
+  fec->is_first_in_block = 1; fec->is_last_in_batch = 1; fec->shred_cnt = 1UL;
+  fec->fec = store_fec; fec->data = hdr;
+  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( fd_sched_fec_pending( sched )==2UL );
+  FD_TEST( fd_sched_fec_parse( sched, fec->alut_ctx ) );
+  FD_TEST( fd_sched_fec_pending( sched )==ULONG_MAX );
+
+  /* Now ingest the 3-txn entry batch: must stay pending until parsed in
+     1-txn quanta. */
+  store_fec->data_sz = (uint)sz; store_fec->shred_sz[ 0 ] = (ushort)sz;
+  fec->is_first_in_block = 0; fec->is_last_in_batch = 1; fec->is_last_in_block = 0;
+  fec->data = encoded;
+  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  FD_TEST( fd_sched_fec_pending( sched )==2UL );
+  ulong parse_steps = 0UL;
+  while( fd_sched_fec_pending( sched )!=ULONG_MAX ) {
+    FD_TEST( fd_sched_fec_parse( sched, fec->alut_ctx ) );
+    parse_steps++;
+  }
+  FD_TEST( parse_steps>=3UL );
+
+  /* Finish footer + alpentick through deferred parse and drain block. */
+  uchar footer[ FD_BLOCK_MARKER_SER_MAX ] __attribute__((aligned(64)));
+  ulong footer_sz = encode_ag_component( footer, AG_COMP_FOOTER, NULL );
+  store_fec->data_sz = (uint)footer_sz; store_fec->shred_sz[ 0 ] = (ushort)footer_sz;
+  fec->data = footer; fec->is_last_in_block = 0;
+  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  while( fd_sched_fec_pending( sched )!=ULONG_MAX ) FD_TEST( fd_sched_fec_parse( sched, fec->alut_ctx ) );
+
+  uchar tick[ sizeof(ulong)+sizeof(fd_microblock_hdr_t) ];
+  fd_microblock_hdr_t const * mhdr = (fd_microblock_hdr_t const *)( encoded+sizeof(ulong) );
+  fd_hash_t h[ 1 ]; memcpy( h, mhdr->hash, sizeof(fd_hash_t) );
+  ulong tick_sz = encode_ag_component( tick, AG_COMP_TICK, h );
+  store_fec->data_sz = (uint)tick_sz; store_fec->shred_sz[ 0 ] = (ushort)tick_sz;
+  fec->data = tick; fec->is_last_in_block = 1;
+  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+  while( fd_sched_fec_pending( sched )!=ULONG_MAX ) FD_TEST( fd_sched_fec_parse( sched, fec->alut_ctx ) );
+
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  lthash_drive( sched, ctx, 1000UL );
+  FD_TEST( ctx->txn_exec_cnt==3UL && ctx->block_end_cnt==1UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+  delete_sched( sched );
+}
+
+/* Cross-block lookahead CERT_VERIFY:
+   mode 0: same-epoch staged child dispatches CERT_VERIFY while parent
+           holds T0, then child hits BLOCK_END with cert_disp_cnt==1 and
+           no further CERT_VERIFY tasks.
+   mode 1: cross-epoch staged child (slot > parent's epoch_end_slot)
+           does NOT dispatch lookahead CERT_VERIFY while parent runs;
+           verifies cert only after child starts.
+   mode 2: child abandoned while its lookahead CERT_VERIFY is in flight
+           (simulating bad cert) drains cleanly.
+   mode 3: parent abandoned while child's lookahead CERT_VERIFY is in
+           flight drains cleanly. */
+static void
+run_cross_block_cert_lookahead_case( int mode ) {
+  fd_sched_t * sched = new_sched( 8UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+
+  fd_pubkey_t acct[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) { fd_memset( acct[ i ].uc, (int)(0x90+i), sizeof(fd_pubkey_t) ); }
+  uchar t0[ FD_TXN_MTU ]; ulong t0_sz = build_legacy_test_txn( t0, acct+0, NULL, 0UL, 0x01 );
+  uchar t1[ FD_TXN_MTU ]; ulong t1_sz = build_legacy_test_txn( t1, acct+1, NULL, 0UL, 0x02 );
+  uchar const * txns2[ 1 ] = { t0 }; ulong szs2[ 1 ] = { t0_sz };
+  uchar const * txns3[ 1 ] = { t1 }; ulong szs3[ 1 ] = { t1_sz };
+  uchar encoded2[ 8192 ]; ulong sz2 = encode_lthash_batch( encoded2, txns2, szs2, 1UL );
+  uchar encoded3[ 8192 ]; ulong sz3 = encode_lthash_batch( encoded3, txns3, szs3, 1UL );
+
+  fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x62a2b3c4d5e6f708UL );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded2, sz2, 1, 1 );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  test_footer_fast_final = 1;
+  ingest_lthash_fec( sched, 3UL, 2UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT+1UL, encoded3, sz3, 1, 1 );
+  test_footer_fast_final = 0;
+  fd_sched_set_poh_params( sched, 3UL, TEST_ROOT_TICK_HEIGHT+1UL, TEST_ROOT_TICK_HEIGHT+2UL, start_poh );
+
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t task[ 1 ];
+  fd_sched_task_t held_t0[ 1 ];
+  fd_sched_task_t held_child_cert[ 1 ];
+  int have_t0 = 0, have_child_cert = 0;
+  ulong child_lookahead_cert_cnt = 0UL;
+
+  FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_BLOCK_START && task->block_start->bank_idx==2UL );
+  fd_sched_set_epoch_end_slot( sched, 2UL, mode==1 ? TEST_ROOT_SLOT+1UL : TEST_ROOT_SLOT+100UL );
+  lthash_drive_task( sched, task, ctx );
+
+  while( fd_sched_task_next_ready( sched, task ) ) {
+    if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
+      FD_TEST( task->txn_exec->bank_idx==2UL && !have_t0 );
+      *held_t0 = *task;
+      have_t0  = 1;
+      continue;
+    }
+    if( task->task_type==FD_SCHED_TT_CERT_VERIFY ) {
+      FD_TEST( task->cert_verify->bank_idx==3UL && task->cert_verify->cert_idx==0UL );
+      FD_TEST( mode!=1 ); /* cross-epoch must not lookahead-verify certs */
+      child_lookahead_cert_cnt++;
+      if( ( mode==2 || mode==3 ) && !have_child_cert ) {
+        *held_child_cert = *task;
+        have_child_cert  = 1;
+        continue;
+      }
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, task->cert_verify->exec_idx, NULL ) );
+      continue;
+    }
+    if( task->task_type==FD_SCHED_TT_BLOCK_START ) {
+      FD_LOG_CRIT(( "child block_start must not fire while parent is active" ));
+    }
+    lthash_drive_task( sched, task, ctx );
+  }
+  FD_TEST( have_t0 );
+  FD_TEST( child_lookahead_cert_cnt==( mode==1 ? 0UL : 1UL ) );
+
+  if( mode==2 ) {
+    FD_TEST( have_child_cert );
+    fd_sched_block_abandon( sched, 3UL, FD_SCHED_ABANDON_INVALID );
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, held_child_cert->cert_verify->exec_idx, NULL ) );
+    lthash_drive_task( sched, held_t0, ctx );
+    lthash_drive( sched, ctx, 1000UL );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    FD_TEST( ctx->txn_exec_cnt==1UL && ctx->block_end_cnt==1UL );
+    FD_TEST( fd_sched_is_drained( sched ) );
+    delete_sched( sched );
+    return;
+  }
+
+  if( mode==3 ) {
+    FD_TEST( have_child_cert );
+    fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, held_child_cert->cert_verify->exec_idx, NULL ) );
+    lthash_drive_task( sched, held_t0, ctx );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+    FD_TEST( !fd_sched_task_next_ready( sched, task ) );
+    FD_TEST( fd_sched_is_drained( sched ) );
+    delete_sched( sched );
+    return;
+  }
+
+  lthash_drive_task( sched, held_t0, ctx );
+  while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+  ulong post_cert_cnt = 0UL;
+  ulong child_end_cert_disp_cnt = ULONG_MAX;
+  while( fd_sched_task_next_ready( sched, task ) ) {
+    if( task->task_type==FD_SCHED_TT_CERT_VERIFY ) {
+      FD_TEST( mode==1 && task->cert_verify->bank_idx==3UL );
+      post_cert_cnt++;
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, task->cert_verify->exec_idx, NULL ) );
+      continue;
+    }
+    if( task->task_type==FD_SCHED_TT_BLOCK_END && task->block_end->bank_idx==3UL ) {
+      child_end_cert_disp_cnt = task->block_end->cert_disp_cnt;
+    }
+    lthash_drive_task( sched, task, ctx );
+    while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+  }
+  FD_TEST( post_cert_cnt==( mode==1 ? 1UL : 0UL ) );
+  FD_TEST( child_end_cert_disp_cnt==1UL );
+  FD_TEST( ctx->txn_exec_cnt==2UL && ctx->block_end_cnt==2UL );
+  FD_TEST( fd_sched_is_drained( sched ) );
+  delete_sched( sched );
+}
+
 static void
 run_cases( void ) {
   run_ag_structure_cases();
@@ -6116,6 +6311,11 @@ run_cases( void ) {
   run_sigverify_abandon_case();
   run_cross_block_lookahead_case( 0 );
   run_cross_block_lookahead_case( 1 );
+  test_parse_defer();
+  run_cross_block_cert_lookahead_case( 0 );
+  run_cross_block_cert_lookahead_case( 1 );
+  run_cross_block_cert_lookahead_case( 2 );
+  run_cross_block_cert_lookahead_case( 3 );
 }
 
 int
