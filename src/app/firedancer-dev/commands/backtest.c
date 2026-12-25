@@ -436,6 +436,7 @@ backtest_topo( config_t * config ) {
   setup_topo_footer_cache( topo, "banks" );
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_execrp_chain( topo, execrp_tile_cnt );
+  setup_topo_exec_early( topo, config );
   if( FD_LIKELY( !disable_snap_loader ) ) {
     FOR(snapin_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "snapin", i ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   }

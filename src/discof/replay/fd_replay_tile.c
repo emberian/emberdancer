@@ -279,6 +279,7 @@ metrics_write( fd_replay_tile_t * ctx ) {
   }
 
   FD_MHIST_COPY( REPLAY, STORE_QUERY_DURATION_NANOS,     ctx->metrics.store_query_work        );
+  FD_MCNT_SET( REPLAY, EARLY_RUN_WAIT_DURATION_NANOS, ctx->metrics.early_wait_ticks );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_QUERIED,              ctx->metrics.store_query_cnt         );
   FD_MCNT_SET  ( REPLAY, STORE_FEC_QUERY_MISSED,        ctx->metrics.store_query_missing_cnt );
   FD_MCNT_SET  ( REPLAY, FEC_PARSE_SLICED,              ctx->metrics.fec_parse_sliced_cnt );
@@ -781,6 +782,23 @@ task_timing_done( fd_replay_tile_t * ctx,
   ctx->task_rec[ tslot*FD_REPLAY_TASK_TIMING_MAX+pending->task_idx ].done_ticks = fd_tickcount();
 }
 
+/* Leaves a transaction for early runs, as fd_sched_set_parsed's function */
+static void
+early_parsed( void *             early,
+              ulong              bank_idx,
+              ulong              index_in_slot,
+              fd_txn_p_t const * txn,
+              int                resolved ) {
+  fd_exec_early_publish( early, bank_idx, index_in_slot, txn, resolved );
+}
+
+/* Ends early runs of the bank's block: it changes or goes away now */
+static inline void
+early_close( fd_replay_tile_t * ctx,
+             ulong              bank_idx ) {
+  if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close( ctx->early, bank_idx );
+}
+
 static void
 replay_block_start( fd_replay_tile_t * ctx,
                     ulong              bank_idx,
@@ -857,6 +875,7 @@ replay_block_start( fd_replay_tile_t * ctx,
   bank->f.tick_height = bank->f.max_tick_height - 1UL;
   fd_sched_set_poh_params( ctx->sched, bank->idx, bank->f.tick_height, bank->f.max_tick_height, &parent_bank->f.poh );
   fd_sched_set_flh_active( ctx->sched, bank->idx, FD_FEATURE_ACTIVE_BANK( bank, alpenglow_fast_leader_handover ) );
+  if( FD_LIKELY( ctx->early && !lthash_inband ) ) fd_exec_early_open( ctx->early, bank_idx, bank->bank_seq );
 
   FD_LOG_DEBUG(( "replay_block_start: bank_idx=%lu slot=%lu parent_bank_idx=%lu", bank_idx, slot, parent_bank_idx ));
 }
@@ -3167,6 +3186,7 @@ dispatch_task( fd_replay_tile_t *  ctx,
       fd_replay_out_link_t *     exec_out = &ctx->exec_out[ exec->exec_idx ];
       fd_execrp_txn_exec_msg_t * exec_msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
       exec_msg->bank_idx = exec->bank_idx;
+      if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, exec->exec_idx );
       fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32) | exec->exec_idx, exec_out->chunk, sizeof(*exec_msg), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
       exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*exec_msg), exec_out->chunk0, exec_out->wmark );
       break;
@@ -3292,6 +3312,7 @@ mark_bank_dead( fd_replay_tile_t *        ctx,
   for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
     fd_block_id_ele_t * ele = &ctx->block_id_arr[ dead_idxs[ i ] ];
     fd_bank_t *         bank = fd_banks_bank_query( ctx->banks, dead_idxs[ i ] );
+    early_close( ctx, dead_idxs[ i ] );
     timing_slot_release( ctx, dead_idxs[ i ] );
     int dr = abandoned                 ? FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD
            : dead_idxs[ i ]==bank_idx  ? dead_reason
@@ -3329,6 +3350,7 @@ try_replay( fd_replay_tile_t *  ctx,
     case FD_SCHED_TT_BLOCK_END: {
       fd_bank_t * bank = fd_banks_bank_query( ctx->banks, task->block_end->bank_idx );
       int dead = 0;
+      early_close( ctx, bank->idx );
       if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, task->block_end->cert_disp_cnt );
       fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL );
       if( FD_UNLIKELY( dead ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
@@ -3806,6 +3828,7 @@ try_prune_sched( fd_replay_tile_t * ctx ) {
                                FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD,
                                FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_EVICTED );
     }
+    early_close( ctx, bank_idx );
     bank->refcnt--;
     FD_LOG_DEBUG(( "bank (idx=%lu) refcnt decremented to %lu for sched", bank->idx, bank->refcnt ));
     pruned = 1;
@@ -5437,6 +5460,13 @@ unprivileged_init( fd_topo_t const *      topo,
   /* What follows account writes one by one needs every transaction to go
      through the ordinary executor, and gets them one by one. */
   int   one_by_one     = ctx->capture_ctx || ctx->report_runtime_diffs || ctx->dump_proto_ctx;
+  ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );
+  ctx->early = NULL;
+  if( FD_LIKELY( early_obj_id!=ULONG_MAX && !ctx->capture_ctx && !ctx->report_runtime_diffs && !ctx->dump_proto_ctx ) ) {
+    FD_TEST( (ctx->early = fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) )) );
+    fd_sched_set_parsed( ctx->sched, early_parsed, ctx->early );
+    fd_sched_set_avoid ( ctx->sched, fd_exec_early_running( ctx->early ) );
+  }
   ulong fission_obj_id = fd_pod_query_ulong( topo->props, "fission", ULONG_MAX );
   ctx->fission = NULL;
   if( FD_LIKELY( !one_by_one ) ) fd_sched_set_chain_ahead( ctx->sched, REPLAY_CHAIN_AHEAD );

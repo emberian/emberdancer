@@ -710,6 +710,9 @@ struct fd_sched {
   fd_rdisp_chain_t          chain_scratch[ 1 ];
   fd_sched_chain_class_fn_t chain_class;
   void *                    chain_ctx;
+  fd_sched_parsed_fn_t      parsed;
+  void *                    parsed_ctx;
+  ulong const *             avoid;
   txn_bitset_t          exec_done_set[ txn_bitset_word_cnt ];      /* Indexed by txn_idx. */
   txn_bitset_t          sigverify_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
   txn_bitset_t          poh_mixin_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
@@ -1174,6 +1177,14 @@ print_all( fd_sched_t * sched, fd_sched_block_t * block ) {
   print_metrics( sched );
   print_sched( sched );
   print_block_and_parent( sched, block );
+}
+
+/* The idle tile of the set for a task, see fd_sched_set_avoid */
+static inline int
+pick_tile( fd_sched_t const * sched,
+           ulong              ready ) {
+  ulong good = sched->avoid ? ready & ~FD_VOLATILE_CONST( *sched->avoid ) : ready;
+  return fd_ulong_find_lsb( good ? good : ready );
 }
 
 /* How many idle exec tiles a poll leaves free for the critical path
@@ -2345,6 +2356,9 @@ fd_sched_new( void *     mem,
   sched->chain_look             = 0UL;
   sched->chain_ahead            = 0UL;
   memset( sched->chain, 0, sizeof(sched->chain) );
+  sched->parsed                 = NULL;
+  sched->parsed_ctx             = NULL;
+  sched->avoid                  = NULL;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   memset( sched->signer, 0, sizeof(sched->signer) );
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;
@@ -3049,7 +3063,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
 
   /* Transactions, PoH and sigverify take the lowest idle tile.  LtHash
      batches take the highest. */
-  ulong exec_tile_idx0 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)fd_ulong_find_lsb( exec_fully_ready_bitset ), ULONG_MAX );
+  ulong exec_tile_idx0 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)pick_tile( sched, exec_fully_ready_bitset ), ULONG_MAX );
   ulong exec_tile_idx1 = fd_ulong_if( !!exec_fully_ready_bitset, (ulong)fd_ulong_find_msb( exec_fully_ready_bitset ), ULONG_MAX );
   ulong idle_cnt       = (ulong)fd_ulong_popcnt( exec_fully_ready_bitset );
 
@@ -3169,7 +3183,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
       ulong poh_hashing_queued_cnt = block->mblk_cnt-block->poh_mblk_in_flight_cnt-block->poh_hashing_done_cnt;
       int   poh_threshold = reserve;
       if( FD_LIKELY( poh_hashing_queued_cnt>0UL && fd_ulong_popcnt( poh_ready_bitset )>poh_threshold ) ) {
-        dispatch_poh( sched, block, bank_idx, fd_ulong_find_lsb( poh_ready_bitset ), out );
+        dispatch_poh( sched, block, bank_idx, pick_tile( sched, poh_ready_bitset ), out );
         sched->next_ready_last_tick     = fd_tickcount();
         sched->next_ready_last_bank_idx = bank_idx;
         return 1UL;
@@ -3180,7 +3194,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
       ulong sigverify_ready_bitset = exec_fully_ready_bitset;
       ulong sigverify_queued_cnt = block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt;
       if( FD_LIKELY( sigverify_queued_cnt>0UL && fd_ulong_popcnt( sigverify_ready_bitset )>reserve ) ) {
-        if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, fd_ulong_find_lsb( sigverify_ready_bitset ), out ) ) ) {
+        if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile( sched, sigverify_ready_bitset ), out ) ) ) {
           sched->next_ready_last_tick     = fd_tickcount();
           sched->next_ready_last_bank_idx = bank_idx;
           return 1UL;
@@ -3285,7 +3299,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   ulong poh_hashing_queued_cnt = block->mblk_cnt-block->poh_mblk_in_flight_cnt-block->poh_hashing_done_cnt;
   int   poh_threshold = reserve;
   if( FD_LIKELY( poh_hashing_queued_cnt>0UL && fd_ulong_popcnt( poh_ready_bitset )>poh_threshold ) ) {
-    dispatch_poh( sched, block, bank_idx, fd_ulong_find_lsb( poh_ready_bitset ), out );
+    dispatch_poh( sched, block, bank_idx, pick_tile( sched, poh_ready_bitset ), out );
     sched->next_ready_last_tick     = fd_tickcount();
     sched->next_ready_last_bank_idx = bank_idx;
     return 1UL;
@@ -3295,7 +3309,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   ulong sigverify_ready_bitset = exec_fully_ready_bitset;
   ulong sigverify_queued_cnt = block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt;
   if( FD_LIKELY( sigverify_queued_cnt>0UL && fd_ulong_popcnt( sigverify_ready_bitset )>reserve ) ) {
-    if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, fd_ulong_find_lsb( sigverify_ready_bitset ), out ) ) ) {
+    if( FD_LIKELY( dispatch_sigverify( sched, block, bank_idx, pick_tile( sched, sigverify_ready_bitset ), out ) ) ) {
       sched->next_ready_last_tick     = fd_tickcount();
       sched->next_ready_last_bank_idx = bank_idx;
       return 1UL;
@@ -4036,6 +4050,22 @@ fd_sched_set_chain_ahead( fd_sched_t * sched, ulong ahead ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( ahead<FD_SCHED_CHAIN_MAX );
   sched->chain_ahead = ahead;
+}
+
+void
+fd_sched_set_avoid( fd_sched_t *  sched,
+                    ulong const * avoid ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->avoid = avoid;
+}
+
+void
+fd_sched_set_parsed( fd_sched_t *         sched,
+                     fd_sched_parsed_fn_t parsed,
+                     void *               ctx ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->parsed     = parsed;
+  sched->parsed_ctx = ctx;
 }
 
 void
@@ -4896,6 +4926,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
   fd_memcpy( txn_p->payload, payload, pay_sz );
   fd_memcpy( TXN(txn_p),     txn,     txn_sz );
+  if( FD_LIKELY( sched->parsed ) ) sched->parsed( sched->parsed_ctx, bank_idx, block->txn_parsed_cnt, txn_p, !serializing );
   sigverify_queue_push( sched, block, (uint)txn_idx );
   txn_bitset_remove( sched->exec_done_set, txn_idx );
   txn_bitset_remove( sched->sigverify_done_set, txn_idx );

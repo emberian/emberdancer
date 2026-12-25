@@ -58,6 +58,13 @@ fd_topo_obj_t *
 setup_topo_execrp_chain( fd_topo_t * topo,
                          ulong       execrp_tile_cnt );
 
+/* setup_topo_exec_early adds the memory in which the replay tile leaves
+   transactions that execrp tiles can run before their turn, and these
+   leave the results (fd_exec_early.h).  The tiles must exist already. */
+fd_topo_obj_t *
+setup_topo_exec_early( fd_topo_t *         topo,
+                       fd_config_t const * config );
+
 /* Smallest program_cache_size that setup_topo_progcache accepts: a huge-page
    multiple that is locked exactly.  0 if txn_max is invalid. */
 ulong

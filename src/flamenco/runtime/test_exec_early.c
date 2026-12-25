@@ -1,0 +1,380 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Tests of fd_exec_early in one thread: tile 0 has the turns, tile 1 runs
+   ahead, and what they do between two steps of each other is chosen
+   here.  The outcome is held against the runtime alone, on another fork. */
+#define _GNU_SOURCE
+#include "fd_exec_early.c"
+#include "tests/fd_svm_mini.h"
+#include "../../ballet/txn/fd_txn_build.h"
+#include "program/fd_system_program.h"
+
+#define FUNDS (10000000000UL)
+#define ACCTS (8UL)
+#define TXNS  (64UL)
+
+static fd_svm_mini_t *        g_mini;
+static fd_exec_early_t *      g_early[ 3 ];       /* by mode */
+static fd_exec_early_tile_t * g_tile [ 3 ][ 2 ];
+static fd_txn_out_t           g_out;
+static fd_txn_p_t             g_txn[ TXNS ];
+
+static fd_pubkey_t
+key_of( ulong i ) {
+  fd_pubkey_t k; memset( &k, 0, sizeof(k) );
+  k.ul[ 0 ] = 0x4242UL; k.ul[ 1 ] = i+1UL;
+  return k;
+}
+
+/* A transfer.  If loader is set it names the upgradeable loader as well. */
+static void
+transfer( fd_txn_p_t *      out,
+          fd_hash_t const * blockhash,
+          ulong             from,
+          ulong             to,
+          ulong             lamports,
+          int               loader ) {
+  fd_system_program_instruction_t instr = { .discriminant = FD_SYSTEM_PROGRAM_INSTR_TRANSFER, .inner.transfer = lamports };
+  uchar data[ 16 ];
+  ulong data_sz = 0UL;
+  FD_TEST( !fd_system_program_instruction_encode( &instr, data, sizeof(data), &data_sz ) );
+  fd_pubkey_t a = key_of( from ), b = key_of( to );
+  fd_txn_builder_t builder[ 1 ];
+  FD_TEST( fd_txn_builder_new( builder, 2UL ) );
+  FD_TEST( fd_txn_builder_fee_payer_set( builder, &a ) );
+  fd_txn_builder_blockhash_set( builder, blockhash );
+  FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_system_program_id, data, data_sz ) );
+  FD_TEST( fd_txn_builder_instr_account_push( builder, &a, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+  FD_TEST( fd_txn_builder_instr_account_push( builder, &b, FD_TXN_ACCT_CAT_WRITABLE ) );
+  if( loader ) FD_TEST( fd_txn_builder_instr_account_push( builder, &fd_solana_bpf_loader_upgradeable_program_id, 0U ) );
+  fd_txn_builder_instr_close( builder );
+  memset( out, 0, sizeof(fd_txn_p_t) );
+  FD_TEST( fd_txn_build_p( builder, out ) );
+  fd_txn_builder_delete( builder );
+}
+
+static ulong
+balance( fd_bank_t const * bank,
+         ulong             i ) {
+  fd_pubkey_t k = key_of( i );
+  return fd_accdb_lamports( g_mini->runtime->accdb, bank->accdb_fork_id, k.uc );
+}
+
+/* A block with funded accounts [0,ACCTS), and a blockhash for it */
+static fd_bank_t *
+bank_new( ulong       root_idx,
+          ulong       slot,
+          fd_hash_t * blockhash ) {
+  fd_bank_t * bank = fd_svm_mini_bank( g_mini, fd_svm_mini_attach_child( g_mini, root_idx, slot ) );
+  bank->lthash_mode = FD_BANK_LTHASH_MODE_OOB_SKIP;
+  fd_hash_t const * last = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
+  FD_TEST( last );
+  *blockhash = *last;
+  return bank;
+}
+
+static ulong
+reset( void ) {
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  ulong root_idx = fd_svm_mini_reset( g_mini, params );
+  for( ulong i=0UL; i<ACCTS; i++ ) { fd_pubkey_t k = key_of( i ); fd_svm_mini_add_lamports_rooted( g_mini, &k, FUNDS ); }
+  g_mini->runtime->status_cache = NULL;
+  return root_idx;
+}
+
+/* The turn of transaction i, with or without early runs.  Returns
+   whether an early result was taken. */
+static int
+turn( fd_exec_early_tile_t * tile,
+      fd_bank_t *            bank,
+      ulong                  i ) {
+  fd_txn_in_t in = { .txn = &g_txn[ i ], .index_in_slot = i };
+  int took = 0;
+  g_out.err.is_committable = 1;
+  if( tile ) took = fd_exec_early_execute( tile, g_mini->runtime, bank, &in, &g_out );
+  else       fd_runtime_prepare_and_execute_txn( g_mini->runtime, bank, &in, &g_out );
+  FD_TEST( g_out.err.is_committable );
+  fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
+  if( tile ) fd_exec_early_committed( tile );
+  return took;
+}
+
+static int
+poll( fd_exec_early_tile_t * tile ) {
+  return fd_exec_early_poll( tile, g_mini->runtime, g_mini->banks, &g_out );
+}
+
+static void
+same_state( fd_bank_t const * a,
+            fd_bank_t const * b ) {
+  for( ulong i=0UL; i<2UL*ACCTS; i++ ) FD_TEST( balance( a, i )==balance( b, i ) );
+  FD_TEST( a->f.txn_count      ==b->f.txn_count       && a->f.failed_txn_count==b->f.failed_txn_count );
+  FD_TEST( a->f.execution_fees ==b->f.execution_fees  && a->f.priority_fees   ==b->f.priority_fees    );
+  FD_TEST( a->f.signature_count==b->f.signature_count && a->f.total_compute_units_used==b->f.total_compute_units_used );
+}
+
+/* What each kind of transaction finds at its turn */
+static void
+test_turns( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL,         1000000UL,  0 );
+  transfer( &g_txn[ 1 ], &bh, 2UL, 1UL,         2000000UL,  0 ); /* its recipient changes */
+  transfer( &g_txn[ 2 ], &bh, 3UL, 4UL,         3000000UL,  0 ); /* nothing of it does */
+  transfer( &g_txn[ 3 ], &bh, 0UL, 5UL,         4000000UL,  0 ); /* its payer changes */
+  transfer( &g_txn[ 4 ], &bh, 6UL, ACCTS,       5000000UL,  0 ); /* the recipient is not there */
+  transfer( &g_txn[ 5 ], &bh, 7UL, ACCTS,       6000000UL,  0 ); /* and then it is */
+  transfer( &g_txn[ 6 ], &bh, 2UL, 3UL,         2UL*FUNDS,  0 ); /* fails, and pays */
+  transfer( &g_txn[ 7 ], &bh, 3UL, 4UL,         1000000UL,  1 ); /* names a loader */
+  transfer( &g_txn[ 8 ], &bh, 5UL, 4UL,         1000000UL,  0 ); /* lookup tables did not resolve */
+  transfer( &g_txn[ 9 ], &bh, 6UL, 4UL,         1000000UL,  0 ); /* parsed late */
+
+  fd_exec_early_metrics_t const m0 = T->metrics, h0 = H->metrics;
+  FD_TEST( !poll( H ) ); /* no block is open */
+  for( ulong i=0UL; i<9UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i!=8UL );
+  FD_TEST( !poll( H ) );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  ulong runs = 0UL;
+  while( poll( H ) ) runs++;
+  FD_TEST( runs==8UL );
+  FD_TEST( H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ]-h0.run[ FD_EXEC_EARLY_RUN_KEPT ]==7UL && H->metrics.run[ FD_EXEC_EARLY_RUN_LOADER ]-h0.run[ FD_EXEC_EARLY_RUN_LOADER ]==1UL );
+  for( ulong i=0UL; i<2UL*ACCTS; i++ ) FD_TEST( balance( bank, i )==( i<ACCTS ? FUNDS : 0UL ) ); /* early runs change nothing */
+  FD_TEST( !bank->f.txn_count );
+  fd_exec_early_publish( early, bank->idx, 9UL, &g_txn[ 9 ], 1 );
+
+  static int const want[ 10 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN,
+                                  FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_NONE };
+  for( ulong i=0UL; i<10UL; i++ ) {
+    ulong before[ FD_EXEC_EARLY_TURN_CNT ];
+    memcpy( before, T->metrics.turn, sizeof(before) );
+    int took = turn( T, bank, i );
+    FD_TEST( took==( want[ i ]==FD_EXEC_EARLY_TURN_TAKEN ) );
+    for( int k=0; k<FD_EXEC_EARLY_TURN_CNT; k++ ) {
+      /* 6: its payer changed, and 3, which it pays, as well */
+      int w = i==6UL ? FD_EXEC_EARLY_TURN_STALE : want[ i ];
+      FD_TEST( T->metrics.turn[ k ]-before[ k ]==(ulong)( k==w ) );
+    }
+    turn( NULL, ref, i );
+  }
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]-m0.turn[ FD_EXEC_EARLY_TURN_TAKEN ]==3UL );
+  same_state( bank, ref );
+  FD_TEST( !poll( H ) ); /* nothing is left */
+  fd_exec_early_close( early, bank->idx );
+  fd_exec_early_close( early, bank->idx ); /* twice is once */
+  FD_TEST( !poll( H ) );
+}
+
+/* A result found stale is made again before its turn, and holds then */
+static void
+test_again( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, 0UL, 1UL, 1000000UL+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  ulong again = H->metrics.again;
+  for( ulong i=0UL; i<16UL; i++ ) {
+    while( poll( H ) ) {}
+    FD_TEST( turn( T, bank, i ) );
+    turn( NULL, ref, i );
+  }
+  FD_TEST( H->metrics.again-again==15UL*16UL/2UL ); /* all that are left, after each */
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* The turn comes while the run is under way: poll's steps by hand */
+static void
+test_late( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+  FD_TEST( !find_new( b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN );
+  FD_TEST( find_new( b )==ULONG_MAX );
+  ulong before = T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ];
+  FD_TEST( !turn( T, bank, 0UL ) );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ]==before+1UL && b->ent[ 0 ].state==ENT_TURN );
+  FD_TEST( !poll( H ) );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* A tile that is given a transaction gives up its run, and only that */
+static void
+test_stop( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+
+  fd_exec_early_stop( early, 1UL ); /* not in a run */
+  FD_TEST( !H->shm->stop );
+  fd_txn_in_t in = { .txn = &g_txn[ 0 ], .index_in_slot = 0UL };
+  int why;
+  early->running = 2UL;
+  fd_exec_early_stop( early, 1UL );
+  FD_TEST( H->shm->stop && !T->shm->stop );
+  FD_TEST( early_run( H, g_mini->runtime, bank, &in, &g_out, &why )==ULONG_MAX && why==FD_EXEC_EARLY_RUN_STOPPED );
+  early->running = 0UL;
+  FD_TEST( balance( bank, 0UL )==FUNDS && !g_out.accounts.is_setup );
+
+  FD_TEST( poll( H ) ); /* the next run is not stopped by that */
+  FD_TEST( turn( T, bank, 0UL ) );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* Random transfers.  Between two turns the other tile gets to do a
+   random amount of work. */
+static void
+test_random( fd_rng_t * rng,
+             int        mode ) {
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  ulong taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ], n = 0UL;
+  for( ulong rep=0UL; rep<20UL; rep++ ) {
+    ulong       root = reset();
+    fd_hash_t   bh;
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    for( ulong i=0UL; i<TXNS; i++ ) {
+      ulong from = fd_rng_ulong_roll( rng, ACCTS );
+      ulong to   = ( from+1UL+fd_rng_ulong_roll( rng, 2UL*ACCTS-1UL ) )%( 2UL*ACCTS );
+      transfer( &g_txn[ i ], &bh, from, to, fd_rng_uint_roll( rng, 4U ) ? 1000000UL+i : FUNDS+i, 0 );
+    }
+    ulong published = 0UL;
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    for( ulong i=0UL; i<TXNS; i++ ) {
+      while( published<TXNS && ( published<=i || fd_rng_uint_roll( rng, 3U ) ) ) { fd_exec_early_publish( early, bank->idx, published, &g_txn[ published ], 1 ); published++; }
+      for( ulong k=fd_rng_ulong_roll( rng, 6UL ); k; k-- ) poll( H );
+      fd_txn_in_t in = { .txn = &g_txn[ i ], .index_in_slot = i };
+      g_out.err.is_committable = 1;
+      fd_runtime_prepare_and_execute_txn( g_mini->runtime, ref, &in, &g_out );
+      if( !g_out.err.is_committable ) { fd_runtime_cancel_txn( g_mini->runtime, ref, &in, &g_out ); break; } /* a payer without funds ends the block */
+      fd_runtime_commit_txn( g_mini->runtime, ref, &in, &g_out );
+      turn( T, bank, i );
+      n++;
+    }
+    same_state( bank, ref );
+    fd_exec_early_close( early, bank->idx );
+  }
+  taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]-taken;
+  FD_LOG_NOTICE(( "mode %d: %lu of %lu transactions had an early result that held", mode, taken, n ));
+  FD_TEST( mode==FD_EXEC_EARLY_SELF ? taken==n : taken && taken<n );
+}
+
+/* A result that is not what the turn gives stops verify mode */
+static void
+test_differs( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  FD_TEST( poll( H ) );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+  FD_TEST( ENT_ST( b->ent[ 0 ].state )==ENT_DONE );
+  early_out_t *   r  = (early_out_t *)( H->shm->mem+H->shm->res[ ENT_ID( b->ent[ 0 ].state )%RES_MAX ].off%RES_MEM_SZ );
+  early_store_t * st = (early_store_t *)( (uchar *)r+r->store_off );
+
+  fd_txn_in_t in = { .txn = &g_txn[ 0 ], .index_in_slot = 0UL };
+  g_out.err.is_committable = 1;
+  fd_runtime_prepare_and_execute_txn( g_mini->runtime, bank, &in, &g_out );
+  FD_TEST( !result_differs( r, &g_out ) );
+# define DIFFERS( field ) do { (field)++; FD_TEST( result_differs( r, &g_out ) ); (field)--; } while(0)
+  DIFFERS( st[ 0 ].lamports );
+  DIFFERS( st[ 1 ].lamports );
+  DIFFERS( st[ 1 ].owner[ 7 ] );
+  DIFFERS( st[ 1 ].data_len );
+  DIFFERS( st[ 1 ].idx );
+  DIFFERS( r->store_cnt );
+  DIFFERS( r->details.execution_fee );
+  DIFFERS( r->details.loaded_accounts_data_size );
+  DIFFERS( r->details.compute_budget.compute_meter );
+  DIFFERS( r->err.txn_err );
+  DIFFERS( r->is_writable[ 2 ] );
+# undef DIFFERS
+  FD_TEST( !result_differs( r, &g_out ) );
+  fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* More blocks than there is room for, and blocks that never open */
+static void
+test_blocks( void ) {
+  ulong             root  = reset();
+  fd_exec_early_t * early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_hash_t         bh;
+  fd_bank_t *       bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  for( ulong k=0UL; k<FD_EXEC_EARLY_BLOCK_MAX+2UL; k++ ) fd_exec_early_publish( early, 1000UL+k, 0UL, &g_txn[ 0 ], 1 );
+  FD_TEST( !block_query( early, 1000UL+FD_EXEC_EARLY_BLOCK_MAX ) );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq ); /* no room: runs as ever */
+  FD_TEST( !early->open && !poll( g_tile[ FD_EXEC_EARLY_ON ][ 1 ] ) );
+  FD_TEST( !turn( g_tile[ FD_EXEC_EARLY_ON ][ 0 ], bank, 0UL ) );
+  fd_exec_early_close( early, bank->idx );
+  for( ulong k=0UL; k<FD_EXEC_EARLY_BLOCK_MAX+2UL; k++ ) fd_exec_early_close( early, 1000UL+k );
+  for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) FD_TEST( early->block[ i ].bank_idx==ULONG_MAX );
+
+  /* One whose first transaction found no room does not start in the middle */
+  fd_exec_early_publish( early, 7UL, 1UL, &g_txn[ 0 ], 1 );
+  FD_TEST( !block_query( early, 7UL ) );
+}
+
+int
+main( int     argc,
+      char ** argv ) {
+  fd_svm_mini_limits_t limits[ 1 ];
+  fd_svm_mini_limits_default( limits );
+  limits->max_live_slots   = 8UL;
+  limits->max_txn_per_slot = 2UL*TXNS;
+  g_mini = fd_svm_test_boot( &argc, &argv, limits );
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1U, 0UL ) );
+
+  FD_TEST( !fd_exec_early_footprint( 0UL ) && !fd_exec_early_footprint( FD_EXEC_EARLY_TILE_MAX+1UL ) );
+  for( int mode=0; mode<3; mode++ ) {
+    void * mem = mmap( NULL, fd_exec_early_footprint( 2UL ), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
+    FD_TEST( mem!=MAP_FAILED && !fd_exec_early_join( mem ) );
+    FD_TEST( (g_early[ mode ] = fd_exec_early_join( fd_exec_early_new( mem, 2UL, mode ) )) );
+    for( ulong t=0UL; t<2UL; t++ ) FD_TEST( (g_tile[ mode ][ t ] = fd_exec_early_tile_new( g_early[ mode ], t )) );
+    FD_TEST( !fd_exec_early_tile_new( g_early[ mode ], 2UL ) );
+  }
+
+  test_turns();
+  test_again();
+  test_late();
+  test_stop();
+  test_differs();
+  test_blocks();
+  for( int mode=0; mode<3; mode++ ) test_random( rng, mode );
+
+  FD_LOG_NOTICE(( "pass" ));
+  fd_svm_test_halt( g_mini );
+  return 0;
+}

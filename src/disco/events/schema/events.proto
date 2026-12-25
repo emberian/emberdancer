@@ -6836,6 +6836,42 @@ message MetricsIpechoRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Transactions whose turn came, by what they found of an early run
+message MetricsExecrpEarlyTurnProcessed {
+  // Committed from an early result
+  uint64 taken = 1;
+  // No early run had begun
+  uint64 none = 2;
+  // An early run was under way
+  uint64 running = 3;
+  // Early runs had ended without a result to take
+  uint64 refused = 4;
+  // Only the fee payer had changed since the early run
+  uint64 stale_payer = 5;
+  // Another account had changed since the early run
+  uint64 stale = 6;
+}
+
+// Runs of transactions before their turn, by what became of them
+message MetricsExecrpEarlyRunCompleted {
+  // A result was kept for the turn
+  uint64 kept = 1;
+  // The turn came before the run was over
+  uint64 late = 2;
+  // Names a program loader, or a program that this block changed
+  uint64 loader = 3;
+  // Address lookup tables did not resolve
+  uint64 lookup = 4;
+  // Accounts were too large to copy or being written
+  uint64 copy = 5;
+  // Would not have gone into the block at the time
+  uint64 uncommittable = 6;
+  // No room for the result
+  uint64 full = 7;
+  // Given up because the tile was sent a transaction whose turn had come
+  uint64 stopped = 8;
+}
+
 // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
 message MetricsExecrpAccdbCacheLineReclaimed {
   // 0-128 B
@@ -12138,10 +12174,12 @@ message MetricsReplay {
   MetricsReplayAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 169;
   // Cache lines freed because a commit moved their account to another line
   uint64 accdb_cache_line_orphaned = 170;
+  // Time spent at the end of blocks waiting for execution tiles to finish early runs
+  uint64 early_run_wait_duration_nanos = 171;
   // Times a FEC set was parsed a few microseconds further
-  uint64 fec_parse_sliced = 453169500;
+  uint64 fec_parse_sliced = 172;
   // Times parsing a FEC set stopped because an execrp tile had reported a task
-  uint64 fec_parse_yielded = 272404438;
+  uint64 fec_parse_yielded = 173;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
@@ -13647,6 +13685,20 @@ message MetricsExecrp {
   MetricsExecrpAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 81;
   // Cache lines freed because a commit moved their account to another line
   uint64 accdb_cache_line_orphaned = 82;
+  // Runs of transactions before their turn, by what became of them
+  MetricsExecrpEarlyRunCompleted early_run_completed = 83;
+  // Transactions whose turn came, by what they found of an early run
+  MetricsExecrpEarlyTurnProcessed early_turn_processed = 84;
+  // Early runs that replaced a result found stale before its turn
+  uint64 early_run_repeated = 85;
+  // Time spent running transactions before their turn
+  uint64 early_run_duration_nanos = 86;
+  // Time spent looking for transactions to run early and whether results still hold
+  uint64 early_check_duration_nanos = 87;
+  // Account data copied for early runs
+  uint64 early_copied_bytes = 88;
+  // Account data in the results of early runs
+  uint64 early_retained_bytes = 89;
 }
 
 // Metrics of one votor tile instance, one row per sweep

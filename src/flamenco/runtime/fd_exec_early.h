@@ -1,0 +1,221 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#ifndef HEADER_fd_src_flamenco_runtime_fd_exec_early_h
+#define HEADER_fd_src_flamenco_runtime_fd_exec_early_h
+
+/* fd_exec_early runs transactions of a block before their turn.
+
+   Most of a block's time is one long chain of transactions that wait
+   for each other because they lock the same accounts, although most of
+   them leave these accounts as they were.  While one execution tile
+   walks the chain, the others would be idle.  They run the coming
+   transactions ahead, on whatever is in the accounts database, and keep
+   what came out with the names of all account versions they read
+   (fd_accdb_names).  When the turn of a transaction comes, its tile
+   looks whether all of these names are still in place.  If so, the
+   result is what executing it now would give, and only has to be
+   committed.  If not, the transaction is executed as ever.
+
+   An early run changes nothing but its own memory: not the bank, not
+   the accounts database, not the order in which the scheduler hands out
+   transactions.  A wrong or late one costs idle time.
+
+   What an execution reads, and why its result holds at the turn:
+
+     accounts the transaction   named.  A version that this block has
+     names                      written is copied (fd_accdb_read_named),
+                                since its writer may rewrite it in
+                                place.  Any other is what the parent's
+                                fork sees too, and is acquired there.
+     programdata of programs    read from the parent's fork.  What has
+     it names                   become of it in this block is asked too,
+                                so it is named, and a run that finds a
+                                version of this block is not kept.
+     lookup tables              read from the parent's fork, as always
+     sysvars                    the tile's sysvar cache of the bank,
+                                filled at the start of the block
+     slot, features, rent,      fields of the bank that are set at the
+     fees, epoch stakes,        start of the block and not written until
+     blockhash queue            its last transaction is done
+     status cache               asked again at the turn
+     program cache, native      hold only what follows from the bytes of
+     code, address cache        a program or a seed
+     block cost limits          tested at commit, as always
+
+   Transactions that name a program loader are never run early.
+
+   fd_exec_early_t is memory that the replay tile and all execution
+   tiles share.  The replay tile leaves the transactions of a block
+   there as it parses them, and says which block is being executed.
+   Idle execution tiles take work from it on their own: the scheduler
+   has no part in this, and no message is sent. */
+
+#include "fd_runtime.h"
+#include "fd_bank.h"
+
+#define FD_EXEC_EARLY_ALIGN     (4096UL)
+#define FD_EXEC_EARLY_TILE_MAX  (64UL)
+
+/* Blocks whose transactions can be held at a time, and transactions of
+   each.  Those of further blocks, and further ones of a block, are not
+   run early. */
+#define FD_EXEC_EARLY_BLOCK_MAX (16UL)
+#define FD_EXEC_EARLY_TXN_MAX   (4096UL)
+
+/* How many of the transactions whose turn has not come, from the first
+   one in the block, are looked at for an early run. */
+#define FD_EXEC_EARLY_WINDOW    (64UL)
+
+/* FD_EXEC_EARLY_VERIFY: whenever a result is taken, execute the
+   transaction as well, compare, and stop at a difference.
+   FD_EXEC_EARLY_SELF: run every transaction early in its own turn, just
+   before, and take the result.  Tests the run and the commit from its
+   result on all transactions, without any concurrency. */
+#define FD_EXEC_EARLY_ON     (0)
+#define FD_EXEC_EARLY_VERIFY (1)
+#define FD_EXEC_EARLY_SELF   (2)
+
+/* What became of early runs */
+#define FD_EXEC_EARLY_RUN_KEPT          (0) /* there is a result */
+#define FD_EXEC_EARLY_RUN_LATE          (1) /* the turn came first */
+#define FD_EXEC_EARLY_RUN_LOADER        (2) /* names a loader, or a program this block changed */
+#define FD_EXEC_EARLY_RUN_LOOKUP        (3) /* lookup tables do not resolve */
+#define FD_EXEC_EARLY_RUN_COPY          (4) /* accounts too large to copy, or being written */
+#define FD_EXEC_EARLY_RUN_UNCOMMITTABLE (5) /* it would not go into a block as things are */
+#define FD_EXEC_EARLY_RUN_FULL          (6) /* no room for the result */
+#define FD_EXEC_EARLY_RUN_STOPPED       (7) /* the tile was given a task */
+#define FD_EXEC_EARLY_RUN_CNT           (8)
+
+/* What transactions found at their turn */
+#define FD_EXEC_EARLY_TURN_TAKEN        (0) /* committed from an early result */
+#define FD_EXEC_EARLY_TURN_NONE         (1) /* no early run was started */
+#define FD_EXEC_EARLY_TURN_RUNNING      (2) /* one was under way */
+#define FD_EXEC_EARLY_TURN_REFUSED      (3) /* one ended without a result to take */
+#define FD_EXEC_EARLY_TURN_STALE_PAYER  (4) /* only the fee payer had changed */
+#define FD_EXEC_EARLY_TURN_STALE        (5) /* another account had changed */
+#define FD_EXEC_EARLY_TURN_CNT          (6)
+
+struct fd_exec_early_metrics {
+  ulong run [ FD_EXEC_EARLY_RUN_CNT  ];
+  ulong turn[ FD_EXEC_EARLY_TURN_CNT ];
+  ulong again;        /* runs that replaced a result found stale before the turn */
+  ulong run_ticks;    /* spent in early runs */
+  ulong check_ticks;  /* spent looking whether results are stale */
+  ulong copied_bytes; /* account data copied for early runs */
+  ulong kept_bytes;   /* account data in results */
+};
+typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
+
+typedef struct fd_exec_early_private      fd_exec_early_t;
+typedef struct fd_exec_early_tile_private fd_exec_early_tile_t;
+
+FD_PROTOTYPES_BEGIN
+
+/* The shared memory, for tile_cnt execution tiles.  footprint returns 0
+   if that is too many. */
+
+FD_FN_CONST ulong
+fd_exec_early_footprint( ulong tile_cnt );
+
+void *
+fd_exec_early_new( void * mem,
+                   ulong  tile_cnt,
+                   int    mode );
+
+fd_exec_early_t *
+fd_exec_early_join( void * mem );
+
+/* ---- replay tile ---- */
+
+/* fd_exec_early_publish leaves transaction index_in_slot of the bank's
+   block for early runs, unless able is 0.  All of a block's transactions
+   have to come, in order. */
+
+void
+fd_exec_early_publish( fd_exec_early_t *  early,
+                       ulong              bank_idx,
+                       ulong              index_in_slot,
+                       fd_txn_p_t const * txn,
+                       int                able );
+
+/* fd_exec_early_open lets execution tiles run transactions of the
+   bank's block early.  Everything that is constant during its
+   transactions must be set, and the block that was open before must
+   have been closed. */
+
+void
+fd_exec_early_open( fd_exec_early_t * early,
+                    ulong             bank_idx,
+                    ulong             bank_seq );
+
+/* fd_exec_early_close ends early runs of the bank's block and forgets
+   its transactions.  When it returns no tile reads the bank or its fork
+   on behalf of an early run any more.  To be called when the block's
+   last transaction is done, before anything of the bank changes, and in
+   any case before the bank or its forks go away.  Does nothing if the
+   block is not known (any more).  Returns the ticks spent waiting for
+   tiles to finish what they had begun. */
+
+ulong
+fd_exec_early_close( fd_exec_early_t * early,
+                     ulong             bank_idx );
+
+/* fd_exec_early_running returns where the set of tiles is that are in an
+   early run right now (bit i: tile i).  They have no task, but would let
+   one wait until the run is over.  A hint. */
+
+ulong const *
+fd_exec_early_running( fd_exec_early_t const * early );
+
+/* fd_exec_early_stop makes a tile give up the early run it is in, if it
+   is in one, at the next instruction or call: a transaction whose turn
+   has come is on its way to it. */
+
+void
+fd_exec_early_stop( fd_exec_early_t * early,
+                    ulong             tile_idx );
+
+/* ---- execution tile ---- */
+
+/* fd_exec_early_tile_new gets the tile's private memory from the
+   operating system, so it has to be called outside of the sandbox.
+   Returns NULL if there is none. */
+
+fd_exec_early_tile_t *
+fd_exec_early_tile_new( fd_exec_early_t * early,
+                        ulong             tile_idx );
+
+/* fd_exec_early_poll does one piece of work for a transaction whose
+   turn has not come, if there is one, and returns whether there was.
+   Overwrites txn_out. */
+
+int
+fd_exec_early_poll( fd_exec_early_tile_t * tile,
+                    fd_runtime_t *         runtime,
+                    fd_banks_t *           banks,
+                    fd_txn_out_t *         txn_out );
+
+/* fd_exec_early_execute is fd_runtime_prepare_and_execute_txn for a
+   transaction whose turn has come: what it leaves in runtime and txn_out
+   is to be committed or canceled in the same way.  It takes the result
+   of an early run if there is one that holds.  Returns whether it did. */
+
+int
+fd_exec_early_execute( fd_exec_early_tile_t * tile,
+                       fd_runtime_t *         runtime,
+                       fd_bank_t *            bank,
+                       fd_txn_in_t const *    txn_in,
+                       fd_txn_out_t *         txn_out );
+
+/* fd_exec_early_committed is to be called once the transaction that
+   fd_exec_early_execute was last called for is committed or canceled:
+   results that others made on what it changed are worth another look. */
+
+void
+fd_exec_early_committed( fd_exec_early_tile_t * tile );
+
+fd_exec_early_metrics_t const *
+fd_exec_early_metrics( fd_exec_early_tile_t const * tile );
+
+FD_PROTOTYPES_END
+
+#endif /* HEADER_fd_src_flamenco_runtime_fd_exec_early_h */

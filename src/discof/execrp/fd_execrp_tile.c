@@ -11,6 +11,7 @@
 #include "../../flamenco/runtime/fd_executor.h"
 #include "../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
+#include "../../flamenco/runtime/fd_exec_early.h"
 #include "../jit/fd_jit_tile.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
@@ -93,6 +94,8 @@ struct fd_execrp_tile {
 
   fd_runtime_t runtime[1];
 
+  fd_exec_early_tile_t * early; /* NULL if nothing is run before its turn */
+
   fd_exec_fission_tile_t *     fission; /* NULL if there are no kept paths */
   fd_exec_fission_txn_result_t chain_result[ FD_EXEC_FISSION_CHAIN_MAX ];
 
@@ -136,6 +139,9 @@ FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_LTHASH_ADD_IDX   ==FD_EXECR
 FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_CERT_VERIFY_IDX  ==FD_EXECRP_TT_CERT_VERIFY  -1UL, execrp_task_metric );
 FD_STATIC_ASSERT( FD_METRICS_ENUM_EXECRP_TASK_TYPE_V_REWARDS_IDX      ==FD_EXECRP_TT_REWARDS      -1UL, execrp_task_metric );
 FD_STATIC_ASSERT( FD_EXECRP_CHAIN_MAX==FD_EXEC_FISSION_CHAIN_MAX, execrp_chain_max );
+
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EARLY_RUN_RESULT_CNT ==FD_EXEC_EARLY_RUN_CNT  && FD_METRICS_ENUM_EARLY_RUN_RESULT_V_STOPPED_IDX==FD_EXEC_EARLY_RUN_STOPPED, early_run_metric  );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_EARLY_TURN_RESULT_CNT==FD_EXEC_EARLY_TURN_CNT && FD_METRICS_ENUM_EARLY_TURN_RESULT_V_STALE_IDX==FD_EXEC_EARLY_TURN_STALE, early_turn_metric );
 
 FD_FN_CONST static inline ulong
 scratch_align( void ) {
@@ -217,6 +223,17 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MHIST_COPY( EXECRP, TXNCACHE_INSERT_DURATION_NANOS,  txncache->insert_ticks    );
 
   FD_ACCDB_METRICS_WRITE( EXECRP, fd_accdb_metrics( ctx->accdb ) );
+
+  if( FD_LIKELY( ctx->early ) ) {
+    fd_exec_early_metrics_t const * early = fd_exec_early_metrics( ctx->early );
+    FD_MCNT_ENUM_COPY( EXECRP, EARLY_RUN_COMPLETED,  early->run  );
+    FD_MCNT_ENUM_COPY( EXECRP, EARLY_TURN_PROCESSED, early->turn );
+    FD_MCNT_SET( EXECRP, EARLY_RUN_REPEATED,         early->again        );
+    FD_MCNT_SET( EXECRP, EARLY_RUN_DURATION_NANOS,   early->run_ticks    );
+    FD_MCNT_SET( EXECRP, EARLY_CHECK_DURATION_NANOS, early->check_ticks  );
+    FD_MCNT_SET( EXECRP, EARLY_COPIED_BYTES,         early->copied_bytes );
+    FD_MCNT_SET( EXECRP, EARLY_RETAINED_BYTES,       early->kept_bytes   );
+  }
 }
 
 /* Reports a transaction.  Replay may give this tile the next task as soon
@@ -329,7 +346,8 @@ static void
 execute_txn( fd_execrp_tile_t *  ctx,
              fd_stem_context_t * stem,
              ulong               txn_idx ) {
-  fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
+  if( FD_LIKELY( ctx->early ) ) fd_exec_early_execute( ctx->early, ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
+  else                          fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
 
   ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->txn_out.err.txn_err ) ]++;
   ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( ctx->txn_in.txn ) ) ]++;
@@ -339,6 +357,7 @@ execute_txn( fd_execrp_tile_t *  ctx,
   } else {
     fd_runtime_cancel_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
   }
+  if( FD_LIKELY( ctx->early ) ) fd_exec_early_committed( ctx->early );
 
   long const txn_end_ticks = fd_tickcount();
 
@@ -505,6 +524,7 @@ after_credit( fd_execrp_tile_t *  ctx,
               int *               charge_busy ) {
   (void)opt_poll_in;
   if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
+  else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
@@ -650,6 +670,13 @@ privileged_init( fd_topo_t const *      topo,
 
   fd_jit_attach( topo );
   fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );
+
+  ctx->early = NULL;
+  ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );
+  if( FD_LIKELY( early_obj_id!=ULONG_MAX ) ) {
+    ctx->early = fd_exec_early_tile_new( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), tile->kind_id );
+    if( FD_UNLIKELY( !ctx->early ) ) FD_LOG_ERR(( "no address space for early runs" ));
+  }
 
   ctx->fission = NULL;
   void * code;

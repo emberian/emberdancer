@@ -1060,6 +1060,7 @@ deliberate exception with lint-allow="<rule id>")
         <summary>Duration of ingesting one queried FEC set into the scheduler</summary>
     </histogram>
     <counter name="StoreFecQueried" summary="FEC sets queried from the store" />
+    <counter name="EarlyRunWaitDurationNanos" source="ticks" summary="Time spent at the end of blocks waiting for execution tiles to finish early runs" />
     <counter name="StoreFecQueryMissed" summary="FEC set store queries that found no entry" />
     <counter name="FecParseSliced" summary="Times a FEC set was parsed a few microseconds further" />
     <counter name="FecParseYielded" summary="Times parsing a FEC set stopped because an execrp tile had reported a task" />
@@ -1929,6 +1930,26 @@ deliberate exception with lint-allow="<rule id>")
     <group name="Cpi" values="SetupCpi CommitCpi" />
 </enum>
 
+<enum name="EarlyRunResult">
+    <int value="0" name="Kept" label="A result was kept for the turn" />
+    <int value="1" name="Late" label="The turn came before the run was over" />
+    <int value="2" name="Loader" label="Names a program loader, or a program that this block changed" />
+    <int value="3" name="Lookup" label="Address lookup tables did not resolve" />
+    <int value="4" name="Copy" label="Accounts were too large to copy or being written" />
+    <int value="5" name="Uncommittable" label="Would not have gone into the block at the time" />
+    <int value="6" name="Full" label="No room for the result" />
+    <int value="7" name="Stopped" label="Given up because the tile was sent a transaction whose turn had come" />
+</enum>
+
+<enum name="EarlyTurnResult">
+    <int value="0" name="Taken" label="Committed from an early result" />
+    <int value="1" name="None" label="No early run had begun" />
+    <int value="2" name="Running" label="An early run was under way" />
+    <int value="3" name="Refused" label="Early runs had ended without a result to take" />
+    <int value="4" name="StalePayer" label="Only the fee payer had changed since the early run" />
+    <int value="5" name="Stale" label="Another account had changed since the early run" />
+</enum>
+
 <tile name="execrp">
     <bool name="IsProcessing" summary="Whether the tile is processing a replay task" />
 
@@ -1946,6 +1967,14 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="OobLthashHashedBytes" summary="Data bytes of the accounts of out-of-band lthash batches that were hashed" />
     <counter name="OobLthashAccountRemembered" summary="Accounts of out-of-band lthash batches whose hash was known from an earlier batch" />
     <counter name="BankSwitched" summary="Cache invalidations due to transaction execution from a different block" />
+
+    <counter name="EarlyRunCompleted" enum="EarlyRunResult" summary="Runs of transactions before their turn, by what became of them" />
+    <counter name="EarlyTurnProcessed" enum="EarlyTurnResult" summary="Transactions whose turn came, by what they found of an early run" />
+    <counter name="EarlyRunRepeated" summary="Early runs that replaced a result found stale before its turn" />
+    <counter name="EarlyRunDurationNanos" source="ticks" summary="Time spent running transactions before their turn" />
+    <counter name="EarlyCheckDurationNanos" source="ticks" summary="Time spent looking for transactions to run early and whether results still hold" />
+    <counter name="EarlyCopiedBytes" summary="Account data copied for early runs" />
+    <counter name="EarlyRetainedBytes" summary="Account data in the results of early runs" />
 
     <counter name="TxnRegimeDurationNanos" enum="TxnRegime" source="ticks" summary="Time per transaction, by phase; a phase counts only once the next phase starts, so dropped, fees-only and no-op transactions lose their trailing phases" />
     <counter name="VmRegimeDurationNanos" enum="VmRegime" source="ticks" summary="Time in top-level BPF invocations, by phase, with CPI setup and commit split out; nested programs, including native CPIs, count as Interpreter; subset of TxnRegime Execute" />

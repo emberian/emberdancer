@@ -7,6 +7,7 @@
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
+#include "../../flamenco/runtime/fd_exec_early.h"
 #include "../../flamenco/vm/syscall/fd_vm_syscall.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/alpenglow/fd_footer_cache.h"
@@ -168,6 +169,31 @@ fd_topo_obj_callbacks_t fd_obj_cb_fissioncode = {
   .name      = "fissioncode",
   .footprint = fissioncode_footprint,
   .align     = fissioncode_align,
+};
+
+static ulong
+exec_early_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                  fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return FD_EXEC_EARLY_ALIGN;
+}
+
+static ulong
+exec_early_footprint( fd_topo_t const *     topo,
+                      fd_topo_obj_t const * obj ) {
+  return fd_exec_early_footprint( VAL("tile_cnt") );
+}
+
+static void
+exec_early_new( fd_topo_t const *     topo,
+                fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_exec_early_new( fd_topo_obj_laddr( topo, obj->id ), VAL("tile_cnt"), fd_pod_queryf_int( topo->props, FD_EXEC_EARLY_ON, "obj.%lu.mode", obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_exec_early = {
+  .name      = "exec_early",
+  .footprint = exec_early_footprint,
+  .align     = exec_early_align,
+  .new       = exec_early_new,
 };
 
 static ulong

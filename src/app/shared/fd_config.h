@@ -376,6 +376,7 @@ struct fd_config {
       int   token_cpi_fastpath_unproved;
       int   kept_paths;
       int   kept_paths_verify;
+      char  early_runs[ 16 ];
     } emberdancer;
 
     struct {

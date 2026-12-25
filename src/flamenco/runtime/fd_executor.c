@@ -1157,6 +1157,11 @@ execute_instr( fd_runtime_t *      runtime,
                fd_txn_in_t const * txn_in,
                fd_txn_out_t *      txn_out,
                fd_instr_info_t *   instr ) {
+  if( FD_UNLIKELY( fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->stop && FD_VOLATILE_CONST( *fd_exec_spec_tls_bind->stop ) ) ) {
+    fd_exec_spec_tls_bind->stopped = 1;
+    return FD_EXECUTOR_INSTR_ERR_GENERIC_ERR;
+  }
+
   if( FD_UNLIKELY( runtime->instr.stack_sz ) ) runtime->metrics.cpi_cum++;
   else                                         runtime->metrics.instr_cum++;
 
@@ -1443,7 +1448,8 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   uchar const *    pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
   fd_accdb_found_t found  [ MAX_TX_ACCOUNT_LOCKS ];
   for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) pubkeys[ i ] = txn_out->accounts.keys[ i ].uc;
-  fd_accdb_find( runtime->accdb, bank->accdb_fork_id, txn_out->accounts.cnt, pubkeys, found );
+  fd_accdb_fork_id_t fork_id = fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->use_fork ? fd_exec_spec_tls_bind->fork_id : bank->accdb_fork_id;
+  fd_accdb_find( runtime->accdb, fork_id, txn_out->accounts.cnt, pubkeys, found );
 
   /* If the transaction will fail, only acquire the fee payer and the
      potential nonce account (first account of the first instruction). */
@@ -1582,7 +1588,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   FD_TEST( runtime->accounts.executable_cnt+pd_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS );
   fd_acc_t * accs  = &runtime->accounts.account   [ runtime->accounts.account_cnt    ];
   fd_acc_t * execs = &runtime->accounts.executable[ runtime->accounts.executable_cnt ];
-  fd_accdb_acquire_ab( runtime->accdb, bank->accdb_fork_id,
+  fd_accdb_acquire_ab( runtime->accdb, fork_id,
                        acquire_cnt, acquire_pubkeys, acquire_writable, acquire_found, accs,
                        pd_cnt,      pd_pubkey,                         pd_found,      execs );
 

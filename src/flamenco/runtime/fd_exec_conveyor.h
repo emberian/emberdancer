@@ -75,7 +75,12 @@ typedef struct fd_subacct_mvcc_tx_set fd_subacct_mvcc_tx_set_t;
    holding the snapshot it was copied from).  The executor reports
    which transaction index each override was bound to in idx_in_txn
    (-1 if the transaction does not reference it, or never loaded it)
-   and the number of bound overrides in bound_cnt.  The engine that
+   and the number of bound overrides in bound_cnt.  With use_fork set,
+   accounts that have no override are acquired from fork_id instead of
+   the bank's fork: whoever sets it knows that they are the same there,
+   and must not commit them.  If stop is not NULL and somebody makes *stop
+   non-zero, the next instruction or call is not executed any more:
+   stopped is set, and the outcome of the transaction means nothing.  The engine that
    installed the bind owns committing or discarding the staged images
    (fd_runtime_commit_txn skips them, as account_acquired is 0).
 
@@ -106,6 +111,10 @@ struct fd_exec_spec_bind {
   uint                bound_cnt;
   int                 vm_only; /* 1: instructions referencing an override must run in the VM (no native token path) */
   int                 instr_token_kind; /* out: FD_EXEC_TOKEN_KIND_* of the sBPF program about to execute */
+  int                 use_fork;
+  fd_accdb_fork_id_t  fork_id;
+  uint const *        stop;
+  int                 stopped;
   fd_exec_spec_acct_t acct[ FD_EXEC_SPEC_BIND_MAX ];
 };
 typedef struct fd_exec_spec_bind fd_exec_spec_bind_t;

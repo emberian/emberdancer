@@ -2548,3 +2548,13 @@ telemetry = true
         # Execute every transaction on a kept path in the runtime as
         # well, and stop at a difference.  Slow.
         kept_paths_verify = false
+
+        # "on": idle execution tiles run transactions before their turn,
+        # and the result is taken at the turn if every account version
+        # that was read is still in place.  "verify" executes them at
+        # their turn as well, and stops at a difference.  "in_turn" runs
+        # each one early on the tile that has its turn, right before,
+        # and takes the result: slow, but all go through that path.
+        # Needs about 100 MiB of memory plus 32 MiB for each execution
+        # tile.
+        early_runs = "off"

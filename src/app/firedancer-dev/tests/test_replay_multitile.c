@@ -884,7 +884,8 @@ config_build( char const * work_dir,
               ulong        jit_cnt,
               int          token_fastpath,
               char const * jit_store,
-              int          paths ) {
+              int          paths,
+              int          early ) {
   struct passwd const * pw = getpwuid( getuid() );
   char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
   static char toml[ 8192 ];
@@ -905,12 +906,13 @@ config_build( char const * work_dir,
     , user, work_dir, work_dir, execrp_cnt ) );
 #if IS_UPSTREAM
   FD_TEST( !strcmp( vm_mode, "interp" ) && !token_fastpath && !paths );
-  (void)jit_lib; (void)jit_cnt; (void)jit_store;
+  (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early;
 #else
   ulong sect_len;
   FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n",
-    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false" ) );
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n        early_runs = \"%s\"\n",
+    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false",
+    early==3 ? "in_turn" : early==2 ? "verify" : early ? "on" : "off" ) );
   len += sect_len;
 #endif
   fd_config_file_t dflt = fd_config_file_default();
@@ -1339,6 +1341,7 @@ main( int     argc,
   char const * jit_store = fd_env_strip_cmdline_cstr( &argc, &argv, "--jit-store",      NULL, ""       ); /* keeps native code from one run to the next */
   int          token    = fd_env_strip_cmdline_int  ( &argc, &argv, "--token-fastpath", NULL, 0        );
   int          paths    = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
+  int          early    = fd_env_strip_cmdline_int  ( &argc, &argv, "--early",          NULL, 0        ); /* 1: idle tiles run transactions before their turn, 2: and what has a result is executed at its turn as well and compared, 3: everything is run early in its own turn */
   int          lt_memo  = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
   int          lt_trees = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
   int          signers  = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
@@ -1378,7 +1381,7 @@ main( int     argc,
     FD_TEST( blocks[ i ].parent_slot==rows[ i ].parent_slot );
   }
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );

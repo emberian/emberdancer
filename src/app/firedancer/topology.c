@@ -43,6 +43,7 @@
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/vm/fd_vm_jitcode.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
+#include "../../flamenco/runtime/fd_exec_early.h"
 #include "../../flamenco/runtime/fd_bpf_frames.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 
@@ -213,6 +214,27 @@ setup_topo_execrp_chain( fd_topo_t * topo,
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   for( ulong i=0UL; i<execrp_tile_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FD_TEST( fd_pod_insertf_ulong( topo->props, obj->id, "execrp_chain" ) );
+  return obj;
+}
+
+fd_topo_obj_t *
+setup_topo_exec_early( fd_topo_t *         topo,
+                       fd_config_t const * config ) {
+  char const * early = config->development.emberdancer.early_runs;
+  if( !early[ 0 ] || !strcmp( early, "off" ) ) return NULL;
+  int mode = !strcmp( early, "on"      ) ? FD_EXEC_EARLY_ON     :
+             !strcmp( early, "verify"  ) ? FD_EXEC_EARLY_VERIFY :
+             !strcmp( early, "in_turn" ) ? FD_EXEC_EARLY_SELF   : -1;
+  if( FD_UNLIKELY( mode<0 ) ) FD_LOG_ERR(( "[development.emberdancer.early_runs] must be \"off\", \"on\", \"verify\" or \"in_turn\", not \"%s\"", early ));
+  ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  if( FD_UNLIKELY( !fd_exec_early_footprint( execrp_cnt ) ) ) return NULL; /* more tiles than that have nothing to gain */
+  fd_topob_wksp( topo, "exec_early" );
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "exec_early", "exec_early" );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_cnt, "obj.%lu.tile_cnt", obj->id ) );
+  FD_TEST( fd_pod_insertf_int  ( topo->props, mode,       "obj.%lu.mode",     obj->id ) );
+  FD_TEST( fd_pod_insert_ulong ( topo->props, "exec_early", obj->id ) );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  for( ulong i=0UL; i<execrp_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   return obj;
 }
 
@@ -1268,6 +1290,7 @@ fd_topo_initialize( config_t * config ) {
   setup_topo_footer_cache( topo, "banks" );
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_execrp_chain( topo, execrp_tile_cnt );
+  setup_topo_exec_early( topo, config );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(resolv_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
   if( snapmk_enabled ) {

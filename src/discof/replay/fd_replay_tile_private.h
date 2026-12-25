@@ -19,6 +19,7 @@
 #include "../../flamenco/alpenglow/fd_alpenglow.h"
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/runtime/fd_exec_fission.h"
+#include "../../flamenco/runtime/fd_exec_early.h"
 #include "../../flamenco/runtime/fd_txncache.h"
 #include "../../flamenco/runtime/tests/fd_dump_pb.h"
 #include "../../disco/events/generated/fd_event_gen.h"
@@ -288,6 +289,10 @@ struct fd_replay_tile {
   /* Chains for tiles that keep paths, NULL if there are none */
   fd_exec_fission_shm_t *   fission;
   fd_exec_fission_admit_t * fission_admit;
+
+  /* Transactions for execution tiles to run before their turn, NULL if
+     the topology has no memory for them */
+  fd_exec_early_t * early;
   ulong        in_cnt;
   ulong        execrp_idle_cnt;
   ulong        fec_work_ticks;    /* spent so far on the FEC set ingested last */
@@ -708,6 +713,8 @@ struct fd_replay_tile {
     ulong storage_root_behind;
 
     ulong voted_slot; /* monotone, ULONG_MAX if none */
+
+    ulong early_wait_ticks;
   } metrics;
 
   uchar __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN))) mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ];

@@ -310,6 +310,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( bool,   development.emberdancer.token_cpi_fastpath_unproved );
   CFG_POP      ( bool,   development.emberdancer.kept_paths               );
   CFG_POP      ( bool,   development.emberdancer.kept_paths_verify        );
+  CFG_POP      ( cstr,   development.emberdancer.early_runs               );
 
   CFG_POP      ( bool,   development.hugetlbfs.min_size                   );
 

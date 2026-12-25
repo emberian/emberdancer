@@ -770,6 +770,23 @@ fd_sched_set_chain_class( fd_sched_t *              sched,
                           fd_sched_chain_class_fn_t class,
                           void *                    ctx );
 
+/* fd_sched_set_avoid names a set of exec tiles (bit i: tile i), kept by
+   the caller, that have no task but are slow to begin one just now.  They
+   only get one if there is no other idle tile.  NULL, the default, for
+   none. */
+void
+fd_sched_set_avoid( fd_sched_t *  sched,
+                    ulong const * avoid );
+
+/* fd_sched_set_parsed makes the scheduler tell of every transaction as
+   it is parsed, in the order of the block.  resolved is 0 if its lookup
+   tables did not resolve (yet).  NULL, the default, for not at all. */
+typedef void (* fd_sched_parsed_fn_t)( void * ctx, ulong bank_idx, ulong index_in_slot, fd_txn_p_t const * txn, int resolved );
+void
+fd_sched_set_parsed( fd_sched_t *         sched,
+                     fd_sched_parsed_fn_t parsed,
+                     void *               ctx );
+
 /* Sets whether footer certs go out as cert verify tasks ahead of
    BLOCK_END, which they do by default.  With a cert_dispatch of 0, the
    scheduler hands out no cert verify task and BLOCK_END reports none

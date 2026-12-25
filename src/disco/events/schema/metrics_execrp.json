@@ -517,6 +517,43 @@
                 "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "accdb_cache_line_orphaned":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" }
+        "accdb_cache_line_orphaned":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" },
+        "early_run_completed": {
+            "type": "Tuple",
+            "description": "Runs of transactions before their turn, by what became of them",
+            "aliases": {
+                "all": ["kept", "late", "loader", "lookup", "copy", "uncommittable", "full", "stopped"]
+            },
+            "fields": {
+                "kept":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A result was kept for the turn" },
+                "late":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The turn came before the run was over" },
+                "loader":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Names a program loader, or a program that this block changed" },
+                "lookup":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Address lookup tables did not resolve" },
+                "copy":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Accounts were too large to copy or being written" },
+                "uncommittable": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Would not have gone into the block at the time" },
+                "full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No room for the result" },
+                "stopped":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Given up because the tile was sent a transaction whose turn had come" }
+            }
+        },
+        "early_turn_processed": {
+            "type": "Tuple",
+            "description": "Transactions whose turn came, by what they found of an early run",
+            "aliases": {
+                "all": ["taken", "none", "running", "refused", "stale_payer", "stale"]
+            },
+            "fields": {
+                "taken":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Committed from an early result" },
+                "none":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No early run had begun" },
+                "running":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "An early run was under way" },
+                "refused":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Early runs had ended without a result to take" },
+                "stale_payer": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Only the fee payer had changed since the early run" },
+                "stale":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Another account had changed since the early run" }
+            }
+        },
+        "early_run_repeated":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs that replaced a result found stale before its turn" },
+        "early_run_duration_nanos":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent running transactions before their turn" },
+        "early_check_duration_nanos":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent looking for transactions to run early and whether results still hold" },
+        "early_copied_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data copied for early runs" },
+        "early_retained_bytes":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data in the results of early runs" }
     }
 }
