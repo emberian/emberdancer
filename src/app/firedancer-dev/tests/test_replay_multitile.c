@@ -78,6 +78,7 @@
 
 #if __has_include("../../../flamenco/vm/fd_vm_jitcode.h")
 #define IS_UPSTREAM 0
+#include "../../../flamenco/runtime/fd_exec_early.h"
 #include "../../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../../flamenco/runtime/fd_exec_fission.h"
 #include "../../../flamenco/vm/fd_vm_jitcode.h"
@@ -1699,6 +1700,23 @@ main( int     argc,
                       first-warm_cnt+1UL, (double)( held_at[ first ]-t0 )/1e6, half-warm_cnt+1UL, (double)( held_at[ half ]-t0 )/1e6, rate ));
     }
     FD_TEST( slot_cnt<120UL || st->held ); /* it takes some blocks until kinds are known and recorded */
+  }
+
+  if( early ) {
+    ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );
+    if( early_obj_id!=ULONG_MAX ) {
+      fd_exec_early_metrics_t es[ 1 ];
+      fd_exec_early_stats_sum( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), es );
+      FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu); "
+                      "wavefront: ov_reads %lu ov_taken %lu gated_waits %lu; cross_block: runs %lu taken %lu mispredict %lu",
+                      es->turn[ FD_EXEC_EARLY_TURN_TAKEN ], es->turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
+                      es->turn[ FD_EXEC_EARLY_TURN_STALE ], es->turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
+                      es->turn[ FD_EXEC_EARLY_TURN_RUNNING ], es->turn[ FD_EXEC_EARLY_TURN_REFUSED ],
+                      es->turn[ FD_EXEC_EARLY_TURN_NONE ], es->again, es->looked,
+                      es->run[ FD_EXEC_EARLY_RUN_LATE ], es->run[ FD_EXEC_EARLY_RUN_STOPPED ],
+                      es->overlay_reads, es->overlay_taken, es->gated_waits,
+                      es->cross_runs, es->cross_taken, es->cross_mispredict ));
+    }
   }
 
   if( threads ) { /* counted in the memory of the execution tiles */

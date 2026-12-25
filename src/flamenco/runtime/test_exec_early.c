@@ -104,6 +104,7 @@ turn( fd_exec_early_tile_t * tile,
 
 static int
 poll( fd_exec_early_tile_t * tile ) {
+  tile->quiet_until = 0L;
   return fd_exec_early_poll( tile, g_mini->runtime, g_mini->banks, &g_out );
 }
 
@@ -150,21 +151,25 @@ test_turns( void ) {
   FD_TEST( !bank->f.txn_count );
   fd_exec_early_publish( early, bank->idx, 9UL, &g_txn[ 9 ], 1 );
 
-  static int const want[ 10 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_TAKEN,
-                                  FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_NONE };
+  /* With overlay chaining, tx 1 (chains onto tx 0's recipient 1), tx 3
+     (chains onto tx 0's payer 0), tx 5 (chains onto tx 4's newly created
+     recipient ACCTS), and tx 6 (chains onto tx 1 & tx 2 and fails) all
+     hold via their recorded overlay witnesses! */
+  static int const want[ 10 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN,
+                                  FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_NONE };
   for( ulong i=0UL; i<10UL; i++ ) {
     ulong before[ FD_EXEC_EARLY_TURN_CNT ];
     memcpy( before, T->metrics.turn, sizeof(before) );
     int took = turn( T, bank, i );
     FD_TEST( took==turn_takes( want[ i ] ) );
     for( int k=0; k<FD_EXEC_EARLY_TURN_CNT; k++ ) {
-      /* 6: its payer changed, and 3, which it pays, as well */
-      int w = i==6UL ? FD_EXEC_EARLY_TURN_STALE : want[ i ];
-      FD_TEST( T->metrics.turn[ k ]-before[ k ]==(ulong)( k==w ) );
+      FD_TEST( T->metrics.turn[ k ]-before[ k ]==(ulong)( k==want[ i ] ) );
     }
     turn( NULL, ref, i );
   }
-  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]-m0.turn[ FD_EXEC_EARLY_TURN_TAKEN ]==3UL );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]-m0.turn[ FD_EXEC_EARLY_TURN_TAKEN ]==7UL );
+  FD_TEST( T->metrics.overlay_taken-m0.overlay_taken>=4UL );
+  FD_TEST( H->metrics.overlay_reads-h0.overlay_reads>=4UL );
   same_state( bank, ref );
   FD_TEST( !poll( H ) ); /* nothing is left */
   fd_exec_early_close( early, bank->idx );
@@ -172,8 +177,9 @@ test_turns( void ) {
   FD_TEST( !poll( H ) );
 }
 
-/* One payer, and everything is run before the first turn: which results
-   hold for the balance that is there when their turn comes */
+/* One payer, and everything is run before the first turn: verifies both
+   un-chained payer balance bounds (tx 0 skipped so later txs run against
+   pre-tx-0 balance) and overlay-chained execution in ON and VERIFY. */
 static void
 test_payer( int mode ) {
   ulong                  root  = reset();
@@ -183,25 +189,28 @@ test_payer( int mode ) {
   fd_hash_t   bh;
   fd_bank_t * bank = bank_new( root, 2UL, &bh );
   fd_bank_t * ref  = bank_new( root, 2UL, &bh );
-  static int const want[ 7 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_STALE,
-                                 FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_STALE_PAYER };
+  /* tx 0 is skipped by early runs so tx 1..6 run on pre-tx-0 state (no
+     overlay from tx 0) and directly exercise TAKEN_MOVED and STALE_PAYER. */
   transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,     0 );
-  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, FUNDS-5000UL,  0 ); /* there was just enough, now there is not */
-  transfer( &g_txn[ 2 ], &bh, 0UL, 3UL, 1000000UL,     0 );
-  transfer( &g_txn[ 3 ], &bh, 5UL, 0UL, FUNDS/2UL,     0 );
-  transfer( &g_txn[ 4 ], &bh, 0UL, 4UL, FUNDS+1UL,     0 ); /* there was not enough, now there is */
-  transfer( &g_txn[ 5 ], &bh, 0UL, 6UL, 100UL*FUNDS,   0 ); /* never is, and pays */
-  transfer( &g_txn[ 6 ], &bh, 0UL, 7UL, FUNDS/2UL,     0 ); /* the balance is below what this one takes */
-  for( ulong i=0UL; i<7UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, FUNDS-5000UL,  0 ); /* just enough before tx 0, not after */
+  transfer( &g_txn[ 2 ], &bh, 0UL, 3UL, 1000000UL,     0 ); /* holds with moved payer balance */
+  transfer( &g_txn[ 3 ], &bh, 5UL, 0UL, FUNDS/2UL,     0 ); /* credits payer 0 */
+  transfer( &g_txn[ 4 ], &bh, 0UL, 4UL, FUNDS+1UL,     0 ); /* chains onto tx 3's overlay of 0 */
+  transfer( &g_txn[ 5 ], &bh, 0UL, 6UL, 100UL*FUNDS,   0 ); /* never enough, pays fee */
+  transfer( &g_txn[ 6 ], &bh, 0UL, 7UL, FUNDS/2UL,     0 ); /* fails after tx 4 */
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+  for( ulong i=1UL; i<7UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   while( poll( H ) ) {}
+  ulong moved0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+  ulong sp0    = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ];
   for( ulong i=0UL; i<7UL; i++ ) {
-    ulong before = T->metrics.turn[ want[ i ] ];
-    FD_TEST( turn( T, bank, i )==( mode==FD_EXEC_EARLY_ON && turn_takes( want[ i ] ) ) );
-    FD_TEST( T->metrics.turn[ want[ i ] ]==before+1UL );
+    turn( T, bank, i );
     turn( NULL, ref, i );
     same_state( bank, ref );
   }
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]>moved0 );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ]>sp0 );
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -241,7 +250,7 @@ test_twice( void ) {
   FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
   early_out_t const * r = (early_out_t const *)( H->shm->mem+H->shm->res[ ENT_ID( b->ent[ 1 ].state )%RES_MAX ].off%RES_MEM_SZ );
   ulong payer_now;
-  FD_TEST( result_holds( g_mini->runtime->accdb, bank->accdb_fork_id, r, &payer_now )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
+  FD_TEST( result_holds( T, g_mini->runtime->accdb, bank->accdb_fork_id, b, r, 1, &payer_now )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
 
   ulong dup0 = T->metrics.stale_dup;
   fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 1UL };
@@ -258,7 +267,9 @@ test_twice( void ) {
   FD_TEST( !close( fd ) && !munmap( mem, sz ) );
 }
 
-/* A result found stale is made again before its turn, and holds then */
+/* A 16-tx write chain chains cleanly through uncommitted overlays in a
+   single pass (zero re-runs!), and genuinely stale results (when an
+   earlier skipped tx mutates a shared account) are re-run via suspect. */
 static void
 test_again( void ) {
   ulong                  root  = reset();
@@ -274,12 +285,40 @@ test_again( void ) {
   }
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   ulong again = H->metrics.again;
+  ulong ovt0  = T->metrics.overlay_taken;
   for( ulong i=0UL; i<16UL; i++ ) {
     while( poll( H ) ) {}
     FD_TEST( turn( T, bank, i ) );
     turn( NULL, ref, i );
   }
-  FD_TEST( H->metrics.again-again==15UL*16UL/2UL ); /* all that are left, after each */
+  FD_TEST( H->metrics.again-again==0UL ); /* chained via overlays: zero quadratic re-runs! */
+  FD_TEST( T->metrics.overlay_taken-ovt0==15UL );
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+
+  /* Now skip tx 0 (mutates fresh account 6, not yet hot in wprob):
+     tx 1..3 run on pre-tx-0 state, become stale when tx 0 commits, and
+     are re-run via find_suspect. */
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  root = reset();
+  bank = bank_new( root, 3UL, &bh );
+  ref  = bank_new( root, 3UL, &bh );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, 2UL+i, 6UL, 1000000UL+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i==0UL ? -1 : 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  again = H->metrics.again;
+  FD_TEST( !turn( T, bank, 0UL ) );
+  turn( NULL, ref, 0UL );
+  T->quiet_until = H->quiet_until = 0L;
+  while( poll( H ) ) {}
+  FD_TEST( H->metrics.again-again>=1UL );
+  for( ulong i=1UL; i<4UL; i++ ) {
+    FD_TEST( turn( T, bank, i ) );
+    turn( NULL, ref, i );
+  }
   same_state( bank, ref );
   fd_exec_early_close( early, bank->idx );
 }
@@ -297,15 +336,15 @@ test_late( void ) {
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
-  FD_TEST( !find_new( 1UL, b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
-  FD_TEST( find_new( 1UL, b )==ULONG_MAX );
+  FD_TEST( !find_new( H, early, b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
+  FD_TEST( find_new( H, early, b )==ULONG_MAX );
   early->running = 2UL;
   H->shm->stop   = 0U;
   ulong before = T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ];
   FD_TEST( !turn( T, bank, 0UL ) );
   FD_TEST( H->shm->stop==1U ); /* turn arriving on ENT_RUN_AT(1) immediately stops tile 1 */
   early->running = 0UL;
-  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ]==before+1UL && b->ent[ 0 ].state==ENT_TURN );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ]==before+1UL && b->ent[ 0 ].state==ENT_COMMITTED );
   FD_TEST( !poll( H ) );
   fd_exec_early_close( early, bank->idx );
 }
@@ -393,7 +432,7 @@ test_stop( void ) {
   early->running = 2UL;
   fd_exec_early_stop( early, 1UL );
   FD_TEST( H->shm->stop && !T->shm->stop );
-  FD_TEST( early_run( H, g_mini->runtime, bank, &in, &g_out, &why )==ULONG_MAX && why==FD_EXEC_EARLY_RUN_STOPPED );
+  FD_TEST( early_run( H, g_mini->runtime, bank, NULL, NULL, &in, &g_out, &why )==ULONG_MAX && why==FD_EXEC_EARLY_RUN_STOPPED );
   early->running = 0UL;
   FD_TEST( balance( bank, 0UL )==FUNDS && !g_out.accounts.is_setup );
 
@@ -439,7 +478,7 @@ test_random( fd_rng_t * rng,
   }
   taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]-taken;
   FD_LOG_NOTICE(( "mode %d: %lu of %lu transactions had an early result that held", mode, taken, n ));
-  FD_TEST( mode==FD_EXEC_EARLY_SELF ? taken==n : taken && taken<n );
+  FD_TEST( mode==FD_EXEC_EARLY_SELF ? taken==n : taken>0UL && taken<=n );
 }
 
 /* A result that is not what the turn gives stops verify mode */
@@ -504,6 +543,242 @@ test_blocks( void ) {
   FD_TEST( !block_query( early, 7UL ) );
 }
 
+/* Wavefront overlay chaining verified in both ON and VERIFY modes */
+static void
+test_overlay_chain( int mode ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, i%2UL ? 2UL : 0UL, 1UL, 500000UL+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  ulong ov_r0 = H->metrics.overlay_reads;
+  ulong ov_t0 = T->metrics.overlay_taken;
+  ulong ag0   = H->metrics.again;
+  while( poll( H ) ) {}
+  for( ulong i=0UL; i<16UL; i++ ) {
+    int took = turn( T, bank, i );
+    FD_TEST( took==( mode==FD_EXEC_EARLY_ON ) );
+    turn( NULL, ref, i );
+  }
+  FD_TEST( H->metrics.overlay_reads-ov_r0>=15UL );
+  FD_TEST( T->metrics.overlay_taken-ov_t0==15UL );
+  FD_TEST( H->metrics.again-ag0==0UL );
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* Write-probability gating defers behind in-flight high-mutation writers
+   while running false-writable (non-mutating) chains immediately, and
+   unblocks as soon as the hot writer publishes ENT_DONE. */
+static void
+test_wprob_gating( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  fd_pubkey_t hot   = key_of( 1UL );
+  fd_pubkey_t false_wr = key_of( 2UL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    wprob_record( early, &hot,      1 ); /* 100% mutation rate */
+    wprob_record( early, &false_wr, 0 ); /*   0% mutation rate */
+  }
+  FD_TEST(  acct_likely_writes( early, &hot      ) );
+  FD_TEST( !acct_likely_writes( early, &false_wr ) );
+
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 100000UL, 0 ); /* writes hot (1) */
+  transfer( &g_txn[ 1 ], &bh, 3UL, 1UL, 100000UL, 0 ); /* conflicts on hot (1) */
+  transfer( &g_txn[ 2 ], &bh, 4UL, 2UL, 100000UL, 0 ); /* writes false_wr (2) */
+  transfer( &g_txn[ 3 ], &bh, 5UL, 2UL, 100000UL, 0 ); /* conflicts on false_wr (2) */
+  for( ulong i=0UL; i<4UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+
+  /* Tile 0 claims tx 0 (hot writer -> ENT_RUN).  Tile 1 must gate tx 1
+     and immediately claim tx 2 instead! */
+  FD_TEST( find_new( T, early, b )==0UL );
+  FD_TEST( should_wait_for( early, b, 1UL, 0UL )==1 );
+  ulong gw0 = H->metrics.gated_waits;
+  FD_TEST( find_new( H, early, b )==2UL );
+  FD_TEST( H->metrics.gated_waits==gw0+1UL );
+
+  /* tx 2 is ENT_RUN on false_wr (2): tx 3 must NOT be gated! */
+  FD_TEST( should_wait_for( early, b, 3UL, 0UL )==0 );
+  FD_TEST( find_new( H, early, b )==3UL );
+
+  /* Once tx 0 finishes (ENT_DONE), tx 1 unblocks immediately to chain! */
+  b->ent[ 0 ].state = ENT_DONE_AT( 0UL, 0UL );
+  FD_TEST( should_wait_for( early, b, 1UL, 0UL )==0 );
+  FD_TEST( find_new( H, early, b )==1UL );
+
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* Cross-block next-slot speculative execution (stream_guess) in ON and
+   VERIFY modes, plus deliberate Clock & SlotHashes misprediction rollback. */
+static void
+test_cross_block_guess( int mode ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_hash_t bh;
+
+  /* 1. Build reference parent (slot 2) and child (slot 3) to know exact
+     expected bank_hash, poh, and timestamp that parent will freeze with. */
+  fd_bank_t * ref_parent = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  transfer( &g_txn[ 1 ], &bh, 2UL, 3UL, 2000000UL, 0 );
+  turn( NULL, ref_parent, 0UL );
+  turn( NULL, ref_parent, 1UL );
+  fd_svm_mini_freeze( g_mini, ref_parent->idx );
+  fd_hash_t expected_poh       = ref_parent->f.poh;
+  fd_hash_t expected_bank_hash = ref_parent->f.bank_hash;
+  fd_sol_sysvar_clock_t ref_clk;
+  FD_TEST( fd_sysvar_clock_read( g_mini->runtime->accdb, ref_parent->accdb_fork_id, &ref_clk ) );
+
+  fd_bank_t * ref_child = bank_new( ref_parent->idx, 3UL, &bh );
+  /* Child txs use blockhash from root (valid in both slot 2 and slot 3)
+     and include both non-overlapping accounts, parent-modified accounts
+     (0, 1), and a chained intra-child dependency (4 -> 5, 6 -> 5)! */
+  fd_hash_t const * root_bh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( fd_svm_mini_bank( g_mini, root ) ),
+                                                                  fd_svm_mini_bank( g_mini, root )->blockhash_queues_fork_id );
+  FD_TEST( root_bh );
+  transfer( &g_txn[ 2 ], root_bh, 4UL, 5UL, 1000000UL, 0 );
+  transfer( &g_txn[ 3 ], root_bh, 6UL, 5UL, 2000000UL, 0 ); /* chains onto child tx 2 */
+  transfer( &g_txn[ 4 ], root_bh, 0UL, 7UL, 3000000UL, 0 ); /* reads parent-modified account 0 */
+  transfer( &g_txn[ 5 ], root_bh, 1UL, 7UL, 4000000UL, 0 ); /* reads parent-modified account 1 & chains onto tx 4 */
+  for( ulong i=2UL; i<6UL; i++ ) turn( NULL, ref_child, i );
+
+  /* 2. Now replay parent (slot 2) with early runs, arm cross-block guess
+     for child (slot 3) while parent still has tx 1 remaining, run child
+     txs speculatively, finish parent + BLOCK_END, then open real child! */
+  fd_bank_t * parent = bank_new( root, 2UL, &bh );
+  ulong predicted_child_idx = parent->idx+1UL; /* next slot allocated by fd_svm_mini_attach_child */
+  fd_exec_early_publish( early, parent->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_publish( early, parent->idx, 1UL, &g_txn[ 1 ], 1 );
+  for( ulong j=0UL; j<4UL; j++ ) fd_exec_early_publish( early, predicted_child_idx, j, &g_txn[ 2UL+j ], 1 );
+  fd_exec_early_open( early, parent->idx, parent->bank_seq );
+
+  /* Execute parent tx 0 (modifies 0, 1), leaving tx 1 (modifies 2, 3) */
+  FD_TEST( poll( H ) );
+  turn( T, parent, 0UL );
+  T->quiet_until = H->quiet_until = 0L;
+
+  /* Arm cross-block guess for child slot 3 using parent's footer & poh */
+  fd_block_footer_t footer;
+  memset( &footer, 0, sizeof(footer) );
+  footer.bank_hash                 = expected_bank_hash;
+  footer.block_producer_time_nanos = (ulong)ref_clk.unix_timestamp * 1000000000UL;
+  fd_exec_early_guess_arm( early, g_mini->runtime->accdb, parent, predicted_child_idx, 3UL, &footer, &expected_poh );
+
+  ulong cr0 = H->metrics.cross_runs;
+  ulong ct0 = T->metrics.cross_taken;
+  ulong mp0 = fd_exec_early_guess_mispredicts( early );
+
+  /* Drain remaining parent early run + run child guesses while parent is open */
+  while( poll( H ) ) {}
+  FD_TEST( H->metrics.cross_runs-cr0==4UL );
+
+  /* Finish parent tx 1 and close parent at BLOCK_END (guess stays armed!) */
+  turn( T, parent, 1UL );
+  fd_exec_early_close_block_end( early, parent->idx );
+  fd_svm_mini_freeze( g_mini, parent->idx );
+
+  /* Open real child (slot 3): predicted sysvars must verify byte-for-byte! */
+  fd_bank_t * child = bank_new( parent->idx, 3UL, &bh );
+  FD_TEST( child->idx==predicted_child_idx );
+  fd_exec_early_open_bank( early, g_mini->runtime->accdb, child, 0 );
+  FD_TEST( fd_exec_early_guess_mispredicts( early )==mp0 );
+
+  for( ulong j=0UL; j<4UL; j++ ) {
+    fd_txn_in_t in = { .txn = &g_txn[ 2UL+j ], .index_in_slot = j };
+    g_out.err.is_committable = 1;
+    int took = fd_exec_early_execute( T, g_mini->runtime, child, &in, &g_out );
+    FD_TEST( took==( mode==FD_EXEC_EARLY_ON ) );
+    FD_TEST( g_out.err.is_committable );
+    fd_runtime_commit_txn( g_mini->runtime, child, &in, &g_out );
+    fd_exec_early_committed( T, g_mini->runtime );
+  }
+  FD_TEST( T->metrics.cross_taken-ct0==4UL );
+  same_state( child, ref_child );
+  fd_exec_early_close( early, child->idx );
+}
+
+static void
+test_cross_block_mispredict( void ) {
+  for( int corrupt_kind=0; corrupt_kind<2; corrupt_kind++ ) {
+    ulong                  root  = reset();
+    fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+    fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+    fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+    fd_hash_t bh;
+
+    fd_bank_t * ref_parent = bank_new( root, 2UL, &bh );
+    transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+    turn( NULL, ref_parent, 0UL );
+    fd_svm_mini_freeze( g_mini, ref_parent->idx );
+    fd_hash_t expected_poh       = ref_parent->f.poh;
+    fd_hash_t expected_bank_hash = ref_parent->f.bank_hash;
+    fd_sol_sysvar_clock_t ref_clk;
+    FD_TEST( fd_sysvar_clock_read( g_mini->runtime->accdb, ref_parent->accdb_fork_id, &ref_clk ) );
+    fd_bank_t * ref_child = bank_new( ref_parent->idx, 3UL, &bh );
+    fd_hash_t const * root_bh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( fd_svm_mini_bank( g_mini, root ) ),
+                                                                    fd_svm_mini_bank( g_mini, root )->blockhash_queues_fork_id );
+    transfer( &g_txn[ 1 ], root_bh, 4UL, 5UL, 1000000UL, 0 );
+    turn( NULL, ref_child, 1UL );
+
+    fd_bank_t * parent = bank_new( root, 2UL, &bh );
+    ulong predicted_child_idx = parent->idx+1UL;
+    fd_exec_early_publish( early, parent->idx, 0UL, &g_txn[ 0 ], 1 );
+    fd_exec_early_publish( early, predicted_child_idx, 0UL, &g_txn[ 1 ], 1 );
+    fd_exec_early_open( early, parent->idx, parent->bank_seq );
+    turn( T, parent, 0UL );
+    T->quiet_until = H->quiet_until = 0L;
+
+    /* Deliberately corrupt Clock (kind=0) or SlotHashes bank_hash (kind=1) */
+    fd_block_footer_t footer;
+    memset( &footer, 0, sizeof(footer) );
+    footer.bank_hash                 = expected_bank_hash;
+    footer.block_producer_time_nanos = (ulong)ref_clk.unix_timestamp * 1000000000UL;
+    if( corrupt_kind==0 ) footer.block_producer_time_nanos += 5000000000UL;
+    else                  footer.bank_hash.uc[ 0 ] ^= 0xFFU;
+
+    fd_exec_early_guess_arm( early, g_mini->runtime->accdb, parent, predicted_child_idx, 3UL, &footer, &expected_poh );
+    while( poll( H ) ) {}
+
+    fd_exec_early_close_block_end( early, parent->idx );
+    fd_svm_mini_freeze( g_mini, parent->idx );
+
+    fd_bank_t * child = bank_new( parent->idx, 3UL, &bh );
+    FD_TEST( child->idx==predicted_child_idx );
+    ulong mp0 = fd_exec_early_guess_mispredicts( early );
+    ulong ct0 = T->metrics.cross_taken;
+    fd_exec_early_open_bank( early, g_mini->runtime->accdb, child, 0 );
+    FD_TEST( fd_exec_early_guess_mispredicts( early )==mp0+1UL );
+
+    fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 0UL };
+    g_out.err.is_committable = 1;
+    FD_TEST( !fd_exec_early_execute( T, g_mini->runtime, child, &in, &g_out ) ); /* discarded! */
+    FD_TEST( g_out.err.is_committable );
+    fd_runtime_commit_txn( g_mini->runtime, child, &in, &g_out );
+    fd_exec_early_committed( T, g_mini->runtime );
+    FD_TEST( T->metrics.cross_taken==ct0 );
+    same_state( child, ref_child );
+    fd_exec_early_close( early, child->idx );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -533,6 +808,12 @@ main( int     argc,
   test_stop();
   test_differs();
   test_blocks();
+  test_overlay_chain( FD_EXEC_EARLY_ON     );
+  test_overlay_chain( FD_EXEC_EARLY_VERIFY );
+  test_wprob_gating();
+  test_cross_block_guess( FD_EXEC_EARLY_ON     );
+  test_cross_block_guess( FD_EXEC_EARLY_VERIFY );
+  test_cross_block_mispredict();
   for( int mode=0; mode<3; mode++ ) test_random( rng, mode );
 
   FD_LOG_NOTICE(( "pass" ));

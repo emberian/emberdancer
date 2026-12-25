@@ -63,6 +63,7 @@
 
 #include "fd_runtime.h"
 #include "fd_bank.h"
+#include "../alpenglow/fd_block_marker.h"
 
 #define FD_EXEC_EARLY_ALIGN     (4096UL)
 #define FD_EXEC_EARLY_TILE_MAX  (64UL)
@@ -120,14 +121,20 @@ struct fd_exec_early_metrics {
   ulong run [ FD_EXEC_EARLY_RUN_CNT  ];
   ulong turn[ FD_EXEC_EARLY_TURN_CNT ];
   ulong payer[ FD_EXEC_EARLY_PAYER_CNT ];
-  ulong payer_again;  /* runs made a second time because native code touched the fee payer's balance */
-  ulong again;        /* runs that replaced a result found stale before the turn */
-  ulong looked;       /* results looked at again because something they read was changed */
-  ulong run_ticks;    /* spent in early runs */
-  ulong check_ticks;  /* spent looking whether results are stale */
-  ulong copied_bytes; /* account data copied for early runs */
-  ulong kept_bytes;   /* account data in results */
-  ulong stale_dup;    /* results rejected at the turn because the message was already processed */
+  ulong payer_again;      /* runs made a second time because native code touched the fee payer's balance */
+  ulong again;            /* runs that replaced a result found stale before the turn */
+  ulong looked;           /* results looked at again because something they read was changed */
+  ulong run_ticks;        /* spent in early runs */
+  ulong check_ticks;      /* spent looking whether results are stale */
+  ulong copied_bytes;     /* account data copied for early runs */
+  ulong kept_bytes;       /* account data in results */
+  ulong stale_dup;        /* results rejected at the turn because the message was already processed */
+  ulong overlay_reads;    /* accounts staged from an uncommitted predecessor overlay */
+  ulong overlay_taken;    /* overlay-chained results taken at their turn */
+  ulong gated_waits;      /* candidate runs deferred by write-probability gating */
+  ulong cross_runs;       /* cross-block speculative runs kept */
+  ulong cross_taken;      /* cross-block results taken at their turn */
+  ulong cross_mispredict; /* cross-block guess batches discarded at block open */
 };
 typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
 
@@ -183,6 +190,51 @@ void
 fd_exec_early_open( fd_exec_early_t * early,
                     ulong             bank_idx,
                     ulong             bank_seq );
+
+/* fd_exec_early_open_bank verifies any cross-block predicted sysvars
+   for bank against its real accdb/bank state (promoting valid pre-run
+   results or resetting on misprediction) and opens bank for early runs. */
+
+void
+fd_exec_early_open_bank( fd_exec_early_t * early,
+                         fd_accdb_t *      accdb,
+                         fd_bank_t const * bank,
+                         int               is_epoch_boundary );
+
+/* fd_exec_early_guess_arm predicts child_slot's deterministic sysvars
+   (Clock, SlotHashes, RecentBlockhashes) from parent_bank + its parsed
+   footer and final PoH hash, allowing idle tiles to speculatively run
+   child_bank_idx's transactions during parent_bank's tail and BLOCK_END. */
+
+void
+fd_exec_early_guess_arm( fd_exec_early_t *         early,
+                         fd_accdb_t *              accdb,
+                         fd_bank_t const *         parent_bank,
+                         ulong                     child_bank_idx,
+                         ulong                     child_slot,
+                         fd_block_footer_t const * parent_footer,
+                         fd_hash_t const *         parent_poh );
+
+/* fd_exec_early_open_bank_idx returns the bank_idx of the currently
+   open block, or ULONG_MAX if none is open. */
+
+ulong
+fd_exec_early_open_bank_idx( fd_exec_early_t const * early );
+
+/* fd_exec_early_guess_mispredicts returns the cumulative count of
+   cross-block guess batches discarded at block open due to mismatch. */
+
+ulong
+fd_exec_early_guess_mispredicts( fd_exec_early_t const * early );
+
+/* fd_exec_early_close_block_end closes open early runs of bank_idx at
+   BLOCK_END while allowing an armed cross-block guess for its child to
+   keep running during footer/reward finalization.  If bank_idx is later
+   marked dead or pruned, fd_exec_early_close drains the guess too. */
+
+ulong
+fd_exec_early_close_block_end( fd_exec_early_t * early,
+                               ulong             bank_idx );
 
 /* fd_exec_early_close ends early runs of the bank's block and forgets
    its transactions.  When it returns no tile reads the bank or its fork
@@ -261,6 +313,13 @@ fd_exec_early_committed( fd_exec_early_tile_t * tile,
 
 fd_exec_early_metrics_t const *
 fd_exec_early_metrics( fd_exec_early_tile_t const * tile );
+
+/* fd_exec_early_stats_sum aggregates per-tile early metrics from shared
+   memory into out (including cross_mispredict from the coordinator). */
+
+void
+fd_exec_early_stats_sum( fd_exec_early_t const *   early,
+                         fd_exec_early_metrics_t * out );
 
 FD_PROTOTYPES_END
 

@@ -7,7 +7,12 @@
 #include "fd_system_ids.h"
 #include "../progcache/fd_progcache_user.h"
 #include "program/fd_bpf_loader_program.h"
+#include "program/fd_system_program.h"
 #include "sysvar/fd_sysvar_cache.h"
+#include "sysvar/fd_sysvar_clock.h"
+#include "sysvar/fd_sysvar_epoch_schedule.h"
+#include "sysvar/fd_sysvar_recent_hashes.h"
+#include "sysvar/fd_sysvar_slot_hashes.h"
 #include "../../ballet/base58/fd_base58.h"
 #include "../../tango/tempo/fd_tempo.h"
 
@@ -45,18 +50,42 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 #define TRACK_SZ_MIN    (32768UL)
 #define TRACK_SHIFT_MIN (12U)
 
+/* Overlay chaining & cross-block sysvar bounds.  NAME_OVERLAY matches
+   EarlyKernel.overlay_ in Trjitt/Decompile/EarlyKernel.lean. */
+#define NAME_OVERLAY          (0xFFFFFFFFFFFFFFFEUL)
+#define OVERLAY_ACCT_MAX_SZ   (24576UL) /* covers Clock(40B), RBH(6KB), SlotHashes(20.5KB), token(165B), pools */
+#define SPEC_COPY_ACCT_MAX_SZ (16384UL) /* avoid copying giant (>16 KiB) accounts on speculative runs to protect L3 */
+#define OVERLAY_SMALL_ALL_MAX (4096UL)  /* keep full post-state bytes for small modified accounts so overlays chain */
+#define OVERLAY_IN_MAX        (16UL)    /* max overlay-fed inputs per transaction */
+#define LOOK_OV_SZ            (256UL<<10)
+
+/* Per-block uncommitted overlay directory (direct-mapped hash with 4
+   recent uncommitted versions per bucket, seqlock-protected). */
+#define OV_DIR_CNT            (1024UL)
+#define OV_SLOTS_PER          (4UL)
+
+/* Persistent cross-block account write-probability table (Fang-style
+   wrote*2 > runs with exponential halving at 256 observations). */
+#define WPROB_CNT             (4096UL)
+
+/* Tag bit distinguishing cross-block guess handles in tile->shm->on */
+#define ON_GUESS_BIT          (1UL<<63)
+#define GUESS_BANK_SEQ_BASE   (1UL<<62)
+
 /* A transaction's state, in the low bits of ent.state.  With RUN, the
    tile running it is at tile<<3; with DONE, where the result is:
    ( id<<8 | tile )<<3.
    NONE -> RUN -> DONE -> RUN ... by execution tiles that are ahead,
-   NONE -> SKIP when already ready or dispatched, and from any state to
-   TURN by the tile that has the transaction's turn. */
-#define ENT_NONE (0UL) /* nobody has run it */
-#define ENT_RUN  (1UL) /* somebody is */
-#define ENT_DONE (2UL) /* there is a result */
-#define ENT_BAD  (3UL) /* not to be run (again) */
-#define ENT_TURN (4UL) /* its turn has come */
-#define ENT_SKIP (5UL) /* already ready or dispatched; never run early */
+   NONE -> SKIP when already ready or dispatched, from any state to
+   TURN by the tile that has the transaction's turn, and TURN ->
+   COMMITTED once fd_exec_early_committed finishes. */
+#define ENT_NONE      (0UL) /* nobody has run it */
+#define ENT_RUN       (1UL) /* somebody is */
+#define ENT_DONE      (2UL) /* there is a result */
+#define ENT_BAD       (3UL) /* not to be run (again) */
+#define ENT_TURN      (4UL) /* its turn has come */
+#define ENT_SKIP      (5UL) /* already ready or dispatched; never run early */
+#define ENT_COMMITTED (6UL) /* its turn has committed (or canceled) */
 #define ENT_ST( w )             ( (w)&7UL )
 #define ENT_RUN_AT( tile )      ( ( (tile)<<3 ) | ENT_RUN )
 #define ENT_DONE_AT( tile, id ) ( ( ( (id)<<8 ) | (tile) )<<3 | ENT_DONE )
@@ -68,7 +97,7 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
    from the first one whose turn has not come can be told apart, and no
    others are run. */
 #define TAG_CNT  (4096UL)
-#define TAG_SPAN (512UL)
+#define TAG_SPAN (1024UL)
 #define TAG_WORD (TAG_SPAN/64UL)
 FD_STATIC_ASSERT( FD_EXEC_EARLY_WINDOW<=TAG_SPAN, tag );
 
@@ -82,16 +111,63 @@ struct early_ent {
 };
 typedef struct early_ent early_ent_t;
 
+/* A lock-free seqlock-protected reference to an uncommitted account
+   post-state stored inside tile_idx's shm result res_id at store[store_k]. */
+struct early_ov_ref {
+  ulong seq;      /* 0 = empty, odd = writing, even > 0 = valid */
+  ulong res_id;
+  ulong key_hash;
+  ulong bank_seq; /* expected r->bank_seq of producer */
+  uint  tile_idx;
+  uint  store_k;
+  uint  idx;      /* producer index_in_slot */
+  uint  is_guess; /* 1 if producer was a cross-block guess run */
+};
+typedef struct early_ov_ref early_ov_ref_t;
+
+struct early_wprob {
+  ulong tag;    /* key->ul[0] ^ key->ul[1] */
+  uint  runs;   /* write-locked commits observed */
+  uint  writes; /* of those, how many actually committed a change */
+};
+typedef struct early_wprob early_wprob_t;
+
+/* Predicted deterministic state of the next block (slot N+1) derived
+   from parent_bank (slot N) + its parsed footer & final PoH hash. */
+struct early_guess {
+  ulong             guess_seq;
+  ulong             parent_bank_idx;
+  ulong             parent_bank_seq;
+  ulong             child_bank_idx;
+  ulong                  slot;
+  ulong                  parent_slot;
+  ulong                  epoch;
+  ulong                  rbh_lamports_per_sig;
+  fd_fee_rate_governor_t fee_rate_governor;
+  int                    parent_prog_written;
+  ulong             sysvar_lamports[ 3 ]; /* 0=Clock, 1=SlotHashes, 2=RecentBlockhashes */
+  int               sysvar_exec    [ 3 ];
+  uchar             sysvar_owner   [ 3 ][ 32UL ];
+  fd_sysvar_cache_t sysvar_cache;
+};
+typedef struct early_guess early_guess_t;
+
 struct __attribute__((aligned(128))) early_block {
-  ulong bank_idx;  /* ULONG_MAX if free */
-  uint  txn_cnt;   /* transactions that can be looked at */
+  ulong bank_idx;          /* ULONG_MAX if free */
+  uint  txn_cnt;           /* transactions that can be looked at */
   uint  mem_used;
-  uint  low __attribute__((aligned(128))); /* every transaction before had its turn.  A hint, may be too low. */
-  uint  turns;     /* transactions that had their turn and are committed */
-  ulong       suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
-  early_ent_t ent[ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
-  ulong       tag[ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
-  uchar       mem[ TXN_MEM_SZ ];
+  uint  low __attribute__((aligned(128)));        /* every transaction before is settled.  A hint, may be too low. */
+  uint  commit_low;        /* every transaction before has committed or is BAD */
+  uint  turns;             /* transactions that had their turn and are committed */
+  uint  prog_written;      /* non-zero if a loader/program write was seen in this block */
+  ulong guess_seq;         /* guess_seq this block was pre-run under, or 0 */
+  ulong guess_verified_seq;/* == guess_seq once verified byte-for-byte at block open */
+  ulong          suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
+  early_ent_t    ent    [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
+  ulong          tag    [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
+  ulong          wr_tag [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128))); /* static writable-lock writers */
+  early_ov_ref_t ov     [ OV_DIR_CNT ][ OV_SLOTS_PER ] __attribute__((aligned(128)));
+  uchar          mem    [ TXN_MEM_SZ ];
 };
 typedef struct early_block early_block_t;
 
@@ -117,29 +193,51 @@ struct early_res {
 };
 typedef struct early_res early_res_t;
 
+/* Expected pre-state witness for an account read from an uncommitted
+   predecessor overlay, a predicted cross-block sysvar, or a parent-fork
+   account during cross-block execution. */
+struct early_ov_in {
+  ushort idx;        /* account index in [0, acct_cnt) */
+  uchar  executable;
+  uchar  is_sysvar;
+  uint   data_off;   /* offset from early_out_t to expected data bytes */
+  uint   pred_idx;   /* producer index_in_slot, or UINT_MAX if none */
+  uint   pred_tile;  /* producer tile_idx when pred_idx!=UINT_MAX */
+  ulong  pred_res_id;/* producer res_id when pred_idx!=UINT_MAX */
+  ulong  data_len;
+  ulong  lamports;
+  uchar  owner[ 32UL ];
+};
+typedef struct early_ov_in early_ov_in_t;
+
 struct __attribute__((aligned(128))) early_out {
   __typeof__(((fd_txn_out_t *)0)->err)     err;
   __typeof__(((fd_txn_out_t *)0)->details) details;
-  ulong bank_seq;
-  uint  index_in_slot;
-  uint  acct_cnt;
-  uint  pd_cnt;    /* programdata accounts behind the named ones in key and name */
-  uint  store_cnt;
-  ulong nonce_idx;
-  ulong nonce_rollback_data_len;
-  ulong fee_payer_rollback_lamports;
-  ulong payer_start;  /* the fee payer's balance before the fee, and the ones that would have done */
-  ulong payer_least;
-  ulong payer_most;
-  uchar payer_owner[ 32UL ];
-  int   payer_executable;
-  uint  key_off;   /* offsets from this struct */
-  uint  name_off;
-  uint  store_off;
-  uint  nonce_off;
-  uchar is_writable [ ACCT_MAX ];
-  uchar stake_update[ ACCT_MAX ];
-  uchar vote_update [ ACCT_MAX ];
+  ulong  bank_seq;
+  ulong  guess_seq;
+  uint   index_in_slot;
+  uint   acct_cnt;
+  uint   pd_cnt;    /* programdata accounts behind the named ones in key and name */
+  uint   store_cnt;
+  ushort ov_in_cnt; /* overlay-fed inputs verified by trjitt_early_changed_ov */
+  uchar  is_guess;  /* 1 if produced by a cross-block guess run */
+  uchar  pad_;
+  ulong  nonce_idx;
+  ulong  nonce_rollback_data_len;
+  ulong  fee_payer_rollback_lamports;
+  ulong  payer_start;  /* the fee payer's balance before the fee, and the ones that would have done */
+  ulong  payer_least;
+  ulong  payer_most;
+  uchar  payer_owner[ 32UL ];
+  int    payer_executable;
+  uint   key_off;   /* offsets from this struct; [0, nonce_off) has everything result_holds needs */
+  uint   name_off;
+  uint   ov_in_off;
+  uint   store_off;
+  uint   nonce_off;
+  uchar  is_writable [ ACCT_MAX ];
+  uchar  stake_update[ ACCT_MAX ];
+  uchar  vote_update [ ACCT_MAX ];
 };
 typedef struct early_out early_out_t;
 
@@ -161,10 +259,11 @@ struct early_store {
 typedef struct early_store early_store_t;
 
 struct __attribute__((aligned(4096))) early_tile_shm {
-  ulong       on __attribute__((aligned(128))); /* what the tile found in open and works on, or 0 */
-  uint        stop __attribute__((aligned(128))); /* set to end a run, see fd_exec_early_stop.  The tile clears it before each. */
-  early_res_t res[ RES_MAX ] __attribute__((aligned(128)));
-  uchar       mem[ RES_MEM_SZ ] __attribute__((aligned(4096)));
+  ulong                   on __attribute__((aligned(128))); /* what the tile found in open/guess and works on, or 0 */
+  uint                    stop __attribute__((aligned(128))); /* set to end a run, see fd_exec_early_stop.  The tile clears it before each. */
+  fd_exec_early_metrics_t shm_metrics __attribute__((aligned(128)));
+  early_res_t             res[ RES_MAX ] __attribute__((aligned(128)));
+  uchar                   mem[ RES_MEM_SZ ] __attribute__((aligned(4096)));
 };
 typedef struct early_tile_shm early_tile_shm_t;
 
@@ -179,10 +278,19 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
      open, and waits after a fence until no tile has it in on. */
   ulong open __attribute__((aligned(128)));
 
+  /* Armed cross-block guess: (guess_seq<<8) | (child_block_slot + 1),
+     or 0.  Tiles tag t->on with ON_GUESS_BIT when running under guess. */
+  ulong guess __attribute__((aligned(128)));
+  ulong next_guess_seq;
+  ulong guess_mispredict_cnt;
+
   ulong idle    __attribute__((aligned(128))); /* see fd_exec_early_idle */
   ulong running __attribute__((aligned(128))); /* see fd_exec_early_running */
   ulong running_max; /* tiles that may be in a run at a time */
   ulong quiet_ns;    /* see QUIET_NS */
+
+  early_wprob_t wprob[ WPROB_CNT ] __attribute__((aligned(128)));
+  early_guess_t guess_state __attribute__((aligned(128)));
 
   early_block_t block[ FD_EXEC_EARLY_BLOCK_MAX ];
 
@@ -203,28 +311,36 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
 
   /* The next transaction of a chain is on its way soon after the last one
      is done, and must not find the tile in an early run. */
-  long quiet_until;
-  long quiet_ticks;
+  long  quiet_until;
+  long  quiet_ticks;
   ulong last_open;
 
   early_block_t * turn_block;  /* of the transaction whose turn it is, NULL if not known */
+  ulong           turn_idx;
 
   fd_txn_in_t         txn_in;
   fd_txn_p_t          txn;
   fd_exec_spec_bind_t bind;
   fd_exec_payer_t     payer;
   fd_acc_t            staged[ ACCT_MAX ];
-  uchar *             copy;  /* COPY_SZ */
-  uchar *             own;   /* ACCT_MAX times OWN_SZ */
+  uchar *             copy;       /* COPY_SZ */
+  uchar *             own;        /* ACCT_MAX times OWN_SZ */
+  uchar *             look_ov;    /* LOOK_OV_SZ: snapshot of another tile's result header + ov_in */
+  uchar *             ov_cmp_buf; /* OVERLAY_ACCT_MAX_SZ: scratch for exact byte compare */
 
   /* What a run read: the accounts it names, then programdata */
-  fd_pubkey_t         key [ 2UL*ACCT_MAX ];
-  ulong               name[ 2UL*ACCT_MAX ];
+  fd_pubkey_t         key   [ 2UL*ACCT_MAX ];
+  ulong               name  [ 2UL*ACCT_MAX ];
   uchar               is_own[ 2UL*ACCT_MAX ];
   uint                turns; /* early_block.turns before that */
 
-  /* The part of another tile's result that says what it read */
-  uchar look[ sizeof(early_out_t)+2UL*ACCT_MAX*( sizeof(fd_pubkey_t)+sizeof(ulong) )+8UL ] __attribute__((aligned(128)));
+  /* Overlay-fed inputs captured during early_run_once */
+  uint                ov_in_cnt;
+  early_ov_in_t       ov_in     [ OVERLAY_IN_MAX ];
+  uchar const *       ov_in_data[ OVERLAY_IN_MAX ];
+
+  /* Synthetic shadow bank for cross-block guess execution */
+  fd_bank_t           guess_bank;
 
   fd_exec_early_metrics_t metrics;
 };
@@ -233,6 +349,63 @@ static inline early_tile_shm_t *
 tile_shm( fd_exec_early_t * early,
           ulong             tile_idx ) {
   return (early_tile_shm_t *)( early+1 )+tile_idx;
+}
+
+static inline ulong
+pubkey_hash64( fd_pubkey_t const * key ) {
+  return ( key->ul[ 0 ]^key->ul[ 1 ]^key->ul[ 2 ]^key->ul[ 3 ] )*0x9E3779B97F4A7C15UL;
+}
+
+static inline ulong
+tag_idx_of( fd_pubkey_t const * key ) {
+  return pubkey_hash64( key )>>52;
+}
+FD_STATIC_ASSERT( TAG_CNT==1UL<<12, tag );
+
+static inline ulong
+ov_idx_of( fd_pubkey_t const * key ) {
+  return pubkey_hash64( key )>>54;
+}
+FD_STATIC_ASSERT( OV_DIR_CNT==1UL<<10, ov_dir );
+
+static inline ulong
+wprob_idx_of( fd_pubkey_t const * key ) {
+  return pubkey_hash64( key )>>52;
+}
+FD_STATIC_ASSERT( WPROB_CNT==1UL<<12, wprob );
+
+static inline ulong
+wprob_tag_of( fd_pubkey_t const * key ) {
+  return key->ul[ 0 ]^key->ul[ 1 ];
+}
+
+static inline int
+acct_likely_writes( fd_exec_early_t const * early,
+                    fd_pubkey_t const *     key ) {
+  early_wprob_t const * w = &early->wprob[ wprob_idx_of( key ) ];
+  if( FD_LIKELY( FD_VOLATILE_CONST( w->tag )!=wprob_tag_of( key ) ) ) return 0;
+  uint runs   = FD_VOLATILE_CONST( w->runs );
+  uint writes = FD_VOLATILE_CONST( w->writes );
+  return runs>=4U && writes*4U>runs*3U;
+}
+
+static inline void
+wprob_record( fd_exec_early_t *   early,
+              fd_pubkey_t const * key,
+              int                 wrote ) {
+  early_wprob_t * w   = &early->wprob[ wprob_idx_of( key ) ];
+  ulong           tag = wprob_tag_of( key );
+  if( FD_LIKELY( FD_VOLATILE_CONST( w->tag )==tag ) ) {
+    uint runs   = FD_VOLATILE_CONST( w->runs ) + 1U;
+    uint writes = FD_VOLATILE_CONST( w->writes ) + (uint)!!wrote;
+    if( FD_UNLIKELY( runs>=256U ) ) { runs >>= 1; writes >>= 1; }
+    FD_VOLATILE( w->runs   ) = runs;
+    FD_VOLATILE( w->writes ) = writes;
+  } else {
+    FD_VOLATILE( w->tag    ) = tag;
+    FD_VOLATILE( w->runs   ) = 1U;
+    FD_VOLATILE( w->writes ) = (uint)!!wrote;
+  }
 }
 
 FD_FN_CONST ulong
@@ -247,13 +420,20 @@ fd_exec_early_new( void * mem,
                    int    mode ) {
   if( FD_UNLIKELY( !mem || !fd_ulong_is_aligned( (ulong)mem, FD_EXEC_EARLY_ALIGN ) || !fd_exec_early_footprint( tile_cnt ) ) ) return NULL;
   fd_exec_early_t * early = mem;
-  early->tile_cnt = tile_cnt;
-  early->mode     = mode;
-  early->open     = 0UL;
-  early->idle     = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
-  early->running  = 0UL;
-  early->running_max = tile_cnt>1UL ? tile_cnt-1UL : 1UL;
-  early->quiet_ns = QUIET_NS;
+  early->tile_cnt             = tile_cnt;
+  early->mode                 = mode;
+  early->open                 = 0UL;
+  early->guess                = 0UL;
+  early->next_guess_seq       = 0UL;
+  early->guess_mispredict_cnt = 0UL;
+  early->idle                 = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
+  early->running              = 0UL;
+  early->running_max          = tile_cnt>1UL ? tile_cnt-1UL : 1UL;
+  early->quiet_ns             = QUIET_NS;
+  memset( early->wprob,        0, sizeof(early->wprob)       );
+  memset( &early->guess_state, 0, sizeof(early->guess_state) );
+  early->guess_state.parent_bank_idx = ULONG_MAX;
+  early->guess_state.child_bank_idx  = ULONG_MAX;
   for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
     early->block[ i ].bank_idx = ULONG_MAX;
     early->block[ i ].txn_cnt  = 0U;
@@ -263,6 +443,7 @@ fd_exec_early_new( void * mem,
     early_tile_shm_t * t = tile_shm( early, i );
     t->on   = 0UL;
     t->stop = 0U;
+    memset( &t->shm_metrics, 0, sizeof(t->shm_metrics) );
     memset( t->res, 0, sizeof(t->res) );
   }
   FD_VOLATILE( early->magic ) = EARLY_MAGIC;
@@ -284,6 +465,18 @@ fd_exec_early_running( fd_exec_early_t const * early ) {
 ulong *
 fd_exec_early_idle( fd_exec_early_t * early ) {
   return &early->idle;
+}
+
+ulong
+fd_exec_early_open_bank_idx( fd_exec_early_t const * early ) {
+  ulong open = FD_VOLATILE_CONST( early->open );
+  if( FD_UNLIKELY( !open ) ) return ULONG_MAX;
+  return FD_VOLATILE_CONST( early->block[ ( open&255UL )-1UL ].bank_idx );
+}
+
+ulong
+fd_exec_early_guess_mispredicts( fd_exec_early_t const * early ) {
+  return FD_VOLATILE_CONST( early->guess_mispredict_cnt );
 }
 
 void
@@ -309,14 +502,28 @@ block_new( fd_exec_early_t * early,
            ulong             bank_idx ) {
   early_block_t * b = block_query( early, ULONG_MAX );
   if( FD_UNLIKELY( !b ) ) return NULL;
-  b->txn_cnt  = 0U;
-  b->mem_used = 0U;
-  b->low      = 0U;
-  b->turns    = 0U;
+  b->txn_cnt            = 0U;
+  b->mem_used           = 0U;
+  b->low                = 0U;
+  b->commit_low         = 0U;
+  b->turns              = 0U;
+  b->prog_written       = 0U;
+  b->guess_seq          = 0UL;
+  b->guess_verified_seq = 0UL;
   memset( b->suspect, 0, sizeof(b->suspect) );
   memset( b->tag,     0, sizeof(b->tag)     );
+  memset( b->wr_tag,  0, sizeof(b->wr_tag)  );
+  memset( b->ov,      0, sizeof(b->ov)      );
   FD_VOLATILE( b->bank_idx ) = bank_idx;
   return b;
+}
+
+static inline void
+set_insert( ulong * set,
+            ulong   i ) {
+  ulong * w   = &set[ ( i%TAG_SPAN )/64UL ];
+  ulong   bit = 1UL<<( i%64UL );
+  if( !( FD_VOLATILE_CONST( *w )&bit ) ) FD_ATOMIC_FETCH_AND_OR( w, bit );
 }
 
 void
@@ -346,6 +553,20 @@ fd_exec_early_publish( fd_exec_early_t *  early,
   memcpy( p+1, txn->payload, txn->payload_sz );
   memcpy( (uchar *)p+desc_at, desc, desc_sz );
 
+  /* Record static writable accounts for write-probability gating, and
+     flag any loader reference so cross-block guesses know a program may
+     change. */
+  fd_pubkey_t const * accts = (fd_pubkey_t const *)( txn->payload+desc->acct_addr_off );
+  for( ushort a=0; a<desc->acct_addr_cnt; a++ ) {
+    if( FD_UNLIKELY( fd_pubkey_eq( &accts[ a ], &fd_solana_bpf_loader_upgradeable_program_id ) ||
+                     fd_pubkey_eq( &accts[ a ], &fd_solana_bpf_loader_v4_program_id ) ) ) {
+      FD_VOLATILE( b->prog_written ) = 1U;
+    }
+    if( a && fd_txn_is_writable( desc, a ) ) {
+      set_insert( b->wr_tag[ tag_idx_of( &accts[ a ] ) ], index_in_slot );
+    }
+  }
+
   early_ent_t * e = &b->ent[ index_in_slot ];
   e->state = !able ? ENT_BAD : able<0 ? ENT_SKIP : ENT_NONE;
   e->off   = b->mem_used;
@@ -366,11 +587,214 @@ fd_exec_early_dispatched( fd_exec_early_t * early,
   if( FD_VOLATILE_CONST( e->state )==ENT_NONE ) FD_ATOMIC_CAS( &e->state, ENT_NONE, ENT_SKIP );
 }
 
+/* Drains any active cross-block guess window and waits until no tile
+   is executing under it. */
+static ulong
+guess_close( fd_exec_early_t * early ) {
+  ulong guess = FD_VOLATILE_CONST( early->guess );
+  if( FD_LIKELY( !guess ) ) return 0UL;
+  ulong tag = guess | ON_GUESS_BIT;
+  FD_VOLATILE( early->guess ) = 0UL;
+  FD_HW_MFENCE(); /* StoreLoad: closed before we look who is on it */
+  long t0 = fd_tickcount();
+  for( ulong i=0UL; i<early->tile_cnt; i++ ) {
+    early_tile_shm_t * t = tile_shm( early, i );
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( t->on )==tag ) ) FD_VOLATILE( t->stop ) = 1U;
+  }
+  for( ulong i=0UL; i<early->tile_cnt; i++ ) {
+    early_tile_shm_t const * t = tile_shm( early, i );
+    while( FD_VOLATILE_CONST( t->on )==tag ) FD_SPIN_PAUSE();
+  }
+  FD_COMPILER_MFENCE();
+  return (ulong)( fd_tickcount()-t0 );
+}
+
+static int
+sysvar_cache_eq( fd_sysvar_cache_t const * a,
+                 fd_sysvar_cache_t const * b ) {
+  static fd_pubkey_t const * const keys[ FD_SYSVAR_CACHE_ENTRY_CNT ] = {
+    &fd_sysvar_clock_id,
+    &fd_sysvar_epoch_rewards_id,
+    &fd_sysvar_epoch_schedule_id,
+    &fd_sysvar_last_restart_slot_id,
+    &fd_sysvar_recent_block_hashes_id,
+    &fd_sysvar_rent_id,
+    &fd_sysvar_slot_hashes_id,
+    &fd_sysvar_stake_history_id,
+  };
+  for( ulong i=0UL; i<FD_SYSVAR_CACHE_ENTRY_CNT; i++ ) {
+    if( a->desc[ i ].flags!=b->desc[ i ].flags || a->desc[ i ].data_sz!=b->desc[ i ].data_sz ) return 0;
+    if( !( a->desc[ i ].flags & FD_SYSVAR_FLAG_VALID ) ) continue;
+    ulong sz_a = 0UL, sz_b = 0UL;
+    uchar const * da = fd_sysvar_cache_data_query( a, keys[ i ]->uc, &sz_a );
+    uchar const * db = fd_sysvar_cache_data_query( b, keys[ i ]->uc, &sz_b );
+    if( !da || !db || sz_a!=sz_b || memcmp( da, db, sz_a ) ) return 0;
+  }
+  return 1;
+}
+
+static void
+block_reset_guesses( early_block_t * b ) {
+  ulong cnt = FD_VOLATILE_CONST( b->txn_cnt );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong st = ENT_ST( b->ent[ i ].state );
+    if( st==ENT_DONE || st==ENT_BAD ) {
+      b->ent[ i ].state = ENT_NONE;
+      b->ent[ i ].tries = 0U;
+    }
+  }
+  b->low                = 0U;
+  b->commit_low         = 0U;
+  b->guess_verified_seq = 0UL;
+  memset( b->suspect, 0, sizeof(b->suspect) );
+  memset( b->tag,     0, sizeof(b->tag)     );
+  memset( b->ov,      0, sizeof(b->ov)      );
+}
+
+void
+fd_exec_early_guess_arm( fd_exec_early_t *         early,
+                         fd_accdb_t *              accdb,
+                         fd_bank_t const *         parent_bank,
+                         ulong                     child_bank_idx,
+                         ulong                     child_slot,
+                         fd_block_footer_t const * parent_footer,
+                         fd_hash_t const *         parent_poh ) {
+  if( FD_UNLIKELY( !early || !accdb || !parent_bank || !parent_footer || !parent_poh ) ) return;
+  if( FD_UNLIKELY( early->mode==FD_EXEC_EARLY_SELF ) ) return;
+  if( FD_UNLIKELY( parent_bank->parent_accdb_fork_id.val==USHORT_MAX ) ) return;
+
+  /* Never guess across an epoch boundary */
+  ulong child_epoch = fd_slot_to_epoch( &parent_bank->f.epoch_schedule, child_slot, NULL );
+  if( FD_UNLIKELY( child_epoch!=parent_bank->f.epoch ) ) return;
+
+  early_block_t * b_child = block_query( early, child_bank_idx );
+  if( FD_UNLIKELY( !b_child || !FD_VOLATILE_CONST( b_child->txn_cnt ) ) ) return;
+
+  /* Already armed for this child & parent */
+  early_guess_t * g = &early->guess_state;
+  if( FD_LIKELY( FD_VOLATILE_CONST( early->guess ) && g->child_bank_idx==child_bank_idx && g->parent_bank_seq==parent_bank->bank_seq ) ) return;
+
+  /* If parent already saw a program/loader write, do not guess across it */
+  early_block_t * b_parent = block_query( early, parent_bank->idx );
+  if( FD_UNLIKELY( b_parent && FD_VOLATILE_CONST( b_parent->prog_written ) ) ) return;
+
+  /* Drain any prior guess before overwriting guess_state */
+  guess_close( early );
+
+  /* Restore parent's sysvars and check no partitioned epoch rewards active */
+  memset( g, 0, sizeof(*g) );
+  if( FD_UNLIKELY( !fd_sysvar_cache_restore( &g->sysvar_cache, accdb, parent_bank->accdb_fork_id ) ) ) return;
+  if( FD_UNLIKELY( !fd_sysvar_cache_clock_is_valid( &g->sysvar_cache ) ||
+                   !fd_sysvar_cache_slot_hashes_is_valid( &g->sysvar_cache ) ||
+                   !fd_sysvar_cache_recent_hashes_is_valid( &g->sysvar_cache ) ) ) return;
+  fd_sysvar_epoch_rewards_t er[ 1 ];
+  if( fd_sysvar_cache_epoch_rewards_read( &g->sysvar_cache, er ) && er->active ) return;
+
+  /* Snapshot metadata of Clock, SlotHashes, RecentBlockhashes accounts
+     so explicitly-named sysvar accounts can be staged as overlays too. */
+  static fd_pubkey_t const * const pred_keys[ 3 ] = {
+    &fd_sysvar_clock_id,
+    &fd_sysvar_slot_hashes_id,
+    &fd_sysvar_recent_block_hashes_id,
+  };
+  for( ulong k=0UL; k<3UL; k++ ) {
+    fd_acc_t ro = fd_accdb_read_one( accdb, parent_bank->accdb_fork_id, pred_keys[ k ]->uc );
+    if( FD_UNLIKELY( !ro.lamports ) ) { fd_accdb_unread_one( accdb, &ro ); return; }
+    g->sysvar_lamports[ k ] = ro.lamports;
+    g->sysvar_exec    [ k ] = ro.executable;
+    memcpy( g->sysvar_owner[ k ], ro.owner, 32UL );
+    fd_accdb_unread_one( accdb, &ro );
+  }
+
+  /* 1. Predict Clock for child_slot (apply_footer_clock + fd_sysvar_clock_update_slot) */
+  fd_sol_sysvar_clock_t clk;
+  if( FD_UNLIKELY( !fd_sysvar_cache_clock_read( &g->sysvar_cache, &clk ) ) ) return;
+  long  ts                  = (long)( parent_footer->block_producer_time_nanos / 1000000000UL );
+  ulong parent_parent_epoch = fd_slot_to_epoch( &parent_bank->f.epoch_schedule, parent_bank->f.parent_slot, NULL );
+  if( FD_UNLIKELY( parent_bank->f.slot && parent_parent_epoch!=parent_bank->f.epoch ) ) clk.epoch_start_timestamp = ts;
+  clk.slot                  = child_slot;
+  clk.epoch                 = child_epoch;
+  clk.leader_schedule_epoch = fd_slot_to_leader_schedule_epoch( &parent_bank->f.epoch_schedule, child_slot );
+  clk.unix_timestamp        = ts;
+  fd_sysvar_cache_restore_one( &g->sysvar_cache, &fd_sysvar_clock_id, g->sysvar_lamports[ 0 ], (uchar const *)&clk, sizeof(clk) );
+
+  /* 2. Predict SlotHashes for child_slot (fd_sysvar_slot_hashes_update) */
+  uchar sh_buf[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ];
+  memset( sh_buf, 0, sizeof(sh_buf) );
+  ulong sh_sz = 0UL;
+  uchar const * sh_cur = fd_sysvar_cache_data_query( &g->sysvar_cache, fd_sysvar_slot_hashes_id.uc, &sh_sz );
+  if( FD_UNLIKELY( !sh_cur || sh_sz<sizeof(ulong) || sh_sz>sizeof(sh_buf) ) ) return;
+  memcpy( sh_buf, sh_cur, sh_sz );
+  ulong sh_cnt = FD_LOAD( ulong, sh_buf );
+  if( FD_UNLIKELY( sh_cnt>FD_SYSVAR_SLOT_HASHES_CAP ) ) return;
+  fd_slot_hash_t * entries = (fd_slot_hash_t *)( sh_buf+sizeof(ulong) );
+  int found = 0;
+  for( ulong i=0UL; i<sh_cnt; i++ ) {
+    if( entries[ i ].slot==parent_bank->f.slot ) {
+      memcpy( &entries[ i ].hash, &parent_footer->bank_hash, sizeof(fd_hash_t) );
+      found = 1;
+      break;
+    }
+  }
+  if( !found ) {
+    ulong keep = fd_ulong_min( sh_cnt, FD_SYSVAR_SLOT_HASHES_CAP-1UL );
+    memmove( &entries[ 1 ], &entries[ 0 ], keep*sizeof(fd_slot_hash_t) );
+    entries[ 0 ].slot = parent_bank->f.slot;
+    memcpy( &entries[ 0 ].hash, &parent_footer->bank_hash, sizeof(fd_hash_t) );
+    FD_STORE( ulong, sh_buf, keep+1UL );
+  }
+  fd_sysvar_cache_restore_one( &g->sysvar_cache, &fd_sysvar_slot_hashes_id, g->sysvar_lamports[ 1 ], sh_buf, sizeof(sh_buf) );
+
+  /* 3. Predict RecentBlockhashes for child_slot (fd_sysvar_recent_hashes_update) */
+  uchar rbh_buf[ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ];
+  memset( rbh_buf, 0, sizeof(rbh_buf) );
+  ulong rbh_sz = 0UL;
+  uchar const * rbh_cur = fd_sysvar_cache_data_query( &g->sysvar_cache, fd_sysvar_recent_block_hashes_id.uc, &rbh_sz );
+  if( FD_UNLIKELY( !rbh_cur || rbh_sz<sizeof(ulong) || rbh_sz>sizeof(rbh_buf) ) ) return;
+  ulong rbh_cnt = FD_LOAD( ulong, rbh_cur );
+  if( FD_UNLIKELY( rbh_cnt>FD_SYSVAR_RECENT_HASHES_CAP ) ) return;
+  if( FD_UNLIKELY( rbh_cnt>0UL && rbh_sz>=sizeof(ulong)+32UL && !memcmp( rbh_cur+sizeof(ulong), parent_poh->uc, 32UL ) ) ) {
+    /* parent_bank already ran fd_runtime_freeze_sysvars */
+    memcpy( rbh_buf, rbh_cur, rbh_sz );
+  } else {
+    ulong rbh_keep = fd_ulong_min( rbh_cnt, FD_SYSVAR_RECENT_HASHES_CAP-1UL );
+    ulong rbh_new  = rbh_keep+1UL;
+    FD_STORE( ulong, rbh_buf, rbh_new );
+    memcpy( rbh_buf+sizeof(ulong), parent_poh->uc, 32UL );
+    FD_STORE( ulong, rbh_buf+sizeof(ulong)+32UL, parent_bank->f.rbh_lamports_per_sig );
+    if( rbh_keep ) memcpy( rbh_buf+sizeof(ulong)+40UL, rbh_cur+sizeof(ulong), rbh_keep*40UL );
+  }
+  fd_sysvar_cache_restore_one( &g->sysvar_cache, &fd_sysvar_recent_block_hashes_id, g->sysvar_lamports[ 2 ], rbh_buf, sizeof(rbh_buf) );
+
+  if( FD_UNLIKELY( !fd_sysvar_cache_clock_is_valid( &g->sysvar_cache ) ||
+                   !fd_sysvar_cache_slot_hashes_is_valid( &g->sysvar_cache ) ||
+                   !fd_sysvar_cache_recent_hashes_is_valid( &g->sysvar_cache ) ) ) return;
+
+  ulong gseq = ++early->next_guess_seq;
+  g->guess_seq            = gseq;
+  g->parent_bank_idx      = parent_bank->idx;
+  g->parent_bank_seq      = parent_bank->bank_seq;
+  g->child_bank_idx       = child_bank_idx;
+  g->slot                 = child_slot;
+  g->parent_slot          = parent_bank->f.slot;
+  g->epoch                = child_epoch;
+  g->rbh_lamports_per_sig = parent_bank->f.rbh_lamports_per_sig;
+  g->fee_rate_governor    = parent_bank->f.fee_rate_governor;
+  g->parent_prog_written  = 0;
+
+  b_child->guess_seq          = gseq;
+  b_child->guess_verified_seq = 0UL;
+
+  FD_COMPILER_MFENCE(); /* guess_state before publishing early->guess */
+  FD_VOLATILE( early->guess ) = ( gseq<<8 ) | ( (ulong)( b_child-early->block )+1UL );
+}
+
 void
 fd_exec_early_open( fd_exec_early_t * early,
                     ulong             bank_idx,
                     ulong             bank_seq ) {
   FD_TEST( !early->open );
+  guess_close( early );
   early_block_t * b = block_query( early, bank_idx );
   if( FD_UNLIKELY( !b ) ) {
     /* No transaction has been parsed yet, or there was no room when the
@@ -379,16 +803,81 @@ fd_exec_early_open( fd_exec_early_t * early,
     b = block_new( early, bank_idx );
     if( FD_UNLIKELY( !b ) ) return;
   }
+  if( FD_UNLIKELY( b->guess_seq ) ) {
+    /* Opened without verification: discard any unverified cross-block guesses */
+    block_reset_guesses( b );
+    b->guess_seq = 0UL;
+  }
   FD_COMPILER_MFENCE();  /* the bank before open */
   FD_VOLATILE( early->open ) = ( bank_seq<<8 ) | ( (ulong)( b-early->block )+1UL );
 }
 
+void
+fd_exec_early_open_bank( fd_exec_early_t * early,
+                         fd_accdb_t *      accdb,
+                         fd_bank_t const * bank,
+                         int               is_epoch_boundary ) {
+  FD_TEST( !early->open );
+  guess_close( early );
+  early_block_t * b = block_query( early, bank->idx );
+  if( FD_UNLIKELY( !b ) ) {
+    b = block_new( early, bank->idx );
+    if( FD_UNLIKELY( !b ) ) return;
+  }
+  if( b->guess_seq ) {
+    early_guess_t const * g = &early->guess_state;
+    int ok = !is_epoch_boundary &&
+             !g->parent_prog_written &&
+             g->child_bank_idx==bank->idx &&
+             g->guess_seq==b->guess_seq &&
+             g->slot==bank->f.slot &&
+             g->parent_slot==bank->f.parent_slot &&
+             g->epoch==bank->f.epoch &&
+             g->rbh_lamports_per_sig==bank->f.rbh_lamports_per_sig &&
+             !memcmp( &g->fee_rate_governor, &bank->f.fee_rate_governor, sizeof(fd_fee_rate_governor_t) );
+    if( FD_LIKELY( ok && accdb ) ) {
+      fd_sysvar_cache_t real_sc;
+      memset( &real_sc, 0, sizeof(real_sc) );
+      ok = fd_sysvar_cache_restore( &real_sc, accdb, bank->accdb_fork_id ) &&
+           sysvar_cache_eq( &real_sc, &g->sysvar_cache );
+    } else {
+      ok = 0;
+    }
+    if( FD_LIKELY( ok ) ) {
+      b->guess_verified_seq = b->guess_seq;
+      /* Reset b->low to 0 so turns start cleanly from index 0, and clear
+         any guess-only ENT_BAD entries so they can still run intra-block. */
+      ulong cnt = FD_VOLATILE_CONST( b->txn_cnt );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        if( ENT_ST( b->ent[ i ].state )==ENT_BAD ) {
+          b->ent[ i ].state = ENT_NONE;
+          b->ent[ i ].tries = 0U;
+        }
+      }
+      b->low        = 0U;
+      b->commit_low = 0U;
+    } else {
+      early->guess_mispredict_cnt++;
+      block_reset_guesses( b );
+      b->guess_seq = 0UL;
+    }
+  }
+  FD_COMPILER_MFENCE();  /* the bank & verification before open */
+  FD_VOLATILE( early->open ) = ( bank->bank_seq<<8 ) | ( (ulong)( b-early->block )+1UL );
+}
+
 ulong
-fd_exec_early_close( fd_exec_early_t * early,
-                     ulong             bank_idx ) {
+fd_exec_early_close_block_end( fd_exec_early_t * early,
+                               ulong             bank_idx ) {
   early_block_t * b = block_query( early, bank_idx );
   if( FD_UNLIKELY( !b ) ) return 0UL;
   ulong ticks = 0UL;
+  /* Propagate parent_prog_written to any armed child guess before freeing b */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( b->prog_written ) &&
+                   early->guess_state.parent_bank_idx==bank_idx ) ) {
+    early->guess_state.parent_prog_written = 1;
+    ticks += guess_close( early );
+  }
   if( FD_LIKELY( early->open && ( early->open&255UL )==(ulong)( b-early->block )+1UL ) ) {
     ulong open = early->open;
     FD_VOLATILE( early->open ) = 0UL;
@@ -403,9 +892,23 @@ fd_exec_early_close( fd_exec_early_t * early,
       while( FD_VOLATILE_CONST( t->on )==open ) FD_SPIN_PAUSE();
     }
     FD_COMPILER_MFENCE();
-    ticks = (ulong)( fd_tickcount()-t0 );
+    ticks += (ulong)( fd_tickcount()-t0 );
   }
   FD_VOLATILE( b->bank_idx ) = ULONG_MAX;
+  return ticks;
+}
+
+ulong
+fd_exec_early_close( fd_exec_early_t * early,
+                     ulong             bank_idx ) {
+  ulong ticks = 0UL;
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( early->guess ) &&
+                   ( early->guess_state.child_bank_idx==bank_idx || early->guess_state.parent_bank_idx==bank_idx ) ) ) {
+    ticks += guess_close( early );
+    early->guess_state.child_bank_idx  = ULONG_MAX;
+    early->guess_state.parent_bank_idx = ULONG_MAX;
+  }
+  ticks += fd_exec_early_close_block_end( early, bank_idx );
   return ticks;
 }
 
@@ -420,23 +923,55 @@ fd_exec_early_tile_new( fd_exec_early_t * early,
   /* Native code takes 47-bit addresses.  Pages are only backed once
      touched. */
   ulong  head_sz = fd_ulong_align_up( sizeof(fd_exec_early_tile_t), 4096UL );
-  ulong  sz      = head_sz+COPY_SZ+ACCT_MAX*OWN_SZ;
+  ulong  cmp_sz  = fd_ulong_align_up( OVERLAY_ACCT_MAX_SZ, 4096UL );
+  ulong  sz      = head_sz+LOOK_OV_SZ+cmp_sz+COPY_SZ+ACCT_MAX*OWN_SZ;
   void * p       = mmap( (void *)( 0x0000280000000000UL+tile_idx*0x0000000100000000UL ), sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
   if( FD_UNLIKELY( p==MAP_FAILED ) ) return NULL;
   if( FD_UNLIKELY( (ulong)p+sz>(1UL<<47) ) ) { munmap( p, sz ); return NULL; }
   fd_exec_early_tile_t * tile = p; /* all zero */
-  tile->early    = early;
-  tile->shm      = tile_shm( early, tile_idx );
-  tile->tile_idx = tile_idx;
-  tile->copy     = (uchar *)p+head_sz;
-  tile->own      = tile->copy+COPY_SZ;
+  tile->early       = early;
+  tile->shm         = tile_shm( early, tile_idx );
+  tile->tile_idx    = tile_idx;
+  tile->look_ov     = (uchar *)p+head_sz;
+  tile->ov_cmp_buf  = tile->look_ov+LOOK_OV_SZ;
+  tile->copy        = tile->ov_cmp_buf+cmp_sz;
+  tile->own         = tile->copy+COPY_SZ;
   tile->quiet_ticks = (long)( (double)early->quiet_ns*fd_tempo_tick_per_ns( NULL ) );
   return tile;
 }
 
 fd_exec_early_metrics_t const *
 fd_exec_early_metrics( fd_exec_early_tile_t const * tile ) {
+  tile->shm->shm_metrics = tile->metrics;
   return &tile->metrics;
+}
+
+void
+fd_exec_early_stats_sum( fd_exec_early_t const *   early,
+                         fd_exec_early_metrics_t * out ) {
+  memset( out, 0, sizeof(*out) );
+  if( FD_UNLIKELY( !early ) ) return;
+  for( ulong t=0UL; t<early->tile_cnt; t++ ) {
+    early_tile_shm_t const * shm = (early_tile_shm_t const *)( early+1 )+t;
+    fd_exec_early_metrics_t const * m = &shm->shm_metrics;
+    for( ulong i=0UL; i<FD_EXEC_EARLY_RUN_CNT;   i++ ) out->run  [ i ] += m->run  [ i ];
+    for( ulong i=0UL; i<FD_EXEC_EARLY_TURN_CNT;  i++ ) out->turn [ i ] += m->turn [ i ];
+    for( ulong i=0UL; i<FD_EXEC_EARLY_PAYER_CNT; i++ ) out->payer[ i ] += m->payer[ i ];
+    out->payer_again      += m->payer_again;
+    out->again            += m->again;
+    out->looked           += m->looked;
+    out->run_ticks        += m->run_ticks;
+    out->check_ticks      += m->check_ticks;
+    out->copied_bytes     += m->copied_bytes;
+    out->kept_bytes       += m->kept_bytes;
+    out->stale_dup        += m->stale_dup;
+    out->overlay_reads    += m->overlay_reads;
+    out->overlay_taken    += m->overlay_taken;
+    out->gated_waits      += m->gated_waits;
+    out->cross_runs       += m->cross_runs;
+    out->cross_taken      += m->cross_taken;
+  }
+  out->cross_mispredict = FD_VOLATILE_CONST( early->guess_mispredict_cnt );
 }
 
 /* res_reserve returns memory for a result of sz bytes, after it has
@@ -463,21 +998,24 @@ res_reserve( fd_exec_early_tile_t * tile,
   return (early_out_t *)( tile->shm->mem+at );
 }
 
-/* acct_stage gives the run account i as it is on the bank's fork, in
-   copies.  Returns the bytes copied, or ULONG_MAX if it cannot be had. */
-static ulong
-acct_stage( fd_exec_early_tile_t * tile,
-            fd_accdb_t *           accdb,
-            fd_accdb_fork_id_t     fork_id,
-            ulong                  i,
-            ulong                  used ) {
+/* Binds an already-populated copy buffer was[0..data_len) into tile->bind. */
+static void
+acct_stage_bind( fd_exec_early_tile_t * tile,
+                 ulong                  i,
+                 uchar *                was,
+                 ulong                  lamports,
+                 int                    executable,
+                 uchar const            owner[ 32UL ],
+                 ulong                  data_len ) {
   uint       s   = tile->bind.cnt;
   fd_acc_t * acc = &tile->staged[ s ];
-  uchar *    was = tile->copy+used;
   uchar *    own = tile->own+(ulong)s*OWN_SZ;
 
   memset( acc, 0, sizeof(fd_acc_t) );
-  if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, tile->key[ i ].uc, COPY_SZ-used, &tile->name[ i ], &acc->lamports, &acc->executable, acc->owner, was, &acc->data_len ) ) ) return ULONG_MAX;
+  acc->lamports         = lamports;
+  acc->executable       = executable;
+  acc->data_len         = lamports ? data_len : 0UL;
+  if( lamports ) memcpy( acc->owner, owner, 32UL );
   memcpy( acc->pubkey,      tile->key[ i ].uc, 32UL );
   memcpy( acc->prior_owner, acc->owner,        32UL );
   acc->prior_lamports   = acc->lamports;
@@ -497,7 +1035,7 @@ acct_stage( fd_exec_early_tile_t * tile,
       while( ( acc->data_len-1UL )>>acc->_dirty_shift>=256UL ) acc->_dirty_shift++;
     }
   } else {
-    memcpy( own, was, acc->data_len );
+    if( acc->data_len ) memcpy( own, was, acc->data_len );
     acc->data  = own;
     acc->_lazy = FD_ACCDB_LAZY_NONE;
   }
@@ -508,7 +1046,218 @@ acct_stage( fd_exec_early_tile_t * tile,
   b->idx_in_txn  = -1;
   b->lamports_lo = acc->lamports;
   tile->bind.cnt = s+1U;
-  return acc->data_len;
+}
+
+/* acct_stage gives the run account i as it is on the bank's fork, in
+   copies.  Returns the bytes copied, or ULONG_MAX if it cannot be had. */
+static ulong
+acct_stage( fd_exec_early_tile_t * tile,
+            fd_accdb_t *           accdb,
+            fd_accdb_fork_id_t     fork_id,
+            ulong                  i,
+            ulong                  used,
+            ulong                  acct_max_sz ) {
+  uchar * was = tile->copy+used;
+  ulong   lamports, data_len;
+  int     executable;
+  uchar   owner[ 32UL ];
+  ulong   lim = fd_ulong_min( acct_max_sz, COPY_SZ-used );
+  if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, tile->key[ i ].uc, lim, &tile->name[ i ], &lamports, &executable, owner, was, &data_len ) ) ) return ULONG_MAX;
+  acct_stage_bind( tile, i, was, lamports, executable, owner, data_len );
+  return lamports ? data_len : 0UL;
+}
+
+/* Records an overlay-fed account i (whose exact pre-state bytes live at
+   was[0..data_len)) so result_keep saves the exact witness and
+   trjitt_early_changed_ov verifies it at the turn. */
+static int
+ov_in_record( fd_exec_early_tile_t * tile,
+              ulong                  i,
+              uchar const *          was,
+              ulong                  lamports,
+              int                    executable,
+              uchar const            owner[ 32UL ],
+              ulong                  data_len,
+              uchar                  is_sysvar,
+              uint                   pred_idx,
+              uint                   pred_tile,
+              ulong                  pred_res_id ) {
+  if( FD_UNLIKELY( tile->ov_in_cnt>=OVERLAY_IN_MAX ) ) return 0;
+  ulong dlen = lamports ? data_len : 0UL;
+  if( FD_UNLIKELY( dlen>OVERLAY_ACCT_MAX_SZ ) ) return 0;
+  early_ov_in_t * ov = &tile->ov_in[ tile->ov_in_cnt ];
+  ov->idx         = (ushort)i;
+  ov->executable  = (uchar)( lamports ? !!executable : 0 );
+  ov->is_sysvar   = is_sysvar;
+  ov->data_off    = 0U;
+  ov->pred_idx    = pred_idx;
+  ov->pred_tile   = pred_tile;
+  ov->pred_res_id = pred_res_id;
+  ov->data_len    = dlen;
+  ov->lamports    = lamports;
+  if( lamports ) memcpy( ov->owner, owner, 32UL );
+  else           memset( ov->owner, 0,     32UL );
+  tile->ov_in_data[ tile->ov_in_cnt ] = dlen ? was : NULL;
+  tile->ov_in_cnt++;
+  tile->name[ i ] = NAME_OVERLAY;
+  return 1;
+}
+
+/* Lock-free lookup of the newest uncommitted ENT_DONE predecessor
+   overlay (< max_idx) for key in block b.  Copies its exact post-state
+   into out_* and returns 1 on clean hit, 0 otherwise. */
+static int
+ov_find_latest( fd_exec_early_t *   early,
+                early_block_t *     b,
+                fd_pubkey_t const * key,
+                ulong               max_idx,
+                ulong               bank_seq,
+                ulong               guess_seq,
+                int                 is_guess,
+                uchar *             out_data,
+                ulong               data_max,
+                ulong *             out_lamports,
+                int *               out_executable,
+                uchar               out_owner[ 32UL ],
+                ulong *             out_data_len,
+                uint *              out_pred_idx,
+                uint *              out_pred_tile,
+                ulong *             out_pred_res_id ) {
+  ulong            kh   = pubkey_hash64( key );
+  early_ov_ref_t * dir  = b->ov[ ov_idx_of( key ) ];
+  int              have = 0;
+  early_ov_ref_t   best = {0};
+
+  for( ulong s=0UL; s<OV_SLOTS_PER; s++ ) {
+    ulong seq1 = FD_VOLATILE_CONST( dir[ s ].seq );
+    if( !seq1 || ( seq1&1UL ) ) continue;
+    FD_COMPILER_MFENCE();
+    early_ov_ref_t cand = dir[ s ];
+    FD_COMPILER_MFENCE();
+    if( FD_VOLATILE_CONST( dir[ s ].seq )!=seq1 ) continue;
+    if( cand.key_hash!=kh || cand.idx>=max_idx ) continue;
+    if( have && cand.idx<=best.idx ) continue;
+    if( !is_guess && cand.is_guess && cand.bank_seq!=bank_seq ) {
+      /* Cross-block guess promoted into open block: accept if verified */
+      if( !b->guess_verified_seq ) continue;
+    } else if( is_guess && ( !cand.is_guess || cand.bank_seq!=bank_seq ) ) {
+      continue;
+    } else if( !is_guess && !cand.is_guess && cand.bank_seq!=bank_seq ) {
+      continue;
+    }
+    ulong est = FD_VOLATILE_CONST( b->ent[ cand.idx ].state );
+    if( ENT_ST( est )!=ENT_DONE || ENT_TILE( est )!=cand.tile_idx || ENT_ID( est )!=cand.res_id ) continue;
+    best = cand;
+    have = 1;
+  }
+  if( !have ) return 0;
+
+  early_tile_shm_t *  shm  = tile_shm( early, best.tile_idx );
+  ulong               id   = best.res_id;
+  early_res_t const * res  = &shm->res[ id%RES_MAX ];
+  ulong               kept = ( id<<2 )|RES_KEPT;
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) return 0;
+  FD_COMPILER_MFENCE();
+  early_out_t const * r = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
+  ulong r_bank_seq  = FD_VOLATILE_CONST( r->bank_seq );
+  ulong r_guess_seq = FD_VOLATILE_CONST( r->guess_seq );
+  uchar r_is_guess  = FD_VOLATILE_CONST( r->is_guess );
+  uint  r_idx       = FD_VOLATILE_CONST( r->index_in_slot );
+  uint  r_store_cnt = FD_VOLATILE_CONST( r->store_cnt );
+  uint  r_acct_cnt  = FD_VOLATILE_CONST( r->acct_cnt );
+  uint  r_key_off   = FD_VOLATILE_CONST( r->key_off );
+  uint  r_store_off = FD_VOLATILE_CONST( r->store_off );
+  int   r_txn_err   = FD_VOLATILE_CONST( r->err.txn_err );
+  if( FD_UNLIKELY( r_idx!=best.idx || r_txn_err || best.store_k>=r_store_cnt ) ) return 0;
+  if( is_guess ) {
+    if( FD_UNLIKELY( !r_is_guess || r_guess_seq!=guess_seq ) ) return 0;
+  } else {
+    if( FD_UNLIKELY( (!r_is_guess && r_bank_seq!=bank_seq) || (r_is_guess && (!b->guess_verified_seq || r_guess_seq!=b->guess_verified_seq)) ) ) return 0;
+  }
+  uchar const * base = (uchar const *)r;
+  early_store_t st = *(early_store_t const *)( base+r_store_off+best.store_k*sizeof(early_store_t) );
+  if( FD_UNLIKELY( st.idx>=r_acct_cnt || st.how!=STORE_DATA_ALL || st.data_len>OVERLAY_ACCT_MAX_SZ || st.data_len>data_max ) ) return 0;
+  fd_pubkey_t const * keys = (fd_pubkey_t const *)( base+r_key_off );
+  if( FD_UNLIKELY( !fd_pubkey_eq( &keys[ st.idx ], key ) ) ) return 0;
+
+  ulong dlen = st.lamports ? st.data_len : 0UL;
+  if( dlen ) memcpy( out_data, base+st.data_off, dlen );
+  if( st.lamports ) memcpy( out_owner, st.owner, 32UL );
+  else              memset( out_owner, 0,        32UL );
+  *out_lamports   = st.lamports;
+  *out_executable = st.lamports ? (int)!!st.executable : 0;
+  *out_data_len   = dlen;
+  if( out_pred_idx    ) *out_pred_idx    = best.idx;
+  if( out_pred_tile   ) *out_pred_tile   = best.tile_idx;
+  if( out_pred_res_id ) *out_pred_res_id = best.res_id;
+
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) return 0;
+  return 1;
+}
+
+/* Publishes all full-image modified accounts of result r into block b's
+   uncommitted overlay directory.  If wake_later is set (after a re-run),
+   marks later transactions in b->tag[acct] as suspect so chained
+   dependents refresh. */
+static void
+ov_publish( early_block_t *     b,
+            ulong               tile_idx,
+            ulong               res_id,
+            early_out_t const * r,
+            int                 wake_later ) {
+  if( FD_UNLIKELY( r->err.txn_err ) ) return;
+  uchar const *         base   = (uchar const *)r;
+  fd_pubkey_t const *   keys   = (fd_pubkey_t const *)( base+r->key_off );
+  early_store_t const * stores = (early_store_t const *)( base+r->store_off );
+  uint                  my_idx = r->index_in_slot;
+  ulong                 low    = FD_VOLATILE_CONST( b->low );
+
+  for( uint k=0U; k<r->store_cnt; k++ ) {
+    early_store_t const * st = &stores[ k ];
+    if( st->how!=STORE_DATA_ALL || st->data_len>OVERLAY_ACCT_MAX_SZ ) continue;
+    fd_pubkey_t const * key = &keys[ st->idx ];
+    ulong               kh  = pubkey_hash64( key );
+    early_ov_ref_t *    dir = b->ov[ ov_idx_of( key ) ];
+
+    /* Pick a slot: own previous entry > empty/settled > oldest */
+    ulong pick = ULONG_MAX;
+    uint  oldest_idx = UINT_MAX;
+    for( ulong s=0UL; s<OV_SLOTS_PER; s++ ) {
+      ulong seq = FD_VOLATILE_CONST( dir[ s ].seq );
+      if( seq&1UL ) continue;
+      if( !seq ) { pick = s; break; }
+      if( dir[ s ].idx==my_idx && dir[ s ].key_hash==kh ) { pick = s; break; }
+      ulong est = dir[ s ].idx<FD_EXEC_EARLY_TXN_MAX ? ENT_ST( FD_VOLATILE_CONST( b->ent[ dir[ s ].idx ].state ) ) : ENT_COMMITTED;
+      if( dir[ s ].idx<low || est==ENT_COMMITTED || est==ENT_TURN ) { pick = s; break; }
+      if( dir[ s ].idx<oldest_idx ) { oldest_idx = dir[ s ].idx; pick = s; }
+    }
+    if( pick!=ULONG_MAX ) {
+      ulong seq = FD_VOLATILE_CONST( dir[ pick ].seq );
+      if( !( seq&1UL ) && FD_ATOMIC_CAS( &dir[ pick ].seq, seq, seq+1UL )==seq ) {
+        FD_COMPILER_MFENCE();
+        dir[ pick ].res_id   = res_id;
+        dir[ pick ].key_hash = kh;
+        dir[ pick ].bank_seq = r->bank_seq;
+        dir[ pick ].tile_idx = (uint)tile_idx;
+        dir[ pick ].store_k  = k;
+        dir[ pick ].idx      = my_idx;
+        dir[ pick ].is_guess = r->is_guess;
+        FD_COMPILER_MFENCE();
+        FD_VOLATILE( dir[ pick ].seq ) = seq+2UL;
+      }
+    }
+
+    if( FD_UNLIKELY( wake_later ) ) {
+      ulong * tag = b->tag[ tag_idx_of( key ) ];
+      ulong   hi  = fd_ulong_min( FD_VOLATILE_CONST( b->txn_cnt ), low+TAG_SPAN );
+      for( ulong j=(ulong)my_idx+1UL; j<hi; j++ ) {
+        ulong w   = ( j%TAG_SPAN )/64UL;
+        ulong bit = 1UL<<( j%64UL );
+        if( FD_VOLATILE_CONST( tag[ w ] )&bit ) set_insert( b->suspect, j );
+      }
+    }
+  }
 }
 
 /* programdata_names appends the programdata accounts of the programs that
@@ -546,7 +1295,10 @@ data_how( fd_acc_t const * acc,
   *run_cnt = 0U;
   *sz      = 0UL;
   if( FD_UNLIKELY( !acc->lamports || !acc->data_len ) ) return STORE_DATA_ALL;
-  if( acc->data==acc->prior_data ) return STORE_DATA_SAME;
+  if( acc->data==acc->prior_data ) {
+    if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_ALL; }
+    return STORE_DATA_SAME;
+  }
   if( acc->_dirty_shift && acc->data_len<=acc->prior_data_len ) {
     for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) { ++*run_cnt; *sz += 8UL+fd_ulong_align_up( hi-lo, 8UL ); }
     return STORE_DATA_RUNS;
@@ -563,8 +1315,17 @@ result_keep( fd_exec_early_tile_t * tile,
              ulong                  index_in_slot,
              fd_txn_out_t *         out,
              ulong                  pd_cnt,
+             int                    is_guess,
+             ulong                  guess_seq,
              int *                  why ) {
   ulong const cnt = out->accounts.cnt;
+
+  /* Durable nonce transactions depend on the exact parent PoH as
+     last_blockhash, so do not keep them from cross-block guess runs. */
+  if( FD_UNLIKELY( is_guess && out->accounts.nonce_idx_in_txn!=ULONG_MAX ) ) {
+    *why = FD_EXEC_EARLY_RUN_UNCOMMITTABLE;
+    return ULONG_MAX;
+  }
 
   /* Which accounts to store, and how much there is to keep */
   ushort idx [ ACCT_MAX ];
@@ -574,6 +1335,9 @@ result_keep( fd_exec_early_tile_t * tile,
   ulong  sz        = fd_ulong_align_up( sizeof(early_out_t), 8UL );
   ulong  key_off   = sz; sz += ( cnt+pd_cnt )*sizeof(fd_pubkey_t);
   ulong  name_off  = sz; sz += ( cnt+pd_cnt )*sizeof(ulong);
+  ulong  ov_in_off = sz; sz += (ulong)tile->ov_in_cnt*sizeof(early_ov_in_t);
+  ulong  ov_data_off = sz;
+  for( uint m=0U; m<tile->ov_in_cnt; m++ ) sz += fd_ulong_align_up( tile->ov_in[ m ].data_len, 8UL );
   ulong  nonce_off = sz; sz += fd_ulong_align_up( out->accounts.nonce_rollback_data_len, 8UL );
   ulong  data_sz   = 0UL;
   if( FD_LIKELY( !out->err.txn_err ) ) {
@@ -608,10 +1372,14 @@ result_keep( fd_exec_early_tile_t * tile,
   r->err     = out->err;
   r->details = out->details;
   r->bank_seq                    = bank->bank_seq;
+  r->guess_seq                   = guess_seq;
   r->index_in_slot               = (uint)index_in_slot;
   r->acct_cnt                    = (uint)cnt;
   r->pd_cnt                      = (uint)pd_cnt;
   r->store_cnt                   = (uint)store_cnt;
+  r->ov_in_cnt                   = (ushort)tile->ov_in_cnt;
+  r->is_guess                    = (uchar)!!is_guess;
+  r->pad_                        = 0U;
   r->nonce_idx                   = out->accounts.nonce_idx_in_txn;
   r->nonce_rollback_data_len     = out->accounts.nonce_rollback_data_len;
   r->fee_payer_rollback_lamports = out->accounts.fee_payer_rollback_lamports;
@@ -625,15 +1393,29 @@ result_keep( fd_exec_early_tile_t * tile,
   if( FD_LIKELY( plain ) ) memcpy( r->payer_owner, payer->prior_owner, 32UL );
   r->key_off                     = (uint)key_off;
   r->name_off                    = (uint)name_off;
+  r->ov_in_off                   = (uint)ov_in_off;
   r->store_off                   = (uint)store_off;
   r->nonce_off                   = (uint)nonce_off;
   memcpy( r->is_writable,  out->accounts.is_writable,  cnt );
   memcpy( r->stake_update, out->accounts.stake_update, cnt );
   memcpy( r->vote_update,  out->accounts.vote_update,  cnt );
   uchar * base = (uchar *)r;
-  memcpy( base+key_off,   tile->key,                         ( cnt+pd_cnt )*sizeof(fd_pubkey_t) );
-  memcpy( base+name_off,  tile->name,                        ( cnt+pd_cnt )*sizeof(ulong)       );
-  memcpy( base+nonce_off, out->accounts.nonce_rollback_data, r->nonce_rollback_data_len         );
+  memcpy( base+key_off,  tile->key,  ( cnt+pd_cnt )*sizeof(fd_pubkey_t) );
+  memcpy( base+name_off, tile->name, ( cnt+pd_cnt )*sizeof(ulong)       );
+
+  early_ov_in_t * ov_dst = (early_ov_in_t *)( base+ov_in_off );
+  ulong ov_cur = ov_data_off;
+  for( uint m=0U; m<tile->ov_in_cnt; m++ ) {
+    ov_dst[ m ]          = tile->ov_in[ m ];
+    ov_dst[ m ].data_off = (uint)ov_cur;
+    if( ov_dst[ m ].data_len ) {
+      memcpy( base+ov_cur, tile->ov_in_data[ m ], ov_dst[ m ].data_len );
+      ov_cur += fd_ulong_align_up( ov_dst[ m ].data_len, 8UL );
+    }
+  }
+  FD_TEST( ov_cur==nonce_off );
+
+  memcpy( base+nonce_off, out->accounts.nonce_rollback_data, r->nonce_rollback_data_len );
 
   early_store_t * st = (early_store_t *)( base+store_off );
   for( ulong k=0UL; k<store_cnt; k++ ) {
@@ -671,21 +1453,43 @@ result_keep( fd_exec_early_tile_t * tile,
   return id;
 }
 
-/* early_run_once executes the transaction on what is there now.  Returns
-   the id of its result, or ULONG_MAX and why there is none: RUN_CNT if
-   it has to be run again with show_payer (see fd_exec_payer.h).  Leaves
-   nothing acquired. */
+/* Returns 0=Clock, 1=SlotHashes, 2=RecentBlockhashes, or -1 otherwise. */
+static inline int
+pred_sysvar_idx( fd_pubkey_t const * key ) {
+  if( FD_UNLIKELY( fd_pubkey_eq( key, &fd_sysvar_clock_id ) ) )               return 0;
+  if( FD_UNLIKELY( fd_pubkey_eq( key, &fd_sysvar_slot_hashes_id ) ) )         return 1;
+  if( FD_UNLIKELY( fd_pubkey_eq( key, &fd_sysvar_recent_block_hashes_id ) ) ) return 2;
+  return -1;
+}
+
+/* early_run_once executes the transaction on what is there now (with
+   uncommitted predecessor overlays when b!=NULL, and predicted next-slot
+   sysvars when guess!=NULL).  Returns the id of its result, or ULONG_MAX
+   and why there is none: RUN_CNT if it has to be run again with
+   show_payer (see fd_exec_payer.h).  Leaves nothing acquired. */
 static ulong
 early_run_once( fd_exec_early_tile_t * tile,
                 fd_runtime_t *         rt,
                 fd_bank_t *            bank,
+                early_block_t *        b,
+                early_guess_t const *  guess,
                 fd_txn_in_t const *    in,
                 fd_txn_out_t *         out,
                 int                    show_payer,
                 int *                  why ) {
-  fd_txn_t const *   txn     = TXN( in->txn );
-  fd_accdb_fork_id_t fork_id = bank->accdb_fork_id;
-  fd_runtime_sysvar_cache_refresh( rt, bank );
+  fd_txn_t const *   txn      = TXN( in->txn );
+  fd_accdb_fork_id_t fork_id  = bank->accdb_fork_id;
+  int                is_guess = guess!=NULL;
+
+  if( FD_UNLIKELY( is_guess ) ) {
+    /* Inject predicted sysvar cache for this cross-block run; setting
+       sysvar_bank_seq to the synthetic guess bank_seq causes
+       fd_runtime_sysvar_cache_refresh to keep it intact. */
+    memcpy( rt->sysvar_cache, &guess->sysvar_cache, sizeof(fd_sysvar_cache_t) );
+    rt->sysvar_bank_seq = bank->bank_seq;
+  } else {
+    fd_runtime_sysvar_cache_refresh( rt, bank );
+  }
 
   /* All accounts it names, as fd_executor_setup_accounts_for_txn has them */
   ulong cnt = txn->acct_addr_cnt;
@@ -705,10 +1509,16 @@ early_run_once( fd_exec_early_tile_t * tile,
   for( ulong i=0UL; i<cnt; i++ ) {
     if( FD_UNLIKELY( fd_pubkey_eq( &tile->key[ i ], &fd_solana_bpf_loader_upgradeable_program_id ) ||
                      fd_pubkey_eq( &tile->key[ i ], &fd_solana_bpf_loader_v4_program_id ) ) ) return ULONG_MAX;
+    if( FD_UNLIKELY( is_guess &&
+                     ( fd_pubkey_eq( &tile->key[ i ], &fd_sysvar_slot_history_id ) ||
+                       fd_pubkey_eq( &tile->key[ i ], &fd_sysvar_incinerator_id ) ||
+                       fd_pubkey_eq( &tile->key[ i ], &fd_sysvar_recent_block_hashes_id ) ) ) ) return ULONG_MAX;
   }
 
-  /* Copy the versions of the block's own fork.  The others are acquired
-     from the parent's by setup. */
+  /* Stage accounts: predicted sysvars (cross-block), uncommitted
+     predecessor overlays (intra-block wavefront chaining), and own-fork
+     accdb copies.  All remaining accounts are acquired from the frozen
+     parent fork by setup. */
   *why = FD_EXEC_EARLY_RUN_COPY;
   fd_accdb_names( rt->accdb, fork_id, cnt, tile->key, tile->name, tile->is_own );
   tile->bind.cnt              = 0U;
@@ -719,24 +1529,81 @@ early_run_once( fd_exec_early_tile_t * tile,
   tile->bind.fork_id          = bank->parent_accdb_fork_id;
   tile->bind.stop             = &tile->shm->stop;
   tile->bind.stopped          = 0;
+  tile->ov_in_cnt             = 0U;
+
   ulong used = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
+
+    /* 1. Cross-block predicted sysvar account explicitly named by txn */
+    if( FD_UNLIKELY( is_guess ) ) {
+      int ps = pred_sysvar_idx( &tile->key[ i ] );
+      if( FD_UNLIKELY( ps>=0 ) ) {
+        ulong         ssz = 0UL;
+        uchar const * sd  = fd_sysvar_cache_data_query( &guess->sysvar_cache, tile->key[ i ].uc, &ssz );
+        if( FD_UNLIKELY( !sd || ssz>COPY_SZ-used ) ) return ULONG_MAX;
+        uchar * was = tile->copy+used;
+        memcpy( was, sd, ssz );
+        acct_stage_bind( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz );
+        if( FD_UNLIKELY( !ov_in_record( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz, 1U, UINT_MAX, 0U, 0UL ) ) ) return ULONG_MAX;
+        used += fd_ulong_align_up( ssz, 64UL );
+        continue;
+      }
+    }
+
+    /* 2. Uncommitted predecessor overlay from an earlier ENT_DONE tx */
+    if( FD_LIKELY( b && tile->early->mode!=FD_EXEC_EARLY_SELF && tile->ov_in_cnt<OVERLAY_IN_MAX ) ) {
+      uchar * was = tile->copy+used;
+      ulong   ov_lam, ov_dlen, pred_res_id;
+      int     ov_exe;
+      uint    pred_idx, pred_tile;
+      uchar   ov_own[ 32UL ];
+      if( ov_find_latest( tile->early, b, &tile->key[ i ], in->index_in_slot, bank->bank_seq,
+                          is_guess ? guess->guess_seq : 0UL, is_guess,
+                          was, fd_ulong_min( OVERLAY_ACCT_MAX_SZ, COPY_SZ-used ),
+                          &ov_lam, &ov_exe, ov_own, &ov_dlen,
+                          &pred_idx, &pred_tile, &pred_res_id ) ) {
+        acct_stage_bind( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen );
+        if( FD_LIKELY( ov_in_record( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen, 0U, pred_idx, pred_tile, pred_res_id ) ) ) {
+          tile->metrics.overlay_reads++;
+          used += fd_ulong_align_up( ov_dlen, 64UL );
+          continue;
+        }
+        /* ov_in full: undo bind and fall through to accdb */
+        tile->bind.cnt--;
+      }
+    }
+
+    /* 3. Account modified on fork_id: copy lock-free from accdb.
+       For cross-block guess runs, fork_id is parent_bank's fork whose
+       NAME_OWN low bits will clear once child_bank opens (and parent may
+       still overwrite in place before freezing), so record it as an
+       exact-content overlay witness! */
     if( !tile->is_own[ i ] ) continue;
-    ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used );
+    ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used, SPEC_COPY_ACCT_MAX_SZ );
     if( FD_UNLIKELY( sz==ULONG_MAX ) ) return ULONG_MAX;
+    if( FD_UNLIKELY( is_guess ) ) {
+      fd_acc_t const * acc = &tile->staged[ tile->bind.cnt-1U ];
+      if( FD_UNLIKELY( !ov_in_record( tile, i, tile->copy+used, acc->prior_lamports, acc->prior_executable, acc->prior_owner, acc->prior_data_len, 0U, UINT_MAX, 0U, 0UL ) ) ) return ULONG_MAX;
+    }
     used += fd_ulong_align_up( sz, 64UL );
   }
   if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; return ULONG_MAX; }
   tile->metrics.copied_bytes += used;
 
   __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
+  fd_txncache_t * saved_status_cache = rt->status_cache;
+  if( FD_UNLIKELY( is_guess ) ) rt->status_cache = NULL; /* re-queried on child fork at fd_exec_early_execute */
   out->err.is_committable = 1;
   fd_exec_spec_tls_bind = &tile->bind;
   fd_exec_payer_begin( &tile->payer, show_payer );
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
   fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
+  rt->status_cache = saved_status_cache;
+  if( FD_UNLIKELY( is_guess && saved_status_cache && out->accounts.is_setup && out->err.is_committable && out->accounts.nonce_idx_in_txn==ULONG_MAX ) ) {
+    fd_executor_txn_msg_hash( &in2, &out->details.blake_txn_msg_hash );
+  }
   rt->metrics = metrics;
 
   ulong id = ULONG_MAX;
@@ -747,7 +1614,25 @@ early_run_once( fd_exec_early_tile_t * tile,
     *why = FD_EXEC_EARLY_RUN_CNT;
   } else if( FD_LIKELY( out->accounts.is_setup && out->err.is_committable ) ) {
     ulong pd_cnt = programdata_names( tile, rt->accdb, fork_id, out );
-    if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) id = result_keep( tile, bank, in->index_in_slot, out, pd_cnt, why );
+    if( FD_UNLIKELY( pd_cnt!=ULONG_MAX && is_guess && txn->transaction_version==FD_TXN_V0 && txn->addr_table_lookup_cnt ) ) {
+      /* Append lookup table accounts to the verified key/name list so
+         any late parent-slot write to an ALT invalidates this guess. */
+      ulong alt_cnt = txn->addr_table_lookup_cnt;
+      if( FD_UNLIKELY( out->accounts.cnt+pd_cnt+alt_cnt>2UL*ACCT_MAX ) ) {
+        pd_cnt = ULONG_MAX;
+      } else {
+        fd_txn_acct_addr_lut_t const * luts = fd_txn_get_address_tables_const( txn );
+        fd_pubkey_t * alt_keys = tile->key+out->accounts.cnt+pd_cnt;
+        for( ulong a=0UL; a<alt_cnt; a++ ) alt_keys[ a ] = FD_LOAD( fd_pubkey_t, in->txn->payload+luts[ a ].addr_off );
+        fd_accdb_names( rt->accdb, fork_id, alt_cnt, alt_keys,
+                        tile->name+out->accounts.cnt+pd_cnt, tile->is_own+out->accounts.cnt+pd_cnt );
+        for( ulong a=0UL; a<alt_cnt; a++ ) {
+          if( FD_UNLIKELY( tile->is_own[ out->accounts.cnt+pd_cnt+a ] ) ) { pd_cnt = ULONG_MAX; break; }
+        }
+        if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) pd_cnt += alt_cnt;
+      }
+    }
+    if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) id = result_keep( tile, bank, in->index_in_slot, out, pd_cnt, is_guess, is_guess ? guess->guess_seq : 0UL, why );
     else                                 *why = FD_EXEC_EARLY_RUN_LOADER;
   }
 
@@ -765,13 +1650,15 @@ static ulong
 early_run( fd_exec_early_tile_t * tile,
            fd_runtime_t *         rt,
            fd_bank_t *            bank,
+           early_block_t *        b,
+           early_guess_t const *  guess,
            fd_txn_in_t const *    in,
            fd_txn_out_t *         out,
            int *                  why ) {
-  ulong id = early_run_once( tile, rt, bank, in, out, 0, why );
+  ulong id = early_run_once( tile, rt, bank, b, guess, in, out, 0, why );
   if( FD_UNLIKELY( *why==FD_EXEC_EARLY_RUN_CNT ) ) {
     tile->metrics.payer_again++;
-    id = early_run_once( tile, rt, bank, in, out, 1, why );
+    id = early_run_once( tile, rt, bank, b, guess, in, out, 1, why );
     FD_TEST( *why!=FD_EXEC_EARLY_RUN_CNT );
   }
   if( FD_LIKELY( id!=ULONG_MAX ) ) {
@@ -796,16 +1683,67 @@ txn_unpack( fd_exec_early_tile_t * tile,
   tile->txn_in.index_in_slot = index_in_slot;
 }
 
-/* result_holds returns FD_EXEC_EARLY_TURN_TAKEN if all of the result's
-   accounts have their names, _TAKEN_MOVED if only the fee payer has
-   another one and the balance it has now would have done as well, and
-   _STALE_PAYER or _STALE otherwise.  payer_now is that balance if it
-   moved, and else the one the run began with. */
+/* Exact byte-for-byte comparison of overlay witness ov against either
+   committed accdb (always when at_turn!=0) or the newest uncommitted
+   predecessor overlay in b (when at_turn==0 during find_suspect). */
 static int
-result_holds( fd_accdb_t *        accdb,
-              fd_accdb_fork_id_t  fork_id,
-              early_out_t const * r,
-              ulong *             payer_now ) {
+ov_witness_matches( fd_exec_early_tile_t * tile,
+                    fd_accdb_t *           accdb,
+                    fd_accdb_fork_id_t     fork_id,
+                    early_block_t *        b,
+                    early_out_t const *    r,
+                    early_ov_in_t const *  ov,
+                    fd_pubkey_t const *    key,
+                    int                    at_turn ) {
+  uchar const * expected_data = (uchar const *)r+ov->data_off;
+  ulong         lamports, data_len;
+  int           executable;
+  uchar         owner[ 32UL ];
+
+  int got_ov = 0;
+  if( !at_turn && b ) {
+    /* Fast O(1) chain check: if our exact uncommitted producer is still
+       ENT_DONE with the same (tile, res_id), its overlay post-state has
+       not changed and we should not churn before it commits. */
+    if( ov->pred_idx<r->index_in_slot && ov->pred_idx<FD_EXEC_EARLY_TXN_MAX ) {
+      ulong pst = FD_VOLATILE_CONST( b->ent[ ov->pred_idx ].state );
+      if( ENT_ST( pst )==ENT_DONE && ENT_TILE( pst )==ov->pred_tile && ENT_ID( pst )==ov->pred_res_id ) {
+        return 1;
+      }
+    }
+    got_ov = ov_find_latest( tile->early, b, key, r->index_in_slot, r->bank_seq,
+                             r->guess_seq, r->is_guess,
+                             tile->ov_cmp_buf, ov->data_len,
+                             &lamports, &executable, owner, &data_len,
+                             NULL, NULL, NULL );
+  }
+  if( !got_ov ) {
+    ulong got_name;
+    if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, ov->data_len, &got_name, &lamports, &executable, owner, tile->ov_cmp_buf, &data_len ) ) ) return 0;
+  }
+
+  if( lamports!=ov->lamports ) return 0;
+  if( !lamports ) return 1; /* closed/absent accounts have zero data/owner/exec */
+  if( !!executable!=!!ov->executable || data_len!=ov->data_len ) return 0;
+  if( memcmp( owner, ov->owner, 32UL ) ) return 0;
+  if( data_len && memcmp( tile->ov_cmp_buf, expected_data, data_len ) ) return 0;
+  return 1;
+}
+
+/* result_holds returns FD_EXEC_EARLY_TURN_TAKEN if all of the result's
+   accounts hold (by version name or overlay witness via the proved
+   trjitt_early_changed_ov kernel), _TAKEN_MOVED if only the fee payer
+   changed and its balance is inside the proved room, and _STALE_PAYER
+   or _STALE otherwise.  payer_now is that balance if it moved, and else
+   the one the run began with. */
+static int
+result_holds( fd_exec_early_tile_t * tile,
+              fd_accdb_t *           accdb,
+              fd_accdb_fork_id_t     fork_id,
+              early_block_t *        b,
+              early_out_t const *    r,
+              int                    at_turn,
+              ulong *                payer_now ) {
   ulong               cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
   ulong const *       name = fd_type_pun_const( (uchar const *)r+r->name_off );
   fd_pubkey_t const * key  = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
@@ -813,7 +1751,20 @@ result_holds( fd_accdb_t *        accdb,
   uchar own[ 2UL*ACCT_MAX ];
   *payer_now = r->payer_start;
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
-  ulong changed = trjitt_early_changed( name, now, cnt );
+
+  ulong changed;
+  if( FD_LIKELY( !r->ov_in_cnt ) ) {
+    changed = trjitt_early_changed( name, now, cnt );
+  } else {
+    ulong ov_eq[ 2UL*ACCT_MAX ];
+    early_ov_in_t const * ovs = (early_ov_in_t const *)( (uchar const *)r+r->ov_in_off );
+    for( ushort m=0; m<r->ov_in_cnt; m++ ) {
+      ulong i = ovs[ m ].idx;
+      ov_eq[ i ] = (ulong)ov_witness_matches( tile, accdb, fork_id, b, r, &ovs[ m ], &key[ i ], at_turn );
+    }
+    changed = trjitt_early_changed_ov( name, now, ov_eq, cnt );
+  }
+
   if( FD_LIKELY( changed==ULONG_MAX ) ) return FD_EXEC_EARLY_TURN_TAKEN;
   if( FD_LIKELY( changed            ) ) return FD_EXEC_EARLY_TURN_STALE;
   if( FD_UNLIKELY( r->payer_least>r->payer_most ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
@@ -837,18 +1788,7 @@ turn_takes( int turn ) {
 static inline ulong *
 tag_of( early_block_t *     b,
         fd_pubkey_t const * key ) {
-  return b->tag[ ( ( key->ul[ 0 ]^key->ul[ 1 ]^key->ul[ 2 ]^key->ul[ 3 ] )*0x9E3779B97F4A7C15UL )>>52 ];
-}
-FD_STATIC_ASSERT( TAG_CNT==1UL<<12, tag );
-
-/* set_insert does nothing if i is there already, so that a set many
-   insert the same into is not fought over */
-static inline void
-set_insert( ulong * set,
-            ulong   i ) {
-  ulong * w   = &set[ ( i%TAG_SPAN )/64UL ];
-  ulong   bit = 1UL<<( i%64UL );
-  if( !( FD_VOLATILE_CONST( *w )&bit ) ) FD_ATOMIC_FETCH_AND_OR( w, bit );
+  return b->tag[ tag_idx_of( key ) ];
 }
 
 /* tags_enter enters transaction idx under the accounts it read.  turns
@@ -894,30 +1834,34 @@ find_suspect( fd_exec_early_tile_t * tile,
     ulong         word = FD_VOLATILE_CONST( e->state );
     if( FD_UNLIKELY( ENT_ST( word )!=ENT_DONE ) ) continue;
 
-    /* Copy what it read.  Its turn may come meanwhile, and must find the
+    /* Copy what it read (including any overlay witnesses, all before
+       nonce_off).  Its turn may come meanwhile, and must find the
        result, so it is not taken for this.  If it was given up while we
        copied, nothing of the copy is used. */
     early_tile_shm_t *  shm   = tile_shm( tile->early, ENT_TILE( word ) );
     ulong               id    = ENT_ID( word );
     early_res_t *       res   = &shm->res[ id%RES_MAX ];
     ulong               kept  = ( id<<2 )|RES_KEPT;
-    early_out_t *       r     = (early_out_t *)tile->look;
+    early_out_t *       r     = (early_out_t *)tile->look_ov;
     uint                turns = FD_VOLATILE_CONST( b->turns );
     FD_COMPILER_MFENCE();  /* turns before the names, and the state before the result */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) continue;
     FD_COMPILER_MFENCE();
     early_out_t const * from  = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
-    ulong               sz    = FD_VOLATILE_CONST( from->nonce_off ); /* the keys and names are before that */
-    if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>sizeof(tile->look) ) ) continue;
+    ulong               sz    = FD_VOLATILE_CONST( from->nonce_off );
+    if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>LOOK_OV_SZ ) ) continue;
     memcpy( r, from, sz );
     FD_COMPILER_MFENCE();
-    if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept || r->bank_seq!=bank->bank_seq || r->index_in_slot!=(uint)idx ) ) continue;
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept || r->index_in_slot!=(uint)idx ) ) continue;
+    int match = (!r->is_guess && r->bank_seq==bank->bank_seq) ||
+                ( r->is_guess && b->guess_verified_seq && r->guess_seq==b->guess_verified_seq );
+    if( FD_UNLIKELY( !match ) ) continue;
 
     *looked = 1;
     tile->metrics.looked++;
     ulong payer_now;
-    if( FD_LIKELY( turn_takes( result_holds( rt->accdb, bank->accdb_fork_id, r, &payer_now ) ) ) ) {
-      tags_enter( b, idx, (fd_pubkey_t const *)( tile->look+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
+    if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, &payer_now ) ) ) ) {
+      tags_enter( b, idx, (fd_pubkey_t const *)( tile->look_ov+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
       if( FD_UNLIKELY( !--left ) ) break;
       continue;
     }
@@ -932,25 +1876,81 @@ find_suspect( fd_exec_early_tile_t * tile,
    suspect, so b->low may advance past them. */
 static inline int
 ent_settled( ulong st ) {
-  return st==ENT_TURN || st==ENT_BAD || st==ENT_SKIP;
+  return st==ENT_TURN || st==ENT_COMMITTED || st==ENT_BAD || st==ENT_SKIP;
+}
+
+/* Write-probability gating (wait_for): returns 1 if an earlier
+   uncommitted transaction p < idx in block b has a static write lock on
+   an account that idx reads/writes, that account historically mutates
+   frequently (writes*2 > runs), and p has not yet produced an ENT_DONE
+   overlay (nor committed).  Running idx before p finishes would waste
+   speculative work on stale pre-p state; as soon as p reaches ENT_DONE,
+   idx unblocks and chains onto p's overlay. */
+static int
+should_wait_for( fd_exec_early_t const * early,
+                 early_block_t *         b,
+                 ulong                   idx,
+                 ulong                   commit_low ) {
+  if( idx<=commit_low ) return 0;
+  early_txn_t const * p_txn   = (early_txn_t const *)( b->mem+b->ent[ idx ].off );
+  ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p_txn->payload_sz, alignof(fd_txn_t) );
+  fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p_txn+desc_at );
+  fd_pubkey_t const * accts   = (fd_pubkey_t const *)( (uchar const *)( p_txn+1 )+desc->acct_addr_off );
+  ulong               span_lo = idx>TAG_SPAN ? idx-TAG_SPAN : 0UL;
+  if( commit_low>span_lo ) span_lo = commit_low;
+
+  for( ushort a=1; a<desc->acct_addr_cnt; a++ ) {
+    if( FD_LIKELY( !acct_likely_writes( early, &accts[ a ] ) ) ) continue;
+    ulong * wr = b->wr_tag[ tag_idx_of( &accts[ a ] ) ];
+    for( ulong at=span_lo; at<idx; ) {
+      ulong * w    = &wr[ ( at%TAG_SPAN )/64UL ];
+      ulong   bits = FD_VOLATILE_CONST( *w )>>( at%64UL );
+      if( FD_LIKELY( !bits ) ) { at = ( at|63UL )+1UL; continue; }
+      at += (ulong)fd_ulong_find_lsb( bits );
+      if( at>=idx ) break;
+      ulong pred = at++;
+      ulong pst  = ENT_ST( FD_VOLATILE_CONST( b->ent[ pred ].state ) );
+      if( pst==ENT_COMMITTED ) {
+        FD_ATOMIC_FETCH_AND_AND( w, ~( 1UL<<( pred%64UL ) ) );
+        continue;
+      }
+      if( pst==ENT_DONE || pst==ENT_BAD ) continue; /* overlay ready or skipped: do not stall */
+      return 1;
+    }
+  }
+  return 0;
 }
 
 /* find_new claims the first eligible transaction nobody has run yet */
 static ulong
-find_new( ulong           tile_idx,
-          early_block_t * b ) {
-  ulong cnt = FD_VOLATILE_CONST( b->txn_cnt );
-  ulong low = FD_VOLATILE_CONST( b->low );
+find_new( fd_exec_early_tile_t * tile,
+          fd_exec_early_t *      early,
+          early_block_t *        b ) {
+  ulong cnt  = FD_VOLATILE_CONST( b->txn_cnt );
+  ulong low  = FD_VOLATILE_CONST( b->low );
+  ulong clow = FD_VOLATILE_CONST( b->commit_low );
   FD_COMPILER_MFENCE();  /* the count before the transactions */
   ulong first = low;
   while( first<cnt && ent_settled( ENT_ST( FD_VOLATILE_CONST( b->ent[ first ].state ) ) ) ) first++;
   if( first!=low ) FD_VOLATILE( b->low ) = (uint)first;
+  ulong cfirst = clow;
+  while( cfirst<cnt ) {
+    ulong cst = ENT_ST( FD_VOLATILE_CONST( b->ent[ cfirst ].state ) );
+    if( cst!=ENT_COMMITTED && cst!=ENT_BAD ) break;
+    cfirst++;
+  }
+  if( cfirst!=clow ) FD_VOLATILE( b->commit_low ) = (uint)cfirst;
+
   ulong left = FD_EXEC_EARLY_WINDOW;
-  ulong run  = ENT_RUN_AT( tile_idx );
+  ulong run  = ENT_RUN_AT( tile->tile_idx );
   cnt = fd_ulong_min( cnt, first+TAG_SPAN );
   for( ulong i=first; i<cnt && left; i++ ) {
     ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
     if( st==ENT_NONE ) {
+      if( FD_UNLIKELY( should_wait_for( early, b, i, cfirst ) ) ) {
+        tile->metrics.gated_waits++;
+        continue;
+      }
       if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ i ].state, ENT_NONE, run )==ENT_NONE ) ) return i;
       st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
     }
@@ -967,11 +1967,12 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                     fd_txn_out_t *         txn_out ) {
   fd_exec_early_t * early = tile->early;
   ulong             open  = FD_VOLATILE_CONST( early->open );
-  if( FD_UNLIKELY( tile->last_open && tile->last_open!=open ) ) {
+  ulong             guess = FD_VOLATILE_CONST( early->guess );
+  if( FD_UNLIKELY( tile->last_open && tile->last_open!=open && tile->last_open!=( guess|ON_GUESS_BIT ) ) ) {
     tile->last_open = 0UL;
     if( rt->progcache ) fd_progcache_unhold( rt->progcache );
   }
-  if( FD_LIKELY( !open || early->mode==FD_EXEC_EARLY_SELF ) ) return 0;
+  if( FD_LIKELY( (!open && !guess) || early->mode==FD_EXEC_EARLY_SELF ) ) return 0;
   if( FD_LIKELY( fd_tickcount()<tile->quiet_until ) ) return 0;
 
   /* Reserve our slot in early->running (and clear stop before publishing
@@ -984,7 +1985,18 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
     ulong idle = FD_VOLATILE_CONST( early->idle );
     if( FD_UNLIKELY( !( idle & bit ) ) ) return 0;
     ulong idle_cnt = (ulong)fd_ulong_popcnt( idle );
-    ulong cap      = fd_ulong_min( early->running_max, early->tile_cnt==1UL ? 1UL : ( idle_cnt>1UL ? idle_cnt-1UL : 0UL ) );
+    /* On multi-tile validators (tile_cnt>2), only speculate when enough
+       tiles are idle (tail chains & BLOCK_END) and leave 2 tiles poised
+       for instant critical-path dispatch, capping speculative bandwidth
+       so L3/DRAM stays clean for active parallel work. */
+    ulong cap;
+    if( FD_UNLIKELY( early->tile_cnt<=2UL ) ) {
+      cap = fd_ulong_min( early->running_max, early->tile_cnt==1UL ? 1UL : ( idle_cnt>1UL ? idle_cnt-1UL : 0UL ) );
+    } else {
+      ulong reserve = 2UL;
+      ulong avail   = idle_cnt>reserve+1UL ? idle_cnt-reserve : 0UL;
+      cap = fd_ulong_min( fd_ulong_min( early->running_max, 4UL ), avail );
+    }
     ulong cur      = FD_VOLATILE_CONST( early->running );
     if( FD_LIKELY( (ulong)fd_ulong_popcnt( cur )>=cap ) ) return 0;
     if( FD_LIKELY( FD_ATOMIC_CAS( &early->running, cur, cur|bit )==cur ) ) break;
@@ -994,69 +2006,149 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
     FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
     return 0;
   }
-  early_block_t * b = &early->block[ ( open&255UL )-1UL ];
-
-  FD_VOLATILE( tile->shm->on ) = open;
-  FD_HW_MFENCE();  /* StoreLoad: we are on it before we look whether it is still open */
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( early->open )!=open ) ) {
-    FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
-    FD_VOLATILE( tile->shm->on ) = 0UL;
-    return 0;
-  }
 
   int busy = 0;
-  fd_bank_t * bank = fd_banks_bank_query( banks, b->bank_idx );
-  if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
-                 !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
-    long  t0     = fd_tickcount();
-    int   looked = 0;
-    ulong idx    = find_suspect( tile, rt, bank, b, &looked );
-    int   again  = idx!=ULONG_MAX;
-    if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile->tile_idx, b );
-    busy = looked || idx!=ULONG_MAX;
-    long  t1     = fd_tickcount();
-    tile->metrics.check_ticks += (ulong)( t1-t0 );
-    if( idx!=ULONG_MAX ) {
-      tile->last_open = open;
-      ulong run_word  = ENT_RUN_AT( tile->tile_idx );
-      early_ent_t * e = &b->ent[ idx ];
-      int   why;
-      ulong id = ULONG_MAX;
-      if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
-        why = FD_EXEC_EARLY_RUN_STOPPED;
-      } else {
-        tile->metrics.again += (ulong)again;
-        txn_unpack( tile, b, idx );
-        tile->turns = FD_VOLATILE_CONST( b->turns );
-        FD_COMPILER_MFENCE();  /* turns before the names */
-        id = early_run( tile, rt, bank, &tile->txn_in, txn_out, &why );
-      }
-      ulong next;
-      if( FD_LIKELY( id!=ULONG_MAX ) ) {
-        why  = FD_EXEC_EARLY_RUN_KEPT;
-        next = ENT_DONE_AT( tile->tile_idx, id );
-      } else {
-        /* What can change is tried a few times */
-        int hopeless = why==FD_EXEC_EARLY_RUN_LOADER || why==FD_EXEC_EARLY_RUN_LOOKUP || ( why!=FD_EXEC_EARLY_RUN_STOPPED && ++e->tries>=4U );
-        next = hopeless ? ENT_BAD : ENT_NONE;
-      }
-      if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, run_word, next )!=run_word ) ) {
-        if( id!=ULONG_MAX ) {
-          FD_VOLATILE( tile->shm->res[ id%RES_MAX ].state ) = ( id<<2 )|RES_FREE; /* nobody was told */
-          why = FD_EXEC_EARLY_RUN_LATE;
+
+  /* ---- Phase 1: active block (early->open) ---- */
+  if( FD_LIKELY( open ) ) {
+    early_block_t * b = &early->block[ ( open&255UL )-1UL ];
+    FD_VOLATILE( tile->shm->on ) = open;
+    FD_HW_MFENCE();  /* StoreLoad: we are on it before we look whether it is still open */
+    if( FD_LIKELY( FD_VOLATILE_CONST( early->open )==open ) ) {
+      fd_bank_t * bank = fd_banks_bank_query( banks, b->bank_idx );
+      if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
+                     !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
+        long  t0     = fd_tickcount();
+        int   looked = 0;
+        ulong idx    = find_suspect( tile, rt, bank, b, &looked );
+        int   again  = idx!=ULONG_MAX;
+        if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
+        busy = looked || idx!=ULONG_MAX;
+        long  t1     = fd_tickcount();
+        tile->metrics.check_ticks += (ulong)( t1-t0 );
+        if( idx!=ULONG_MAX ) {
+          tile->last_open = open;
+          ulong run_word  = ENT_RUN_AT( tile->tile_idx );
+          early_ent_t * e = &b->ent[ idx ];
+          int   why;
+          ulong id = ULONG_MAX;
+          if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+            why = FD_EXEC_EARLY_RUN_STOPPED;
+          } else {
+            tile->metrics.again += (ulong)again;
+            txn_unpack( tile, b, idx );
+            tile->turns = FD_VOLATILE_CONST( b->turns );
+            FD_COMPILER_MFENCE();  /* turns before the names */
+            id = early_run( tile, rt, bank, b, NULL, &tile->txn_in, txn_out, &why );
+          }
+          ulong next;
+          if( FD_LIKELY( id!=ULONG_MAX ) ) {
+            why  = FD_EXEC_EARLY_RUN_KEPT;
+            next = ENT_DONE_AT( tile->tile_idx, id );
+          } else {
+            int hopeless = why==FD_EXEC_EARLY_RUN_LOADER || why==FD_EXEC_EARLY_RUN_LOOKUP || ( why!=FD_EXEC_EARLY_RUN_STOPPED && ++e->tries>=4U );
+            next = hopeless ? ENT_BAD : ENT_NONE;
+          }
+          if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, run_word, next )!=run_word ) ) {
+            if( id!=ULONG_MAX ) {
+              FD_VOLATILE( tile->shm->res[ id%RES_MAX ].state ) = ( id<<2 )|RES_FREE; /* nobody was told */
+              why = FD_EXEC_EARLY_RUN_LATE;
+            }
+          } else if( FD_LIKELY( id!=ULONG_MAX ) ) {
+            early_out_t const * r = (early_out_t const *)( tile->shm->mem+tile->shm->res[ id%RES_MAX ].off%RES_MEM_SZ );
+            ov_publish( b, tile->tile_idx, id, r, again );
+            tags_enter( b, idx, (fd_pubkey_t const *)( (uchar const *)r+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, tile->turns );
+          }
+          tile->metrics.run[ why ]++;
+          tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
         }
-      } else if( FD_LIKELY( id!=ULONG_MAX ) ) {
-        early_out_t const * r = (early_out_t const *)( tile->shm->mem+tile->shm->res[ id%RES_MAX ].off%RES_MEM_SZ ); /* only this tile gives it up */
-        tags_enter( b, idx, (fd_pubkey_t const *)( (uchar const *)r+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, tile->turns );
       }
-      tile->metrics.run[ why ]++;
-      tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
+    }
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( tile->shm->on ) = 0UL;
+  }
+
+  /* ---- Phase 2: cross-block next-slot guess (early->guess) ---- */
+  if( !busy && !FD_VOLATILE_CONST( tile->shm->stop ) ) {
+    guess = FD_VOLATILE_CONST( early->guess );
+    if( FD_UNLIKELY( guess ) ) {
+      ulong guess_tag = guess | ON_GUESS_BIT;
+      early_block_t * b = &early->block[ ( guess&255UL )-1UL ];
+      FD_VOLATILE( tile->shm->on ) = guess_tag;
+      FD_HW_MFENCE(); /* StoreLoad: we are on guess before checking it is still armed */
+      if( FD_LIKELY( FD_VOLATILE_CONST( early->guess )==guess ) ) {
+        early_guess_t const * g = &early->guess_state;
+        fd_bank_t * parent = fd_banks_bank_query( banks, g->parent_bank_idx );
+        if( FD_LIKELY( parent && parent->bank_seq==g->parent_bank_seq &&
+                       ( parent->state==FD_BANK_STATE_REPLAYABLE || parent->state==FD_BANK_STATE_FROZEN ) &&
+                       parent->parent_accdb_fork_id.val!=USHORT_MAX &&
+                       !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector &&
+                       !fd_bank_report_runtime_diffs( parent ) ) ) {
+          long  t0  = fd_tickcount();
+          ulong idx = find_new( tile, early, b );
+          busy = idx!=ULONG_MAX;
+          long  t1  = fd_tickcount();
+          tile->metrics.check_ticks += (ulong)( t1-t0 );
+          if( idx!=ULONG_MAX ) {
+            tile->last_open = guess_tag;
+            ulong run_word  = ENT_RUN_AT( tile->tile_idx );
+            early_ent_t * e = &b->ent[ idx ];
+            int   why;
+            ulong id = ULONG_MAX;
+            if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) {
+              why = FD_EXEC_EARLY_RUN_STOPPED;
+            } else {
+              /* Build a local shadow bank for slot N+1 pointing back to
+                 the shared fd_banks_t pools via banks_data_offset. */
+              tile->guess_bank                   = *parent;
+              tile->guess_bank.banks_data_offset = (ulong)( (uintptr_t)&tile->guess_bank - (uintptr_t)banks );
+              tile->guess_bank.lthash_mode       = FD_BANK_LTHASH_MODE_OOB_SKIP;
+              tile->guess_bank.bank_seq          = GUESS_BANK_SEQ_BASE | g->guess_seq;
+              tile->guess_bank.f.slot            = g->slot;
+              tile->guess_bank.f.parent_slot     = g->parent_slot;
+              tile->guess_bank.f.epoch           = g->epoch;
+              txn_unpack( tile, b, idx );
+              tile->turns = FD_VOLATILE_CONST( b->turns );
+              FD_COMPILER_MFENCE();
+              id = early_run( tile, rt, &tile->guess_bank, b, g, &tile->txn_in, txn_out, &why );
+            }
+            ulong next;
+            if( FD_LIKELY( id!=ULONG_MAX ) ) {
+              why  = FD_EXEC_EARLY_RUN_KEPT;
+              next = ENT_DONE_AT( tile->tile_idx, id );
+            } else {
+              /* During cross-block guesses, RUN_COPY (account >32 KiB
+                 modified in parent) or RUN_UNCOMMITTABLE (durable nonce
+                 or parent_poh not yet in queue) marks ENT_BAD for this
+                 guess window only; open_bank resets ENT_BAD -> ENT_NONE
+                 so the tx still runs cleanly intra-block. */
+              int hopeless = why==FD_EXEC_EARLY_RUN_LOADER || why==FD_EXEC_EARLY_RUN_LOOKUP ||
+                             why==FD_EXEC_EARLY_RUN_COPY || ( why!=FD_EXEC_EARLY_RUN_STOPPED && ++e->tries>=2U );
+              next = hopeless ? ENT_BAD : ENT_NONE;
+            }
+            if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, run_word, next )!=run_word ) ) {
+              if( id!=ULONG_MAX ) {
+                FD_VOLATILE( tile->shm->res[ id%RES_MAX ].state ) = ( id<<2 )|RES_FREE;
+                why = FD_EXEC_EARLY_RUN_LATE;
+              }
+            } else if( FD_LIKELY( id!=ULONG_MAX ) ) {
+              early_out_t const * r = (early_out_t const *)( tile->shm->mem+tile->shm->res[ id%RES_MAX ].off%RES_MEM_SZ );
+              ov_publish( b, tile->tile_idx, id, r, 0 );
+              tags_enter( b, idx, (fd_pubkey_t const *)( (uchar const *)r+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, tile->turns );
+              tile->metrics.cross_runs++;
+            }
+            tile->metrics.run[ why ]++;
+            tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
+          }
+        }
+      }
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( tile->shm->on ) = 0UL;
     }
   }
 
   FD_ATOMIC_FETCH_AND_AND( &early->running, ~bit );
-  FD_COMPILER_MFENCE();  /* all we did before we are off it */
-  FD_VOLATILE( tile->shm->on ) = 0UL;
+  if( !busy ) tile->quiet_until = fd_tickcount() + ( tile->quiet_ticks>>2 );
   return busy;
 }
 
@@ -1220,14 +2312,16 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   ulong             idx   = txn_in->index_in_slot;
   int               turn  = FD_EXEC_EARLY_TURN_NONE;
   ulong             word  = ENT_NONE;
+  early_block_t *   b     = NULL;
   tile->turn_block = NULL;
+  tile->turn_idx   = ULONG_MAX;
 
   if( FD_UNLIKELY( early->mode==FD_EXEC_EARLY_SELF ) ) {
     int able = bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
                !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank );
     if( FD_LIKELY( able ) ) {
       int   why;
-      ulong id = early_run( tile, rt, bank, txn_in, txn_out, &why );
+      ulong id = early_run( tile, rt, bank, NULL, NULL, txn_in, txn_out, &why );
       if( FD_LIKELY( id!=ULONG_MAX ) ) { word = ENT_DONE_AT( tile->tile_idx, id ); why = FD_EXEC_EARLY_RUN_KEPT; }
       else                             word = ENT_BAD;
       tile->metrics.run[ why ]++;
@@ -1237,8 +2331,9 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     ulong open = FD_VOLATILE_CONST( early->open );
     if( FD_LIKELY( open && open>>8==bank->bank_seq && idx<FD_EXEC_EARLY_TXN_MAX ) ) {
       /* The block stays open: its last transaction is not done */
-      early_block_t * b = &early->block[ ( open&255UL )-1UL ];
+      b = &early->block[ ( open&255UL )-1UL ];
       tile->turn_block = b;
+      tile->turn_idx   = idx;
       if( FD_LIKELY( idx<FD_VOLATILE_CONST( b->txn_cnt ) ) ) word = FD_ATOMIC_XCHG( &b->ent[ idx ].state, ENT_TURN );
     }
   }
@@ -1266,11 +2361,20 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   default: break;
   }
 
-  /* If a dead block was closed under us, its place may have a new one's
-     transactions */
-  if( FD_LIKELY( r && r->bank_seq==bank->bank_seq && r->index_in_slot==(uint)idx ) ) {
-    turn = result_holds( rt->accdb, bank->accdb_fork_id, r, &payer_now );
-    /* The same message may have come before in the block */
+  /* Match either an intra-block result for bank->bank_seq or a
+     byte-for-byte verified cross-block guess whose blockhash is still
+     recent in bank. */
+  int matched = 0;
+  if( FD_LIKELY( r && r->index_in_slot==(uint)idx ) ) {
+    if( FD_LIKELY( !r->is_guess ) ) {
+      matched = r->bank_seq==bank->bank_seq;
+    } else if( b && b->guess_verified_seq && r->guess_seq==b->guess_verified_seq ) {
+      matched = fd_txn_blockhash_is_recent( bank, txn_in );
+    }
+  }
+  if( FD_LIKELY( matched ) ) {
+    turn = result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 1 /* at_turn */, &payer_now );
+    /* The same message may have come before in the block (or parent) */
     if( FD_LIKELY( turn_takes( turn ) && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
       if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) {
         tile->metrics.stale_dup++;
@@ -1280,6 +2384,11 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   }
   tile->metrics.turn[ turn ]++;
 
+  if( FD_LIKELY( turn_takes( turn ) && r ) ) {
+    if( r->ov_in_cnt ) tile->metrics.overlay_taken++;
+    if( r->is_guess  ) tile->metrics.cross_taken++;
+  }
+
   int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;
   if( FD_LIKELY( took ) ) result_apply( rt, bank, r, payer_now, txn_out, start );
   else                    fd_runtime_prepare_and_execute_txn( rt, bank, txn_in, txn_out );
@@ -1288,7 +2397,8 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     char const * differs = result_differs( r, payer_now, txn_out );
     if( FD_UNLIKELY( differs ) ) {
       FD_BASE58_ENCODE_64_BYTES( txn_in->txn->payload+TXN( txn_in->txn )->signature_off, sig );
-      FD_LOG_ERR(( "slot %lu transaction %lu (%s): an early run and the one at its turn differ in %s", bank->f.slot, idx, sig, differs ));
+      FD_LOG_ERR(( "slot %lu transaction %lu (%s): an early run (guess=%u ov=%u) and the one at its turn differ in %s",
+                   bank->f.slot, idx, sig, (uint)r->is_guess, (uint)r->ov_in_cnt, differs ));
     }
   }
 
@@ -1304,11 +2414,21 @@ fd_exec_early_committed( fd_exec_early_tile_t * tile,
                          fd_runtime_t const *   rt ) {
   early_block_t * b = tile->turn_block;
   if( FD_LIKELY( b ) ) {
+    if( FD_LIKELY( tile->turn_idx<FD_EXEC_EARLY_TXN_MAX ) ) {
+      FD_VOLATILE( b->ent[ tile->turn_idx ].state ) = ENT_COMMITTED;
+    }
     FD_ATOMIC_FETCH_AND_ADD( &b->turns, 1U ); /* a fence: the commit, the count, the tags */
     for( ulong i=0UL; i<rt->accounts.account_cnt; i++ ) {
       fd_acc_t const * acc = &rt->accounts.account[ i ];
-      if( FD_LIKELY( !acc->commit ) ) continue;
+      if( FD_UNLIKELY( !acc->_writable ) ) continue;
       fd_pubkey_t key; memcpy( key.uc, acc->pubkey, 32UL );
+      wprob_record( tile->early, &key, !!acc->commit );
+      if( FD_LIKELY( !acc->commit ) ) continue;
+      if( FD_UNLIKELY( acc->pd_write ||
+                       !memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ||
+                       !memcmp( acc->owner, fd_solana_bpf_loader_v4_program_id.key, 32UL ) ) ) {
+        FD_VOLATILE( b->prog_written ) = 1U;
+      }
       ulong * tag = tag_of( b, &key );
       for( ulong w=0UL; w<TAG_WORD; w++ ) {
         if( FD_LIKELY( !FD_VOLATILE_CONST( tag[ w ] ) ) ) continue;
@@ -1317,5 +2437,6 @@ fd_exec_early_committed( fd_exec_early_tile_t * tile,
     }
   }
   tile->turn_block  = NULL;
+  tile->turn_idx    = ULONG_MAX;
   tile->quiet_until = fd_tickcount()+tile->quiet_ticks;
 }

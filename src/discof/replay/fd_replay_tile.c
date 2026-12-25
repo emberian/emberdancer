@@ -799,6 +799,29 @@ early_close( fd_replay_tile_t * ctx,
   if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close( ctx->early, bank_idx );
 }
 
+/* Arms cross-block early execution for parent_idx's sole unstarted
+   child once parent_idx's footer and final PoH are parsed. */
+static void
+maybe_arm_early_guess( fd_replay_tile_t * ctx,
+                       ulong              parent_idx ) {
+  if( FD_UNLIKELY( !ctx->early || parent_idx==ULONG_MAX ) ) return;
+  fd_bank_t * parent_bank = fd_banks_bank_query( ctx->banks, parent_idx );
+  if( FD_UNLIKELY( !parent_bank ) ) return;
+  if( FD_UNLIKELY( ( parent_bank->state!=FD_BANK_STATE_REPLAYABLE && parent_bank->state!=FD_BANK_STATE_FROZEN ) ||
+                   parent_bank->parent_accdb_fork_id.val==USHORT_MAX ) ) return;
+  if( FD_UNLIKELY( !ctx->block_id_arr[ parent_idx ].block_id_seen ||
+                   fd_sched_fec_pending( ctx->sched )!=ULONG_MAX ) ) return;
+  fd_block_footer_t const * footer = fd_sched_get_footer( ctx->sched, parent_idx );
+  if( FD_UNLIKELY( !footer ) ) return;
+  ulong child_idx = parent_bank->child_idx;
+  if( FD_UNLIKELY( child_idx==ULONG_MAX ) ) return;
+  fd_bank_t * child_bank = fd_banks_bank_query( ctx->banks, child_idx );
+  if( FD_UNLIKELY( !child_bank || child_bank->state!=FD_BANK_STATE_INIT || child_bank->sibling_idx!=ULONG_MAX ) ) return;
+  fd_exec_early_guess_arm( ctx->early, ctx->accdb, parent_bank, child_idx,
+                           ctx->block_id_arr[ child_idx ].slot, footer,
+                           fd_sched_get_poh( ctx->sched, parent_idx ) );
+}
+
 static void
 replay_block_start( fd_replay_tile_t * ctx,
                     ulong              bank_idx,
@@ -875,7 +898,10 @@ replay_block_start( fd_replay_tile_t * ctx,
   bank->f.tick_height = bank->f.max_tick_height - 1UL;
   fd_sched_set_poh_params( ctx->sched, bank->idx, bank->f.tick_height, bank->f.max_tick_height, &parent_bank->f.poh );
   fd_sched_set_flh_active( ctx->sched, bank->idx, FD_FEATURE_ACTIVE_BANK( bank, alpenglow_fast_leader_handover ) );
-  if( FD_LIKELY( ctx->early && !lthash_inband ) ) fd_exec_early_open( ctx->early, bank_idx, bank->bank_seq );
+  if( FD_LIKELY( ctx->early && !lthash_inband ) ) {
+    fd_exec_early_open_bank( ctx->early, ctx->accdb, bank, is_epoch_boundary );
+    maybe_arm_early_guess( ctx, bank_idx );
+  }
 
   FD_LOG_DEBUG(( "replay_block_start: bank_idx=%lu slot=%lu parent_bank_idx=%lu", bank_idx, slot, parent_bank_idx ));
 }
@@ -3358,7 +3384,8 @@ try_replay( fd_replay_tile_t *  ctx,
     case FD_SCHED_TT_BLOCK_END: {
       fd_bank_t * bank = fd_banks_bank_query( ctx->banks, task->block_end->bank_idx );
       int dead = 0;
-      early_close( ctx, bank->idx );
+      if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) maybe_arm_early_guess( ctx, bank->idx );
+      if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close_block_end( ctx->early, bank->idx );
       if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, task->block_end->cert_disp_cnt );
       fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL );
       if( FD_UNLIKELY( dead ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
@@ -3836,7 +3863,11 @@ try_prune_sched( fd_replay_tile_t * ctx ) {
                                FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD,
                                FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_EVICTED );
     }
-    early_close( ctx, bank_idx );
+    if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE || bank->state==FD_BANK_STATE_FROZEN || bank->block_completed_nanos ) ) {
+      if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close_block_end( ctx->early, bank_idx );
+    } else {
+      early_close( ctx, bank_idx );
+    }
     bank->refcnt--;
     FD_LOG_DEBUG(( "bank (idx=%lu) refcnt decremented to %lu for sched", bank->idx, bank->refcnt ));
     pruned = 1;
@@ -3851,12 +3882,14 @@ try_prune_bank( fd_replay_tile_t * ctx ) {
   int pruned = fd_banks_prune_one_bank( ctx->banks, cancel_info );
   switch( pruned ) {
     case 2: { /* pruning bank + cancellation is needed */
+      early_close( ctx, cancel_info->bank_idx );
       fd_txncache_cancel_fork( ctx->txncache,  cancel_info->txncache_fork_id );
       fd_progcache_cancel_fork( ctx->progcache, cancel_info->progcache_fork_id );
       fd_accdb_purge( ctx->accdb, cancel_info->accdb_fork_id );
       __attribute__((fallthrough));
     }
     case 1: { /* pruning bank + no cancellation is needed */
+      early_close( ctx, cancel_info->bank_idx );
       /* A sched block exists, and can be marked dead, for a bank as
          soon as its first FEC has been ingested, which can happen
          before the bank ever set itself up for actual execution (e.g. a
@@ -3914,6 +3947,14 @@ fec_parsed( fd_replay_tile_t *  ctx,
   if( FD_UNLIKELY( fd_sched_fec_pending( ctx->sched )!=ULONG_MAX ) ) return;
   fd_histf_sample( ctx->metrics.store_query_work, ctx->fec_work_ticks );
   ctx->execrp_idle_cnt = 0UL;
+  if( FD_LIKELY( ctx->early ) ) {
+    ulong open_idx = fd_exec_early_open_bank_idx( ctx->early );
+    if( open_idx!=ULONG_MAX ) maybe_arm_early_guess( ctx, open_idx );
+    fd_bank_t * parsed_bank = fd_banks_bank_query( ctx->banks, bank_idx );
+    if( parsed_bank && parsed_bank->parent_idx!=ULONG_MAX && parsed_bank->parent_idx!=open_idx ) {
+      maybe_arm_early_guess( ctx, parsed_bank->parent_idx );
+    }
+  }
 }
 
 /* Goes on with a FEC set for a few microseconds, but no further than to
