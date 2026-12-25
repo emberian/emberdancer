@@ -302,14 +302,15 @@ fd_wavestate_block_close( fd_wavestate_t * ws,
   ws_horizon_update( ws );
 }
 
-void
-fd_wavestate_intern_txn( fd_wavestate_t *         ws,
-                         ulong                    txn_idx,
-                         fd_acct_addr_t const *   imms,
-                         ulong                    imm_cnt,
-                         fd_acct_addr_t const *   alts,
-                         ulong                    alt_cnt,
-                         fd_wavestate_metrics_t * metrics ) {
+ulong
+fd_wavestate_intern_txn_cold( fd_wavestate_t *         ws,
+                              ulong                    txn_idx,
+                              fd_acct_addr_t const *   imms,
+                              ulong                    imm_cnt,
+                              fd_acct_addr_t const *   alts,
+                              ulong                    alt_cnt,
+                              fd_wavestate_metrics_t * metrics,
+                              fd_pubkey_t *            out_cold ) {
   FD_TEST( txn_idx<ws->txn_max );
   fd_wavestate_txn_t * out = fd_wavestate_txn( ws, txn_idx );
   imm_cnt = fd_ulong_min( imm_cnt, MAX_TX_ACCOUNT_LOCKS );
@@ -331,23 +332,48 @@ fd_wavestate_intern_txn( fd_wavestate_t *         ws,
     }
   }
 
-  uint   era    = fd_wavestate_cur( ws ).era;
-  uint * queued = (uint *)( (ulong)ws + ws->queued_off );
-  uint * ring   = (uint *)( (ulong)ws + ws->ring_off );
-  ulong  prod   = ws->ring_prod;
+  uint   era      = fd_wavestate_cur( ws ).era;
+  uint * queued   = (uint *)( (ulong)ws + ws->queued_off );
+  uint * ring     = (uint *)( (ulong)ws + ws->ring_off );
+  ulong  prod     = ws->ring_prod;
+  ulong  cold_cnt = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     ulong made = metrics->made;
     uint  r    = fd_wavestate_make( ws, key[ i ], metrics );
     out->rec[ i ] = r;
-    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) continue;
-    if( FD_LIKELY( queued[ r ]==era && metrics->made==made ) ) continue;
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) {
+      if( out_cold ) fd_memcpy( out_cold[ cold_cnt++ ].uc, key[ i ], 32UL );
+      continue;
+    }
+    if( FD_LIKELY( queued[ r ]==era && metrics->made==made ) ) {
+      if( FD_UNLIKELY( out_cold ) ) {
+        fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
+        if( rec->era==era && rec->data_len && rec->line==FD_WAVESTATE_REC_NOLINE ) {
+          fd_memcpy( out_cold[ cold_cnt++ ].uc, key[ i ], 32UL );
+        }
+      }
+      continue;
+    }
     queued[ r ] = era;
+    if( out_cold ) fd_memcpy( out_cold[ cold_cnt++ ].uc, key[ i ], 32UL );
     if( FD_UNLIKELY( prod - FD_VOLATILE_CONST( ws->ring_cons ) >= ws->rec_max ) ) continue;
     FD_VOLATILE( ring[ prod & ( ws->rec_max-1UL ) ] ) = r;
     FD_COMPILER_MFENCE();
     FD_VOLATILE( ws->ring_prod ) = ++prod;
   }
   out->cnt = (uint)cnt;
+  return cold_cnt;
+}
+
+void
+fd_wavestate_intern_txn( fd_wavestate_t *         ws,
+                         ulong                    txn_idx,
+                         fd_acct_addr_t const *   imms,
+                         ulong                    imm_cnt,
+                         fd_acct_addr_t const *   alts,
+                         ulong                    alt_cnt,
+                         fd_wavestate_metrics_t * metrics ) {
+  (void)fd_wavestate_intern_txn_cold( ws, txn_idx, imms, imm_cnt, alts, alt_cnt, metrics, NULL );
 }
 
 uint

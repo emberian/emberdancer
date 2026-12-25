@@ -536,6 +536,23 @@ struct __attribute__((aligned(64))) fd_accdb_ring {
 
 typedef struct fd_accdb_ring fd_accdb_ring_t;
 
+/* Lock-free bounded MPSC queue of cold on-disk acc_idx hints populated
+   by coming-block parsers / fd_accdb_prefetch and drained off-thread by
+   fd_accdb_background (fd_accdb_tile).  dedup is a 64K-bit atomic
+   filter preventing duplicate enqueueing of hot accounts. */
+#define FD_ACCDB_PREFETCH_RING_N      (8192UL)
+#define FD_ACCDB_PREFETCH_RING_MASK   (FD_ACCDB_PREFETCH_RING_N-1UL)
+#define FD_ACCDB_PREFETCH_DEDUP_N     (65536UL)
+#define FD_ACCDB_PREFETCH_DEDUP_WORDS (FD_ACCDB_PREFETCH_DEDUP_N/64UL)
+
+struct fd_accdb_prefetch_q {
+  struct __attribute__((aligned(64))) { ulong prod; } p;
+  struct __attribute__((aligned(64))) { ulong cons; } c;
+  uint  ring [ FD_ACCDB_PREFETCH_RING_N      ] __attribute__((aligned(64)));
+  ulong dedup[ FD_ACCDB_PREFETCH_DEDUP_WORDS ] __attribute__((aligned(64)));
+};
+typedef struct fd_accdb_prefetch_q fd_accdb_prefetch_q_t;
+
 struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
   fd_spinlock_t grow_lock      __attribute__((aligned(64)));
@@ -792,6 +809,8 @@ struct fd_accdb_shmem_private {
      fd_accdb.c "Names". */
   ulong overwrites_off;
 
+  fd_accdb_prefetch_q_t prefetch_q __attribute__((aligned(64)));
+
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
 
@@ -828,6 +847,10 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
     }
     shmem->cache_hazard[ j ].cnt = 0UL;
   }
+  shmem->prefetch_q.p.prod = 0UL;
+  shmem->prefetch_q.c.cons = 0UL;
+  memset( shmem->prefetch_q.ring,  0xFF, sizeof(shmem->prefetch_q.ring)  );
+  memset( shmem->prefetch_q.dedup, 0,    sizeof(shmem->prefetch_q.dedup) );
 }
 
 FD_PROTOTYPES_BEGIN

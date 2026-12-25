@@ -23,8 +23,12 @@ fsync: (eq (arg 0) logfile_fd)
 # accounts database: read from the disk
 #
 # The accounts database needs to read from the disk to retrieve account
-# data that is not in the hot cache.
+# data that is not in the hot cache (compaction uses pread64, off-thread
+# cold-account prefetch uses preadv2 and POSIX_FADV_WILLNEED = 3).
 pread64: (eq (arg 0) accounts_fd)
+preadv2: (eq (arg 0) accounts_fd)
+fadvise64: (and (eq (arg 0) accounts_fd)
+                (eq (arg 3) 3))
 
 # accdb: write to the accounts database
 #

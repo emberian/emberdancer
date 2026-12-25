@@ -321,6 +321,21 @@ fd_wavestate_intern_txn( fd_wavestate_t *         ws,
                          ulong                    alt_cnt,
                          fd_wavestate_metrics_t * metrics );
 
+/* Like fd_wavestate_intern_txn, and also writes into out_cold (when
+   non-NULL, capacity MAX_TX_ACCOUNT_LOCKS) every pubkey that is not
+   currently resident in WaveState for the active era (newly queued or
+   unbacked by a pinned cache line), returning how many were written. */
+
+ulong
+fd_wavestate_intern_txn_cold( fd_wavestate_t *         ws,
+                              ulong                    txn_idx,
+                              fd_acct_addr_t const *   imms,
+                              ulong                    imm_cnt,
+                              fd_acct_addr_t const *   alts,
+                              ulong                    alt_cnt,
+                              fd_wavestate_metrics_t * metrics,
+                              fd_pubkey_t *            out_cold );
+
 uint
 fd_wavestate_asked( fd_wavestate_t * ws );
 

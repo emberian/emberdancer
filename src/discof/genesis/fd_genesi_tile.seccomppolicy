@@ -67,6 +67,8 @@ pwritev2: (eq (arg 0) accounts_fd)
 #
 # arg 0 is the file descriptor to read from
 preadv2: (eq (arg 0) accounts_fd)
+fadvise64: (and (eq (arg 0) accounts_fd)
+                (eq (arg 3) 3))
 
 # accounts database: allocate more space from the disk
 #

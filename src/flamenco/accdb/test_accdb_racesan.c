@@ -4566,6 +4566,78 @@ test_walk_vs_deferred_stack( void ) {
   test_shmem_delete();
 }
 
+/* test_bg_prefetch_vs_acquire_and_evict exercises off-thread cold
+   prefetch (fd_accdb_prefetch_cold + fd_accdb_background) racing
+   against foreground acquire and eviction:
+     (1) background prefetch wins CAS and publishes with hot=2 while a
+         foreground reader waits on the in-flight load (0 foreground
+         disk reads);
+     (2) foreground acquire wins CAS while background prefetch is parked
+         at accdb_prefetch:pre_publish, and background frees its spare
+         line cleanly without corrupting or leaking state. */
+static void
+test_bg_prefetch_vs_acquire_and_evict( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       j0   = join_new();
+  fd_accdb_t *       j1   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+
+  uchar K    [ 32UL ]; mk_key( 9700UL, K );
+  uchar owner[ 32UL ] = { TAG_A };
+  seq_write_data( ctl, root, K, LAMP_A, owner, 100UL, 0x5A );
+
+  /* Evict K so it is cold on disk */
+  ulong cls, idx;
+  FD_TEST( line_find( ctl, K, &cls, &idx ) && cls==0UL );
+  FD_TEST( evict_line( ctl, cls, idx ) );
+  FD_TEST( !line_find( ctl, K, &cls, &idx ) );
+
+  /* Enqueue K twice: first succeeds, second is deduped */
+  fd_pubkey_t pk; memcpy( pk.uc, K, 32UL );
+  FD_TEST( fd_accdb_prefetch_cold( j0, root, 1UL, &pk )==1UL );
+  FD_TEST( fd_accdb_prefetch_cold( j0, root, 1UL, &pk )==0UL );
+
+  /* Sub-case 1: background prefetch wins CAS, foreground waits on it */
+  ulong rd0_before = fd_accdb_metrics( j0 )->read_ops;
+  ulong pf_before  = fd_accdb_metrics( ctl )->prefetched_cold;
+  fd_racesan_async_t * bg = fiber_background( &g_fiber[0], ctl );
+  FD_TEST( fd_racesan_async_step_until( bg, "accdb_acquire:pre_read", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  fd_racesan_async_t * r0 = fiber_io( &g_fiber[1], fiber_read_check_exec, j0, root, K, LAMP_A, TAG_A, 100UL, 0x5A );
+  FD_TEST( fd_racesan_async_step_until( r0, "accdb_acquire:load_wait", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  async_finish( bg );
+  async_finish( r0 );
+  FD_TEST( g_fiber[0].background.charge_busy==1 );
+  FD_TEST( fd_accdb_metrics( ctl )->prefetched_cold==pf_before+1UL );
+  FD_TEST( fd_accdb_metrics( j0 )->read_ops==rd0_before );
+  fd_accdb_cache_line_t * l = line_find( ctl, K, &cls, &idx );
+  FD_TEST( l && l->hot==2U );
+  fiber_done( &g_fiber[0] );
+  fiber_done( &g_fiber[1] );
+
+  /* Sub-case 2: foreground wins CAS while bg prefetch parked pre-CAS */
+  FD_TEST( evict_line( ctl, cls, idx ) );
+  FD_TEST( !line_find( ctl, K, &cls, &idx ) );
+  FD_TEST( fd_accdb_prefetch_cold( j1, root, 1UL, &pk )==1UL );
+
+  fd_racesan_async_t * bg2 = fiber_background( &g_fiber[0], ctl );
+  FD_TEST( fd_racesan_async_step_until( bg2, "accdb_prefetch:pre_publish", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  fd_racesan_async_t * r1 = fiber_io( &g_fiber[1], fiber_read_check_exec, j1, root, K, LAMP_A, TAG_A, 100UL, 0x5A );
+  async_finish( r1 );
+  async_finish( bg2 );
+  FD_TEST( line_find( ctl, K, &cls, &idx )!=NULL );
+  fiber_done( &g_fiber[0] );
+  fiber_done( &g_fiber[1] );
+
+  join_delete( ctl );
+  join_delete( j0 );
+  join_delete( j1 );
+  test_shmem_delete();
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -4631,6 +4703,7 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_bg_prefetch_vs_acquire_and_evict ),
     {0}
   };
 # undef TEST

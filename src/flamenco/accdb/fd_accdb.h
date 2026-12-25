@@ -819,6 +819,18 @@ fd_accdb_prefetch( fd_accdb_t *        accdb,
                    ulong               cnt,
                    fd_pubkey_t const * pubkeys );
 
+/* fd_accdb_prefetch_cold looks up cnt pubkeys in the rooted index
+   without blocking or reading from disk, and enqueues any existing
+   unbound on-disk rooted accounts into the shared off-thread prefetch
+   queue drained by fd_accdb_background (fd_accdb_tile).  Returns the
+   number of cold accounts newly enqueued. */
+
+ulong
+fd_accdb_prefetch_cold( fd_accdb_t *        accdb,
+                        fd_accdb_fork_id_t  fork_id,
+                        ulong               cnt,
+                        fd_pubkey_t const * pubkeys );
+
 /* fd_accdb_reset clears in-memory index state and re-establishes pool
    joins.  Generation and request/completion counters are preserved.
    The on-disk file is not truncated.

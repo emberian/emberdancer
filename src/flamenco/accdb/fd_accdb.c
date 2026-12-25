@@ -4,6 +4,11 @@
 #include "fd_accdb_private.h"
 #include "fd_wavestate.h"
 #include "../../util/fd_hash32.h"
+#include <fcntl.h>
+
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+FD_STATIC_ASSERT( POSIX_FADV_WILLNEED==3, posix_fadv_willneed );
+#endif
 
 #if FD_TMPL_USE_HANDHOLDING
 #include "../../ballet/txn/fd_txn.h"
@@ -1216,6 +1221,22 @@ write_iov( fd_accdb_t *   accdb,
   }
 }
 
+/* fadvise_willneed hints the kernel to queue asynchronous NVMe reads
+   for [off, off+sz) without blocking. */
+
+static inline void
+fadvise_willneed( fd_accdb_t * accdb,
+                  ulong        off,
+                  ulong        sz ) {
+# if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+  if( FD_LIKELY( accdb->fd>=0 && sz ) ) {
+    (void)posix_fadvise( accdb->fd, (off_t)off, (off_t)sz, POSIX_FADV_WILLNEED );
+  }
+# else
+  (void)accdb; (void)off; (void)sz;
+# endif
+}
+
 /* read_full reads sz bytes at file offset off into buf.  preadv2, not
    pread: callers such as exec tiles allow only preadv2 on the accounts fd. */
 
@@ -1330,6 +1351,17 @@ line_grab( fd_accdb_cache_line_t * line ) {
 static inline void
 line_publish( fd_accdb_cache_line_t * line ) {
   FD_VOLATILE( line->hot ) = 1;
+  FD_COMPILER_MFENCE();  /* its bytes and fields before the state */
+  FD_VOLATILE( line->state ) = FD_ACCDB_LINE_SHARED;
+}
+
+/* line_publish_prefetch makes an off-thread prefetched line SHARED with
+   two CLOCK laps of hotness so slot N churn does not evict an N+1..N+3
+   prefetched account before it executes. */
+
+static inline void
+line_publish_prefetch( fd_accdb_cache_line_t * line ) {
+  FD_VOLATILE( line->hot ) = 2;
   FD_COMPILER_MFENCE();  /* its bytes and fields before the state */
   FD_VOLATILE( line->state ) = FD_ACCDB_LINE_SHARED;
 }
@@ -1589,7 +1621,8 @@ line_reclaim( fd_accdb_t * accdb,
       continue;
     }
     if( st!=FD_ACCDB_LINE_SHARED ) continue;
-    if( FD_VOLATILE_CONST( l->hot ) ) { FD_VOLATILE( l->hot ) = 0; continue; }  /* second chance */
+    uchar h = FD_VOLATILE_CONST( l->hot );
+    if( h ) { FD_VOLATILE( l->hot ) = (uchar)( h - 1U ); continue; }  /* second chance */
     if( FD_ATOMIC_CAS( &l->state, FD_ACCDB_LINE_SHARED, FD_ACCDB_LINE_EVICTING )!=FD_ACCDB_LINE_SHARED ) continue;
     fd_racesan_hook( "accdb_reclaim:post_claim" );
     cidx[ cnt ] = FD_ACCDB_ACC_CIDX_PACK( (uint)c, (uint)idx );
@@ -3350,17 +3383,19 @@ fd_accdb_find_end( fd_accdb_t * accdb ) {
   ws_exit( accdb );
 }
 
-/* cold_load reads version acc from the file into line cidx, which we own
-   and have bound it to, and publishes the line. */
+/* cold_load_inner reads version acc from the file into line cidx, which
+   we own and have bound it to, and publishes the line. */
 
 static void
-cold_load( fd_accdb_t * accdb,
-           uint         acc,
-           uint         cidx ) {
+cold_load_inner( fd_accdb_t * accdb,
+                 uint         acc,
+                 uint         cidx,
+                 int          is_prefetch ) {
   fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc ];
   fd_accdb_cache_line_t *    l = line_at( accdb, cidx );
   ulong                      n = FD_ACCDB_SIZE_DATA( m->executable_size );
-  accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( n ) ]++;
+  if( FD_UNLIKELY( is_prefetch ) ) accdb->metrics->prefetched_cold++;
+  else                             accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( n ) ]++;
   if( FD_LIKELY( m->lamports ) ) {   /* a tombstone has no payload */
     ulong off = fd_accdb_acc_offset( m );
 #if FD_TMPL_USE_HANDHOLDING
@@ -3371,7 +3406,15 @@ cold_load( fd_accdb_t * accdb,
   }
   l->acc_idx = acc;
   line_seq_close( l );
-  line_publish( l );
+  if( FD_UNLIKELY( is_prefetch ) ) line_publish_prefetch( l );
+  else                             line_publish( l );
+}
+
+static inline void
+cold_load( fd_accdb_t * accdb,
+           uint         acc,
+           uint         cidx ) {
+  cold_load_inner( accdb, acc, cidx, 0 );
 }
 
 int
@@ -3788,8 +3831,22 @@ acquire_inner( fd_accdb_t *             accdb,
   }
 
   // PHASE 5.
-  //   Read cold accounts from disk.
+  //   Read cold accounts from disk.  When a transaction misses on
+  //   multiple cold accounts, issue POSIX_FADV_WILLNEED across the
+  //   whole batch first so the NVMe queues all reads in parallel.
 
+  if( FD_UNLIKELY( cold_cnt>1UL ) ) {
+    for( ulong k=0UL; k<cold_cnt; k++ ) {
+      fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc[ cold[ k ] ] ];
+      if( FD_LIKELY( m->lamports ) ) {
+        ulong off = fd_accdb_acc_offset( m );
+        ulong n   = FD_ACCDB_SIZE_DATA( m->executable_size );
+        if( FD_LIKELY( FD_ACCDB_OFF_CLEAN( off ) ) ) {
+          fadvise_willneed( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), 32UL+n );
+        }
+      }
+    }
+  }
   for( ulong k=0UL; k<cold_cnt; k++ ) cold_load( accdb, acc[ cold[ k ] ], hz[ base+cold[ k ] ] );
 
   // PHASE 6.
@@ -5527,6 +5584,32 @@ fd_accdb_data_len( fd_accdb_t *       accdb,
    out_data_len and out_name (with the names, and out_own) if not NULL.  Prefetches the cache line header and
    up to prefetch_sz bytes of data of those that are in the cache. */
 
+static inline int
+prefetch_enqueue( fd_accdb_t * accdb,
+                  uint         acc_idx ) {
+  fd_accdb_prefetch_q_t * pq   = &accdb->shmem->prefetch_q;
+  ulong                   b    = (ulong)acc_idx & ( FD_ACCDB_PREFETCH_DEDUP_N-1UL );
+  ulong                   word = b>>6;
+  ulong                   bit  = 1UL<<( b&63UL );
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( pq->dedup[ word ] ) & bit ) ) return 0;
+  ulong prod = FD_VOLATILE_CONST( pq->p.prod );
+  ulong cons = FD_VOLATILE_CONST( pq->c.cons );
+  if( FD_UNLIKELY( prod - cons >= FD_ACCDB_PREFETCH_RING_N ) ) return 0;
+  if( FD_UNLIKELY( FD_ATOMIC_FETCH_AND_OR( &pq->dedup[ word ], bit ) & bit ) ) return 0;
+  for(;;) {
+    prod = FD_VOLATILE_CONST( pq->p.prod );
+    cons = FD_VOLATILE_CONST( pq->c.cons );
+    if( FD_UNLIKELY( prod - cons >= FD_ACCDB_PREFETCH_RING_N ) ) {
+      FD_ATOMIC_FETCH_AND_AND( &pq->dedup[ word ], ~bit );
+      return 0;
+    }
+    if( FD_LIKELY( FD_ATOMIC_CAS( &pq->p.prod, prod, prod+1UL )==prod ) ) break;
+  }
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( pq->ring[ prod & FD_ACCDB_PREFETCH_RING_MASK ] ) = acc_idx;
+  return 1;
+}
+
 static void
 batch_meta( fd_accdb_t *        accdb,
             fd_accdb_fork_id_t  fork_id,
@@ -5642,11 +5725,16 @@ batch_meta( fd_accdb_t *        accdb,
         if( prefetch_sz ) {
           /* The line can be given to another account at any time.  It is
              only prefetched, never read, so that does not matter. */
-          ulong d = FD_VOLATILE_CONST( m->data );
-          if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) {
+          ulong d  = FD_VOLATILE_CONST( m->data );
+          uint  es = FD_ACCDB_DATA_ES( d );
+          if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) {
             uchar const * l  = (uchar const *)line_at( accdb, FD_ACCDB_DATA_CIDX( d ) );
             ulong         sz = sizeof(fd_accdb_cache_line_t)+fd_ulong_min( (ulong)data_len, prefetch_sz );
             for( ulong b=0UL; b<sz; b+=64UL ) __builtin_prefetch( l+b, 0, 3 );
+          } else if( FD_LIKELY( !FD_ACCDB_SIZE_UNLINKED( es ) && lamports &&
+                                m->key.generation<=root_generation &&
+                                FD_ACCDB_OFF_CLEAN( fd_accdb_acc_offset( m ) ) ) ) {
+            if( prefetch_enqueue( accdb, a ) ) cache_free_ring( accdb );
           }
         }
       }
@@ -5687,6 +5775,194 @@ fd_accdb_prefetch( fd_accdb_t *        accdb,
                    ulong               cnt,
                    fd_pubkey_t const * pubkeys ) {
   batch_meta( accdb, fork_id, cnt, pubkeys, NULL, NULL, NULL, NULL, 1024UL );
+}
+
+ulong
+fd_accdb_prefetch_cold( fd_accdb_t *        accdb,
+                        fd_accdb_fork_id_t  fork_id,
+                        ulong               cnt,
+                        fd_pubkey_t const * pubkeys ) {
+  if( FD_UNLIKELY( !accdb || !cnt || !pubkeys ) ) return 0UL;
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( accdb->shmem->snapshot_loading ) ) ) return 0UL;
+
+  /* Publish epoch so accmetas stay live while we walk map chains */
+  int publish_epoch = FD_VOLATILE_CONST( *accdb->my_epoch_slot )==ULONG_MAX;
+  if( FD_LIKELY( publish_epoch ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+    FD_HW_MFENCE();
+  }
+
+  uint              root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();
+  fd_accdb_fork_t * fork            = fork_id.val<accdb->shmem->max_live_slots ? &accdb->fork_pool[ fork_id.val ] : NULL;
+  ulong             seed            = accdb->shmem->seed;
+  ulong             mask            = accdb->shmem->chain_cnt-1UL;
+  ulong             enqueued        = 0UL;
+
+  uint map_idx[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+  uint acc    [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
+
+  for( ulong off=0UL; off<cnt; off+=FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ) {
+    ulong n = fd_ulong_min( cnt-off, FD_ACCDB_MAX_TX_ACCOUNT_LOCKS );
+    for( ulong i=0UL; i<n; i++ ) {
+      map_idx[ i ] = (uint)( fd_hash32( pubkeys[ off+i ].uc, seed ) & mask );
+      __builtin_prefetch( &accdb->acc_map[ map_idx[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      acc[ i ] = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+      if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ acc[ i ] ], 0, 3 );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      uchar const * pk = pubkeys[ off+i ].uc;
+      uint          a  = acc[ i ];
+      while( a!=UINT_MAX ) {
+        fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ a ];
+        uint                       next = FD_VOLATILE_CONST( m->map.next );
+        if( FD_LIKELY( !memcmp( pk, m->key.pubkey, 32UL ) &&
+                       ( m->key.generation<=root_generation ||
+                         ( fork && ( fd_accdb_acc_fork_id( m )==fork_id.val ||
+                                     descends_set_test( fork->descends, fd_accdb_acc_fork_id( m ) ) ) ) ) ) ) break;
+        if( FD_UNLIKELY( fd_accdb_acc_unlinked( m ) ) ) {
+          a = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+          continue;
+        }
+        a = next;
+      }
+      if( FD_UNLIKELY( a==UINT_MAX ) ) continue;
+      fd_accdb_accmeta_t const * m = &accdb->acc_pool[ a ];
+      if( FD_UNLIKELY( m->key.generation>root_generation ) ) continue;
+      ulong d  = FD_VOLATILE_CONST( m->data );
+      uint  es = FD_ACCDB_DATA_ES( d );
+      if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( es ) || FD_ACCDB_SIZE_UNLINKED( es ) ) ) continue;
+      if( FD_UNLIKELY( !FD_VOLATILE_CONST( m->lamports ) ) ) continue;
+      if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( fd_accdb_acc_offset( m ) ) ) ) continue;
+      enqueued += (ulong)prefetch_enqueue( accdb, a );
+    }
+  }
+
+  if( FD_LIKELY( publish_epoch ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  }
+  if( FD_UNLIKELY( enqueued ) ) cache_free_ring( accdb );
+  return enqueued;
+}
+
+/* prefetch_line_alloc allocates a cache line for off-thread prefetch
+   without starving reservation-tracked classes or setting hungry flags. */
+
+static uint
+prefetch_line_alloc( fd_accdb_t * accdb,
+                     ulong        c ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  ulong used = FD_VOLATILE_CONST( shmem->cache_class_used[ c ].val );
+  if( FD_UNLIKELY( used!=ULONG_MAX &&
+                   used+shmem->cache_free_low_water[ c ]>=shmem->cache_class_max[ c ] ) ) {
+    return FD_ACCDB_ACC_CIDX_INVAL;
+  }
+  while( accdb->stash_cnt[ c ] ) {
+    uint cidx = accdb->stash[ c ][ --accdb->stash_cnt[ c ] ];
+    if( FD_LIKELY( line_grab( line_at( accdb, cidx ) ) ) ) return cidx;
+  }
+  uint  batch[ RECLAIM_MAX ];
+  ulong want = fd_accdb_cache_slot_sz[ c ]<RECLAIM_LARGE_SZ ? RECLAIM_FG : 1UL;
+  ulong n    = line_spare( accdb, c, want, batch );
+  if( !n ) n = line_reclaim( accdb, c, RECLAIM_MAX, want, batch, 1 );
+  if( FD_UNLIKELY( !n ) ) return FD_ACCDB_ACC_CIDX_INVAL;
+  for( ulong k=1UL; k<n; k++ ) line_free( accdb, batch[ k ] );
+  return batch[ 0 ];
+}
+
+#define PREFETCH_BATCH_MAX (32UL)
+
+/* background_prefetch drains up to PREFETCH_BATCH_MAX cold rooted
+   accounts from shmem->prefetch_q on the accdb tile, issues parallel
+   POSIX_FADV_WILLNEED across the batch, binds cache lines via CAS, and
+   loads them off-thread with l->hot = 2 so coming-block lines survive
+   two CLOCK sweeps. */
+
+static void
+background_prefetch( fd_accdb_t * accdb,
+                     int *        charge_busy ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  if( FD_UNLIKELY( accdb->fd<0 || FD_VOLATILE_CONST( shmem->snapshot_loading ) ) ) return;
+
+  fd_accdb_prefetch_q_t * pq   = &shmem->prefetch_q;
+  ulong                   cons = pq->c.cons;
+  ulong                   prod = FD_VOLATILE_CONST( pq->p.prod );
+  if( FD_LIKELY( cons==prod ) ) return;
+
+  uint  popped[ PREFETCH_BATCH_MAX ];
+  ulong pop_cnt = 0UL;
+  while( pop_cnt<PREFETCH_BATCH_MAX && cons<prod ) {
+    uint idx = FD_VOLATILE_CONST( pq->ring[ cons & FD_ACCDB_PREFETCH_RING_MASK ] );
+    if( FD_UNLIKELY( idx==UINT_MAX ) ) break; /* producer mid-publish */
+    FD_VOLATILE( pq->ring[ cons & FD_ACCDB_PREFETCH_RING_MASK ] ) = UINT_MAX;
+    cons++;
+    ulong b = (ulong)idx & ( FD_ACCDB_PREFETCH_DEDUP_N-1UL );
+    FD_ATOMIC_FETCH_AND_AND( &pq->dedup[ b>>6 ], ~( 1UL<<( b&63UL ) ) );
+    popped[ pop_cnt++ ] = idx;
+  }
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( pq->c.cons ) = cons;
+  if( FD_UNLIKELY( !pop_cnt ) ) return;
+
+  *charge_busy = 1;
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( shmem->epoch );
+  FD_HW_MFENCE();
+
+  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( shmem->root_fork_id.val ) ].shmem->generation;
+  FD_COMPILER_MFENCE();
+
+  /* Pass 1: filter rooted cold accounts and submit parallel WILLNEED hints */
+  uint  todo[ PREFETCH_BATCH_MAX ];
+  ulong todo_cnt = 0UL;
+  for( ulong i=0UL; i<pop_cnt; i++ ) {
+    uint idx = popped[ i ];
+    if( FD_UNLIKELY( idx>=shmem->max_accounts ) ) continue;
+    fd_accdb_accmeta_t const * m = &accdb->acc_pool[ idx ];
+    if( FD_UNLIKELY( m->key.generation>root_generation ) ) continue;
+    ulong d  = FD_VOLATILE_CONST( m->data );
+    uint  es = FD_ACCDB_DATA_ES( d );
+    if( FD_UNLIKELY( FD_ACCDB_SIZE_UNLINKED( es ) || FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) continue;
+    if( FD_UNLIKELY( !FD_VOLATILE_CONST( m->lamports ) ) ) continue;
+    ulong off = fd_accdb_acc_offset( m );
+    if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( off ) ) ) continue;
+    ulong n = FD_ACCDB_SIZE_DATA( es );
+    ulong c = fd_accdb_cache_class( n );
+    ulong used = FD_VOLATILE_CONST( shmem->cache_class_used[ c ].val );
+    if( FD_UNLIKELY( used!=ULONG_MAX &&
+                     used+shmem->cache_free_low_water[ c ]>=shmem->cache_class_max[ c ] ) ) continue;
+    fadvise_willneed( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), 32UL+n );
+    todo[ todo_cnt++ ] = idx;
+  }
+
+  /* Pass 2: bind each cold account via CAS and load into hot=2 cache line */
+  for( ulong i=0UL; i<todo_cnt; i++ ) {
+    uint                 idx = todo[ i ];
+    fd_accdb_accmeta_t * m   = &accdb->acc_pool[ idx ];
+    if( FD_UNLIKELY( m->key.generation>root_generation ) ) continue;
+    ulong d  = FD_VOLATILE_CONST( m->data );
+    uint  es = FD_ACCDB_DATA_ES( d );
+    if( FD_UNLIKELY( FD_ACCDB_SIZE_UNLINKED( es ) || FD_ACCDB_SIZE_CACHE_VALID( es ) ) ) continue;
+    if( FD_UNLIKELY( !FD_VOLATILE_CONST( m->lamports ) ) ) continue;
+    if( FD_UNLIKELY( !FD_ACCDB_OFF_CLEAN( fd_accdb_acc_offset( m ) ) ) ) continue;
+    ulong c = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( es ) );
+    uint  L = prefetch_line_alloc( accdb, c );
+    if( FD_UNLIKELY( L==FD_ACCDB_ACC_CIDX_INVAL ) ) continue;
+    fd_racesan_hook( "accdb_prefetch:pre_publish" );
+    if( FD_LIKELY( FD_ATOMIC_CAS( &m->data, d, FD_ACCDB_DATA( L, es | FD_ACCDB_SIZE_CACHE_VALID_BIT ) )==d ) ) {
+      cold_load_inner( accdb, idx, L, 1 );
+    } else {
+      line_free( accdb, L );
+    }
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
 /* background_preevict (the accdb tile) refills a class's free lines up
@@ -6074,6 +6350,7 @@ fd_accdb_background( fd_accdb_t * accdb,
     case FD_ACCDB_SNAPSHOT_SYNC_RUNNING:
       /* while producing a snapshot, don't do compaction work */
       background_preevict( accdb, charge_busy, 0 );
+      background_prefetch( accdb, charge_busy );
       return;
     case FD_ACCDB_SNAPSHOT_SYNC_DONE:
       fd_accdb_snapshot_sync_advance( snap_sync_p, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
@@ -6106,6 +6383,7 @@ fd_accdb_background( fd_accdb_t * accdb,
   }
 
   background_preevict( accdb, charge_busy, 0 );
+  background_prefetch( accdb, charge_busy );
 
   /* Keep one partition allocated ahead so a write head rotating into a
      new partition never waits on fallocate. */

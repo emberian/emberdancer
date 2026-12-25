@@ -5163,7 +5163,19 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   ulong txn_idx  = fd_rdisp_add_txn( sched->rdisp, bank_idx, txn, payload, alts, serializing, ( block->lthash_inband || sched->ws ) ? NULL : neww );
   FD_TEST( txn_idx && txn_idx<sched->depth );
   if( FD_LIKELY( sched->ws && txn_idx<sched->ws->txn_max ) ) {
-    fd_wavestate_intern_txn( sched->ws, txn_idx, imms, imm_cnt, alts, alt_cnt, sched->ws_metrics );
+    fd_pubkey_t cold_keys[ MAX_TX_ACCOUNT_LOCKS ];
+    ulong       cold_cnt = fd_wavestate_intern_txn_cold( sched->ws, txn_idx, imms, imm_cnt, alts, alt_cnt, sched->ws_metrics,
+                                                         ( alut_ctx && alut_ctx->accdb ) ? cold_keys : NULL );
+    if( FD_UNLIKELY( cold_cnt && alut_ctx && alut_ctx->accdb ) ) {
+      fd_accdb_prefetch_cold( alut_ctx->accdb, alut_ctx->fork_id, cold_cnt, cold_keys );
+    }
+  } else if( FD_LIKELY( alut_ctx && alut_ctx->accdb ) ) {
+    fd_pubkey_t all_keys[ MAX_TX_ACCOUNT_LOCKS ];
+    ulong       ic = fd_ulong_min( imm_cnt, MAX_TX_ACCOUNT_LOCKS );
+    ulong       ac = fd_ulong_min( alt_cnt, MAX_TX_ACCOUNT_LOCKS-ic );
+    for( ulong i=0UL; i<ic; i++ ) fd_memcpy( all_keys[ i    ].uc, imms[ i ].b, 32UL );
+    for( ulong i=0UL; i<ac; i++ ) fd_memcpy( all_keys[ ic+i ].uc, alts[ i ].b, 32UL );
+    if( FD_LIKELY( ic+ac ) ) fd_accdb_prefetch_cold( alut_ctx->accdb, alut_ctx->fork_id, ic+ac, all_keys );
   }
   block->lthash_writable_cnt += (uint)writable_cnt;
   if( FD_LIKELY( !block->lthash_inband && !sched->ws ) ) {

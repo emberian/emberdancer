@@ -639,6 +639,99 @@ test_dirty_chunks_and_read_meta_tier( void ) {
   FD_LOG_NOTICE(( "pass: test_dirty_chunks_and_read_meta_tier" ));
 }
 
+static void
+test_cold_prefetch_and_hot_survival( void ) {
+  env_t e;
+  env_init( &e, 3UL );
+  fd_accdb_t * db0 = e.joins[ 0 ]; /* background / accdb tile */
+  fd_accdb_t * db1 = e.joins[ 1 ]; /* replay / parser */
+  fd_accdb_t * db2 = e.joins[ 2 ]; /* execrp */
+
+  uchar owner[ 32 ];
+  make_key( owner, 1001UL );
+
+  /* Load 16 rooted accounts cold on disk (unbound in cache) via snapshot API */
+  fd_acct_addr_t addrs   [ 16 ];
+  uchar const *  pk_ptrs [ 16 ];
+  ulong          slots   [ 16 ];
+  ulong          lamports[ 16 ];
+  ulong          dlens   [ 16 ];
+  int            execs   [ 16 ];
+  ulong          foffs   [ 16 ];
+  uchar          res     [ 16 ];
+  uchar          buf     [ 16 ][ 128 ];
+  for( ulong i=0UL; i<16UL; i++ ) {
+    make_key( addrs[ i ].b, 1100UL+i );
+    fill_pattern( buf[ i ], 128UL, 30UL+i );
+    pk_ptrs [ i ] = addrs[ i ].b;
+    slots   [ i ] = 1UL;
+    lamports[ i ] = 5000UL+i;
+    dlens   [ i ] = 128UL;
+    execs   [ i ] = 0;
+  }
+
+  fd_accdb_snapshot_load_begin( db0 );
+  ulong rec_sz   = sizeof(fd_accdb_disk_meta_t)+128UL;
+  ulong file_off = fd_accdb_snapshot_reserve_write( db0, 16UL*rec_sz, 0UL );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    foffs[ i ] = file_off;
+    fd_accdb_disk_meta_t meta;
+    fd_memcpy( meta.pubkey, addrs[ i ].b, 32UL );
+    meta.size       = 128U;
+    meta.generation = 0U;
+    fd_memcpy( meta.owner, owner, 32UL );
+    FD_TEST( pwrite( e.fd, meta.b,   sizeof(meta), (long)file_off )==(long)sizeof(meta) );
+    FD_TEST( pwrite( e.fd, buf[ i ], 128UL,        (long)( file_off+sizeof(meta) ) )==128L );
+    file_off += rec_sz;
+  }
+  ulong ign = 0UL, rep = 0UL, loaded = 0UL, rlamp = 0UL, ilamp = 0UL;
+  FD_TEST( fd_accdb_snapshot_write_batch( db0, SENTINEL, 16UL, pk_ptrs, slots, lamports, dlens, execs,
+                                          foffs, &ign, &rep, &loaded, &rlamp, &ilamp, res )==0 );
+  FD_TEST( loaded==16UL );
+  fd_accdb_snapshot_load_end( db0 );
+
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db0, e.root );
+  fd_wavestate_follow( db0, f2, e.root );
+
+  /* Coming-block intern_txn_cold returns all 16 cold accounts */
+  fd_pubkey_t cold_keys[ MAX_TX_ACCOUNT_LOCKS ];
+  ulong cold_cnt = fd_wavestate_intern_txn_cold( e.ws, 1UL, addrs, 16UL, NULL, 0UL, fd_wavestate_metrics( db1 ), cold_keys );
+  FD_TEST( cold_cnt==16UL );
+
+  ulong enq = fd_accdb_prefetch_cold( db1, e.root, cold_cnt, cold_keys );
+  FD_TEST( enq==16UL );
+  /* Dedup filter suppresses duplicate enqueue */
+  FD_TEST( fd_accdb_prefetch_cold( db1, e.root, cold_cnt, cold_keys )==0UL );
+
+  /* Off-thread background_prefetch drains queue into cache */
+  ulong pf0 = fd_accdb_metrics( db0 )->prefetched_cold;
+  int busy = 0;
+  fd_accdb_background( db0, &busy );
+  FD_TEST( busy==1 );
+  FD_TEST( fd_accdb_metrics( db0 )->prefetched_cold - pf0 == 16UL );
+
+  /* Foreground acquire on db2 must hit cache with 0 disk misses and exact bytes */
+  ulong miss0 = fd_accdb_metrics( db2 )->accounts_not_found_per_class[ 0 ];
+  uchar const * kp[ 16 ];
+  int           wr[ 16 ];
+  for( ulong i=0UL; i<16UL; i++ ) { kp[ i ] = addrs[ i ].b; wr[ i ] = 0; }
+  fd_accdb_found_t found[ 16 ];
+  fd_acc_t         accs [ 16 ];
+  fd_accdb_find      ( db2, f2, 16UL, kp, found );
+  fd_accdb_acquire_ab( db2, f2, 16UL, kp, wr, found, accs, 0UL, NULL, NULL, NULL );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    FD_TEST( accs[ i ].lamports==5000UL+i && accs[ i ].data_len==128UL );
+    FD_TEST( !memcmp( accs[ i ].owner, owner, 32UL ) );
+    FD_TEST( !memcmp( accs[ i ].data,  buf[ i ], 128UL ) );
+  }
+  fd_accdb_release_ab( db2, 16UL, accs, 0UL, NULL );
+  FD_TEST( fd_accdb_metrics( db2 )->accounts_not_found_per_class[ 0 ]==miss0 );
+
+  fd_wavestate_settle( db0, f2 );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_cold_prefetch_and_hot_survival" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -649,6 +742,7 @@ main( int argc, char ** argv ) {
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();
   test_dirty_chunks_and_read_meta_tier();
+  test_cold_prefetch_and_hot_survival();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;
