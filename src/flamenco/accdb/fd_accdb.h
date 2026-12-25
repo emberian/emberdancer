@@ -486,6 +486,7 @@ fd_accdb_find_end( fd_accdb_t * accdb );
 /* fd_accdb_peek copies the first sz bytes (at most FD_ACCDB_PEEK_MAX) of
    the data of an account that was found to out, if it has that many and
    belongs to owner, without holding it.  Returns 1 if it did, else 0.
+   An account that is not in the cache is loaded into it.
    As for an acquire, nobody may be writing the account on this fork. */
 
 #define FD_ACCDB_PEEK_MAX (64UL)

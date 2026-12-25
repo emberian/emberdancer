@@ -3685,6 +3685,24 @@ test_peek_vs_eviction( void ) {
   FD_LOG_NOTICE(( "peeks from the file %lu, rounds with none %lu", cold, cached ));
   FD_TEST( cold && cached );
 
+  /* Nobody in the way: one read serves the peek and the acquire */
+  for( ulong i=0UL; i<16UL; i++ ) {
+    ulong k = i%3UL;
+    fd_accdb_debug_force_preevict( ctl );
+    uchar const *    pk[ 1 ] = { K[ k ] };
+    int              wr[ 1 ] = { (int)( i&1UL ) };
+    uchar            got[ PEEK_SZ ];
+    fd_accdb_found_t found[ 1 ];
+    fd_acc_t         acc[ 1 ], none[ 1 ];
+    ulong            reads = fd_accdb_metrics( jp )->read_ops;
+    fd_accdb_find( jp, f, 1UL, pk, found );
+    FD_TEST( fd_accdb_peek( jp, found, owner, PEEK_SZ, got )==1 && got[ 0 ]==(uchar)( 0x51UL+k ) );
+    fd_accdb_acquire_ab( jp, f, 1UL, pk, wr, found, acc, 0UL, NULL, NULL, none );
+    FD_TEST( acc->data_len==PEEK_SZ+k && acc->data[ 0 ]==(uchar)( 0x51UL+k ) );
+    fd_accdb_release_ab( jp, 1UL, acc, 0UL, none );
+    FD_TEST( fd_accdb_metrics( jp )->read_ops==reads+1UL );
+  }
+
   join_delete( ctl );
   join_delete( jp );
   join_delete( jb );

@@ -2671,6 +2671,30 @@ fd_accdb_find_end( fd_accdb_t * accdb ) {
   lookup_end( accdb );
 }
 
+/* cold_load reads version acc from the file into line cidx, which we own
+   and have bound it to, and publishes the line. */
+
+static void
+cold_load( fd_accdb_t * accdb,
+           uint         acc,
+           uint         cidx ) {
+  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc ];
+  fd_accdb_cache_line_t *    l = line_at( accdb, cidx );
+  ulong                      n = FD_ACCDB_SIZE_DATA( m->executable_size );
+  accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( n ) ]++;
+  if( FD_LIKELY( m->lamports ) ) {   /* a tombstone has no payload */
+    ulong off = fd_accdb_acc_offset( m );
+#if FD_TMPL_USE_HANDHOLDING
+    FD_TEST( FD_ACCDB_OFF_CLEAN( off ) );
+#endif
+    fd_racesan_hook( "accdb_acquire:pre_read" );
+    read_full( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), l->owner, 32UL+n );
+  }
+  l->acc_idx = acc;
+  line_seq_close( l );
+  line_publish( l );
+}
+
 int
 fd_accdb_peek( fd_accdb_t *             accdb,
                fd_accdb_found_t const * found,
@@ -2680,28 +2704,33 @@ fd_accdb_peek( fd_accdb_t *             accdb,
   FD_TEST( accdb->lookup_open && sz<=FD_ACCDB_PEEK_MAX );
   if( FD_LIKELY( !found->lamports || found->data_len<sz ) ) return 0;
 
-  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ found->_acc ];
-  uchar buf[ 32UL+FD_ACCDB_PEEK_MAX ];
+  fd_accdb_accmeta_t * m      = &accdb->acc_pool[ found->_acc ];
+  uchar                is[ 32UL ];
+  int                  waited = 0;
   for(;;) {
     ulong d = FD_VOLATILE_CONST( m->data );
     FD_COMPILER_MFENCE();  /* the word before the line, and before the offset */
     if( FD_LIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) {
       fd_accdb_cache_line_t const * l = line_at( accdb, FD_ACCDB_DATA_CIDX( d ) );
-      if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, buf, NULL, 0UL ) ) ) {
-        if( FD_LIKELY( memcmp( buf, owner, 32UL ) ) ) return 0;
-        if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, buf, out, sz ) ) ) return 1;  /* the same version, so the same owner */
+      if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, is, NULL, 0UL ) ) ) {
+        if( FD_LIKELY( memcmp( is, owner, 32UL ) ) ) return 0;
+        if( FD_LIKELY( fd_accdb_line_read_unheld( l, &m->data, d, is, out, sz ) ) ) return 1;  /* the same version, so the same owner */
       }
+      if( FD_VOLATILE_CONST( l->state )==FD_ACCDB_LINE_OWNED && !waited ) { accdb->metrics->accounts_waited++; waited = 1; }
     } else {
-      /* Not in the cache: it has a record, unless someone is loading it */
-      ulong off = fd_accdb_acc_offset( m );
-      FD_COMPILER_MFENCE();  /* the offset before the word */
-      if( FD_LIKELY( FD_ACCDB_OFF_CLEAN( off ) && FD_VOLATILE_CONST( m->data )==d ) ) {
+      /* Not in the cache: load it as an acquire would, for the acquire
+         that follows, so that the file is read once.  The line is not
+         reserved, as in a commit, but we hold nothing that anyone could
+         wait for, so one frees up. */
+      uint L = line_alloc( accdb, fd_accdb_cache_class( found->data_len ) );
+      fd_racesan_hook( "accdb_peek:pre_publish" );
+      if( FD_LIKELY( FD_ATOMIC_CAS( &m->data, d, FD_ACCDB_DATA( L, FD_ACCDB_DATA_ES( d ) | FD_ACCDB_SIZE_CACHE_VALID_BIT ) )==d ) ) {
         accdb->metrics->peeked_cold++;
-        read_full( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), buf, 32UL+sz );
-        if( FD_LIKELY( memcmp( buf, owner, 32UL ) ) ) return 0;
-        fd_memcpy( out, buf+32UL, sz );
-        return 1;
+        cold_load( accdb, found->_acc, L );
+      } else {
+        line_free( accdb, L );  /* someone else loads it */
       }
+      continue;
     }
     fd_racesan_hook( "accdb_peek:retry" );
     FD_SPIN_PAUSE();
@@ -2930,24 +2959,7 @@ acquire_inner( fd_accdb_t *             accdb,
   // PHASE 5.
   //   Read cold accounts from disk.
 
-  for( ulong k=0UL; k<cold_cnt; k++ ) {
-    ulong                   i = cold[ k ];
-    fd_accdb_accmeta_t *    m = &accdb->acc_pool[ acc[ i ] ];
-    fd_accdb_cache_line_t * l = line_at( accdb, hz[ base+i ] );
-    ulong                   n = FD_ACCDB_SIZE_DATA( m->executable_size );
-    accdb->metrics->accounts_not_found_per_class[ fd_accdb_cache_class( n ) ]++;
-    if( FD_LIKELY( m->lamports ) ) {   /* a tombstone has no payload */
-      ulong off = fd_accdb_acc_offset( m );
-#if FD_TMPL_USE_HANDHOLDING
-      FD_TEST( FD_ACCDB_OFF_CLEAN( off ) );
-#endif
-      fd_racesan_hook( "accdb_acquire:pre_read" );
-      read_full( accdb, off+offsetof( fd_accdb_disk_meta_t, owner ), l->owner, 32UL+n );
-    }
-    l->acc_idx = acc[ i ];
-    line_seq_close( l );
-    line_publish( l );
-  }
+  for( ulong k=0UL; k<cold_cnt; k++ ) cold_load( accdb, acc[ cold[ k ] ], hz[ base+cold[ k ] ] );
 
   // PHASE 6.
   //   Fill the outputs from each held line.
