@@ -119,6 +119,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
   }
   l = FD_LAYOUT_APPEND( l, alignof(uint),            delta_chain_cnt*sizeof(uint)                            );
   l = FD_LAYOUT_APPEND( l, alignof(fd_accdb_delta_t),max_incremental_accounts*sizeof(fd_accdb_delta_t)       );
+  l = FD_LAYOUT_APPEND( l, 64UL,                     max_accounts*sizeof(uint)                               );
   return FD_LAYOUT_FINI( l, FD_ACCDB_SHMEM_ALIGN );
 }
 
@@ -297,6 +298,7 @@ fd_accdb_shmem_new( void * shmem,
   }
   void * _delta_map  = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),             delta_chain_cnt*sizeof(uint)                      );
   void * _delta_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_accdb_delta_t), max_incremental_accounts*sizeof(fd_accdb_delta_t) );
+  uint * _overwrites = FD_SCRATCH_ALLOC_APPEND( l, 64UL,                      max_accounts*sizeof(uint)                         );
 
   fd_memset( _acc_map, 0xFF, chain_cnt*sizeof(uint) );
 
@@ -405,7 +407,8 @@ fd_accdb_shmem_new( void * shmem,
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache_region_off[ c ] = (ulong)_cache_regions[ c ] - (ulong)shmem;
   fd_accdb_shmem_cache_alloc_reset( accdb );
   accdb->cache_reset_cnt = 0UL;
-  memset( accdb->overwrites, 0, sizeof(accdb->overwrites) );
+  accdb->overwrites_off  = (ulong)_overwrites - (ulong)shmem;
+  memset( _overwrites, 0, max_accounts*sizeof(uint) );
 
   accdb->delta.seed       = seed+1UL;
   accdb->delta.chain_off  = (ulong)_delta_map - (ulong)shmem;

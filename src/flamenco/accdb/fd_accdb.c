@@ -159,6 +159,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   fd_accdb_accmeta_t * acc_pool;
   acc_pool_t acc_pool_join[1];
   uint * acc_map;
+  uint * overwrites;
 
   uchar * cache [ FD_ACCDB_CACHE_CLASS_CNT ];
 
@@ -402,6 +403,7 @@ fd_accdb_new( void *              ljoin,
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
   accdb->acc_map = _acc_map;
+  accdb->overwrites = (uint *)( (uchar *)shmem + shmem->overwrites_off );
   FD_TEST( chunk_pool_join( accdb->chunk_pool, shmem->chunk_pool, _chunk_pool_ele, chunk_max ) );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache[ c ] = (uchar *)shmem + shmem->cache_region_off[ c ];
   accdb->partition_pool = partition_pool_join( _partition_pool );
@@ -864,6 +866,7 @@ fd_accdb_join_readonly( void *             ljoin,
   FD_TEST( acc_pool_join( accdb->acc_pool_join, shmem->acc_pool, _acc_pool_ele, max_accounts ) );
   accdb->acc_pool = accdb->acc_pool_join->ele;
   accdb->acc_map  = _acc_map;
+  accdb->overwrites = (uint *)( (uchar *)shmem + shmem->overwrites_off );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->cache[ c ] = (uchar *)shmem + shmem->cache_region_off[ c ];
 
   /* Writer-only structures: leave NULL so any accidental writer-path
@@ -3424,22 +3427,19 @@ dirty_copy( fd_accdb_t *     accdb,
 
    In which line a version is cached, and whether, plays no part.
 
-   Versions separated by a multiple of FD_ACCDB_OVERWRITES_MAX share a
-   counter, so names can differ without need only across pools larger
-   than that.  Multiplying by an odd constant and masking the low bits
-   is a bijection on any contiguous window of FD_ACCDB_OVERWRITES_MAX
-   accmeta indices while still spreading adjacent indices across cache
-   lines.  A version of an older fork is never rewritten and is named
-   without a counter; a zero-lamport tombstone of an older fork has
-   FD_ACCDB_NAME_NONE so background unlinking after rooting never causes
-   a spurious name change. */
+   Each accmeta slot has its own 1:1 overwrite counter so concurrent
+   in-place commits on unrelated accounts never collide regardless of
+   pool size.  A version of an older fork is never rewritten and is
+   named without a counter; a zero-lamport tombstone of an older fork
+   has FD_ACCDB_NAME_NONE so background unlinking after rooting never
+   causes a spurious name change. */
 
 #define NAME_OWN (1U<<31)
 
 static inline uint *
 overwrites_of( fd_accdb_t * accdb,
                uint         acc_idx ) {
-  return &accdb->shmem->overwrites[ ( acc_idx*0x9E3779B1U ) & (uint)( FD_ACCDB_OVERWRITES_MAX-1UL ) ];
+  return &accdb->overwrites[ acc_idx ];
 }
 
 static inline ulong
