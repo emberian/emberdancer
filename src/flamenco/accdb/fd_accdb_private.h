@@ -420,11 +420,12 @@ fd_accdb_acc_xchg_offset( fd_accdb_accmeta_t * acc,
 
 struct fd_accdb_cache_line {
   uint  acc_idx;
-  uint  _pad0;
+  uint  next;     /* cidx of the next line in the class's list of retired lines, while listed */
   ulong seq;
   uchar state;
   uchar hot;      /* CLOCK hint: set by hits (only if clear), spent by the sweep */
-  uchar _pad1[ 14 ];
+  uchar listed;   /* 1 from before the line is put into that list until after it is taken out */
+  uchar _pad1[ 13 ];
   uchar owner[ 32UL ];
 };
 
@@ -558,6 +559,14 @@ struct fd_accdb_shmem_private {
      eviction scans (modulo cache_class_max[c]).  Each element is on
      its own cacheline to avoid false sharing between classes. */
   struct __attribute__((aligned(64))) { ulong val; } clock_hand[ FD_ACCDB_CACHE_CLASS_CNT ];
+
+  /* Per-class lists of the lines whose account version was removed from
+     the index (fd_accdb.c "Free lines"), linked through line->next.
+     head has the cidx of the first line in the low 32 bits
+     (FD_ACCDB_ACC_CIDX_INVAL if there is none) and a count of changes in
+     the high ones, so that a CAS fails if the list changed and changed
+     back.  put-got lines are in the list. */
+  struct __attribute__((aligned(64))) { ulong head; ulong put; ulong got; } cache_retired[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   /* Per-join, per-class rings of free line hints. */
   fd_accdb_ring_t cache_ring[ FD_ACCDB_MAX_JOINERS ][ FD_ACCDB_CACHE_CLASS_CNT ];
@@ -799,6 +808,9 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
     ulong worst = fd_accdb_cache_class_min_reserved( shmem->acquire_acct_max, c )*shmem->joiner_cnt_max;
     shmem->clock_hand      [ c ].val = 0UL;
     shmem->cache_class_init[ c ].val = 0UL;
+    shmem->cache_retired   [ c ].head = (ulong)FD_ACCDB_ACC_CIDX_INVAL;
+    shmem->cache_retired   [ c ].put  = 0UL;
+    shmem->cache_retired   [ c ].got  = 0UL;
     shmem->cache_class_used[ c ].val = fd_ulong_if( shmem->cache_class_max[ c ]>=worst, ULONG_MAX, 0UL );
     uchar * region = (uchar *)shmem + shmem->cache_region_off[ c ];
     for( ulong i=0UL; i<shmem->cache_class_max[ c ]; i++ ) {

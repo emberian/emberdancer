@@ -2969,6 +2969,85 @@ test_release_alloc( void ) {
 #undef RA_CNT
 }
 
+/* test_retired_lines: blocks write the same few accounts over and over,
+   each block a new version of each, and are rooted a few blocks later.
+   All versions together are many times the class, but those in the index
+   at one time are not.  So a removed version must give its line to a new
+   one, and the accounts that nobody touches must stay in the cache: no
+   account is ever evicted or read back.  With close_some, half of the
+   writes close their account, and the rooted close is removed too. */
+
+static void
+test_retired_lines( int close_some ) {
+  int fd;
+  fd_accdb_t * a = test_setup_ex( &fd, 16384UL, 16UL, 16384UL, 256UL, 11UL<<20UL, 58UL<<20, TEST_ACQUIRE_ACCT_MAX, 2UL, 0UL );
+  fd_accdb_t * b = test_join_writer( fd );
+  ulong const  c     = 3UL;
+  ulong const  sz    = 4000UL;
+  ulong const  lag   = 4UL;
+  ulong const  hot   = 8UL;
+  ulong        max_c = test_shmem_mem->cache_class_max[ c ];
+  ulong        idle  = max_c-hot*( lag+4UL );   /* leaves room for the versions in the index, and not for one more round */
+  FD_TEST( fd_accdb_cache_class( sz )==c && max_c>=128UL );
+  static uchar data[ 4096 ];
+
+  /* b allocates on its own: pre-eviction would keep half of so small a
+     class free */
+  fd_accdb_set_preevict_interval( a, LONG_MAX );
+
+  fd_accdb_fork_id_t fork[ 512 ];
+  ulong const        blocks = 512UL;
+  fork[ 0 ] = fd_accdb_attach_child( a, SENTINEL );
+  for( ulong i=0UL; i<idle; i++ ) {
+    uchar pk[ 32 ] = { 0x71 }; FD_STORE( ulong, pk+8, i );
+    fd_memset( data, (int)( i&0xFF ), sz );
+    accdb_write( b, fork[ 0 ], pk, 1UL+i, data, sz, owner2 );
+  }
+  FD_TEST( blocks*hot>4UL*max_c );
+  for( ulong n=1UL; n<blocks; n++ ) {
+    fork[ n ] = fd_accdb_attach_child( a, fork[ n-1UL ] );
+    for( ulong i=0UL; i<hot; i++ ) {
+      uchar pk[ 32 ] = { 0x72 }; FD_STORE( ulong, pk+8, i );
+      int closed = close_some && ( ( n+i )&1UL );
+      fd_memset( data, (int)( ( n+i )&0xFF ), sz );
+      accdb_write( b, fork[ n ], pk, closed ? 0UL : n, data, closed ? 0UL : sz, owner2 );
+    }
+    if( n>lag ) fd_accdb_advance_root( a, fork[ n-lag ] );
+    drain_background( a );
+    drain_background( a );
+  }
+
+  fd_accdb_metrics_t const * m[ 2 ] = { fd_accdb_metrics( a ), fd_accdb_metrics( b ) };
+  FD_TEST( !m[ 0 ]->read_ops && !m[ 1 ]->read_ops && !m[ 0 ]->write_ops && !m[ 1 ]->write_ops );
+  FD_TEST( !m[ 0 ]->lines_reclaimed_per_class[ c ] && !m[ 1 ]->lines_reclaimed_per_class[ c ] );
+  FD_TEST( m[ 0 ]->lines_retired_per_class[ c ]>max_c );
+  FD_TEST( m[ 0 ]->lines_reused_per_class[ c ]+m[ 1 ]->lines_reused_per_class[ c ]>max_c );
+  FD_TEST( !m[ 0 ]->lines_retired_held && !m[ 0 ]->lines_retired_evicting );
+  fd_accdb_census_t census[ 1 ];
+  fd_accdb_cache_census( a, census );
+  for( ulong k=0UL; k<FD_ACCDB_CACHE_CLASS_CNT; k++ ) FD_TEST( !census->dead[ k ] );
+  FD_TEST( census->live[ c ]>=idle && census->live[ c ]<=idle+hot*( lag+1UL ) );
+  FD_TEST( census->live[ c ]+census->free[ c ]==max_c );
+
+  for( ulong i=0UL; i<idle; i++ ) {
+    uchar pk[ 32 ] = { 0x71 }; FD_STORE( ulong, pk+8, i );
+    ulong lamports, data_len;
+    FD_TEST( accdb_read( b, fork[ blocks-1UL ], pk, &lamports, data, &data_len, NULL ) );
+    FD_TEST( lamports==1UL+i && data_len==sz && data[ 0 ]==(uchar)i && data[ sz-1UL ]==(uchar)i );
+  }
+  for( ulong i=0UL; i<hot; i++ ) {
+    uchar pk[ 32 ] = { 0x72 }; FD_STORE( ulong, pk+8, i );
+    ulong n = blocks-1UL;
+    ulong lamports, data_len;
+    int   closed = close_some && ( ( n+i )&1UL );
+    FD_TEST( accdb_read( b, fork[ n ], pk, &lamports, data, &data_len, NULL )==!closed );
+    if( !closed ) FD_TEST( lamports==n && data_len==sz && data[ sz-1UL ]==(uchar)( n+i ) );
+  }
+  FD_TEST( !m[ 1 ]->read_ops );
+  free( b );
+  test_teardown( a, fd );
+}
+
 /* Free lines: a line a join frees goes to its stash and comes back to
    it next (staging lines stay warm), a free line is anyone's (another
    join takes it with no hint), data stays correct across many writable
@@ -4229,6 +4308,9 @@ main( int     argc,
   test_tracked_acquire();
   FD_LOG_NOTICE(( "test_free_lists_evict ..." ));
   test_free_lists_evict();
+  FD_LOG_NOTICE(( "test_retired_lines ..." ));
+  test_retired_lines( 0 );
+  test_retired_lines( 1 );
   FD_LOG_NOTICE(( "test_preevict_handoff ..." ));
   test_preevict_handoff();
   FD_LOG_NOTICE(( "test_preevict_hungry_kept ..." ));

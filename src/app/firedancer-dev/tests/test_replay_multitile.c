@@ -1057,6 +1057,22 @@ metrics_dump( char const * path,
   FD_TEST( !fclose( f ) );
 }
 
+/* What the lines of the accounts cache hold, by size class */
+static void
+census_log( fd_accdb_t * accdb,
+            ulong        block_cnt ) {
+  fd_accdb_census_t c[ 1 ];
+  fd_accdb_cache_census( accdb, c );
+  char line[ 512 ];
+  ulong len = 0UL;
+  for( ulong i=0UL; i<FD_ACCDB_CACHE_CLASS_CNT; i++ ) {
+    ulong n;
+    FD_TEST( fd_cstr_printf_check( line+len, sizeof(line)-len, &n, " %lu/%lu/%lu", c->live[ i ], c->dead[ i ], c->free[ i ] ) );
+    len += n;
+  }
+  FD_LOG_NOTICE(( "census after %lu blocks, live/dead/free lines by size class:%s", block_cnt, line ));
+}
+
 /* Time that the tiles called name have spent on frags, in ticks */
 static ulong
 tile_work( char const * name ) {
@@ -1333,6 +1349,7 @@ main( int     argc,
   char const * txn_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
   char const * line_out = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
   char const * met_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
+  ulong        census   = fd_env_strip_cmdline_ulong( &argc, &argv, "--census",         NULL, 0UL      ); /* count what the cache's lines hold every so many blocks, not only at the end */
   char const * cpu_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* this process, then accdb, replay, execrp..., jit */
   fd_boot( &argc, &argv );
 
@@ -1541,6 +1558,7 @@ main( int     argc,
     }
 #endif
     if( done>=warm_cnt ) txn_cnt += rows[ done ].txn_cnt;
+    if( census && !( ( done+1UL )%census ) && done+1UL<good_cnt ) census_log( accdb, done+1UL );
     t1 = fd_log_wallclock();
     if( pl->timeline ) {
       timeline_t l = { .kind = 2U, .slot = msg->slot, .t = { fd_tickcount(), msg->first_fec_set_received_nanos, msg->preparation_begin_nanos, msg->first_transaction_scheduled_nanos,
@@ -1642,6 +1660,7 @@ main( int     argc,
                   (double)tile_metric( "execrp", FD_METRICS_HISTOGRAM_EXECRP_ACCDB_DISK_WRITE_DURATION_NANOS_OFF+FD_HISTF_BUCKET_CNT )*ns_per_tick/1e6,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_ACCOUNT_WAITED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_ACCDB_COPIED_BYTES_OFF )>>20 ));
 # undef ACCDB_CLASSES
+  census_log( accdb, good_cnt );
 #if !IS_UPSTREAM
   if( strcmp( vm_mode, "interp" ) ) {
     ulong const volatile * jit = fd_metrics_tile( topo->tiles[ fd_topo_find_tile( topo, "jit", 0UL ) ].metrics ); /* each jit tile reports the work of all */

@@ -58,6 +58,20 @@ struct fd_accdb_metrics {
   ulong      accounts_waited;
   ulong      accounts_deleted;
 
+  /* Lines taken from the class's list of retired lines, and lines that
+     CLOCK took from an account, dirty or not */
+  ulong      lines_reused_per_class   [ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong      lines_reclaimed_per_class[ FD_ACCDB_CACHE_CLASS_CNT ];
+
+  /* Removed versions: their line was freed, was still held and left to
+     CLOCK, or was in the hands of an evictor */
+  ulong      lines_retired_per_class  [ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong      lines_retired_held;
+  ulong      lines_retired_evicting;
+
+  /* Lines freed because a commit moved their account to another line */
+  ulong      lines_orphaned;
+
   ulong      acquire_failed;
 
   ulong      bytes_read;

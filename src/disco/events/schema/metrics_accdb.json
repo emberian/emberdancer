@@ -264,6 +264,59 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
-        }
+        },
+        "cache_line_reused": {
+            "type": "Tuple",
+            "description": "Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
+            "fields": {
+                "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
+                "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
+                "le2_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "513 B-2 KiB" },
+                "le8_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-8 KiB" },
+                "le32_kib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "8-32 KiB" },
+                "le128_kib": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "32-128 KiB" },
+                "le1_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "128 KiB-1 MiB" },
+                "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
+            }
+        },
+        "cache_line_reclaimed": {
+            "type": "Tuple",
+            "description": "Cache lines taken from an account by the background preevict pass, dirty or clean, by size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
+            "fields": {
+                "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
+                "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
+                "le2_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "513 B-2 KiB" },
+                "le8_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-8 KiB" },
+                "le32_kib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "8-32 KiB" },
+                "le128_kib": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "32-128 KiB" },
+                "le1_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "128 KiB-1 MiB" },
+                "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
+            }
+        },
+        "cache_line_retired": {
+            "type": "Tuple",
+            "description": "Cache lines freed because the account version they held was removed from the index, by size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
+            "fields": {
+                "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
+                "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
+                "le2_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "513 B-2 KiB" },
+                "le8_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-8 KiB" },
+                "le32_kib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "8-32 KiB" },
+                "le128_kib": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "32-128 KiB" },
+                "le1_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "128 KiB-1 MiB" },
+                "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
+            }
+        },
+        "cache_line_retired_held":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines of removed account versions that a tile was still using, left to the eviction sweep" },
+        "cache_line_retired_skipped": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines of removed account versions that were just being evicted" }
     }
 }

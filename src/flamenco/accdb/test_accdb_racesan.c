@@ -1936,16 +1936,12 @@ covered( fd_accdb_shmem_t const * shmem,
    design promises at each stop, and check every account's bytes at the
    end. */
 
-/* evict_line evicts line (cls,idx) now, as CLOCK would.  It first marks
-   every line of the class used: the reclaim takes a never-used line
-   before it claims one, and would then report the line evicted without
-   touching it. */
+/* evict_line evicts line (cls,idx) now, as CLOCK would. */
 
 static int
 evict_line( fd_accdb_t * accdb,
             ulong        cls,
             ulong        idx ) {
-  FD_VOLATILE( g_shmem->cache_class_init[ cls ].val ) = g_shmem->cache_class_max[ cls ];
   return fd_accdb_debug_evict_line( accdb, cls, idx );
 }
 
@@ -2130,8 +2126,8 @@ test_hold_vs_evict( void ) {
 
      A. the claim first: the committer sees EVICTING and commits to a
         fresh line.  The old line is an orphan; the evictor gives it
-        back (the committer still holds it), and evicting it later
-        writes nothing back and leaves K bound to the new line;
+        back (the committer still holds it), and the end of the bracket
+        frees it, writes nothing back and leaves K bound to the new line;
      B. UPDATING first: the committer rewrites the line in place and
         parks with the offset UPDATING.  The evictor's scan sees the
         committer's hold and gives the line back.  Then the same with
@@ -2176,7 +2172,7 @@ test_commit_vs_evict( void ) {
   fiber_done( &g_fiber[1] );
 
   ulong wr0 = fd_accdb_metrics( ctl )->write_ops;
-  FD_TEST( evict_line( ctl, cls, idx ) );               /* the orphan: nothing to write back */
+  FD_TEST( line->state==FD_ACCDB_LINE_FREE );           /* the orphan went with the bracket, with nothing written back */
   FD_TEST( fd_accdb_metrics( ctl )->write_ops==wr0 );
   FD_TEST( line_find( ctl, K, &cls2, &idx2 ) && acc_off( m )==FD_ACCDB_OFF_DIRTY( FD_ACCDB_ACC_CIDX_PACK( cls2, idx2 ) ) );
   FD_TEST( evict_line( ctl, cls2, idx2 ) );
@@ -3213,22 +3209,26 @@ test_writeback_vs_recreate( void ) {
 
 /* test_overwrite_move_orphan: an overwrite that changes size class
    moves K to a new line and leaves the old one an orphan, still SHARED
-   and naming K.  An evictor claims the orphan and parks before its scan
-   while K's real line is evicted (written back, unbound).  The orphan's
-   evictor then finds K neither dirty on its line nor bound to it: it
-   writes nothing back and leaves K alone.  K reads back the new bytes
-   from disk. */
+   and naming K, until its bracket ends.  An evictor claims the orphan
+   just before that, and parks before its scan while K's real line is
+   evicted (written back, unbound).  The orphan's evictor then finds K
+   neither dirty on its line nor bound to it: it writes nothing back and
+   leaves K alone.  K reads back the new bytes from disk.
+
+   Then without an evictor, and with one that came first and gave the
+   line to another account V: the end of the bracket frees the orphan,
+   and leaves V's line alone. */
 
 static void
 test_overwrite_move_orphan( void ) {
   test_shmem_new();
   fd_accdb_t *       ctl  = join_new();
   fd_accdb_t *       je   = join_new();
+  fd_accdb_t *       jw   = join_new();
   fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
 
   uchar K [ 32UL ]; mk_key( 9900UL, K );
   uchar oa[ 32UL ] = { TAG_A };
-  uchar ob[ 32UL ] = { TAG_B };
   seq_write_data( ctl, root, K, LAMP_A, oa, 100UL, 0xA1 );
   ulong cls0, idx0, cls, idx;
   fd_accdb_cache_line_t * orphan = line_find( ctl, K, &cls0, &idx0 );
@@ -3236,12 +3236,16 @@ test_overwrite_move_orphan( void ) {
   uint                 acc_idx = orphan->acc_idx;
   fd_accdb_accmeta_t * m       = accmeta_at( ctl, acc_idx );
 
-  seq_write_data( ctl, root, K, LAMP_B, ob, 600UL, 0xB2 );   /* class 2 */
+  fd_racesan_async_t * w = fiber_io( &g_fiber[1], fiber_write_exec, jw, root, K, LAMP_B, TAG_B, 600UL, 0xB2 );   /* class 2 */
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_drop", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
   FD_TEST( line_find( ctl, K, &cls, &idx ) && cls==2UL );
   FD_TEST( orphan->state==FD_ACCDB_LINE_SHARED && orphan->acc_idx==acc_idx );
 
   fd_racesan_async_t * e = fiber_evict( &g_fiber[0], je, cls0, idx0 );
   FD_TEST( fd_racesan_async_step_until( e, "accdb_hazard:pre_scan", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  async_finish( w );
+  fiber_done( &g_fiber[1] );
+  FD_TEST( orphan->state==FD_ACCDB_LINE_EVICTING && !fd_accdb_metrics( jw )->lines_orphaned );
   ulong wr0 = fd_accdb_metrics( ctl )->write_ops;
   FD_TEST( evict_line( ctl, cls, idx ) );
   FD_TEST( fd_accdb_metrics( ctl )->write_ops>wr0 );
@@ -3256,6 +3260,36 @@ test_overwrite_move_orphan( void ) {
   FD_TEST( acc_off( m )==off && !acc_bound( m ) );
   FD_TEST( nocache_check( ctl, root, K, LAMP_B, TAG_B, 600UL, 0xB2 )==FD_ACCDB_READ_ONE_NOCACHE_DISK );
 
+  for( int stolen=0; stolen<2; stolen++ ) {
+    uchar K2[ 32UL ]; mk_key( 9910UL+(ulong)stolen, K2 );
+    uchar V [ 32UL ]; mk_key( 9920UL,               V  );
+    seq_write_data( ctl, root, K2, LAMP_A, oa, 100UL, 0xA3 );
+    fd_accdb_cache_line_t * l = line_find( ctl, K2, &cls0, &idx0 );
+    FD_TEST( l && cls0==0UL );
+    ulong n0 = fd_accdb_metrics( jw )->lines_orphaned;
+    w = fiber_io( &g_fiber[1], fiber_write_exec, jw, root, K2, LAMP_B, TAG_B, 600UL, 0xB4 );
+    FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_drop", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    if( stolen ) {
+      /* An evictor that missed jw's hold, so that V can get the line */
+      ulong j = hazard_join( FD_ACCDB_ACC_CIDX_PACK( cls0, idx0 ) );
+      FD_TEST( j!=ULONG_MAX );
+      ulong hz_cnt = g_shmem->cache_hazard[ j ].cnt;
+      FD_VOLATILE( g_shmem->cache_hazard[ j ].cnt ) = 0UL;
+      FD_TEST( evict_line( ctl, cls0, idx0 ) );
+      FD_VOLATILE( g_shmem->cache_hazard[ j ].cnt ) = hz_cnt;
+      seq_write_data( ctl, root, V, LAMP_A, oa, 90UL, 0xC5 );
+      ulong cv, iv;
+      FD_TEST( line_find( ctl, V, &cv, &iv )==l );
+    }
+    async_finish( w );
+    fiber_done( &g_fiber[1] );
+    FD_TEST( fd_accdb_metrics( jw )->lines_orphaned==n0+(ulong)!stolen );
+    FD_TEST( l->state==( stolen ? FD_ACCDB_LINE_SHARED : FD_ACCDB_LINE_FREE ) );
+    if( stolen ) FD_TEST( nocache_check( ctl, root, V, LAMP_A, TAG_A, 90UL, 0xC5 )==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+    FD_TEST( nocache_check( ctl, root, K2, LAMP_B, TAG_B, 600UL, 0xB4 )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  }
+
+  join_delete( jw );
   join_delete( ctl );
   join_delete( je );
   test_shmem_delete();
@@ -3265,10 +3299,10 @@ test_overwrite_move_orphan( void ) {
    accmeta is released and reused for another account.  A writable
    reader on D walks P's chain to the tombstone T on F and parks;
    rooting F unlinks T, and the reader then cold-loads the unlinked T
-   into a line.  Once the batch is released, an evictor claims that line
-   and parks while T's slot is reused for a new account C.  Resumed, the
-   evictor must neither write back nor unbind C: C's word and offset
-   name C's own line. */
+   into a line.  An evictor claims that line and parks.  The batch is
+   released, which leaves the line to the evictor, and T's slot is
+   reused for a new account C.  Resumed, the evictor must neither write
+   back nor unbind C: C's word and offset name C's own line. */
 
 static void
 fiber_tombstone_exec( void * _ctx ) {
@@ -3314,11 +3348,12 @@ test_orphan_evict_vs_recycle( void ) {
   fiber_done( &g_fiber[0] );
   FD_TEST( acc_bound( T ) );
   uint stale = FD_ACCDB_DATA_CIDX( FD_VOLATILE_CONST( T->data ) );
-  drain_background( ctl );
-  FD_TEST( !fd_accdb_requests_pending( ctl ) );   /* T released */
 
   fd_racesan_async_t * e = fiber_evict( &g_fiber[1], je, FD_ACCDB_ACC_CIDX_CLASS( stale ), FD_ACCDB_ACC_CIDX_IDX( stale ) );
   FD_TEST( fd_racesan_async_step_until( e, "accdb_reclaim:post_claim", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  drain_background( ctl );
+  FD_TEST( !fd_accdb_requests_pending( ctl ) );   /* T released */
+  FD_TEST( fd_accdb_metrics( ctl )->lines_retired_evicting==1UL );
 
   uchar C[ 32UL ];
   int   recycled = 0;
@@ -3348,6 +3383,259 @@ test_orphan_evict_vs_recycle( void ) {
   join_delete( jd );
   join_delete( je );
   test_shmem_delete();
+}
+
+/* retired_cnt walks the list of retired lines of class c and checks
+   that it ends, that its lines are marked, and that put-got is right. */
+
+static ulong
+retired_cnt( fd_accdb_t * accdb,
+             ulong        c ) {
+  ulong n = 0UL;
+  for( uint cidx=(uint)g_shmem->cache_retired[ c ].head; cidx!=FD_ACCDB_ACC_CIDX_INVAL; n++ ) {
+    FD_TEST( n<g_shmem->cache_class_max[ c ] && FD_ACCDB_ACC_CIDX_CLASS( cidx )==c );
+    fd_accdb_cache_line_t * l = fd_accdb_debug_line_addr( accdb, c, FD_ACCDB_ACC_CIDX_IDX( cidx ) );
+    FD_TEST( l->listed );
+    cidx = l->next;
+  }
+  FD_TEST( g_shmem->cache_retired[ c ].put-g_shmem->cache_retired[ c ].got==n );
+  return n;
+}
+
+/* test_retire_vs_hold: a reader has K's root version open when a newer
+   one is rooted.  Its acquire has returned, so the epoch drains and the
+   version is removed, but its line must stay as it is until the reader
+   is done: it is not freed, no writer gets it, and the reader finds
+   every byte.  A second reader that ended before does not keep the line.
+   After that the orphan goes to CLOCK. */
+
+static void
+test_retire_vs_hold( void ) {
+  for( int hold=0; hold<2; hold++ ) {
+    test_shmem_new_tiny();
+    fd_accdb_t *       ctl  = join_new();
+    fd_accdb_t *       jr   = join_new();
+    fd_accdb_t *       jw   = join_new();
+    fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+    fd_accdb_set_preevict_interval( ctl, LONG_MAX );   /* it would hand the retired lines to the joins' rings */
+    fd_accdb_fork_id_t f    = fd_accdb_attach_child( ctl, root );
+    uchar K [ 32UL ]; mk_key( 9960UL, K );
+    uchar oa[ 32UL ] = { TAG_A };
+    uchar ob[ 32UL ] = { TAG_B };
+    seq_write_data( ctl, root, K, LAMP_A, oa, 100UL, 0x3A );
+    ulong cls, idx;
+    fd_accdb_cache_line_t * line = line_find( ctl, K, &cls, &idx );
+    FD_TEST( line && cls==0UL );
+    fd_accdb_accmeta_t * m = accmeta_at( ctl, line->acc_idx );
+
+    fd_acc_t acc = fd_accdb_read_one( jr, root, K );
+    FD_TEST( acc.data==(uchar *)( line+1UL ) );
+    if( !hold ) fd_accdb_unread_one( jr, &acc );
+
+    seq_write_data( ctl, f, K, LAMP_B, ob, 100UL, 0x3B );
+    fd_accdb_advance_root( ctl, f );
+    drain_background( ctl );
+    drain_background( ctl );
+    FD_TEST( !fd_accdb_requests_pending( ctl ) );
+    fd_accdb_metrics_t const * met = fd_accdb_metrics( ctl );
+    FD_TEST( met->lines_retired_held==(ulong)hold && met->lines_retired_per_class[ 0 ]==(ulong)!hold );
+    FD_TEST( line->state==( hold ? FD_ACCDB_LINE_SHARED : FD_ACCDB_LINE_FREE ) );
+    FD_TEST( retired_cnt( ctl, 0UL )==(ulong)!hold );
+    if( !hold ) FD_TEST( !acc_bound( m ) );
+
+    /* More new accounts than the class has lines */
+    int reused = 0;
+    for( ulong i=0UL; i<3UL*g_shmem->cache_class_max[ 0 ]; i++ ) {
+      uchar key[ 32UL ]; mk_key( 9970UL+i, key );
+      seq_write_data( jw, f, key, 1UL+i, ob, 64UL, 0x3C );
+      reused |= line->owner[ 0 ]!=TAG_A;
+      if( hold ) {
+        FD_TEST( line->owner[ 0 ]==TAG_A );
+        for( ulong b=0UL; b<100UL; b++ ) FD_TEST( acc.data[ b ]==0x3A );
+      }
+    }
+    FD_TEST( reused==!hold );
+    if( hold ) {
+      fd_accdb_unread_one( jr, &acc );
+      FD_TEST( evict_line( ctl, cls, idx ) );
+    }
+    FD_TEST( nocache_check( ctl, f, K, LAMP_B, TAG_B, 100UL, 0x3B )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    for( ulong i=0UL; i<3UL*g_shmem->cache_class_max[ 0 ]; i++ ) {
+      uchar key[ 32UL ]; mk_key( 9970UL+i, key );
+      FD_TEST( nocache_check( ctl, f, key, 1UL+i, TAG_B, 64UL, 0x3C )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+    }
+    join_delete( ctl );
+    join_delete( jr );
+    join_delete( jw );
+    test_shmem_delete();
+  }
+}
+
+/* test_retire_vs_evict: the retirement claimed a line first and has not
+   scanned yet.  An evictor that comes by leaves the line alone, and the
+   line is freed once, without a writeback although it is dirty. */
+
+static void
+test_retire_vs_evict( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       je   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_set_preevict_interval( ctl, LONG_MAX );   /* it would hand the retired lines to the joins' rings */
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( ctl, root );
+  uchar              owner[ 32UL ] = { TAG_A };
+  uchar K[ 32UL ]; mk_key( 9980UL, K );
+  seq_write_data( ctl, f, K, LAMP_A, owner, 100UL, 0x4A );
+  ulong cls, idx;
+  fd_accdb_cache_line_t * line = line_find( ctl, K, &cls, &idx );
+  FD_TEST( line );
+  uint used = line->acc_idx;
+
+  fd_accdb_purge( ctl, f );
+  fd_racesan_async_t * bg = fiber_background( &g_fiber[0], ctl );
+  FD_TEST( fd_racesan_async_step_until( bg, "accdb_retire:post_claim", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  FD_TEST( line->state==FD_ACCDB_LINE_EVICTING );
+  FD_TEST( !evict_line( je, cls, idx ) );
+  fd_accdb_debug_force_preevict( je );
+  FD_TEST( line->state==FD_ACCDB_LINE_EVICTING && acc_bound( accmeta_at( ctl, used ) ) );
+  async_finish( bg );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( line->state==FD_ACCDB_LINE_FREE && !acc_bound( accmeta_at( ctl, used ) ) );
+  FD_TEST( retired_cnt( ctl, cls )==1UL );
+  FD_TEST( !fd_accdb_metrics( ctl )->write_ops && !fd_accdb_metrics( je )->write_ops );
+
+  join_delete( ctl );
+  join_delete( je );
+  test_shmem_delete();
+}
+
+/* test_retired_list: the list under two takers and CLOCK.
+
+     1. A taker has read the head X and its link Y and parks.  Meanwhile
+        X and Y are taken.  X cannot retire again before the taker's
+        epoch ends.  If it does (the epoch is hidden here), X is the head
+        again but links to nothing, and the taker's CAS must fail, or Y
+        would come back into the list.
+     2. CLOCK takes a line that is listed.  When its new account is
+        removed too, the line is still listed and must not be put in
+        again, or it would link to itself.
+     3. A listed line is in use when it is taken from the list: the
+        taker passes over it. */
+
+static void
+test_retired_list( void ) {
+  test_shmem_new();
+  fd_accdb_t *       ctl  = join_new();
+  fd_accdb_t *       j0   = join_new();
+  fd_accdb_t *       j1   = join_new();
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  fd_accdb_set_preevict_interval( ctl, LONG_MAX );   /* it would hand the retired lines to the joins' rings */
+  uchar              owner[ 32UL ] = { TAG_B };
+  uchar              A[ 32UL ], B[ 32UL ], C[ 32UL ];
+  mk_key( 9990UL, A ); mk_key( 9991UL, B ); mk_key( 9992UL, C );
+
+  /* Two forks written before either is removed, so that the second does
+     not take the line of the first */
+  uchar K0[ 32UL ]; mk_key( 9993UL, K0 );
+  uchar K1[ 32UL ]; mk_key( 9994UL, K1 );
+  ulong cls, i0, i1;
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( ctl, root );
+  seq_write_data( ctl, f, K0, LAMP_A, owner, 100UL, 0x51 );
+  seq_write_data( ctl, f, K1, LAMP_A, owner, 100UL, 0x52 );
+  FD_TEST( line_find( ctl, K0, &cls, &i0 ) && line_find( ctl, K1, &cls, &i1 ) && i0!=i1 );
+  fd_accdb_purge( ctl, f );
+  drain_background( ctl );
+  drain_background( ctl );
+  FD_TEST( retired_cnt( ctl, 0UL )==2UL );
+  ulong x = FD_ACCDB_ACC_CIDX_IDX( (uint)g_shmem->cache_retired[ 0 ].head );
+  ulong y = x==i0 ? i1 : i0;
+
+  /* 1. */
+  fd_racesan_async_t * w = fiber_io( &g_fiber[0], fiber_write_exec, j0, root, A, LAMP_A, TAG_A, 100UL, 0x61 );
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_retired:pre_take", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  fd_accdb_fork_id_t g = fd_accdb_attach_child( ctl, root );
+  seq_write_data( j1, g, B, LAMP_B, owner, 100UL, 0x62 );   /* takes both: one is used, one stashed */
+  FD_TEST( !retired_cnt( ctl, 0UL ) );
+  ulong ib;
+  FD_TEST( line_find( ctl, B, &cls, &ib ) && ( ib==x || ib==y ) );
+  fd_accdb_purge( ctl, g );
+  drain_background( ctl );
+  drain_background( ctl );
+  FD_TEST( !retired_cnt( ctl, 0UL ) && fd_accdb_requests_pending( ctl ) );  /* the taker's epoch */
+  ulong * epoch = &g_shmem->joiner_epochs[ 1 ].val;                         /* j0's */
+  ulong   e0    = *epoch;
+  FD_TEST( e0!=ULONG_MAX );
+  FD_VOLATILE( *epoch ) = ULONG_MAX;
+  drain_background( ctl );
+  FD_VOLATILE( *epoch ) = e0;
+  FD_TEST( retired_cnt( ctl, 0UL )==1UL );
+  async_finish( w );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( !retired_cnt( ctl, 0UL ) );
+  ulong ia;
+  FD_TEST( line_find( ctl, A, &cls, &ia ) && ia==ib );
+
+  join_delete( ctl );
+  join_delete( j0 );
+  join_delete( j1 );
+  test_shmem_delete();
+
+  /* 2 and 3.  The sweep takes every line of the class and frees it into
+     ctl's stash, from where ctl's writes use all of them. */
+  for( int take=0; take<2; take++ ) {
+    test_shmem_new_tiny();
+    ctl  = join_new();
+    j1   = join_new();
+    root = fd_accdb_attach_child( ctl, SENTINEL );
+    fd_accdb_set_preevict_interval( ctl, LONG_MAX );   /* it would hand the retired lines to the joins' rings */
+    ulong const max = g_shmem->cache_class_max[ 0 ];
+    f = fd_accdb_attach_child( ctl, root );
+    seq_write_data( ctl, f, K0, LAMP_A, owner, 100UL, 0x51 );
+    ulong il;
+    FD_TEST( line_find( ctl, K0, &cls, &il ) && cls==0UL );
+    fd_accdb_cache_line_t * l = fd_accdb_debug_line_addr( ctl, 0UL, il );
+    fd_accdb_purge( ctl, f );
+    drain_background( ctl );
+    drain_background( ctl );
+    FD_TEST( retired_cnt( ctl, 0UL )==1UL && l->state==FD_ACCDB_LINE_FREE );
+
+    fd_accdb_debug_force_preevict( ctl );
+    g = fd_accdb_attach_child( ctl, root );
+    for( ulong i=0UL; i<max; i++ ) {
+      uchar key[ 32UL ]; mk_key( 10000UL+i, key );
+      seq_write_data( ctl, g, key, 1UL+i, owner, 100UL, (uchar)i );
+    }
+    FD_TEST( l->state==FD_ACCDB_LINE_SHARED && l->listed );
+    FD_TEST( retired_cnt( ctl, 0UL )==1UL );
+    uint holds = l->acc_idx;
+    FD_TEST( acc_bound( accmeta_at( ctl, holds ) ) );
+
+    if( take ) {
+      /* j1 passes over l and has to evict.  Every account survives. */
+      fd_acc_t acc[ 1 ];
+      uchar    key[ 32UL ]; memcpy( key, accmeta_at( ctl, holds )->key.pubkey, 32UL );
+      acc[ 0 ] = fd_accdb_read_one( ctl, g, key );
+      seq_write_data( j1, g, C, LAMP_A, owner, 100UL, 0x63 );
+      FD_TEST( !retired_cnt( ctl, 0UL ) && !l->listed );
+      FD_TEST( l->state==FD_ACCDB_LINE_SHARED && l->acc_idx==holds );
+      FD_TEST( !fd_accdb_metrics( j1 )->lines_reused_per_class[ 0 ] && fd_accdb_metrics( j1 )->lines_reclaimed_per_class[ 0 ] );
+      fd_accdb_unread_one( ctl, acc );
+      FD_TEST( nocache_check( ctl, g, C, LAMP_A, TAG_B, 100UL, 0x63 )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+      for( ulong i=0UL; i<max; i++ ) {
+        mk_key( 10000UL+i, key );
+        FD_TEST( nocache_check( ctl, g, key, 1UL+i, TAG_B, 100UL, (uchar)i )!=FD_ACCDB_READ_ONE_NOCACHE_MISS );
+      }
+    } else {
+      fd_accdb_purge( ctl, g );
+      drain_background( ctl );
+      drain_background( ctl );
+      FD_TEST( retired_cnt( ctl, 0UL )==max );
+      for( ulong i=0UL; i<max; i++ ) FD_TEST( ((fd_accdb_cache_line_t *)fd_accdb_debug_line_addr( ctl, 0UL, i ))->state==FD_ACCDB_LINE_FREE );
+    }
+    join_delete( ctl );
+    join_delete( j1 );
+    test_shmem_delete();
+  }
 }
 
 /* test_alloc_reclaim_vs_reader: class 0 is full of dirty accounts, and
@@ -4329,6 +4617,9 @@ main( int     argc,
     TEST( test_writeback_vs_recreate ),
     TEST( test_overwrite_move_orphan ),
     TEST( test_orphan_evict_vs_recycle ),
+    TEST( test_retire_vs_hold ),
+    TEST( test_retire_vs_evict ),
+    TEST( test_retired_list ),
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),
     TEST( test_reclaim_vs_snapshot_capture ),

@@ -966,6 +966,26 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
                                 ulong *      max,
                                 ulong *      reserved );
 
+/* fd_accdb_cache_census reads the header of every cache line that was
+   ever used and counts by size class what the lines hold: live, an
+   account version that is in the index; dead, one that is not (it was
+   removed, or the account moved to another line).  free counts the
+   lines anyone may take, never used ones included.  Lines that change
+   hands meanwhile are in none of the three.  For tests and measuring:
+   it takes a cache miss or two per line. */
+
+struct fd_accdb_census {
+  ulong live[ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong dead[ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong free[ FD_ACCDB_CACHE_CLASS_CNT ];
+};
+
+typedef struct fd_accdb_census fd_accdb_census_t;
+
+void
+fd_accdb_cache_census( fd_accdb_t *        accdb,
+                       fd_accdb_census_t * out );
+
 /* fd_accdb_cache_class_thresholds returns the per-size-class preeviction
    thresholds as free-slot counts.  Each output array must have
    FD_ACCDB_CACHE_CLASS_CNT entries.  free_target[c] is the free count
@@ -989,6 +1009,9 @@ fd_accdb_cache_class_thresholds( fd_accdb_t * accdb,
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_READONLY_ACQUIRED, _m->accounts_acquired_per_class          ); \
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_WRITABLE_ACQUIRED, _m->writable_accounts_acquired_per_class ); \
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_EVICTED,             _m->accounts_evicted_per_class             ); \
+    FD_MCNT_ENUM_COPY( TILE, ACCDB_CACHE_LINE_REUSED,           _m->lines_reused_per_class                 ); \
+    FD_MCNT_ENUM_COPY( TILE, ACCDB_CACHE_LINE_RECLAIMED,        _m->lines_reclaimed_per_class              ); \
+    FD_MCNT_SET      ( TILE, ACCDB_CACHE_LINE_ORPHANED,         _m->lines_orphaned                         ); \
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_NEW_COMMITTED,       _m->accounts_committed_new_per_class       ); \
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_OVERWRITE_COMMITTED, _m->accounts_committed_overwrite_per_class ); \
     FD_MCNT_ENUM_COPY( TILE, ACCDB_ACCOUNT_CACHE_MISSED,        _m->accounts_not_found_per_class           ); \

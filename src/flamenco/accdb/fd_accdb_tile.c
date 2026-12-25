@@ -80,6 +80,11 @@ metrics_write( fd_accdb_tile_ctx_t * ctx ) {
   FD_MCNT_SET( ACCDB, WRITEBACK_WRITTEN,           rt->write_ops                     );
   FD_MCNT_SET( ACCDB, COMPACTION_WRITTEN,          rt->copy_ops                      );
   FD_MCNT_SET( ACCDB, ACCOUNT_VERSION_REMOVED,     rt->accounts_deleted              );
+  FD_MCNT_ENUM_COPY( ACCDB, CACHE_LINE_REUSED,     rt->lines_reused_per_class        );
+  FD_MCNT_ENUM_COPY( ACCDB, CACHE_LINE_RECLAIMED,  rt->lines_reclaimed_per_class     );
+  FD_MCNT_ENUM_COPY( ACCDB, CACHE_LINE_RETIRED,    rt->lines_retired_per_class       );
+  FD_MCNT_SET( ACCDB, CACHE_LINE_RETIRED_HELD,     rt->lines_retired_held            );
+  FD_MCNT_SET( ACCDB, CACHE_LINE_RETIRED_SKIPPED,  rt->lines_retired_evicting        );
   FD_MHIST_COPY( ACCDB, DISK_READ_DURATION_NANOS,  rt->disk_read_duration            );
   FD_MHIST_COPY( ACCDB, DISK_WRITE_DURATION_NANOS, rt->disk_write_duration           );
 

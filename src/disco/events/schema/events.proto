@@ -3066,6 +3066,46 @@ message MetricsPackRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+message MetricsExecleAccdbCacheLineReclaimed {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
+// Cache lines taken that had held a removed account version, by cache size class
+message MetricsExecleAccdbCacheLineReused {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
 // Duration of one write to the account database file
 message MetricsExecleAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -3278,7 +3318,7 @@ message MetricsExecleAccdbAccountNewCommitted {
   uint64 le10_mib = 8;
 }
 
-// Accounts evicted from the account database cache to make space, by cache size class
+// Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
 message MetricsExecleAccdbAccountEvicted {
   // 0-128 B
   uint64 le128_b = 1;
@@ -3892,6 +3932,66 @@ message MetricsShredRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Cache lines freed because the account version they held was removed from the index, by size class
+message MetricsAccdbCacheLineRetired {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
+// Cache lines taken from an account by the background preevict pass, dirty or clean, by size class
+message MetricsAccdbCacheLineReclaimed {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
+// Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class
+message MetricsAccdbCacheLineReused {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
 // Duration of one write to the account database file by compaction and writeback
 message MetricsAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -4172,6 +4272,46 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+message MetricsReplayAccdbCacheLineReclaimed {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
+// Cache lines taken that had held a removed account version, by cache size class
+message MetricsReplayAccdbCacheLineReused {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
 // Duration of one write to the account database file
 message MetricsReplayAccdbDiskWriteDurationNanos {
   // [0, 1000) nanos
@@ -4358,7 +4498,7 @@ message MetricsReplayAccdbAccountNewCommitted {
   uint64 le10_mib = 8;
 }
 
-// Accounts evicted from the account database cache to make space, by cache size class
+// Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
 message MetricsReplayAccdbAccountEvicted {
   // 0-128 B
   uint64 le128_b = 1;
@@ -6696,6 +6836,46 @@ message MetricsIpechoRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+message MetricsExecrpAccdbCacheLineReclaimed {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
+// Cache lines taken that had held a removed account version, by cache size class
+message MetricsExecrpAccdbCacheLineReused {
+  // 0-128 B
+  uint64 le128_b = 1;
+  // 129-512 B
+  uint64 le512_b = 2;
+  // 513 B-2 KiB
+  uint64 le2_kib = 3;
+  // 2-8 KiB
+  uint64 le8_kib = 4;
+  // 8-32 KiB
+  uint64 le32_kib = 5;
+  // 32-128 KiB
+  uint64 le128_kib = 6;
+  // 128 KiB-1 MiB
+  uint64 le1_mib = 7;
+  // 1-10 MiB
+  uint64 le10_mib = 8;
+}
+
 // Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos
 message MetricsExecrpTaskDurationNanos {
   // Transaction execution, of one or of a chain of dependent transactions
@@ -6944,7 +7124,7 @@ message MetricsExecrpAccdbAccountNewCommitted {
   uint64 le10_mib = 8;
 }
 
-// Accounts evicted from the account database cache to make space, by cache size class
+// Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
 message MetricsExecrpAccdbAccountEvicted {
   // 0-128 B
   uint64 le128_b = 1;
@@ -11354,7 +11534,7 @@ message MetricsExecle {
   MetricsExecleAccdbAccountReadonlyAcquired accdb_account_readonly_acquired = 48;
   // Writable accounts acquired from the account database, by cache size class of the account's current data size
   MetricsExecleAccdbAccountWritableAcquired accdb_account_writable_acquired = 49;
-  // Accounts evicted from the account database cache to make space, by cache size class
+  // Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
   MetricsExecleAccdbAccountEvicted accdb_account_evicted = 50;
   // New account versions committed to the index, by destination cache size class
   MetricsExecleAccdbAccountNewCommitted accdb_account_new_committed = 51;
@@ -11394,6 +11574,12 @@ message MetricsExecle {
   MetricsExecleAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 68;
   // Duration of one write to the account database file
   MetricsExecleAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 69;
+  // Cache lines taken that had held a removed account version, by cache size class
+  MetricsExecleAccdbCacheLineReused accdb_cache_line_reused = 70;
+  // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+  MetricsExecleAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 71;
+  // Cache lines freed because a commit moved their account to another line
+  uint64 accdb_cache_line_orphaned = 72;
 }
 
 // Metrics of one shred tile instance, one row per sweep
@@ -11598,6 +11784,16 @@ message MetricsAccdb {
   MetricsAccdbDiskReadDurationNanos disk_read_duration_nanos = 51;
   // Duration of one write to the account database file by compaction and writeback
   MetricsAccdbDiskWriteDurationNanos disk_write_duration_nanos = 52;
+  // Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class
+  MetricsAccdbCacheLineReused cache_line_reused = 53;
+  // Cache lines taken from an account by the background preevict pass, dirty or clean, by size class
+  MetricsAccdbCacheLineReclaimed cache_line_reclaimed = 54;
+  // Cache lines freed because the account version they held was removed from the index, by size class
+  MetricsAccdbCacheLineRetired cache_line_retired = 55;
+  // Cache lines of removed account versions that a tile was still using, left to the eviction sweep
+  uint64 cache_line_retired_held = 56;
+  // Cache lines of removed account versions that were just being evicted
+  uint64 cache_line_retired_skipped = 57;
 }
 
 // Metrics of one replay tile instance, one row per sweep
@@ -11808,7 +12004,7 @@ message MetricsReplay {
   MetricsReplayAccdbAccountReadonlyAcquired accdb_account_readonly_acquired = 102;
   // Writable accounts acquired from the account database, by cache size class of the account's current data size
   MetricsReplayAccdbAccountWritableAcquired accdb_account_writable_acquired = 103;
-  // Accounts evicted from the account database cache to make space, by cache size class
+  // Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
   MetricsReplayAccdbAccountEvicted accdb_account_evicted = 104;
   // New account versions committed to the index, by destination cache size class
   MetricsReplayAccdbAccountNewCommitted accdb_account_new_committed = 105;
@@ -11933,9 +12129,15 @@ message MetricsReplay {
   // Duration of one write to the account database file
   MetricsReplayAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 165;
   // Transactions handed to an execrp tile while it still executed what they wait for
-  uint64 sched_txn_chained = 485493731;
+  uint64 sched_txn_chained = 166;
   // Transactions offered to an execrp tile that had just finished what they wait for
-  uint64 sched_txn_chain_missed = 476478177;
+  uint64 sched_txn_chain_missed = 167;
+  // Cache lines taken that had held a removed account version, by cache size class
+  MetricsReplayAccdbCacheLineReused accdb_cache_line_reused = 168;
+  // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+  MetricsReplayAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 169;
+  // Cache lines freed because a commit moved their account to another line
+  uint64 accdb_cache_line_orphaned = 170;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
@@ -13379,7 +13581,7 @@ message MetricsExecrp {
   MetricsExecrpAccdbAccountReadonlyAcquired accdb_account_readonly_acquired = 50;
   // Writable accounts acquired from the account database, by cache size class of the account's current data size
   MetricsExecrpAccdbAccountWritableAcquired accdb_account_writable_acquired = 51;
-  // Accounts evicted from the account database cache to make space, by cache size class
+  // Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted
   MetricsExecrpAccdbAccountEvicted accdb_account_evicted = 52;
   // New account versions committed to the index, by destination cache size class
   MetricsExecrpAccdbAccountNewCommitted accdb_account_new_committed = 53;
@@ -13420,21 +13622,27 @@ message MetricsExecrp {
   // Duration of one write to the account database file
   MetricsExecrpAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 71;
   // Tasks from the replay tile completed, by type
-  MetricsExecrpTaskProcessed task_processed = 506275812;
+  MetricsExecrpTaskProcessed task_processed = 72;
   // Time spent on tasks from the replay tile, by type; the two transaction types include TxnRegimeDurationNanos
-  MetricsExecrpTaskDurationNanos task_duration_nanos = 350741170;
+  MetricsExecrpTaskDurationNanos task_duration_nanos = 73;
   // Accounts of out-of-band lthash batches that were hashed
-  uint64 oob_lthash_account_hashed = 300939730;
+  uint64 oob_lthash_account_hashed = 74;
   // Data bytes of the accounts of out-of-band lthash batches that were hashed
-  uint64 oob_lthash_hashed_bytes = 293746952;
+  uint64 oob_lthash_hashed_bytes = 75;
   // Accounts of out-of-band lthash batches whose hash was known from an earlier batch
-  uint64 oob_lthash_account_remembered = 395230060;
+  uint64 oob_lthash_account_remembered = 76;
   // Program derived addresses found in the tile's own table
-  uint64 pda_remembered = 422871668;
+  uint64 pda_remembered = 77;
   // Program derived addresses found in the table all execution tiles share
-  uint64 pda_shared = 504649949;
+  uint64 pda_shared = 78;
   // Program derived addresses computed, and then remembered in both tables
-  uint64 pda_derived = 395598095;
+  uint64 pda_derived = 79;
+  // Cache lines taken that had held a removed account version, by cache size class
+  MetricsExecrpAccdbCacheLineReused accdb_cache_line_reused = 80;
+  // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
+  MetricsExecrpAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 81;
+  // Cache lines freed because a commit moved their account to another line
+  uint64 accdb_cache_line_orphaned = 82;
 }
 
 // Metrics of one votor tile instance, one row per sweep

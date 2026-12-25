@@ -84,6 +84,9 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
    for at most that one write. */
 #define RECLAIM_LARGE_SZ (128UL<<10)
 
+/* RECLAIM_MAX: most lines that are claimed for one scan */
+#define RECLAIM_MAX (64UL)
+
 /* Resident staging lines.  A commit copies the account from its staging
    line to the line it is bound to, so when both are released they hold
    the same data.  If this join is the next to write the account, as in
@@ -208,6 +211,11 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
 
   /* Entries in this join's hazard list (the bracket so far). */
   ulong hazard_cnt;
+
+  /* Lines that the open bracket's commits moved an account away from,
+     freed when it ends (orphans_free) */
+  uint  orphan[ RECLAIM_MAX ];
+  ulong orphan_cnt;
 
   /* Last background_preevict pass (rate-limited to preevict_interval:
      it reads every join's rings), and whether it left a class short,
@@ -437,6 +445,7 @@ fd_accdb_new( void *              ljoin,
 
   accdb->cred              = shmem->join_cred[ epoch_idx ].val;
   accdb->hazard_cnt        = 0UL;
+  accdb->orphan_cnt        = 0UL;
   accdb->preevict_ticks    = 0L;
   accdb->preevict_interval = FD_ACCDB_BG_RATE_TICKS;
   accdb->preevict_pending  = 0;
@@ -1321,8 +1330,6 @@ hazard_list_has( fd_accdb_shmem_t const * shmem,
 /* line_scan sets held[k] if any join holds line cidx[k].  A batch is
    checked in one pass over every list, against a hash table. */
 
-#define RECLAIM_MAX (64UL)
-
 static void
 line_scan( fd_accdb_t * accdb,
            uint const * cidx,
@@ -1424,9 +1431,91 @@ line_writeback( fd_accdb_t *             accdb,
   }
 }
 
-/* line_reclaim is CLOCK, used by both the foreground and pre-eviction.
-   It visits up to `visit` lines of class c and takes up to `want` (OWNED
-   by us, empty) into out[].  Returns how many. */
+/* The list of retired lines of a class (see "Free lines").  A listed
+   line is FREE, but CLOCK may take it like any other: whoever takes it
+   from the list finds that out in line_grab.  When such a line retires
+   again it is still listed, and is not put in twice.
+
+   retired_put: the state is FREE before listed is looked at.
+   retired_get: listed is cleared before the state is looked at.
+   Both are full fences, so a line that is freed while it is taken from
+   the list ends up in the list or with the taker. */
+
+static void
+retired_put( fd_accdb_t * accdb,
+             uint         cidx ) {
+  fd_accdb_cache_line_t * line = line_at( accdb, cidx );
+  FD_COMPILER_MFENCE();  /* what we did to the line before it is free */
+  FD_VOLATILE( line->state ) = FD_ACCDB_LINE_FREE;
+  if( FD_UNLIKELY( FD_ATOMIC_XCHG( &line->listed, (uchar)1 ) ) ) return;
+
+  ulong   c    = FD_ACCDB_ACC_CIDX_CLASS( cidx );
+  ulong * head = &accdb->shmem->cache_retired[ c ].head;
+  FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->cache_retired[ c ].put, 1UL );
+  for(;;) {
+    ulong h = FD_VOLATILE_CONST( *head );
+    FD_VOLATILE( line->next ) = (uint)h;
+    FD_COMPILER_MFENCE();  /* the link before the head */
+    if( FD_LIKELY( FD_ATOMIC_CAS( head, h, ( ( ( h>>32 )+1UL )<<32 ) | (ulong)cidx )==h ) ) return;
+    FD_SPIN_PAUSE();
+  }
+}
+
+/* retired_get takes a line of class c out of its list, OWNED by us.
+   Returns INVAL if the list is empty. */
+
+static uint
+retired_get( fd_accdb_t * accdb,
+             ulong        c ) {
+  ulong * head = &accdb->shmem->cache_retired[ c ].head;
+  for(;;) {
+    ulong h    = FD_VOLATILE_CONST( *head );
+    uint  cidx = (uint)h;
+    if( FD_LIKELY( cidx==FD_ACCDB_ACC_CIDX_INVAL ) ) return FD_ACCDB_ACC_CIDX_INVAL;
+    fd_accdb_cache_line_t * line = line_at( accdb, cidx );
+    FD_COMPILER_MFENCE();  /* the head before the link */
+    uint next = FD_VOLATILE_CONST( line->next );  /* of no use if someone else took the line: then the CAS fails */
+    fd_racesan_hook( "accdb_retired:pre_take" );
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( head, h, ( ( ( h>>32 )+1UL )<<32 ) | (ulong)next )!=h ) ) { FD_SPIN_PAUSE(); continue; }
+    FD_ATOMIC_FETCH_AND_ADD( &accdb->shmem->cache_retired[ c ].got, 1UL );
+    fd_racesan_hook( "accdb_retired:post_take" );
+    FD_ATOMIC_XCHG( &line->listed, (uchar)0 );
+    if( FD_LIKELY( line_grab( line ) ) ) return cidx;
+  }
+}
+
+/* line_spare takes up to want lines of class c (OWNED by us, empty)
+   that no account loses: retired ones, or else never used ones.
+   Returns how many. */
+
+static ulong
+line_spare( fd_accdb_t * accdb,
+            ulong        c,
+            ulong        want,
+            uint *       out ) {
+  ulong taken = 0UL;
+  while( taken<want ) {
+    uint cidx = retired_get( accdb, c );
+    if( cidx==FD_ACCDB_ACC_CIDX_INVAL ) break;
+    out[ taken++ ] = cidx;
+  }
+  accdb->metrics->lines_reused_per_class[ c ] += taken;
+  if( taken ) return taken;
+
+  ulong   max_c = accdb->shmem->cache_class_max[ c ];
+  ulong * init  = &accdb->shmem->cache_class_init[ c ].val;
+  while( taken<want && FD_VOLATILE_CONST( *init )<max_c ) {
+    ulong idx = FD_ATOMIC_FETCH_AND_ADD( init, 1UL );
+    if( FD_UNLIKELY( idx>=max_c ) ) { FD_ATOMIC_FETCH_AND_SUB( init, 1UL ); break; }
+    if( line_grab( cache_line( accdb, c, idx ) ) ) out[ taken++ ] = FD_ACCDB_ACC_CIDX_PACK( (uint)c, (uint)idx );  /* (a CLOCK may have got it first) */
+  }
+  return taken;
+}
+
+/* line_reclaim is CLOCK, used by both the foreground and pre-eviction
+   when line_spare has nothing.  It visits up to `visit` lines of class c
+   and takes up to `want` (OWNED by us, empty) into out[].  Returns how
+   many. */
 
 static ulong
 line_reclaim( fd_accdb_t * accdb,
@@ -1443,14 +1532,6 @@ line_reclaim( fd_accdb_t * accdb,
   ulong                   cnt   = 0UL;
   ulong                   taken = 0UL;
   want = fd_ulong_min( want, RECLAIM_MAX );
-
-  /* Take never-used lines first */
-  ulong * init = &shmem->cache_class_init[ c ].val;
-  while( taken<want && FD_VOLATILE_CONST( *init )<max_c ) {
-    ulong idx = FD_ATOMIC_FETCH_AND_ADD( init, 1UL );
-    if( FD_UNLIKELY( idx>=max_c ) ) { FD_ATOMIC_FETCH_AND_SUB( init, 1UL ); break; }
-    if( line_grab( cache_line( accdb, c, idx ) ) ) out[ taken++ ] = FD_ACCDB_ACC_CIDX_PACK( (uint)c, (uint)idx );  /* (a CLOCK may have got it first) */
-  }
 
   /* Claim: FREE lines are taken as is, SHARED ones once their hint is spent */
   for( ulong v=0UL; v<visit && taken+cnt<want; v++ ) {
@@ -1518,14 +1599,16 @@ line_reclaim( fd_accdb_t * accdb,
     line_seq_open( line[ k ] );
     FD_VOLATILE( line[ k ]->state ) = FD_ACCDB_LINE_OWNED;  /* a waiting holder reloads the word: unbound */
     out[ taken++ ] = cidx[ k ];
+    accdb->metrics->lines_reclaimed_per_class[ c ]++;
   }
   return taken;
 }
 
 /* Free lines.  Anyone may take a FREE line, so the free lists are only
-   hints: a join's stash of lines it freed itself, and its ring per
-   class, which pre-eviction fills.  A join with an empty ring sets the
-   ring's hungry flag. */
+   hints: a join's stash of lines it freed itself, its ring per class,
+   which pre-eviction fills, and the class's list of retired lines, which
+   the accdb tile fills when it removes versions (lines_retire).  A join
+   with an empty ring sets the ring's hungry flag. */
 
 static inline void
 line_free( fd_accdb_t * accdb,
@@ -1548,8 +1631,9 @@ cache_free_ring( fd_accdb_t * accdb ) {
   fd_sleep_ring( accdb->sleep, accdb->sleep_tile_id );
 }
 
-/* line_alloc_try takes a line of class c from the stash, the ring, or a
-   CLOCK batch.  Returns INVAL if the batch found nothing. */
+/* line_alloc_try takes a line of class c from the stash, the ring, the
+   lines that nobody needs, or a CLOCK batch.  Returns INVAL if the batch
+   found nothing. */
 
 static uint
 line_alloc_try( fd_accdb_t * accdb,
@@ -1582,7 +1666,8 @@ line_alloc_try( fd_accdb_t * accdb,
   /* Our own CLOCK batch: keep one, stash the rest */
   uint  batch[ RECLAIM_MAX ];
   ulong want = fd_accdb_cache_slot_sz[ c ]<RECLAIM_LARGE_SZ ? RECLAIM_FG : 1UL;
-  ulong n    = line_reclaim( accdb, c, RECLAIM_MAX, want, batch, 0 );
+  ulong n    = line_spare( accdb, c, want, batch );
+  if( !n ) n = line_reclaim( accdb, c, RECLAIM_MAX, want, batch, 0 );
   if( FD_UNLIKELY( !n ) ) return FD_ACCDB_ACC_CIDX_INVAL;
   for( ulong k=1UL; k<n; k++ ) line_free( accdb, batch[ k ] );
   return batch[ 0 ];
@@ -1747,9 +1832,111 @@ epoch_drained( fd_accdb_t * accdb,
   return 1;
 }
 
-/* drain_deferred_frees releases the accs and fork slots retired by the
-   last request pass, once its epoch has drained (checked by the
-   caller).  Must run before the next batch is created. */
+/* lines_retire frees the lines of the cnt (at most RECLAIM_MAX) removed
+   versions in acc, whose epoch has drained.  Nobody can find these
+   versions any more, so nobody loads one or starts to hold its line.
+   Two others can still have the line, as with any eviction:
+
+     - A reader whose bracket is open.  Its entry was in its hazard list
+       before its epoch ended, so the scan sees it.  Such a line goes
+       back without its CLOCK hint, an orphan for CLOCK to find.
+     - An evictor that claimed the line first.  It finishes on its own.
+
+   A dirty line needs no writeback, the version is DEAD.  The word is
+   unbound before the line is free: a line is never reused while a word
+   still binds it. */
+
+static void
+lines_retire( fd_accdb_t * accdb,
+              uint const * acc,
+              ulong        cnt ) {
+  uint                    cidx[ RECLAIM_MAX ];
+  fd_accdb_cache_line_t * line[ RECLAIM_MAX ];
+  fd_accdb_accmeta_t *    meta[ RECLAIM_MAX ];
+  uchar                   held[ RECLAIM_MAX ];
+
+  ulong bound = 0UL;
+  for( ulong k=0UL; k<cnt; k++ ) {
+    fd_accdb_accmeta_t * m = &accdb->acc_pool[ acc[ k ] ];
+    ulong                d = FD_VOLATILE_CONST( m->data );
+    if( !FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) continue;  /* evicted before */
+    cidx[ bound ] = FD_ACCDB_DATA_CIDX( d );
+    line[ bound ] = line_at( accdb, cidx[ bound ] );
+    meta[ bound ] = m;
+    __builtin_prefetch( line[ bound ], 1, 3 );
+    bound++;
+  }
+
+  ulong n = 0UL;
+  for( ulong k=0UL; k<bound; k++ ) {
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &line[ k ]->state, FD_ACCDB_LINE_SHARED, FD_ACCDB_LINE_EVICTING )!=FD_ACCDB_LINE_SHARED ) ) {
+      accdb->metrics->lines_retired_evicting++;
+      continue;
+    }
+#if FD_TMPL_USE_HANDHOLDING
+    FD_TEST( &accdb->acc_pool[ line[ k ]->acc_idx ]==meta[ k ] );
+#endif
+    cidx[ n ] = cidx[ k ];
+    line[ n ] = line[ k ];
+    meta[ n ] = meta[ k ];
+    n++;
+  }
+  if( FD_UNLIKELY( !n ) ) return;
+  fd_racesan_hook( "accdb_retire:post_claim" );
+
+  line_scan( accdb, cidx, held, n );
+  FD_COMPILER_MFENCE();  /* ended holds' uses before the reuse */
+  for( ulong k=0UL; k<n; k++ ) {
+    if( FD_UNLIKELY( held[ k ] ) ) {
+      FD_VOLATILE( line[ k ]->hot ) = 0;
+      FD_COMPILER_MFENCE();  /* the hint before the state */
+      FD_VOLATILE( line[ k ]->state ) = FD_ACCDB_LINE_SHARED;
+      accdb->metrics->lines_retired_held++;
+      continue;
+    }
+    uint es = FD_ACCDB_DATA_ES( meta[ k ]->data );
+    FD_VOLATILE( meta[ k ]->data ) = FD_ACCDB_DATA( FD_ACCDB_ACC_CIDX_INVAL, es & ~FD_ACCDB_SIZE_CACHE_VALID_BIT );
+    accdb->metrics->lines_retired_per_class[ FD_ACCDB_ACC_CIDX_CLASS( cidx[ k ] ) ]++;
+    retired_put( accdb, cidx[ k ] );
+  }
+}
+
+/* orphans_free frees the lines that this join's commits moved accounts
+   away from, once the bracket has dropped its holds.  An evictor may
+   have been faster and given the line to another account.  So the line
+   is claimed, and is an orphan only if the account it names is not bound
+   to it: nobody binds one to a claimed line.  Anything else goes back. */
+
+static void
+orphans_free( fd_accdb_t * accdb ) {
+  uint  cidx[ RECLAIM_MAX ];
+  uchar held[ RECLAIM_MAX ];
+  ulong n = 0UL;
+  for( ulong k=0UL; k<accdb->orphan_cnt; k++ ) {
+    uint                    c = accdb->orphan[ k ];
+    fd_accdb_cache_line_t * l = line_at( accdb, c );
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &l->state, FD_ACCDB_LINE_SHARED, FD_ACCDB_LINE_EVICTING )!=FD_ACCDB_LINE_SHARED ) ) continue;
+    ulong d = FD_VOLATILE_CONST( accdb->acc_pool[ l->acc_idx ].data );
+    if( FD_UNLIKELY( FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) && FD_ACCDB_DATA_CIDX( d )==c ) ) { line_publish( l ); continue; }
+    cidx[ n++ ] = c;
+  }
+  accdb->orphan_cnt = 0UL;
+  if( FD_UNLIKELY( !n ) ) return;
+  fd_racesan_hook( "accdb_orphan:post_claim" );
+
+  line_scan( accdb, cidx, held, n );
+  FD_COMPILER_MFENCE();  /* ended holds' uses before the reuse */
+  for( ulong k=0UL; k<n; k++ ) {
+    if( FD_UNLIKELY( held[ k ] ) ) { line_publish( line_at( accdb, cidx[ k ] ) ); continue; }
+    retired_put( accdb, cidx[ k ] );
+    accdb->metrics->lines_orphaned++;
+  }
+}
+
+/* drain_deferred_frees releases the accs, with their cache lines, and
+   the fork slots retired by the last request pass, once its epoch has
+   drained (checked by the caller).  Must run before the next batch is
+   created. */
 
 static void
 drain_deferred_frees( fd_accdb_t * accdb ) {
@@ -1772,6 +1959,15 @@ drain_deferred_frees( fd_accdb_t * accdb ) {
   uint tail_idx = shmem->deferred_acc_tail;
   FD_TEST( (ulong)head_idx<acc_pool_ele_max( accdb->acc_pool_join ) );
   FD_TEST( (ulong)tail_idx<acc_pool_ele_max( accdb->acc_pool_join ) );
+
+  uint  batch[ RECLAIM_MAX ];
+  ulong cnt = 0UL;
+  for( uint a=head_idx;; a=accdb->acc_pool[ a ].map.next ) {
+    batch[ cnt++ ] = a;
+    if( FD_UNLIKELY( cnt==RECLAIM_MAX || a==tail_idx ) ) { lines_retire( accdb, batch, cnt ); cnt = 0UL; }
+    if( FD_UNLIKELY( a==tail_idx ) ) break;
+  }
+
   acc_pool_release_chain( accdb->acc_pool_join, &accdb->acc_pool[ head_idx ], &accdb->acc_pool[ tail_idx ] );
   shmem->deferred_acc_head = UINT_MAX;
   shmem->deferred_acc_tail = UINT_MAX;
@@ -1811,9 +2007,9 @@ deferred_acc_append( fd_accdb_t * accdb,
 }
 
 /* acc_unlink removes a version from its chain and sets its offset DEAD.
-   Its line, if any, ages out clean.  Only the accdb tile removes, and
-   inserts touch only the head: CAS the head, or else store into the
-   predecessor. */
+   Its line, if any, is freed with it (lines_retire).  Only the accdb
+   tile removes, and inserts touch only the head: CAS the head, or else
+   store into the predecessor. */
 
 static inline void
 acc_unlink( fd_accdb_t * accdb,
@@ -3248,6 +3444,15 @@ name_of( fd_accdb_t *               accdb,
   return ( (ulong)acc_idx<<32 ) | (ulong)( *own ? FD_VOLATILE_CONST( *overwrites_of( accdb, acc_idx ) ) | NAME_OWN : 0U );
 }
 
+/* orphan_note remembers a line that a commit moved its account away
+   from, for orphans_free.  Past RECLAIM_MAX, CLOCK finds them. */
+
+static inline void
+orphan_note( fd_accdb_t * accdb,
+             uint         cidx ) {
+  if( FD_LIKELY( accdb->orphan_cnt<RECLAIM_MAX ) ) accdb->orphan[ accdb->orphan_cnt++ ] = cidx;
+}
+
 /* release_inner commits or discards one group of acquired accounts. */
 
 static void
@@ -3347,6 +3552,7 @@ release_inner( fd_accdb_t * accdb,
           fd_racesan_hook( "accdb_commit:pre_unbind" );
           FD_VOLATILE( m->data ) = FD_ACCDB_DATA( FD_ACCDB_ACC_CIDX_INVAL, es & ~FD_ACCDB_SIZE_CACHE_VALID_BIT );
           FD_ATOMIC_FETCH_AND_ADD( overwrites_of( accdb, a->_acc ), 1U );  /* the word named og for a while after UPDATING */
+          orphan_note( accdb, og );
           continue;
         }
         fd_accdb_cache_line_t * Ld = line_at( accdb, D );
@@ -3365,7 +3571,10 @@ release_inner( fd_accdb_t * accdb,
       fd_racesan_hook( "accdb_commit:pre_dirty" );
       FD_COMPILER_MFENCE();  /* the word before DIRTY (DIRTY(D) => the word names D) */
       fd_accdb_acc_xchg_offset( m, FD_ACCDB_OFF_DIRTY( D ) );
-      if( D!=og ) line_publish( line_at( accdb, D ) );
+      if( D!=og ) {
+        line_publish( line_at( accdb, D ) );
+        orphan_note( accdb, og );
+      }
       continue;
     }
 
@@ -3428,6 +3637,7 @@ release_end( fd_accdb_t * accdb ) {
   FD_COMPILER_MFENCE();  /* our uses of the held lines before the drop */
   FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = 0UL;
   accdb->hazard_cnt = 0UL;
+  if( FD_UNLIKELY( accdb->orphan_cnt ) ) orphans_free( accdb );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     res_give( accdb, c, accdb->res_held[ c ] );
     accdb->res_held [ c ] = 0UL;
@@ -4073,10 +4283,13 @@ background_preevict( fd_accdb_t * accdb,
     int   taken_any = 0;
     while( want && budget && scans-- ) {
       uint  got[ RECLAIM_MAX ];
-      ulong visit = fd_ulong_min( budget, 2UL*RECLAIM_MAX );
-      ulong n     = line_reclaim( accdb, c, visit, fd_ulong_min( want, batch ), got, 1 );
-      budget -= visit;
-      want   -= n;
+      ulong n = line_spare( accdb, c, fd_ulong_min( want, batch ), got );
+      if( !n ) {
+        ulong visit = fd_ulong_min( budget, 2UL*RECLAIM_MAX );
+        n       = line_reclaim( accdb, c, visit, fd_ulong_min( want, batch ), got, 1 );
+        budget -= visit;
+      }
+      want -= n;
       taken_any |= !!n;
       for( ulong k=0UL; k<n; k++ ) {
         ulong best = ULONG_MAX;
@@ -4449,12 +4662,15 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
   fd_accdb_shmem_t * shmem      = accdb->shmem;
   ulong              joiner_cnt = fd_ulong_min( FD_VOLATILE_CONST( shmem->joiner_cnt ), FD_ACCDB_MAX_JOINERS );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
-    /* Approximate, O(joins): lines ever taken, less the free hints in
-       every join's ring and in our stash (FREE lines in other joins'
-       stashes still count as used) */
+    /* Approximate, O(joins): lines ever taken, less the retired ones and
+       the free hints in every join's ring and in our stash (FREE lines in
+       other joins' stashes still count as used) */
     ulong cap  = shmem->cache_class_max[ c ];
     ulong live = fd_ulong_min( FD_VOLATILE_CONST( shmem->cache_class_init[ c ].val ), cap );
     live = fd_ulong_sat_sub( live, accdb->stash_cnt[ c ] );
+    ulong got = FD_VOLATILE_CONST( shmem->cache_retired[ c ].got );
+    FD_COMPILER_MFENCE();  /* got before put, which is never less */
+    live = fd_ulong_sat_sub( live, FD_VOLATILE_CONST( shmem->cache_retired[ c ].put )-got );
     for( ulong j=0UL; j<joiner_cnt; j++ ) {
       fd_accdb_ring_t const * r = &shmem->cache_ring[ j ][ c ];
       live = fd_ulong_sat_sub( live, fd_ulong_min( FD_VOLATILE_CONST( r->p.prod )-FD_VOLATILE_CONST( r->c.cons ), FD_ACCDB_RING_N ) );
@@ -4469,6 +4685,41 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
     }
     reserved[ c ] = res;
   }
+}
+
+void
+fd_accdb_cache_census( fd_accdb_t *        accdb,
+                       fd_accdb_census_t * out ) {
+  fd_accdb_shmem_t * shmem = accdb->shmem;
+  memset( out, 0, sizeof(*out) );
+
+  /* The epoch keeps the accmetas from being reused while we look */
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( shmem->epoch );
+  FD_HW_MFENCE();
+
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    ulong max_c = shmem->cache_class_max[ c ];
+    ulong cnt   = fd_ulong_min( FD_VOLATILE_CONST( shmem->cache_class_init[ c ].val ), max_c );
+    out->free[ c ] = max_c-cnt;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      if( FD_LIKELY( i+16UL<cnt ) ) __builtin_prefetch( cache_line( accdb, c, i+16UL ), 0, 3 );
+      if( FD_LIKELY( i+ 8UL<cnt ) ) __builtin_prefetch( &accdb->acc_pool[ cache_line( accdb, c, i+8UL )->acc_idx ], 0, 3 );
+      fd_accdb_cache_line_t const * l  = cache_line( accdb, c, i );
+      uchar                         st = FD_VOLATILE_CONST( l->state );
+      if( st==FD_ACCDB_LINE_FREE   ) { out->free[ c ]++; continue; }
+      if( st!=FD_ACCDB_LINE_SHARED ) continue;
+      ulong d    = FD_VOLATILE_CONST( accdb->acc_pool[ l->acc_idx ].data );
+      uint  es   = FD_ACCDB_DATA_ES( d );
+      int   live = FD_ACCDB_SIZE_CACHE_VALID( es ) && !FD_ACCDB_SIZE_UNLINKED( es ) &&
+                   FD_ACCDB_DATA_CIDX( d )==FD_ACCDB_ACC_CIDX_PACK( c, i );
+      if( live ) out->live[ c ]++;
+      else       out->dead[ c ]++;
+    }
+  }
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
 }
 
 void

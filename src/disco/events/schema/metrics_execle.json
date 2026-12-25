@@ -285,7 +285,7 @@
         },
         "accdb_account_evicted": {
             "type": "Tuple",
-            "description": "Accounts evicted from the account database cache to make space, by cache size class",
+            "description": "Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted",
             "aliases": {
                 "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
             },
@@ -454,6 +454,41 @@
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[1000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
             }
-        }
+        },
+        "accdb_cache_line_reused": {
+            "type": "Tuple",
+            "description": "Cache lines taken that had held a removed account version, by cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
+            "fields": {
+                "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
+                "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
+                "le2_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "513 B-2 KiB" },
+                "le8_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-8 KiB" },
+                "le32_kib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "8-32 KiB" },
+                "le128_kib": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "32-128 KiB" },
+                "le1_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "128 KiB-1 MiB" },
+                "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
+            }
+        },
+        "accdb_cache_line_reclaimed": {
+            "type": "Tuple",
+            "description": "Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
+            "fields": {
+                "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
+                "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
+                "le2_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "513 B-2 KiB" },
+                "le8_kib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-8 KiB" },
+                "le32_kib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "8-32 KiB" },
+                "le128_kib": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "32-128 KiB" },
+                "le1_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "128 KiB-1 MiB" },
+                "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
+            }
+        },
+        "accdb_cache_line_orphaned":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" }
     }
 }
