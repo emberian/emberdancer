@@ -1162,6 +1162,7 @@ struct fd_fastpath_verify_acc_snap {
   ulong  data_len;
   uchar  owner[ 32 ];
   uchar  touched;
+  uchar  is_writable;
   uchar  data[ 1024 ];
 };
 typedef struct fd_fastpath_verify_acc_snap fd_fastpath_verify_acc_snap_t;
@@ -1362,11 +1363,17 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     ushort tidx = instr->accounts[ k ].index_in_transaction;
     if( tidx >= txn_out->accounts.cnt || !txn_out->accounts.account[ tidx ] ) return 0;
     fd_acc_t const * a = txn_out->accounts.account[ tidx ];
-    pre_acc[ k ].idx_in_txn = tidx;
-    pre_acc[ k ].lamports   = a->lamports;
-    pre_acc[ k ].data_len   = a->data_len;
+    uchar const writable = (uchar)fd_instr_acc_is_writable_idx( instr, k );
+    if( FD_UNLIKELY( writable && a->data_len > sizeof(pre_acc[ k ].data) ) ) {
+      __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
+      return 0;
+    }
+    pre_acc[ k ].idx_in_txn  = tidx;
+    pre_acc[ k ].lamports    = a->lamports;
+    pre_acc[ k ].data_len    = a->data_len;
     memcpy( pre_acc[ k ].owner, a->owner, 32UL );
-    pre_acc[ k ].touched    = txn_out->accounts.touched[ tidx ];
+    pre_acc[ k ].touched     = txn_out->accounts.touched[ tidx ];
+    pre_acc[ k ].is_writable = writable;
     if( a->data_len > 0UL && a->data ) {
       memcpy( pre_acc[ k ].data, a->data, fd_ulong_min( a->data_len, sizeof(pre_acc[ k ].data) ) );
     }
@@ -1419,16 +1426,21 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     }
   }
 
-  /* Restore exact pre-state and execute the full unmodified sBPF VM! */
+  /* Restore exact pre-state for writable accounts and execute the full
+     unmodified sBPF VM as a reference oracle.  Never write back into
+     read-only or unowned shared-cache account buffers, and suspend
+     speculative early-run payer fault injection (fd_exec_payer_tls) so
+     hidden-lamport traps do not abort the reference VM run. */
   for( ushort k = 0U; k < instr->acct_cnt; k++ ) {
+    if( !pre_acc[ k ].is_writable ) continue;
     ushort tidx = pre_acc[ k ].idx_in_txn;
     fd_acc_t * a = txn_out->accounts.account[ tidx ];
     a->lamports  = pre_acc[ k ].lamports;
     a->data_len  = pre_acc[ k ].data_len;
     memcpy( a->owner, pre_acc[ k ].owner, 32UL );
     txn_out->accounts.touched[ tidx ] = pre_acc[ k ].touched;
-    if( pre_acc[ k ].data_len > 0UL && a->data ) {
-      memcpy( a->data, pre_acc[ k ].data, fd_ulong_min( pre_acc[ k ].data_len, sizeof(pre_acc[ k ].data) ) );
+    if( pre_acc[ k ].data_len > 0UL && a->data && a->_lazy != FD_ACCDB_LAZY_UNOWN ) {
+      memcpy( a->data, pre_acc[ k ].data, pre_acc[ k ].data_len );
     }
   }
   txn_out->details.compute_budget.compute_meter  = pre_cu;
@@ -1442,9 +1454,12 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
     log->warn   = pre_log_warn;
   }
 
-  t_in_fastpath_verify = 1;
+  fd_exec_payer_t * saved_payer = fd_exec_payer_tls;
+  fd_exec_payer_tls             = NULL;
+  t_in_fastpath_verify          = 1;
   int vm_rc = fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );
-  t_in_fastpath_verify = 0;
+  t_in_fastpath_verify          = 0;
+  fd_exec_payer_tls             = saved_payer;
 
   /* 100% Exact Differential Parity Assertions (Return, CU, Accounts, Logs) */
   if( FD_UNLIKELY( fast_rc != vm_rc ||
