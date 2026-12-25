@@ -3,12 +3,14 @@
 #include "../../runtime/fd_system_ids.h"
 #include "../../runtime/fd_executor.h"
 
-/* FIXME: ALGO EFFICIENCY */
 static inline int
 fd_vm_syscall_cpi_is_signer( fd_pubkey_t const * account,
-           fd_pubkey_t const * signers,
-           ulong               signers_cnt ) {
-  for( ulong i=0UL; i<signers_cnt; i++ ) if( !memcmp( account->uc, signers[i].uc, sizeof(fd_pubkey_t) ) ) return 1;
+                             fd_pubkey_t const * signers,
+                             ulong               signers_cnt ) {
+  ulong w0 = FD_LOAD( ulong, account->uc );
+  for( ulong i=0UL; i<signers_cnt; i++ ) {
+    if( FD_LOAD( ulong, signers[i].uc )==w0 && fd_pubkey_eq( account, &signers[i] ) ) return 1;
+  }
   return 0;
 }
 

@@ -298,6 +298,18 @@ fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,
                                      uchar                           is_deprecated,
                                      int *                           out_instr_err );
 
+/* Hoisted loader-level entry point called before bincode program state
+   decode, feature-slot scan, progcache lookup, and sBPF JIT prefetch.
+   Returns 1 if handled natively (having dropped *program_account and
+   written *out_instr_err), -1 if verified canonical token program
+   declined native handling (caller skips re-checking try_token_fastpath),
+   or 0 to run the full loader path unchanged. */
+int
+fd_exec_conveyor_try_token_fastpath_loader( fd_exec_instr_ctx_t *   instr_ctx,
+                                            fd_pubkey_t const *     program_id,
+                                            fd_borrowed_account_t * program_account,
+                                            int *                   out_instr_err );
+
 /* Returns 1 when an active MVCC-tracked transaction maps the speculative slab
    account inside `vm`, requiring fd_vm_exec_mvcc_tracked(vm) for 64B line
    read/write capture; returns 0 for unrelated inner CPI VMs so they run at

@@ -220,6 +220,26 @@ fd_progcache_unuse( fd_progcache_t *     cache,
 void
 fd_progcache_unhold( fd_progcache_t * cache );
 
+/* fd_progcache_peek_held returns the read-locked program record already
+   held by this client on fork_id for (prog_addr, deploy_slot), or NULL
+   without touching shared cache state. */
+
+static inline fd_progcache_rec_t const *
+fd_progcache_peek_held( fd_progcache_t const * cache,
+                        fd_progcache_fork_id_t fork_id,
+                        fd_pubkey_t const *    prog_addr,
+                        ulong                  deploy_slot ) {
+  if( FD_UNLIKELY( !cache || cache->held_fork!=fork_id ) ) return NULL;
+  fd_progcache_held_t const * h = &cache->held[ fd_ulong_hash( FD_LOAD( ulong, prog_addr->uc ) ) & (FD_PROGCACHE_HELD_CNT-1UL) ];
+  fd_progcache_rec_t const *  r = h->rec;
+  if( FD_LIKELY( r && h->fork_id==fork_id && r->data_gaddr &&
+                 r->deploy_slot==deploy_slot &&
+                 fd_pubkey_eq( &r->pair.prog, prog_addr ) ) ) {
+    return r;
+  }
+  return NULL;
+}
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_progcache_fd_progcache_user_h */

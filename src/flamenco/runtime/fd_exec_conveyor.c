@@ -6,8 +6,11 @@
 #include "fd_exec_gpu.h"
 #include "fd_executor.h"
 #include "fd_hashes.h"
+#include "fd_runtime_helpers.h"
 #include "fd_system_ids.h"
+#include "program/fd_bpf_loader_program.h"
 #include "sysvar/fd_sysvar_cache.h"
+#include "sysvar/fd_sysvar_epoch_schedule.h"
 #include "../progcache/fd_progcache_rec.h"
 #include "../progcache/fd_progcache_user.h"
 #include "../log_collector/fd_log_collector.h"
@@ -39,7 +42,8 @@ FD_TL fd_exec_spec_bind_t * fd_exec_spec_tls_bind = NULL;
    (NULL outside conveyor speculation). */
 static FD_TL fd_conveyor_spec_ctx_t * t_conveyor_spec_ctx = NULL;
 
-static pthread_once_t g_conveyor_once = PTHREAD_ONCE_INIT;
+static pthread_once_t g_conveyor_once   = PTHREAD_ONCE_INIT;
+static int            g_conveyor_inited = 0;
 
 static fd_pubkey_t g_spl_token_id;
 static fd_pubkey_t g_token_2022_id;
@@ -138,11 +142,14 @@ conveyor_init_once( void ) {
   g_env_token_fastpath  = mode && !strcasecmp( mode, "proved" ) ? FD_EXEC_TOKEN_FASTPATH_PROVED
                         : conveyor_env_bool( "EMBERDANCER_TOKEN_FASTPATH", g_env_verify_fastpath ) ? FD_EXEC_TOKEN_FASTPATH_ALL
                         : FD_EXEC_TOKEN_FASTPATH_OFF;
+  __atomic_store_n( &g_conveyor_inited, 1, __ATOMIC_RELEASE );
 }
 
 static inline void
 conveyor_ensure_init( void ) {
-  pthread_once( &g_conveyor_once, conveyor_init_once );
+  if( FD_UNLIKELY( !__atomic_load_n( &g_conveyor_inited, __ATOMIC_ACQUIRE ) ) ) {
+    pthread_once( &g_conveyor_once, conveyor_init_once );
+  }
 }
 
 void
@@ -1178,6 +1185,99 @@ struct fd_fastpath_verify_acc_snap {
   uchar  data[ 1024 ];
 };
 typedef struct fd_fastpath_verify_acc_snap fd_fastpath_verify_acc_snap_t;
+
+int
+fd_exec_conveyor_try_token_fastpath_loader( fd_exec_instr_ctx_t *   instr_ctx,
+                                            fd_pubkey_t const *     program_id,
+                                            fd_borrowed_account_t * program_account,
+                                            int *                   out_instr_err ) {
+  conveyor_ensure_init();
+
+  /* Fast 64-bit word-0 reject (~1 ns for non-Token programs) */
+  ulong prog_w0 = FD_LOAD( ulong, program_id->uc );
+  int expected_kind;
+  if( prog_w0 == g_spl_token_w0 && fd_pubkey_eq( program_id, &g_spl_token_id ) ) {
+    expected_kind = FD_TOKEN_KIND_SPL;
+  } else if( prog_w0 == g_token_2022_w0 && fd_pubkey_eq( program_id, &g_token_2022_id ) ) {
+    expected_kind = FD_TOKEN_KIND_TOKEN2022;
+  } else {
+    return 0;
+  }
+
+  if( FD_UNLIKELY( t_in_fastpath_verify || conveyor_strict_vm_cpi_active() || conveyor_verify_fastpath_active() ) ) return 0;
+  int const mode = fd_exec_conveyor_get_token_fastpath();
+  if( mode==FD_EXEC_TOKEN_FASTPATH_OFF ) return 0;
+  int const proved_only = mode==FD_EXEC_TOKEN_FASTPATH_PROVED;
+
+  fd_runtime_t * runtime = instr_ctx->runtime;
+  if( FD_UNLIKELY( runtime->log.enable_vm_tracing ) ) return 0;
+  if( FD_UNLIKELY( runtime->log.dump_proto_ctx &&
+                   instr_ctx->bank->f.slot >= runtime->log.dump_proto_ctx->dump_proto_start_slot &&
+                   runtime->log.dump_proto_ctx->dump_syscall_to_pb ) ) {
+    return 0;
+  }
+
+  fd_exec_spec_bind_t * bind = fd_exec_spec_tls_bind;
+  if( FD_UNLIKELY( bind && bind->vm_only ) ) {
+    fd_instr_info_t const * ins = instr_ctx->instr;
+    for( ushort a = 0U; a < ins->acct_cnt; a++ ) {
+      for( uint s = 0U; s < bind->cnt; s++ ) {
+        if( (int)ins->accounts[ a ].index_in_transaction == bind->acct[ s ].idx_in_txn ) return 0;
+      }
+    }
+  }
+
+  /* Verify loader ownership and upgradeable ProgramData / DelayVisibility
+     gates before consulting the tile's held program record. */
+  fd_acc_t const * prog_acc    = program_account->acc;
+  ulong            deploy_slot = 0UL;
+  if( fd_pubkey_eq( fd_type_pun_const( prog_acc->owner ), &fd_solana_bpf_loader_program_id ) ) {
+    deploy_slot = 0UL;
+  } else if( fd_pubkey_eq( fd_type_pun_const( prog_acc->owner ), &fd_solana_bpf_loader_upgradeable_program_id ) ) {
+    if( FD_UNLIKELY( prog_acc->data_len < SIZE_OF_PROGRAM ||
+                     FD_LOAD( uint, prog_acc->data ) != FD_BPF_STATE_PROGRAM ) ) {
+      return 0;
+    }
+    fd_pubkey_t const * programdata_pubkey = (fd_pubkey_t const *)( prog_acc->data + 4UL );
+    int from_parent_copy   = 0;
+    int pd_write_this_slot = 0;
+    fd_acc_t const * progdata_ro = fd_runtime_get_executable_account(
+        instr_ctx->txn_out, programdata_pubkey, &from_parent_copy, &pd_write_this_slot );
+    if( FD_UNLIKELY( !progdata_ro ||
+                     progdata_ro->data_len < PROGRAMDATA_METADATA_SIZE ||
+                     FD_LOAD( uint, progdata_ro->data ) != FD_BPF_STATE_PROGRAM_DATA ||
+                     progdata_ro->data[ 12 ] > 1U ) ) {
+      return 0;
+    }
+    deploy_slot = FD_LOAD( ulong, progdata_ro->data + 4UL );
+    if( FD_LIKELY( !from_parent_copy ) ) {
+      if( FD_UNLIKELY( deploy_slot >= instr_ctx->bank->f.slot ) ) return 0;
+    } else {
+      if( FD_UNLIKELY( pd_write_this_slot ) ) return 0;
+    }
+  } else {
+    return 0;
+  }
+
+  fd_progcache_rec_t const * rec = fd_progcache_peek_held(
+      runtime->progcache, instr_ctx->bank->progcache_fork_id, program_id, deploy_slot );
+  if( FD_UNLIKELY( !rec ) ) return 0;
+
+  int prog_kind = fd_exec_conveyor_prog_kind( runtime->progcache->join->data_base, rec, expected_kind );
+  if( FD_UNLIKELY( prog_kind <= 0 ) ) return 0;
+
+  if( FD_UNLIKELY( bind ) ) {
+    bind->instr_token_kind = (prog_kind == FD_TOKEN_KIND_SPL) ? FD_EXEC_TOKEN_KIND_SPL : FD_EXEC_TOKEN_KIND_TOKEN2022;
+  }
+
+  fd_borrowed_account_drop( program_account );
+  int handled = conveyor_try_token_fastpath_core( instr_ctx, 0U, prog_kind, proved_only, out_instr_err );
+  if( FD_LIKELY( handled ) ) return 1;
+
+  __atomic_fetch_add( &g_conveyor_stats.token_fastpath_fallbacks, 1UL, __ATOMIC_RELAXED );
+  FD_TEST( !fd_exec_instr_ctx_try_borrow_last_program_account( instr_ctx, program_account ) );
+  return -1;
+}
 
 int
 fd_exec_conveyor_try_token_fastpath( fd_exec_instr_ctx_t *           instr_ctx,

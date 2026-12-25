@@ -2309,6 +2309,16 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
     }
   }
 
+  /* Hoisted native fast-path for canonical SPL Token & Token-2022: skips
+     loader state decode, feature-slot scan, progcache lookup, and sBPF
+     JIT code prefetch on every inner token CPI once held on this tile. */
+  int fast_err    = FD_EXECUTOR_INSTR_SUCCESS;
+  int loader_fast = fd_exec_conveyor_try_token_fastpath_loader( ctx, program_id, &program_account, &fast_err );
+  if( FD_LIKELY( loader_fast > 0 ) ) {
+    if( FD_UNLIKELY( fd_exec_workload_tls ) ) fd_exec_workload_how( fd_exec_workload_tls, FD_EXEC_WORKLOAD_DIRECT );
+    return fast_err;
+  }
+
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/bpf_loader/src/lib.rs#L156-L177 */
   /* The Agave client stores a loaded program type state in its implementation
      of the loaded program cache. It checks to see if an account is able to be
@@ -2430,7 +2440,8 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
   /* https://github.com/anza-xyz/agave/blob/v2.1.14/programs/bpf_loader/src/lib.rs#L446 */
   fd_borrowed_account_drop( &program_account );
 
-  int exec_err = fd_bpf_execute( ctx, cache_entry, is_deprecated );
+  int exec_err = loader_fast < 0 ? fd_bpf_execute_vm_only( ctx, cache_entry, is_deprecated )
+                                 : fd_bpf_execute        ( ctx, cache_entry, is_deprecated );
   fd_progcache_unuse( progcache, cache_entry );
   return exec_err;
 }

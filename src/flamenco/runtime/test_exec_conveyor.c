@@ -613,6 +613,25 @@ test_end_to_end_runtime( fd_svm_mini_t * mini ) {
     FD_TEST( sentinel == 0x2AFEBEEFUL );
     fd_accdb_unread_one( mini->runtime->accdb, &post_src );
 
+    /* Same-slot DelayVisibility (deploy_slot >= bank->f.slot) MUST also
+       bypass any hoisted fast-path and fail with UNSUPPORTED_PROGRAM_ID! */
+    ulong dv_idx = fd_svm_mini_attach_child( mini, root_idx, 32UL );
+    fd_bank_t * dv_bank = fd_svm_mini_bank( mini, dv_idx );
+    deploy_v3_prog( mini->runtime->accdb, dv_bank->accdb_fork_id, dv_bank, &spl_tok_id, spoof_elf, spoof_elf_sz, 32UL );
+    fd_pubkey_t pd_id;
+    uchar const * pd_seeds[ 1 ] = { spl_tok_id.uc };
+    ulong pd_seed_sz = 32UL; uchar pd_bump = 0U; uint pd_cerr = 0U;
+    FD_TEST( !fd_pubkey_find_program_address( &fd_solana_bpf_loader_upgradeable_program_id, 1UL, pd_seeds, &pd_seed_sz, &pd_id, &pd_bump, &pd_cerr ) );
+    fd_pubkey_t dv_keys[ 5 ] = { payers[ 0 ].pub, src_id, dst_id, spl_tok_id, pd_id };
+    fd_txn_p_t  dv_tx[ 1 ];
+    build_signed_legacy_txn( dv_tx, &payers[ 0 ], 2U, 5U, dv_keys, &bh,
+                             3U, 3U, aidx, ix_xfer, sizeof(ix_xfer), sha );
+    fd_exec_conveyor_reset_stats();
+    run_sequential_reference( mini->runtime, dv_bank, dv_tx, 1UL, sum );
+    FD_TEST( sum[ 0 ].res != 0 || sum[ 0 ].exec_err == FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID );
+    fd_exec_conveyor_get_stats( &cstats );
+    FD_TEST( cstats.token_fastpath_spl_hits == 0UL );
+
     fd_exec_conveyor_set_token_fastpath( 0 );
   }
 

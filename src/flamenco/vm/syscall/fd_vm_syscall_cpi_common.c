@@ -221,10 +221,13 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
                               ulong const                       instruction_accounts_cnt,
                               ulong                             acct_infos_va,
                               fd_pubkey_t const * *             account_info_keys, /* same length as account_infos_length */
+                              ulong const *                     account_info_w0,   /* first ulong of each account_info_keys[j] */
+                              int const                         account_info_w0_dup,
                               VM_SYSCALL_CPI_ACC_INFO_T const * account_infos,
                               ulong const                       account_infos_length,
                               fd_vm_cpi_translated_account_t *  translated_accounts,
                               ulong *                           out_len ) {
+  ushort next_j = 0U;
   for( ulong i=0UL; i<instruction_accounts_cnt; i++ ) {
     if( i!=instruction_accounts[i].index_in_callee ) {
       /* Skip duplicate accounts */
@@ -253,22 +256,43 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
        Instead, we should borrow the account before entering this function. */
     fd_borrowed_account_drop( &callee_acct );
 
-    /* Find the indices of the account in the caller and callee instructions */
-    uint found = 0;
-    for( ushort j=0; j<account_infos_length && !found; j++ ) {
-      fd_pubkey_t const * acct_addr = account_info_keys[ j ];
-      /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1210
-       */
-      if( memcmp( account_key->uc, acct_addr->uc, sizeof(fd_pubkey_t) ) != 0 ) {
-        continue;
+    /* Find the matching account_info index j: O(1) positional hints when all
+       account_infos have distinct 64-bit bloom bits (guaranteeing unique/lowest
+       j parity with Agave), falling back to a first-ulong-filtered scan.
+       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1210 */
+    ulong  key_w0  = FD_LOAD( ulong, account_key->uc );
+    ushort match_j = USHORT_MAX;
+    if( FD_LIKELY( !account_info_w0_dup ) ) {
+      if( FD_LIKELY( (ulong)next_j < account_infos_length &&
+                     account_info_w0[ next_j ] == key_w0 &&
+                     fd_pubkey_eq( account_key, account_info_keys[ next_j ] ) ) ) {
+        match_j = next_j;
+      } else if( i < account_infos_length &&
+                 account_info_w0[ i ] == key_w0 &&
+                 fd_pubkey_eq( account_key, account_info_keys[ i ] ) ) {
+        match_j = (ushort)i;
       }
+    }
+    if( FD_UNLIKELY( match_j == USHORT_MAX ) ) {
+      for( ushort j_scan=0U; j_scan<account_infos_length; j_scan++ ) {
+        if( account_info_w0[ j_scan ] == key_w0 &&
+            fd_pubkey_eq( account_key, account_info_keys[ j_scan ] ) ) {
+          match_j = j_scan;
+          break;
+        }
+      }
+    }
+
+    uint found = ( match_j != USHORT_MAX );
+    if( FD_LIKELY( found ) ) {
+      ushort j = match_j;
+      next_j   = (ushort)( j + 1U );
 
       fd_vm_cpi_translated_account_t * translated_account = translated_accounts + *out_len;
       fd_vm_cpi_caller_account_t *     caller_account     = &translated_account->caller_account;
       ushort                           index_in_caller    = instruction_accounts[i].index_in_caller;
       translated_account->index_in_caller                 = index_in_caller;
       translated_account->update_caller_account_info      = (uchar)!!instruction_accounts[i].is_writable;
-      found = 1;
 
       /* Logically this check isn't ever going to fail due to how the
          account_info_keys array is set up.  We replicate the check for
@@ -690,11 +714,20 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   FD_VM_CU_UPDATE( vm, account_infos_bytes / FD_VM_CPI_BYTES_PER_UNIT );
 
   fd_pubkey_t const * acct_info_keys[ FD_CPI_MAX_ACCOUNT_INFOS ];
+  ulong               acct_info_w0  [ FD_CPI_MAX_ACCOUNT_INFOS ];
+  ulong               acct_w0_bloom = 0UL;
+  int                 acct_w0_dup   = 0;
   for( ulong acct_idx = 0UL; acct_idx < acct_info_cnt; acct_idx++ ) {
     /* Translate each pubkey address specified in account_infos.
        Failed translation should lead to an access violation and
        implies that obviously bad account_info has been supplied. */
-      acct_info_keys[ acct_idx ] = FD_VM_MEM_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+    fd_pubkey_t const * k = FD_VM_MEM_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+    acct_info_keys[ acct_idx ] = k;
+    ulong w0 = FD_LOAD( ulong, k->uc );
+    acct_info_w0[ acct_idx ] = w0;
+    ulong bit = 1UL << ( ( w0 ^ ( w0 >> 32 ) ) & 63UL );
+    acct_w0_dup   |= (int)!!( acct_w0_bloom & bit );
+    acct_w0_bloom |= bit;
   }
 
   /* translate_accounts_common ***************************************************************
@@ -707,6 +740,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
     instruction_accounts_cnt,
     acct_infos_va,
     acct_info_keys,
+    acct_info_w0,
+    acct_w0_dup,
     acc_infos,
     acct_info_cnt,
     translated_accounts,
@@ -758,9 +793,9 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1051-L1067 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {
     fd_vm_cpi_translated_account_t * translated_account = &translated_accounts[i];
+    if( !translated_account->update_caller_account_info ) continue;
     fd_guarded_borrowed_account_t callee_acc = {0};
     FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( vm->instr_ctx, translated_account->index_in_caller, &callee_acc );
-    if( !translated_account->update_caller_account_info ) continue;
     err = VM_SYSCALL_CPI_UPDATE_CALLER_ACC_FUNC( vm, &translated_account->caller_account, &callee_acc );
     if( FD_UNLIKELY( err ) ) {
       return err;
@@ -772,10 +807,10 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1069-L1090 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {
     fd_vm_cpi_translated_account_t * translated_account = &translated_accounts[i];
+    if( !translated_account->update_caller_account_region ) continue;
     fd_guarded_borrowed_account_t borrowed_callee_acc = {0};
     err = fd_exec_instr_ctx_try_borrow_instr_account( vm->instr_ctx, translated_account->index_in_caller, &borrowed_callee_acc );
     if( FD_UNLIKELY( err ) ) return err;
-    if( !translated_account->update_caller_account_region ) continue;
 
     err = fd_vm_cpi_update_caller_account_region( vm, translated_account, &borrowed_callee_acc );
     if( FD_UNLIKELY( err ) ) {
