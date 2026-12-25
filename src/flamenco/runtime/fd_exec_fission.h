@@ -237,6 +237,10 @@ struct fd_exec_fission_txn_result {
   ulong execution_fee;
   ulong priority_fee;
   ulong tips;
+  ulong units;         /* that it consumed */
+  int   exec_err;
+  uint  exec_err_idx;
+  uint  custom_err;
   long  tick_start;
   long  tick_end;      /* but it is visible to others only with the whole chain */
 };

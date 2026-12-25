@@ -1619,6 +1619,10 @@ publish_txn_executed( fd_replay_tile_t *  ctx,
   txn_executed->exec_tile_idx = txn_info->exec_tile_idx;
   txn_executed->sigverify_exec_tile_idx = txn_info->sigverify_exec_tile_idx;
   txn_executed->compute_units_consumed = txn_info->compute_units_consumed;
+  txn_executed->receipt_units = txn_info->receipt_units;
+  txn_executed->custom_err = txn_info->custom_err;
+  txn_executed->exec_err = txn_info->exec_err;
+  txn_executed->exec_err_idx = txn_info->exec_err_idx;
   txn_executed->max_compute_units = txn_info->max_compute_units;
   txn_executed->transaction_fee = txn_info->transaction_fee;
   txn_executed->priority_fee = txn_info->priority_fee;
@@ -4287,6 +4291,10 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
       txn_info->tick_commit_end        = msg->txn_exec->tick_commit_end;
 
       txn_info->compute_units_consumed = msg->txn_exec->compute_units_consumed;
+      txn_info->receipt_units          = msg->txn_exec->receipt_units;
+      txn_info->custom_err             = msg->txn_exec->custom_err;
+      txn_info->exec_err               = msg->txn_exec->exec_err;
+      txn_info->exec_err_idx           = msg->txn_exec->exec_err_idx;
       txn_info->max_compute_units      = max_compute_units;
       txn_info->transaction_fee        = msg->txn_exec->transaction_fee;
       txn_info->priority_fee           = msg->txn_exec->priority_fee;

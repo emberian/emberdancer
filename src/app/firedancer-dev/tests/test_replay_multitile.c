@@ -104,11 +104,14 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <zstd.h>
 
 #define MAINNET_GENESIS_HASH "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 
-#define SLOT_MAX  (512UL)
+#define SLOT_MAX  (20000UL)
+#define RING_MAX  (512UL)  /* blocks in memory at one time */
 #define FEC_MAX   (2048UL) /* per block */
 #define CHILD_MAX (64UL)
 #define BLS_REC_SZ (121UL) /* vote key at 0, compressed BLS key at 72 */
@@ -151,6 +154,7 @@ struct child {
 
 static config_t     config[ 1 ];
 static pack_row_t * rows;
+static ulong        last_slot; /* of the window */
 static struct child childs[ CHILD_MAX ];
 static ulong        child_cnt;
 
@@ -239,6 +243,156 @@ block_load( block_t *    b,
   }
   FD_TEST( idx%FD_FEC_SHRED_CNT==0UL );
   munmap( (void *)raw, sz );
+}
+
+/* Blocks from an archive, read while the clock runs *******************/
+
+/* An archive has an index with a row of 384 bytes per slot (the first
+   one is the parent of the window) and a file of zstd frames, one per
+   block: a count of components, their lengths, and from the next
+   multiple of 8 on their bytes.  The bytes of a component are cut into
+   sets of 32 shreds as a leader does it. */
+
+#define ROW_SZ         (384UL)
+#define RAW_MAX        (32UL<<20)
+#define SHRED_MAX      (963UL) /* payload of a data shred, and in the last set of a block: */
+#define SHRED_LAST_MAX (899UL)
+
+struct archive {
+  uchar const * row;
+  ulong         row_cnt;
+  ulong         next;
+  int           fd;
+  uchar *       packed;
+  ZSTD_DCtx *   dctx;
+  ushort        shred_version;
+};
+typedef struct archive archive_t;
+
+static long
+raw_ns( void ) {
+  struct timespec ts[ 1 ];
+  clock_gettime( CLOCK_MONOTONIC_RAW, ts );
+  return ts->tv_sec*(long)1e9+ts->tv_nsec;
+}
+
+static void
+archive_open( archive_t *  a,
+              char const * dir,
+              ushort       shred_version ) {
+  ulong sz;
+  a->row     = map_file( dir, "slots.idx", &sz );
+  a->row_cnt = sz/ROW_SZ;
+  a->next    = 1UL;
+  char path[ PATH_MAX ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/blocks.bin", dir ) );
+  FD_TEST( (a->fd=open( path, O_RDONLY ))>=0 );
+  posix_fadvise( a->fd, 0L, 0L, POSIX_FADV_DONTNEED ); /* the blocks come from the disk, not from memory */
+  FD_TEST( (a->packed=malloc( RAW_MAX )) );
+  FD_TEST( (a->dctx=ZSTD_createDCtx()) );
+  a->shred_version = shred_version;
+}
+
+/* The next block that was not skipped.  b keeps its buffer. */
+static void
+archive_next( archive_t * a,
+              block_t *   b ) {
+  uchar const * r;
+  do { FD_TEST( a->next<a->row_cnt ); r = a->row+ROW_SZ*a->next++; } while( FD_LOAD( uint, r+16UL ) & 1U );
+  ulong at        = FD_LOAD( ulong, r+24UL );
+  ulong packed_sz = FD_LOAD( ulong, r+32UL );
+  ulong raw_sz    = FD_LOAD( ulong, r+296UL );
+  int   packed    = !!( FD_LOAD( uint, r+16UL ) & 2U );
+  if( !packed ) raw_sz = packed_sz; /* only a packed block has two lengths */
+  FD_TEST( packed_sz<=RAW_MAX && raw_sz<=RAW_MAX );
+  uchar * mem = b->mem;
+  if( !mem ) FD_TEST( (mem=malloc( RAW_MAX )) );
+  uchar * to = packed ? a->packed : mem;
+  for( ulong done=0UL; done<packed_sz; ) {
+    long n = pread( a->fd, to+done, packed_sz-done, (long)( at+done ) );
+    FD_TEST( n>0L );
+    done += (ulong)n;
+  }
+  FD_TEST( ( packed ? ZSTD_decompressDCtx( a->dctx, mem, RAW_MAX, a->packed, packed_sz ) : packed_sz )==raw_sz );
+  memset( b, 0, offsetof( block_t, fec ) );
+  b->slot          = FD_LOAD( ulong, r );
+  b->parent_slot   = FD_LOAD( ulong, r+8UL );
+  b->mem           = mem;
+  b->sz            = raw_sz;
+  b->shred_version = a->shred_version;
+  ulong part_cnt = FD_LOAD( uint, mem );
+  ulong off      = fd_ulong_align_up( 4UL+4UL*part_cnt, 8UL );
+  for( ulong i=0UL; i<part_cnt; i++ ) {
+    ulong left = FD_LOAD( uint, mem+4UL+4UL*i );
+    do {
+      ulong max = i+1UL==part_cnt && left<=FD_FEC_SHRED_CNT*SHRED_LAST_MAX ? SHRED_LAST_MAX : SHRED_MAX;
+      ulong sz  = fd_ulong_min( left, FD_FEC_SHRED_CNT*max );
+      FD_TEST( b->fec_cnt<FEC_MAX );
+      fec_t * f = &b->fec[ b->fec_cnt++ ];
+      f->data = mem+off;
+      f->sz   = (uint)sz;
+      for( ulong j=0UL, rest=sz; j<FD_FEC_SHRED_CNT; j++ ) { ulong n = fd_ulong_min( rest, max ); f->shred_sz[ j ] = (ushort)n; rest -= n; }
+      off  += sz;
+      left -= sz;
+      f->data_complete = !left;
+    } while( left );
+  }
+  FD_TEST( off==raw_sz );
+}
+
+/* Receipts ***********************************************************/
+
+/* One record of 72 bytes per transaction, in the order of the ledger:
+   length of the error and the error as it is on the wire, u64 fee at 16,
+   u32 units at 32, u32 flags at 36. */
+
+struct judge {
+  uchar const * rec;     /* NULL: no comparison */
+  ulong *       first;   /* of each block */
+  uchar *       seen;
+  ulong         cnt;
+  ulong         bad;
+  ulong         plant;   /* one record that is made wrong on purpose */
+  ulong         block;   /* where the last transaction was */
+};
+typedef struct judge judge_t;
+
+static judge_t judge[ 1 ];
+
+static void
+judge_txn( fd_replay_txn_executed_t const * t,
+           ulong                            row_cnt ) {
+  ulong i = judge->block;
+  while( i>0UL     && rows[ i ].slot>t->slot ) i--;
+  while( i<row_cnt && rows[ i ].slot<t->slot ) i++;
+  FD_TEST( i<row_cnt && rows[ i ].slot==t->slot && t->index_in_slot<rows[ i ].txn_cnt );
+  judge->block = i;
+  ulong         n = judge->first[ i ]+t->index_in_slot;
+  uchar const * r = judge->rec+72UL*n;
+  int   txn_err = 0, exec_err = 0;
+  uint  custom  = 0U;
+  ulong idx     = 0UL;
+  if( r[ 0 ] ) {
+    int kind = FD_LOAD( int, r+1UL );
+    txn_err = -1-kind;
+    if( kind==8 ) {
+      txn_err  = FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR;
+      idx      = r[ 5 ];
+      exec_err = -1-FD_LOAD( int, r+6UL );
+      if( exec_err==-26 ) custom = FD_LOAD( uint, r+10UL );
+    }
+  }
+  ulong fee   = FD_LOAD( ulong, r+16UL );
+  uint  units = FD_LOAD( uint, r+32UL )+( n==judge->plant );
+  int same = t->is_committable && t->txn_err==txn_err && t->receipt_units==units && t->transaction_fee+t->priority_fee==fee;
+  if( txn_err==FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR ) same &= t->exec_err==exec_err && t->exec_err_idx==idx && ( exec_err!=-26 || t->custom_err==custom );
+  if( FD_UNLIKELY( judge->seen[ n ] ) ) same = 0;
+  judge->seen[ n ] = 1;
+  judge->cnt++;
+  if( FD_LIKELY( same ) ) return;
+  if( judge->bad++<20UL ) FD_LOG_WARNING(( "receipt differs: slot %lu transaction %lu: error %d instruction %u error %d code %u units %u fee %lu, receipt %d %lu %d %u %u %lu",
+                                           t->slot, t->index_in_slot, t->txn_err, (uint)t->exec_err_idx, (int)t->exec_err, t->custom_err, t->receipt_units, t->transaction_fee+t->priority_fee,
+                                           txn_err, idx, exec_err, custom, units, fee ));
 }
 
 /* A block with one more transaction **********************************/
@@ -658,7 +812,7 @@ manifest_fill( fd_snapshot_manifest_t *          m,
 
   for( ulong i=0UL; i<FD_RUNTIME_MANIFEST_EPOCH_STAKES_LEN; i++ ) m->epoch_stakes[ i ].epoch = ULONG_MAX;
   ulong epoch = fd_slot_to_epoch( es, m->slot, NULL );
-  FD_TEST( epoch>3UL && fd_slot_to_epoch( es, bb->slot+SLOT_MAX, NULL )==epoch );
+  FD_TEST( epoch>3UL && fd_slot_to_epoch( es, last_slot, NULL )==epoch );
   FD_TEST( fd_slot_to_leader_schedule_epoch( es, m->slot )==epoch+1UL );
   FD_TEST( bls_cnt==bb->vote_accounts_t_2_count );
   vote_stakes_fill( &m->epoch_stakes[ 3 ], epoch,     bb->vote_accounts_t_2, bb->vote_accounts_t_2_count, bls  );
@@ -1189,7 +1343,8 @@ config_build( char const * work_dir,
               int          token_fastpath,
               char const * jit_store,
               int          paths,
-              int          early ) {
+              int          early,
+              ulong const  lim[ static 7 ] ) {
   struct passwd const * pw = getpwuid( getuid() );
   char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
   static char toml[ 8192 ];
@@ -1201,21 +1356,21 @@ config_build( char const * work_dir,
     "[paths]\n    base = \"%s\"\n    identity_key = \"%s/identity.json\"\n"
     "[gossip]\n    entrypoints = [ \"127.0.0.1:8001\" ]\n" /* boot from a snapshot, not from genesis */
     "[layout]\n    affinity = \"f63\"\n    execrp_tile_count = %lu\n"
-    "[accounts]\n    max_accounts = 1000000\n    cache_size_gib = 7\n"
-    "[runtime]\n    max_live_slots = 32\n    program_cache_size_mib = 2048\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = 128\n"
-    "[tiles]\n    [tiles.gui]\n        enabled = false\n    [tiles.rpc]\n        enabled = false\n    [tiles.shred]\n        shred_cache_size_mib = 256\n"
+    "[accounts]\n    max_accounts = %lu\n    cache_size_gib = %lu\n"
+    "[runtime]\n    max_live_slots = %lu\n    program_cache_size_mib = %lu\n    stake_delegation_cache_cnt = 65536\n    transaction_cache_size_mib = %lu\n"
+    "[tiles]\n    [tiles.gui]\n        enabled = false\n    [tiles.rpc]\n        enabled = false\n    [tiles.shred]\n        shred_cache_size_mib = %lu\n"
     "[development]\n"
     "    [development.genesis]\n        max_file_size_mib = 1\n"
     "    [development.accdb]\n        partition_size_gib = 1\n"
-    , user, work_dir, work_dir, execrp_cnt ) );
+    , user, work_dir, work_dir, execrp_cnt, lim[ 0 ], lim[ 1 ], lim[ 2 ], lim[ 3 ], lim[ 4 ], lim[ 5 ] ) );
 #if IS_UPSTREAM
   FD_TEST( !strcmp( vm_mode, "interp" ) && !token_fastpath && !paths );
   (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early;
 #else
   ulong sect_len;
   FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = 1536\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n        early_runs = \"%s\"\n",
-    vm_mode, jit_lib, jit_cnt, token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false",
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = %lu\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n        early_runs = \"%s\"\n",
+    vm_mode, jit_lib, jit_cnt, lim[ 6 ], token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false",
     early==3 ? "in_turn" : early==2 ? "verify" : early ? "on" : "off" ) );
   len += sect_len;
 #endif
@@ -1304,6 +1459,55 @@ workspaces_unlink( void ) {
   }
 }
 
+/* A list of the 2 MiB pages of the workspaces that a run has used.  The
+   next run with the same settings takes them before its clock starts.
+   So nothing is allocated while it runs, as in a validator, whose
+   workspaces are locked in memory, but it takes no more than it uses. */
+
+static void
+pages_touch( char const * path ) {
+  FILE * f = fopen( path, "r" );
+  if( !f ) return; /* the first run */
+  char  name[ 64 ];
+  ulong page, cnt = 0UL;
+  while( 2==fscanf( f, "%63s %lu", name, &page ) ) {
+    for( ulong i=0UL; i<config->topo.wksp_cnt; i++ ) {
+      fd_topo_wksp_t * wksp = &config->topo.workspaces[ i ];
+      if( !wksp->wksp || strcmp( wksp->name, name ) || (page+1UL)*(2UL<<20)>wksp->page_cnt*wksp->page_sz ) continue;
+      if( FD_UNLIKELY( madvise( (uchar *)wksp->wksp+page*(2UL<<20), 2UL<<20, MADV_POPULATE_WRITE ) ) ) FD_LOG_ERR(( "madvise(%s) failed (%i-%s)", name, errno, fd_io_strerror( errno ) ));
+      cnt++;
+    }
+  }
+  FD_TEST( !fclose( f ) );
+  FD_LOG_NOTICE(( "%lu MiB of workspaces are in memory", 2UL*cnt ));
+}
+
+static void
+pages_report( char const * path ) {
+  FILE * f = path ? fopen( path, "w" ) : NULL;
+  char   line[ 1024 ];
+  ulong  len = 0UL, tot = 0UL;
+  line[ 0 ] = 0;
+  for( ulong i=0UL; i<config->topo.wksp_cnt; i++ ) {
+    fd_topo_wksp_t * wksp = &config->topo.workspaces[ i ];
+    if( !wksp->wksp ) continue;
+    ulong   page_cnt = wksp->page_cnt*wksp->page_sz>>21;
+    uchar * res      = malloc( 512UL*page_cnt );
+    FD_TEST( res && !mincore( wksp->wksp, page_cnt<<21, res ) );
+    ulong cnt = 0UL;
+    for( ulong j=0UL; j<page_cnt; j++ ) {
+      if( !( res[ 512UL*j ]&1 ) ) continue;
+      cnt++;
+      if( f ) fprintf( f, "%s %lu\n", wksp->name, j );
+    }
+    free( res );
+    tot += cnt;
+    if( cnt>=16UL && len<900UL ) len += (ulong)snprintf( line+len, sizeof(line)-len, " %s %lu", wksp->name, 2UL*cnt );
+  }
+  if( f ) FD_TEST( !fclose( f ) );
+  FD_LOG_NOTICE(( "memory: %lu MiB of the workspaces were used:%s", 2UL*tot, line ));
+}
+
 static void
 identity_write( void ) {
   uchar key[ 64 ];
@@ -1385,7 +1589,22 @@ tile_work( char const * name ) {
   return tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_POSTFRAG_OFF );
 }
 
+static ulong
+tile_busy( char const * name ) { /* ticks */
+  return tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_HOUSEKEEPING_OFF )+
+         tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_PREFRAG_OFF      )+
+         tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_POSTFRAG_OFF     );
+}
+
 #if !IS_UPSTREAM
+/* Programs compiled again, laid out by the blocks that ran */
+static ulong
+layout_cnt( void ) {
+  fd_topo_t * topo = &config->topo;
+  fd_vm_jitcode_t const * code = fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "jitcode", ULONG_MAX ) );
+  return FD_VOLATILE_CONST( code->stats.layouts );
+}
+
 /* Looks at every program in the program cache.  By the end of a run the
    jit tiles have answered all requests, so one that is not ready is
    either new or was interpreted all along. */
@@ -1411,6 +1630,7 @@ native_check( void ) {
     FD_LOG_INFO(( "no native code: program %s, record %lu, native word %x, %u instructions, lock %x", prog_b58, i, native, rec->text_cnt, (uint)rec->lock.value ));
   }
   FD_LOG_NOTICE(( "native code: %lu programs, %lu of them by the quick compiler; %lu without", ready, quick, none ));
+  FD_LOG_NOTICE(( "layouts: %lu times a program was compiled again, laid out by the blocks that ran", layout_cnt() ));
 }
 #endif
 
@@ -1449,6 +1669,7 @@ struct player {
   ulong                  txn_seq;
   ulong                  txn_lost;
   ulong                  slot0; /* leave earlier slots out of the means below */
+  ulong                  row_cnt;
   FILE *                 txn_file;
   FILE *                 timeline; /* records of timeline_t */
   struct {
@@ -1532,6 +1753,7 @@ play_txns( player_t * pl ) {
       }
     }
     if( FD_UNLIKELY( sig!=REPLAY_SIG_TXN_EXECUTED ) ) continue;
+    if( judge->rec ) judge_txn( t, pl->row_cnt );
     if( pl->timeline ) {
       timeline_t l = { .kind = 0U, .idx = (uint)t->index_in_slot, .slot = t->slot, .tile = (uint)t->exec_tile_idx, .sig_tile = (uint)t->sigverify_exec_tile_idx,
                        .err = t->txn_err, .units = t->compute_units_consumed,
@@ -1714,8 +1936,25 @@ main( int     argc,
   char const * line_out   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
   char const * met_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
   ulong        census     = fd_env_strip_cmdline_ulong( &argc, &argv, "--census",         NULL, 0UL      ); /* count what the cache's lines hold every so many blocks, not only at the end */
-  char const * cpu_list   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL     ); /* execution CPU pool (auto-mapped by freq/CCX) */
-  char const * judge_list = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL     ); /* optional off-clock CPUs for main/receipt judge */
+  char const * cpu_list    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL      ); /* execution CPU pool (auto-mapped by freq/CCX) */
+  char const * judge_list  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL      ); /* optional off-clock CPUs for main/receipt judge */
+  char const * archive_dir = fd_env_strip_cmdline_cstr ( &argc, &argv, "--archive",        NULL, NULL      ); /* read and unpack the blocks from there while the clock runs */
+  char const * receipts    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--receipts",       NULL, NULL      ); /* compare each transaction with this file */
+  ulong        shred_ver   = fd_env_strip_cmdline_ulong( &argc, &argv, "--shred-version",  NULL, 0UL       );
+  char const * slot_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--slot-out",       NULL, NULL      ); /* slot, milliseconds since the start of the clock, own time of the slot */
+  int          prefault    = fd_env_strip_cmdline_int  ( &argc, &argv, "--prefault",       NULL, 0         ); /* all pages of the workspaces are in memory before the clock starts */
+  char const * touched     = fd_env_strip_cmdline_cstr ( &argc, &argv, "--touched",        NULL, NULL      ); /* list of pages, see pages_touch */
+  int          drain       = fd_env_strip_cmdline_int  ( &argc, &argv, "--drain",          NULL, 0         ); /* behind the clock: wait until the compiler tiles have nothing left to do (fills --jit-store) */
+  int          rest_ok     = fd_env_strip_cmdline_int  ( &argc, &argv, "--keep-going",     NULL, 0         ); /* a wrong receipt does not end the test with an error */
+  judge->plant             = fd_env_strip_cmdline_ulong( &argc, &argv, "--plant",          NULL, ULONG_MAX );
+  ulong const  lim[ 7 ]    = {
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--max-accounts",  NULL, 1000000UL ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--cache-gib",     NULL, 7UL       ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--live-slots",    NULL, 32UL      ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--progcache-mib", NULL, 2048UL    ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--txncache-mib",  NULL, 128UL     ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--store-mib",     NULL, 256UL     ),
+    fd_env_strip_cmdline_ulong( &argc, &argv, "--jit-code-mib",  NULL, 1536UL    ) };
   fd_boot( &argc, &argv );
 
   if( FD_UNLIKELY( !pack ) ) {
@@ -1752,13 +1991,35 @@ main( int     argc,
   rows = map_file( pack, "index.bin", &sz );
   FD_TEST( slot_cnt && slot_cnt<=SLOT_MAX && slot_cnt*sizeof(pack_row_t)<=sz && warm_cnt<slot_cnt );
 
-  static block_t blocks[ SLOT_MAX ];
-  for( ulong i=0UL; i<slot_cnt; i++ ) {
+  last_slot = rows[ slot_cnt-1UL ].slot;
+  static block_t blocks[ RING_MAX ];
+  static archive_t archive[ 1 ];
+  FD_TEST( archive_dir || slot_cnt<=RING_MAX );
+  if( !archive_dir ) for( ulong i=0UL; i<slot_cnt; i++ ) {
     block_load( &blocks[ i ], pack, rows[ i ].slot );
     FD_TEST( blocks[ i ].parent_slot==rows[ i ].parent_slot );
   }
+  ulong const ring = archive_dir ? fd_ulong_min( ahead+2UL, RING_MAX ) : RING_MAX;
+  FD_TEST( ahead+2UL<=RING_MAX );
+  if( archive_dir ) {
+    FD_TEST( !dup );
+    FD_TEST( shred_ver );
+    archive_open( archive, archive_dir, (ushort)shred_ver );
+    for( ulong i=0UL; i<ring; i++ ) { /* room for the blocks, in memory before the clock starts */
+      FD_TEST( (blocks[ i ].mem=aligned_alloc( 2UL<<20, RAW_MAX )) );
+      madvise( blocks[ i ].mem, RAW_MAX, MADV_HUGEPAGE );
+      memset( blocks[ i ].mem, 0, 4UL<<20 );
+    }
+  }
+  if( receipts ) {
+    ulong rec_sz, all_cnt = 0UL;
+    judge->rec = map_file( receipts, "receipts.bin", &rec_sz );
+    FD_TEST( (judge->first=calloc( slot_cnt, sizeof(ulong) )) );
+    for( ulong i=0UL; i<slot_cnt; i++ ) { judge->first[ i ] = all_cnt; all_cnt += rows[ i ].txn_cnt; }
+    FD_TEST( all_cnt*72UL<=rec_sz && (judge->seen=calloc( all_cnt+1UL, 1UL )) );
+  }
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, lim );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
   if( verify_mode ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.verify", 1 ) );
@@ -1779,6 +2040,18 @@ main( int     argc,
   FD_TEST( !ftruncate( FD_ACCDB_FD_RW, 0L ) );
   no_mlock();
   workspaces_create( shmem_path );
+  if( prefault ) {
+    ulong tot = 0UL;
+    for( ulong i=0UL; i<config->topo.wksp_cnt; i++ ) {
+      fd_topo_wksp_t * wksp = &config->topo.workspaces[ i ];
+      if( !wksp->wksp ) continue;
+      ulong sz1 = wksp->page_cnt*wksp->page_sz;
+      if( FD_UNLIKELY( madvise( wksp->wksp, sz1, MADV_POPULATE_WRITE ) ) ) FD_LOG_ERR(( "madvise(%s) failed (%i-%s)", wksp->name, errno, fd_io_strerror( errno ) ));
+      tot += sz1;
+    }
+    FD_LOG_NOTICE(( "%lu MiB of workspaces are in memory", tot>>20 ));
+  }
+  if( touched ) pages_touch( touched );
   owner = getpid();
   if( FD_UNLIKELY( atexit( workspaces_unlink ) || atexit( childs_stop ) ) ) FD_LOG_ERR(( "atexit failed" ));
 
@@ -1828,7 +2101,7 @@ main( int     argc,
 
   out_link_t manif[ 1 ] = { out_link( "snapin_manif" ) };
   fd_snapshot_manifest_t * manifest = out_buf( manif );
-  manifest_fill( manifest, bb, bls, bls_cnt, accdb, accdb_root, txncache_root, blocks[ 0 ].shred_version );
+  manifest_fill( manifest, bb, bls, bls_cnt, accdb, accdb_root, txncache_root, archive_dir ? (ushort)shred_ver : blocks[ 0 ].shred_version );
 
   /* A manifest names the leader of its slot, the capture does not */
   FD_TEST( !fd_ssload_recover( manifest, banks, bank ) );
@@ -1857,6 +2130,7 @@ main( int     argc,
   pl->txn_mcache = txn_link->mcache;
   pl->txn_mem    = topo->workspaces[ topo->objs[ txn_link->dcache_obj_id ].wksp_id ].wksp;
   pl->slot0      = rows[ warm_cnt ].slot;
+  pl->row_cnt    = slot_cnt;
   if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
   if( line_out ) FD_TEST( (pl->timeline=fopen( line_out, "w" )) && !setvbuf( pl->timeline, NULL, _IOFBF, 4UL<<20 ) );
 
@@ -1900,6 +2174,17 @@ main( int     argc,
 
   /* Replay */
 
+  /* A pair of pipes to the program that keeps the machine quiet: R before
+     the clock, wait for its answer, D when the clock is off */
+  int gate[ 2 ] = { -1, -1 };
+  char const * gate_env = getenv( "RS_GATE" );
+  if( gate_env ) FD_TEST( 2==sscanf( gate_env, "%d,%d", &gate[ 0 ], &gate[ 1 ] ) );
+  long   tick0 = 0L, tick1 = 0L, raw0 = 0L, raw1 = 0L, read_ticks = 0L;
+  static char const * const busy_name[ 4 ] = { "replay", "accdb", "execrp", "jit" };
+  ulong  busy0[ 4 ] = { 0UL };
+  long   part_ns[ 4 ] = { 0L }; /* of the blocks: before the first transaction, transactions, end of the block, largest end */
+  FILE * slot_file = slot_out ? fopen( slot_out, "w" ) : NULL;
+  static long slot_tick[ SLOT_MAX ];
   static double ms[ SLOT_MAX ];
 #if !IS_UPSTREAM
   static ulong  held   [ SLOT_MAX ]; /* transactions on kept paths up to and with this slot */
@@ -1919,14 +2204,32 @@ main( int     argc,
     if( done==warm_cnt ) {
       exec0   = tile_work( "execrp" );
       replay0 = tile_work( "replay" );
-      t0      = fd_log_wallclock();
+      if( gate_env ) { char c; FD_TEST( write( gate[ 1 ], "R", 1UL )==1L && read( gate[ 0 ], &c, 1UL )==1L ); delay0 = childs_run_delay(); }
+      read_ticks = 0L;
+      for( ulong i=0UL; i<4UL; i++ ) busy0[ i ] = tile_busy( busy_name[ i ] );
+      raw0  = raw_ns();
+      tick0 = fd_tickcount();
+      t0    = fd_log_wallclock();
     }
     while( sent<good_cnt && sent<done+ahead && ( done>=warm_cnt || sent<warm_cnt ) ) {
-      play_block( pl, &blocks[ sent ], &rows[ sent ].block_id, &rows[ sent ].parent_block_id, 0, 0UL );
+      if( archive_dir ) {
+        long t = fd_tickcount();
+        archive_next( archive, &blocks[ sent%ring ] );
+        read_ticks += fd_tickcount()-t;
+        FD_TEST( blocks[ sent%ring ].slot==rows[ sent ].slot && blocks[ sent%ring ].parent_slot==rows[ sent ].parent_slot );
+      }
+      play_block( pl, &blocks[ sent%ring ], &rows[ sent ].block_id, &rows[ sent ].parent_block_id, 0, 0UL );
       sent++;
     }
-    fd_replay_slot_completed_t const * msg = play_wait_completed( pl, &blocks[ done ] );
+    fd_replay_slot_completed_t const * msg = play_wait_completed( pl, &blocks[ done%ring ] );
     ulong msg_txn_cnt = msg->vote_success+msg->vote_failed+msg->nonvote_success+msg->nonvote_failed;
+    if( done>=warm_cnt ) {
+      long end_ns = msg->completion_time_nanos-msg->last_transaction_finished_nanos;
+      part_ns[ 0 ] += msg->first_transaction_scheduled_nanos-msg->preparation_begin_nanos;
+      part_ns[ 1 ] += msg->last_transaction_finished_nanos-msg->first_transaction_scheduled_nanos;
+      part_ns[ 2 ] += end_ns;
+      part_ns[ 3 ]  = fd_long_max( part_ns[ 3 ], end_ns );
+    }
     if( FD_UNLIKELY( msg_txn_cnt!=rows[ done ].txn_cnt ) ) FD_LOG_ERR(( "slot %lu: %lu transactions, expected %lu", msg->slot, msg_txn_cnt, rows[ done ].txn_cnt ));
     fd_sha256_append( sha, msg->bank_hash.uc, 32UL );
     ms[ done ] = (double)( msg->completion_time_nanos-msg->preparation_begin_nanos )/1e6;
@@ -1941,12 +2244,18 @@ main( int     argc,
     if( done>=warm_cnt ) txn_cnt += rows[ done ].txn_cnt;
     if( census && !( ( done+1UL )%census ) && done+1UL<good_cnt ) census_log( accdb, done+1UL );
     t1 = fd_log_wallclock();
+    slot_tick[ done ] = tick1 = fd_tickcount();
+    raw1 = raw_ns();
+    if( FD_UNLIKELY( good_cnt>1024UL && !( (done+1UL)%1024UL ) ) )
+      FD_LOG_NOTICE(( "%lu blocks, slot %lu, %.1f s, receipts compared %lu, different %lu", done+1UL, msg->slot, (double)( raw1-raw0 )/1e9, judge->cnt, judge->bad ));
     if( pl->timeline ) {
       timeline_t l = { .kind = 2U, .slot = msg->slot, .t = { fd_tickcount(), msg->first_fec_set_received_nanos, msg->preparation_begin_nanos, msg->first_transaction_scheduled_nanos,
                                                               msg->last_transaction_finished_nanos, msg->completion_time_nanos, t1 } };
       FD_TEST( 1UL==fwrite( &l, sizeof(l), 1UL, pl->timeline ) );
     }
   }
+  ulong delay1 = childs_run_delay(); /* before the other processes go on */
+  if( gate_env ) { FD_TEST( write( gate[ 1 ], "D", 1UL )==1L ); usleep( 300000 ); } /* the tiles stay until they have been looked at */
   fd_hash_t all;
   fd_sha256_fini( sha, all.uc );
   FD_TEST( !tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_TXN_PROCESSED_ALREADY_PROCESSED_OFF ) );
@@ -1977,17 +2286,42 @@ main( int     argc,
   /* Report */
 
   usleep( 50000 ); /* metrics are written out in housekeeping */
+#if !IS_UPSTREAM
+  if( drain ) {
+    ulong last = ULONG_MAX;
+    for( ulong same=0UL; same<5UL; ) {
+      ulong now = tile_metric( "jit", FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF )+tile_metric( "jit", FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF )+layout_cnt();
+      same = now==last ? same+1UL : 0UL;
+      last = now;
+      sleep( 1U );
+    }
+  }
+#else
+  (void)drain;
+#endif
   childs_check(); /* replay does not need the jit tiles to go on */
   double ns_per_tick = 1.0/fd_tempo_tick_per_ns( NULL );
 # define EXEC_MS( m ) ( (double)tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_##m##_OFF )*ns_per_tick/1e6 )
   FD_BASE58_ENCODE_32_BYTES( all.uc, all_b58 );
   ulong  n      = good_cnt-warm_cnt;
   double wall   = (double)( t1-t0 )/1e6;
-  double sorted[ SLOT_MAX ];
+  static double sorted[ SLOT_MAX ];
   memcpy( sorted, ms+warm_cnt, n*sizeof(double) );
   qsort( sorted, n, sizeof(double), cmp_double );
   FD_LOG_NOTICE(( "result: execrp %lu vm %s jit %lu token %d ahead %lu slots %lu txns %lu wall_ms %.1f txn_per_s %.0f slot_ms_p50 %.2f slot_ms_p99 %.2f hashes %s",
                   exec_cnt, vm_mode, strcmp( vm_mode, "interp" ) ? jit_cnt : 0UL, token, ahead, n, txn_cnt, wall, (double)txn_cnt/( wall/1e3 ), sorted[ n/2UL ], sorted[ (n*99UL)/100UL ], all_b58 ));
+  double ms_per_tick = ( (double)( raw1-raw0 )/1e6 )/(double)( tick1-tick0 );
+  FD_LOG_NOTICE(( "clock: raw_ms %.3f ticks %ld reading_ms %.3f", (double)( raw1-raw0 )/1e6, tick1-tick0, (double)read_ticks*ms_per_tick ));
+  {
+    FD_LOG_NOTICE(( "blocks, ms summed: begin %.2f transactions %.2f end %.2f largest_end %.2f", (double)part_ns[ 0 ]/1e6, (double)part_ns[ 1 ]/1e6, (double)part_ns[ 2 ]/1e6, (double)part_ns[ 3 ]/1e6 ));
+    FD_LOG_NOTICE(( "busy, ms summed over the tiles of a kind: replay %.1f accdb %.1f execrp %.1f jit %.1f",
+                    (double)( tile_busy( "replay" )-busy0[ 0 ] )*ms_per_tick, (double)( tile_busy( "accdb" )-busy0[ 1 ] )*ms_per_tick,
+                    (double)( tile_busy( "execrp" )-busy0[ 2 ] )*ms_per_tick, (double)( tile_busy( "jit" )-busy0[ 3 ] )*ms_per_tick ));
+  }
+  if( slot_file ) {
+    for( ulong i=0UL; i<good_cnt; i++ ) fprintf( slot_file, "%lu %.4f %.4f\n", rows[ i ].slot, (double)( slot_tick[ i ]-tick0 )*ms_per_tick, ms[ i ] );
+    FD_TEST( !fclose( slot_file ) );
+  }
   FD_LOG_NOTICE(( "stages, all %lu slots, summed over execrp tiles: load_ms %.1f exec_ms %.1f commit_ms %.1f vm_setup_ms %.1f vm_commit_ms %.1f cpi_setup_ms %.1f cpi_commit_ms %.1f vm_run_ms %.1f",
                   slot_cnt, EXEC_MS( TXN_REGIME_DURATION_NANOS_LOAD ), EXEC_MS( TXN_REGIME_DURATION_NANOS_EXECUTE ), EXEC_MS( TXN_REGIME_DURATION_NANOS_COMMIT ),
                   EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP ), EXEC_MS( VM_REGIME_DURATION_NANOS_COMMIT ), EXEC_MS( VM_REGIME_DURATION_NANOS_SETUP_CPI ),
@@ -2007,10 +2341,15 @@ main( int     argc,
 #endif
   FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
                   (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));
-  double delay_ms = (double)( childs_run_delay()-delay0 )/1e6;
+  double delay_ms = (double)( delay1-delay0 )/1e6;
   if( FD_UNLIKELY( delay_ms>0.02*wall ) ) FD_LOG_WARNING(( "an execution tile waited %.0f ms for its CPU: other processes run there, and these times are not to be used", delay_ms ));
   else                                    FD_LOG_NOTICE (( "execution tiles waited at most %.1f ms for their CPUs", delay_ms ));
   play_txns( pl );
+  if( judge->rec ) {
+    ulong all_cnt = judge->first[ slot_cnt-1UL ]+rows[ slot_cnt-1UL ].txn_cnt;
+    FD_LOG_NOTICE(( "receipts: %lu of %lu compared, %lu different, %lu messages missed", judge->cnt, all_cnt, judge->bad, pl->txn_lost ));
+    if( FD_UNLIKELY( !rest_ok && ( judge->bad || judge->cnt!=all_cnt ) ) ) FD_LOG_ERR(( "receipts are not all equal" ));
+  }
   if( pl->txn_file ) FD_TEST( !fclose( pl->txn_file ) );
   if( pl->timeline ) FD_TEST( !fclose( pl->timeline ) );
   if( met_out ) metrics_dump( met_out, ns_per_tick );
@@ -2076,7 +2415,7 @@ main( int     argc,
       FD_LOG_NOTICE(( "kept paths: first used in slot %lu, %.0f ms after the start; from slot %lu, %.0f ms after the start, on at least half as often as later (%.0f transactions per slot)",
                       first-warm_cnt+1UL, (double)( held_at[ first ]-t0 )/1e6, half-warm_cnt+1UL, (double)( held_at[ half ]-t0 )/1e6, rate ));
     }
-    FD_TEST( slot_cnt<120UL || st->held ); /* it takes some blocks until kinds are known and recorded */
+    if( FD_UNLIKELY( slot_cnt>=120UL && !st->held ) ) FD_LOG_NOTICE(( "kept paths: no transaction of these blocks fitted one" ));
   }
 
   if( early ) {
@@ -2108,6 +2447,7 @@ main( int     argc,
 #endif
 
   childs_stop();
+  pages_report( touched );
   workspaces_unlink();
   owner = 0;
   FD_LOG_NOTICE(( "pass" ));

@@ -184,6 +184,11 @@ struct fd_execrp_txn_exec_done_msg {
      succeeded. */
   uchar alt_writable_cnt;
 
+  /* As in a receipt: instruction error, its place and its own code */
+  uchar exec_err_idx;
+  short exec_err;
+  uint  custom_err;
+
   /* LONG_MAX if stage was not reached */
   long tick_load_start;
   long tick_check_start;
@@ -192,6 +197,7 @@ struct fd_execrp_txn_exec_done_msg {
   long tick_commit_end;
 
   uint  compute_units_consumed; /* possibly zero if is_committable is zero */
+  uint  receipt_units;
   ulong transaction_fee;
   ulong priority_fee;
   ulong tips;

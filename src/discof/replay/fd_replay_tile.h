@@ -262,6 +262,10 @@ struct fd_replay_txn_executed {
   ulong exec_tile_idx;
   ulong sigverify_exec_tile_idx;
   uint  compute_units_consumed; /* possibly zero if is_committable is zero */
+  uint  receipt_units;
+  uint  custom_err;
+  short exec_err;
+  uchar exec_err_idx;
   ulong max_compute_units;
   ulong transaction_fee;
   ulong priority_fee;

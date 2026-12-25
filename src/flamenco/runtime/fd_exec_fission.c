@@ -111,6 +111,7 @@ typedef struct fission_arena fission_arena_t;
 struct fission_outcome {
   int   txn_err;
   int   exec_err;
+  uint  exec_err_idx;
   uint  custom_err;
   uchar is_noop;
   uchar has_nonce;
@@ -1200,6 +1201,7 @@ fission_execute( void *             user,
     *o = (fission_outcome_t){
       .txn_err       = err,
       .exec_err      = out->err.exec_err,
+      .exec_err_idx  = out->err.exec_err_idx,
       .custom_err    = err ? out->err.custom_err : 0U,
       .is_noop       = (uchar)!!out->err.is_noop,
       .has_nonce     = nonce_idx!=ULONG_MAX,
@@ -1386,6 +1388,10 @@ fission_settle_txn( fission_t *               f,
       .execution_fee = execution_fee,
       .priority_fee  = priority_fee,
       .tips          = full ? o->tips : 0UL,
+      .units         = units,
+      .exec_err      = o->exec_err,
+      .exec_err_idx  = o->exec_err_idx,
+      .custom_err    = o->custom_err,
     };
   }
   k->block_cost   += *_cost;

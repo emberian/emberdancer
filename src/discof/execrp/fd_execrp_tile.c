@@ -279,6 +279,10 @@ publish_chained_msg( fd_execrp_tile_t *                   ctx,
     .tick_commit_start      = r->tick_end,
     .tick_commit_end        = r->tick_end,
     .compute_units_consumed = r->cost,
+    .receipt_units          = (uint)r->units,
+    .exec_err_idx           = (uchar)r->exec_err_idx,
+    .exec_err               = (short)r->exec_err,
+    .custom_err             = r->custom_err,
     .transaction_fee        = r->execution_fee,
     .priority_fee           = r->priority_fee,
     .tips                   = r->tips,
@@ -315,6 +319,10 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
   msg->txn_exec->tick_commit_end        = fd_long_if( ctx->txn_out.details.commit_start_ticks==LONG_MAX, LONG_MAX, now );
 
   msg->txn_exec->compute_units_consumed = compute_units_consumed;
+  msg->txn_exec->receipt_units          = (uint)( ctx->txn_out.details.compute_budget.compute_unit_limit-ctx->txn_out.details.compute_budget.compute_meter );
+  msg->txn_exec->exec_err_idx           = (uchar)ctx->txn_out.err.exec_err_idx;
+  msg->txn_exec->exec_err               = (short)ctx->txn_out.err.exec_err;
+  msg->txn_exec->custom_err             = ctx->txn_out.err.custom_err;
   msg->txn_exec->transaction_fee        = ctx->txn_out.details.execution_fee;
   msg->txn_exec->priority_fee           = ctx->txn_out.details.priority_fee;
   msg->txn_exec->tips                   = ctx->txn_out.details.tips;
