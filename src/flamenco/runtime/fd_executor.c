@@ -1345,6 +1345,7 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
      Ask >= 1 immediately because zero vs non-zero lamports changes
      loaded_accounts_data_size by TRANSACTION_ACCOUNT_BASE_SIZE (64 B). */
   if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    fd_exec_payer_track_init( fd_exec_payer_tls, txn_out->accounts.cnt, txn_out->accounts.account );
     for( int pass=0; pass<2; pass++ ) {
       for( ulong i=1UL; i<txn_out->accounts.cnt; i++ ) {
         if( (!txn_out->accounts.is_writable[ i ]) != pass ) continue;
@@ -1666,6 +1667,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
      Ask >= 1 immediately because zero vs non-zero lamports changes
      loaded_accounts_data_size by TRANSACTION_ACCOUNT_BASE_SIZE (64 B). */
   if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    fd_exec_payer_track_init( fd_exec_payer_tls, txn_out->accounts.cnt, txn_out->accounts.account );
     for( int pass=0; pass<2; pass++ ) {
       for( ulong i=1UL; i<txn_out->accounts.cnt; i++ ) {
         if( (!txn_out->accounts.is_writable[ i ]) != pass ) continue;

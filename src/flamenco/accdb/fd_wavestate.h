@@ -101,12 +101,12 @@ struct __attribute__((aligned(128))) fd_wavestate_rec {
 
   /* Cache line 1 (bytes 64..127) */
   uchar  key[ 32 ];
-  ulong  dirty_chunks;/* 64-bit mask of data chunks modified during current block step */
-  uint   next;        /* hash chain link or free-stack link */
-  uint   pd;          /* ProgramData rec_id if kind==PROGRAM, else REC_NULL */
-  uint   dirty_step;  /* == ws->cur.step iff captured in ws->dirty[] */
-  uint   dirty_idx;   /* index in ws->dirty[] when dirty_step==ws->cur.step */
-  ulong  _pad1;
+  ulong  dirty_chunks;      /* 64-bit union of data chunks modified during current block step */
+  uint   next;              /* hash chain link or free-stack link */
+  uint   pd;                /* ProgramData rec_id if kind==PROGRAM, else REC_NULL */
+  uint   dirty_step;        /* == ws->cur.step iff captured in ws->dirty[] */
+  uint   dirty_idx;         /* index in ws->dirty[] when dirty_step==ws->cur.step */
+  ulong  last_dirty_chunks; /* 64-bit mask of data chunks modified by the latest commit */
 };
 typedef struct fd_wavestate_rec fd_wavestate_rec_t;
 
@@ -447,6 +447,30 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
 
 /* fd_wavestate_line_data returns the data bytes of pinned line cidx
    (NULL when cidx==FD_WAVESTATE_REC_NOLINE). */
+
+/* Canonical power-of-two chunk shift mapping [0, data_len) across 64
+   chunks (minimum 64 B per chunk for data_len <= 4 KiB). */
+
+static inline uint
+fd_wavestate_chunk_shift( ulong data_len ) {
+  uint shift = 6U;
+  while( data_len > ( 64UL << shift ) && shift < 24U ) shift++;
+  return shift;
+}
+
+static inline ulong
+fd_wavestate_chunk_range_mask( ulong off,
+                               ulong sz,
+                               uint  shift ) {
+  if( FD_UNLIKELY( !sz ) ) return 0UL;
+  ulong c0 = off >> ( shift & 63U );
+  if( FD_UNLIKELY( c0 >= 63UL ) ) return ( 1UL << 63 );
+  ulong end = off + sz - 1UL;
+  ulong c1  = end >> ( shift & 63U );
+  if( c1 > 63UL ) c1 = 63UL;
+  ulong cnt = c1 - c0 + 1UL;
+  return ( cnt >= 64UL ? ULONG_MAX : ( ( 1UL << cnt ) - 1UL ) ) << c0;
+}
 
 uchar const *
 fd_wavestate_line_data( fd_accdb_t * accdb,

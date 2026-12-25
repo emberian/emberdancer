@@ -146,6 +146,48 @@ main( int     argc,
   FD_TEST( p->extra[ 0 ].least==5000UL && p->extra[ 0 ].most==5000UL && p->extra[ 0 ].seen==FD_EXEC_PAYER_SEEN_PROGRAM );
   (void)bv;
 
+  /* WaveState Phase 2: per-account data read tracking (Tier 1 + Tier 3) */
+  fd_acc_t data_acc[ 2 ] = {0};
+  data_acc[ 0 ].lamports       = 10000UL;
+  data_acc[ 0 ].prior_lamports = 10000UL;
+  data_acc[ 0 ].data_len       = 256UL;
+  data_acc[ 0 ].prior_data_len = 256UL;
+  data_acc[ 1 ].lamports       = 20000UL;
+  data_acc[ 1 ].prior_lamports = 20000UL;
+  data_acc[ 1 ].data_len       = 1024UL;
+  data_acc[ 1 ].prior_data_len = 1024UL;
+  fd_acc_t * track_ptrs[ 2 ] = { &data_acc[ 0 ], &data_acc[ 1 ] };
+
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 2UL, track_ptrs );
+  FD_TEST( p->track_cnt==2UL );
+  FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 0 ] )==1 );
+  FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==1 );
+  FD_TEST( p->track[ 0 ].data_read_touched==0U && p->track[ 0 ].read_chunks==0UL );
+  /* Unread account 0 validates as Tier 1 (2) even if all chunks dirtied */
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 0 ].data_read_touched,
+                                      10000UL, 10000UL, 10000UL,
+                                      p->track[ 0 ].read_chunks, ~0UL )==2U );
+  /* Exact memcpy range read on account 1 marks only chunk 2 ([128,192)), keeps lazy armed */
+  fd_exec_payer_data_read_range( p, &data_acc[ 1 ], 128UL, 64UL );
+  FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==1 );
+  FD_TEST( p->track[ 1 ].data_read_touched==1U && p->track[ 1 ].read_chunks==( 1UL<<2 ) );
+  /* Disjoint dirty chunk 0 validates as Tier 3 (3); overlapping chunk 2 is Stale (0) */
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
+                                      20000UL, 20000UL, 20000UL,
+                                      p->track[ 1 ].read_chunks, ( 1UL<<0 ) )==3U );
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
+                                      20000UL, 20000UL, 20000UL,
+                                      p->track[ 1 ].read_chunks, ( 1UL<<2 ) )==0U );
+  /* Scalar load trap opens region[1] completely (read_chunks = ~0UL, is_lazy = 0) */
+  fd_exec_payer_data_lazy_open( p, &data_acc[ 1 ] );
+  FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==0 );
+  FD_TEST( p->track[ 1 ].read_chunks==~0UL );
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
+                                      20000UL, 20000UL, 20000UL,
+                                      p->track[ 1 ].read_chunks, ( 1UL<<0 ) )==0U );
+  fd_exec_payer_end();
+
   FD_LOG_NOTICE(( "%lu other balances in the room, %lu next to it", moved, edges ));
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

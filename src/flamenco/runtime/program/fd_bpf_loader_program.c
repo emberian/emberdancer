@@ -284,6 +284,7 @@ write_program_data( fd_exec_instr_ctx_t *   instr_ctx,
 int
 fd_bpf_loader_program_get_state( fd_acc_t const * acc,
                                  fd_bpf_state_t * state ) {
+  fd_exec_payer_data_read_all( acc );
   if( FD_UNLIKELY( fd_bpf_state_decode( state, acc->data, acc->data_len ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }

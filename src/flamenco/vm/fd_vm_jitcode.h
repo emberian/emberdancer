@@ -169,6 +169,7 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode {
      entry.  frame_sz==0: unknown. */
   uint  frame_base;
   uint  frame_sz;
+  uint  has_lazy_read; /* 1 iff compiler supports TRJITT_EXT_REGION_LAZY_READ load retry */
   fd_vm_jitcode_stats_t stats;
   fd_vm_jitcode_entry_t entry[ FD_VM_JITCODE_ENTRY_MAX ];
 };
@@ -440,6 +441,7 @@ struct fd_vm_jitcode_compiler {
   void *    ctx;
   uint      frame_base; /* see fd_vm_jitcode_t */
   uint      frame_sz;
+  uint      has_lazy_read;
   uchar     id[ 32 ]; /* identifies the compiler build and target CPU features */
 };
 typedef struct fd_vm_jitcode_compiler fd_vm_jitcode_compiler_t;

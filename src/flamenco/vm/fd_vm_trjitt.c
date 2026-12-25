@@ -59,6 +59,7 @@
 #define TRJITT_EXT_REGION_WRITABLE       (1U << 0)
 #define TRJITT_EXT_REGION_COW            (1U << 1)
 #define TRJITT_EXT_REGION_GROWABLE       (1U << 2)
+#define TRJITT_EXT_REGION_LAZY_READ      (1U << 3)
 
 #define TRJITT_HOST_FLAG_EXEC_SEMANTICS  (1U << 0)
 #define TRJITT_HOST_FLAG_QUICK           (1U << 1)
@@ -538,6 +539,7 @@ struct fd_vm_trjitt_global {
   FILE *                        layout_log;    /* EMBERDANCER_LAYOUT_LOG: see trjitt_log_layout */
   uint                          frame_base;    /* fd_vm_jitcode_t::frame_{base,sz} of the library in this process */
   uint                          frame_sz;
+  uint                          has_lazy_read; /* 1 iff library supports TRJITT_EXT_REGION_LAZY_READ load retry */
   uint                          lazy_frame_base; /* probed call-frame geometry for CabiLazy / Compact execution */
   uint                          lazy_frame_sz;
   ulong                         lazy_slot_threshold; /* EMBERDANCER_LAZY_SLOTS: mega-ELF auto-tier threshold (0 = off) */
@@ -1976,6 +1978,7 @@ struct fd_vm_trjitt_inv {
   uint              region0_in_ext;
   uint              la48_ok;
   uint              bounded;  /* stores to stack and heap are tracked: see trjitt_exec_native_prog */
+  uint              lazy_read; /* 1 iff region[1] account.data uses TRJITT_EXT_REGION_LAZY_READ */
   uint              mem_direct;    /* memory syscalls may be answered from the region table: see trjitt_mem_syscall */
   uint              mem_hint[ 3 ]; /* input region each operand of the last memory syscall was in */
   uint              has_split;     /* an account may be in pieces: see trjitt_publish_regions */
@@ -2118,6 +2121,7 @@ static inline TrjittExtRegion
 trjitt_make_ext_region( fd_vm_t const *              v,
                         fd_vm_input_region_t const * r,
                         uint                         idx,
+                        uint                         lazy_read,
                         uint *                       inout_cow_cnt,
                         uint *                       inout_la48_ok ) {
   uint flags = r->is_writable ? TRJITT_EXT_REGION_WRITABLE : 0U;
@@ -2130,12 +2134,30 @@ trjitt_make_ext_region( fd_vm_t const *              v,
       (*inout_cow_cnt)++;
     }
   }
+  /* Arm TRJITT_EXT_REGION_LAZY_READ exclusively on region[1]
+     (account.data, acc_region_meta_idx != ULONG_MAX), never on
+     region[0] header, so entrypoint::deserialize pays 0 traps.
+     Per the trjitt LAZY_READ contract, len starts at 0 so the first
+     load traps with TRJITT_FAULT_LOAD_AV; if the region is writable,
+     keep COW armed so a store before any load also traps cleanly. */
+  uint64_t reg_len = (uint64_t)r->region_sz;
+  if( FD_UNLIKELY( lazy_read && r->region_sz > 0U && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) ) {
+    fd_acc_t const * acc = v->acc_region_metas[ r->acc_region_meta_idx ].acc;
+    if( fd_exec_payer_data_is_lazy( fd_exec_payer_tls, acc ) ) {
+      if( flags & TRJITT_EXT_REGION_WRITABLE ) {
+        if( !( flags & TRJITT_EXT_REGION_COW ) ) (*inout_cow_cnt)++;
+        flags = ( flags & ~TRJITT_EXT_REGION_WRITABLE ) | TRJITT_EXT_REGION_COW;
+      }
+      flags  |= TRJITT_EXT_REGION_LAZY_READ;
+      reg_len = 0UL;
+    }
+  }
   if( FD_UNLIKELY( !trjitt_ptr_below_la48( (void const *)r->haddr, (ulong)r->region_sz ) ) ) {
     *inout_la48_ok = 0U;
   }
   return (TrjittExtRegion){
     .vm_addr      = FD_VM_MEM_MAP_INPUT_REGION_START + r->vaddr_offset,
-    .len          = (uint64_t)r->region_sz,
+    .len          = reg_len,
     .host_ptr     = (uint8_t *)r->haddr,
     .flags        = flags,
     .region_index = idx,
@@ -2183,7 +2205,13 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
   fd_vm_input_region_t const * in  = &inv->vm->input_mem_regions[ j ];
   TrjittExtRegion const *      r   = &inv->regions[ j ];
   ulong const                  len = r->len;
-  uint const                   wr  = TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
+  if( FD_UNLIKELY( !len && ( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) ) {
+    if( FD_UNLIKELY( !max ) ) return 0U;
+    out[ 0 ] = *r;
+    return 1U;
+  }
+  uint const                   lz  = r->flags & TRJITT_EXT_REGION_LAZY_READ;
+  uint const                   wr  = lz | TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
   uint                         n   = 0U;
 # define PUT( at, end, fl ) do {                                                                                                    \
     if( FD_UNLIKELY( n >= max ) ) return 0U;                                                                                        \
@@ -2192,11 +2220,11 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
   ulong at = 0UL; /* where the next entry that cannot be stored to starts */
   for( ulong lo, hi = 0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ) && lo < len; ) {
     ulong end = fd_ulong_min( hi, len );
-    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW );
-    PUT( lo, end, end == len ? wr : TRJITT_EXT_REGION_WRITABLE );
+    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW | lz );
+    PUT( lo, end, end == len ? wr : ( TRJITT_EXT_REGION_WRITABLE | lz ) );
     at = end == len ? len : end - FD_TRJITT_ACCESS_OVER;
   }
-  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW );
+  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW | lz );
 # undef PUT
   return n;
 }
@@ -2220,7 +2248,7 @@ trjitt_guess_regions( TrjittNativeCtx * c,
   TrjittExtRegion const * r = c->ext_regions_ptr;
   for( ulong i=c->ext_regions_count; i-- > skip; ) {
     ulong at  = r[ i ].vm_addr >> 13;
-    ulong end = fd_ulong_min( ( r[ i ].vm_addr + r[ i ].len - 1UL ) >> 13, at + 1UL );
+    ulong end = fd_ulong_min( ( r[ i ].vm_addr + ( r[ i ].len ? r[ i ].len - 1UL : 0UL ) ) >> 13, at + 1UL );
     c->region_guess[ end & 511UL ] = (uint)i;
     c->region_guess[ at  & 511UL ] = (uint)i;
   }
@@ -2357,7 +2385,7 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
         /* No room: give up on tracking it */
         fd_accdb_acc_own( acc );
         uint cow = 0U;
-        inv->regions[ j ] = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, &cow, &inv->la48_ok );
+        inv->regions[ j ] = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, inv->lazy_read, &cow, &inv->la48_ok );
         if( FD_LIKELY( inv->cow_cnt ) ) inv->cow_cnt--;
         if( FD_LIKELY( fits ) ) inv->split[ cnt++ ] = inv->regions[ j ];
         continue;
@@ -2389,7 +2417,7 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
 
   for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
-        v, &v->input_mem_regions[ j ], j, &inv->cow_cnt, &inv->la48_ok );
+        v, &v->input_mem_regions[ j ], j, inv->lazy_read, &inv->cow_cnt, &inv->la48_ok );
     if( FD_UNLIKELY( FD_TRJITT_SPLIT && (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
   }
 
@@ -2401,13 +2429,11 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   c->input_wlen = 0UL;
 
   /* Put region 0 in the fast flat [roTbl, wrTbl] slot 4 whenever it starts at
-     0x400000000 and does not require COW or GROWABLE fault interception.
-     If region 0 itself is COW or GROWABLE (e.g. unit test fixtures), include
-     region 0 inside ext_regions_ptr so translateStore intercepts COW/growth! */
+     0x400000000 and does not require COW, GROWABLE, or LAZY_READ interception. */
   if( FD_LIKELY( n ) ) {
     TrjittExtRegion const * r0 = &inv->regions[ 0 ];
     if( FD_LIKELY( r0->vm_addr == FD_VM_MEM_MAP_INPUT_REGION_START &&
-                   !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE)) && !trjitt_has_hole_in_region( inv, 0U ) ) ) {
+                   !(r0->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE | TRJITT_EXT_REGION_LAZY_READ)) && !trjitt_has_hole_in_region( inv, 0U ) ) ) {
       c->input_ptr  = r0->host_ptr;
       c->input_wptr = r0->host_ptr;
       c->input_len  = r0->len;
@@ -2441,7 +2467,7 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
   uint was_cow = (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) != 0U;
   uint new_cow = 0U;
   inv->regions[ j ] = trjitt_make_ext_region(
-      v, &v->input_mem_regions[ j ], j, &new_cow, &inv->la48_ok );
+      v, &v->input_mem_regions[ j ], j, inv->lazy_read, &new_cow, &inv->la48_ok );
   if( was_cow && !new_cow && inv->cow_cnt > 0U ) inv->cow_cnt--;
   else if( !was_cow && new_cow )                 inv->cow_cnt++;
   if( FD_UNLIKELY( FD_TRJITT_SPLIT && new_cow && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
@@ -2538,8 +2564,9 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
   case FD_VM_INPUT_REGION: {
     uint cnt = inv->vm->input_mem_regions_cnt;
     if( FD_UNLIKELY( !cnt ) ) return NULL;
-    TrjittExtRegion const * r = &inv->regions[ *hint ];
-    if( FD_UNLIKELY( va < r->vm_addr || va - r->vm_addr >= r->len ) ) {
+    TrjittExtRegion const * r    = &inv->regions[ *hint ];
+    ulong                   rlen = ( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ? (ulong)inv->vm->input_mem_regions[ *hint ].region_sz : (ulong)r->len;
+    if( FD_UNLIKELY( va < r->vm_addr || va - r->vm_addr >= rlen ) ) {
       /* What native code last found there (see trjitt_guess_regions).
          It names an entry of the published table, not of inv->regions. */
       uint                    at = 0U;
@@ -2556,15 +2583,23 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
         }
       }
       r     = &inv->regions[ at ];
+      rlen  = ( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ? (ulong)inv->vm->input_mem_regions[ at ].region_sz : (ulong)r->len;
       *hint = at;
     }
     ulong rel = va - r->vm_addr;
-    if( FD_UNLIKELY( va < r->vm_addr || sz > r->len || rel > r->len - sz ) ) return NULL;
+    if( FD_UNLIKELY( va < r->vm_addr || sz > rlen || rel > rlen - sz ) ) return NULL;
     if( FD_UNLIKELY( inv->hole_cnt ) ) {
       for( uint h = 0U; h < inv->hole_cnt; h++ ) {
         if( inv->hole_region[ h ] == r->region_index && va < inv->hole_vaddr[ h ] + 8UL && inv->hole_vaddr[ h ] < va + sz ) {
           fd_exec_payer_saw_slot( fd_exec_payer_tls, inv->hole_slot[ h ], FD_EXEC_PAYER_SEEN_SYSCALL );
         }
+      }
+    }
+    if( !store && FD_UNLIKELY( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+      fd_vm_t const * v = inv->vm;
+      ulong           m = v->input_mem_regions[ r->region_index ].acc_region_meta_idx;
+      if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+        fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, rel, sz );
       }
     }
     if( store && FD_UNLIKELY( (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != TRJITT_EXT_REGION_WRITABLE ) ) {
@@ -2727,9 +2762,26 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
       return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
     }
-    if( FD_LIKELY( c->fault_kind == TRJITT_FAULT_STORE_AV ) ) {
+    if( FD_UNLIKELY( c->fault_kind == TRJITT_FAULT_LOAD_AV ) ) {
+      uint j = v->input_cur_idx;
+      if( FD_UNLIKELY( !(inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ) ) ) {
+        c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+        return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+      }
+      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+      if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+        fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+      }
+    } else {
       /* See trjitt_split_region for the bytes past the store */
       uint       j   = v->input_cur_idx;
+      if( FD_UNLIKELY( inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+        /* Opening len for a store also enables untracked loads on this region */
+        ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+        if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+          fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+        }
+      }
       fd_acc_t * acc = trjitt_tracked_acc( v, j );
       if( FD_UNLIKELY( acc ) ) {
         ulong off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset;
@@ -2909,7 +2961,7 @@ trjitt_mem_verify( fd_vm_trjitt_inv_t * inv ) {
   for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
     uint cow = 0U, la48 = 1U;
     TrjittExtRegion const * have = &inv->regions[ j ];
-    TrjittExtRegion         want = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, &cow, &la48 );
+    TrjittExtRegion         want = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, inv->lazy_read, &cow, &la48 );
     /* An entry may still ask for a callback that is no longer needed */
     if( FD_UNLIKELY( have->vm_addr != want.vm_addr || have->len != want.len || have->host_ptr != want.host_ptr ||
                      ( !(have->flags & TRJITT_EXT_REGION_COW) && have->flags != want.flags ) ) ) {
@@ -3056,9 +3108,27 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     v->region_st_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_open;
   }
 
+  fd_exec_payer_t * const payer_tls = fd_exec_payer_tls;
+  uint const has_lazy_read = direct_fn
+                               ? (prog ? g_trjitt.has_lazy_read : (g_trjitt.shared_code ? g_trjitt.shared_code->has_lazy_read : 0U))
+                               : 0U;
+  uint const lazy_read = ( payer_tls && has_lazy_read ) ? 1U : 0U;
+  if( FD_UNLIKELY( payer_tls && !lazy_read && v->acc_region_metas ) ) {
+    /* Older JIT library (or CabiLazy) without EXT_REGION_LAZY_READ:
+       conservatively mark all region[1] accounts passed to this VM as
+       read so Tier-1/Tier-3 validation never produces a false positive. */
+    for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+      if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
+        fd_exec_payer_data_read_all( v->acc_region_metas[ m ].acc );
+      }
+    }
+  }
+
   fd_vm_trjitt_inv_t inv;
   inv.vm               = v;
   inv.bounded          = (uint)bounded;
+  inv.lazy_read        = lazy_read;
   inv.syscall_cu_spent = 0UL;
   inv.cow_cnt          = 0U;
   inv.region0_in_ext   = 0U;
@@ -3095,7 +3165,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.rodata_vaddr       = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
   inv.ctx.syscall_trampoline = trjitt_syscall_callback;
   inv.ctx.user_data          = NULL; /* Reserved for trjitt_host_enable_inline_mem! */
-  inv.ctx.halt_pc            = inv.mem_direct ? FD_TRJITT_ANSWER_MEM : 0UL;
+  inv.ctx.halt_pc            = ( inv.mem_direct && !inv.lazy_read ) ? FD_TRJITT_ANSWER_MEM : 0UL;
   inv.ctx.stack_wptr         = stack_ptr;
   inv.ctx.stack_wlen         = stack_open;
   inv.ctx.heap_wptr          = heap_ptr;
@@ -4028,6 +4098,72 @@ trjitt_probe_overlap( fd_vm_jitcode_compiler_t const * compiler ) {
   return ok;
 }
 
+static TrjittExtRegion g_probe_lazy_reg[ 1 ];
+
+static int64_t
+trjitt_probe_lazy_read_callback( TrjittNativeCtx * ctx ) {
+  if( ctx->fault_kind == TRJITT_FAULT_LOAD_AV &&
+      ctx->fault_vaddr == FD_VM_MEM_MAP_INPUT_REGION_START &&
+      ctx->fault_len == 8U &&
+      (g_probe_lazy_reg[ 0 ].flags & TRJITT_EXT_REGION_LAZY_READ) ) {
+    g_probe_callbacks++;
+    g_probe_lazy_reg[ 0 ].len    = 16UL;
+    g_probe_lazy_reg[ 0 ].flags &= ~TRJITT_EXT_REGION_LAZY_READ;
+    ctx->fault_vaddr = 0UL;
+    ctx->fault_len   = 0U;
+    ctx->fault_kind  = TRJITT_FAULT_NONE;
+    ctx->exit_code   = TRJITT_HOST_EXIT_OK;
+    return 0;
+  }
+  ctx->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+  return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+}
+
+/* Probes whether the loaded JIT library traps loads on regions tagged
+   with TRJITT_EXT_REGION_LAZY_READ (0x8U) via TRJITT_FAULT_LOAD_AV and
+   retries the load once the host clears the flag.  Returns 1 if both
+   Quick and Full tiers (v0 and v3) support it. */
+static int
+trjitt_probe_lazy_read( fd_vm_jitcode_compiler_t const * compiler ) {
+  char const * env = getenv( "EMBERDANCER_LAZY_READ" );
+  if( env && env[ 0 ] == '0' && env[ 1 ] == '\0' ) return 0;
+  static ulong data[ 2 ] __attribute__((aligned(16))) = { 0x1122334455667788ULL, 0ULL };
+  uchar * stack = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
+  int     ok    = !!stack;
+  for( uint variant = 0U; ok && variant < 4U; variant++ ) {
+    uint const tier = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+    int  const v3   = !!(variant & 2U);
+    ulong const text[ 2 ] = {
+      INS( FD_SBPF_OP_LDXDW, 0, 1, 0, 0 ),
+      INS( FD_SBPF_OP_EXIT,  0, 0, 0, 0 ),
+    };
+    fd_vm_jitcode_prog_t p = { .text = (uchar const *)text, .text_sz = sizeof(text), .sbpf_version = v3 ? 3UL : 0UL };
+    uchar const *       code;
+    ulong               code_sz;
+    TrjittHostProgram * h = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+    if( FD_UNLIKELY( !h ) ) { ok = 0; break; }
+    g_probe_callbacks     = 0U;
+    g_probe_lazy_reg[ 0 ] = (TrjittExtRegion){
+      .vm_addr      = FD_VM_MEM_MAP_INPUT_REGION_START,
+      .len          = 0UL,
+      .host_ptr     = (uint8_t *)data,
+      .flags        = TRJITT_EXT_REGION_LAZY_READ,
+      .region_index = 0U,
+    };
+    TrjittNativeCtx ctx;
+    trjitt_probe_ctx( &ctx, &p, stack );
+    ctx.regs[ 1 ]          = FD_VM_MEM_MAP_INPUT_REGION_START;
+    ctx.syscall_trampoline = trjitt_probe_lazy_read_callback;
+    ctx.ext_regions_ptr    = g_probe_lazy_reg;
+    ctx.ext_regions_count  = 1UL;
+    int64_t rc = g_trjitt.fn_exec( h, &ctx );
+    ok = ( rc == TRJITT_HOST_EXIT_OK && ctx.regs[ 0 ] == 0x1122334455667788ULL && g_probe_callbacks == 1U );
+    g_trjitt.fn_free( h );
+  }
+  if( stack ) trjitt_munmap_la48( stack, FD_VM_STACK_MAX );
+  return ok;
+}
+
 #if defined(__x86_64__)
 
 /* Measures what a call between guest functions leaves on the native
@@ -4125,6 +4261,7 @@ fd_vm_trjitt_compiler_warm( fd_vm_jitcode_compiler_t * compiler ) {
   }
   if( FD_UNLIKELY( !trjitt_probe_growth( compiler ) ) ) return 0;
   if( FD_UNLIKELY( FD_TRJITT_SPLIT && !trjitt_probe_overlap( compiler ) ) ) return 0;
+  compiler->has_lazy_read = (uint)trjitt_probe_lazy_read( compiler );
 #if defined(__x86_64__)
   uint base, sz;
   if( FD_LIKELY( trjitt_probe_frames( TRJITT_HOST_FLAG_QUICK, 0U, &base, &sz ) ) ) {
@@ -4177,8 +4314,9 @@ fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
   fd_sha256_append( sha, r, sizeof(r) );
 #endif
   fd_sha256_fini( sha, out->id );
-  out->frame_base = 0U;
-  out->frame_sz   = 0U;
+  out->frame_base    = 0U;
+  out->frame_sz      = 0U;
+  out->has_lazy_read = 0U;
   out->compile = trjitt_compiler_compile;
   out->free    = trjitt_compiler_free;
   out->ctx     = NULL;
@@ -4213,8 +4351,9 @@ fd_vm_trjitt_init( char const * lib_path,
     trjitt_load_lib( lib_path );
     fd_vm_jitcode_compiler_t c = { .compile = trjitt_compiler_compile, .free = trjitt_compiler_free };
     if( FD_LIKELY( fd_vm_trjitt_compiler_warm( &c ) ) ) {
-      g_trjitt.frame_base = c.frame_base;
-      g_trjitt.frame_sz   = c.frame_sz;
+      g_trjitt.frame_base    = c.frame_base;
+      g_trjitt.frame_sz      = c.frame_sz;
+      g_trjitt.has_lazy_read = c.has_lazy_read;
       int const by_lib = mode == FD_VM_TRJITT_MODE_LAZY || mode == FD_VM_TRJITT_MODE_COMPACT;
 #if defined(__x86_64__)
       if( by_lib ) {

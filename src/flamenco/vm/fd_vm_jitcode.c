@@ -556,7 +556,8 @@ fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
     FD_LOG_WARNING(( "jitcode regions are not initialized" ));
     return NULL;
   }
-  code->frame_base = compiler->frame_base;
+  code->frame_base    = compiler->frame_base;
+  code->has_lazy_read = compiler->has_lazy_read;
   __atomic_store_n( &code->frame_sz, compiler->frame_sz, __ATOMIC_RELEASE );
   *svc = (fd_vm_jitcode_svc_t){ .code=code, .ctl=ctl, .progcache=progcache, .compiler=compiler, .store=store, .seen=ULONG_MAX };
   if( compiler->profile_new && code->policy!=FD_VM_JITCODE_POLICY_QUICK && ctl->sample ) {

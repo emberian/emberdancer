@@ -790,6 +790,23 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
                      uchar *            out_data,
                      ulong *            out_data_len );
 
+/* fd_accdb_read_meta_tier reads account metadata (zero data bytes
+   copied) together with a conservative 64-bit mask of data chunks
+   dirtied since seen_name (exact for a single WaveState commit, block
+   union for multiple commits, and ~0UL outside WaveState). */
+
+int
+fd_accdb_read_meta_tier( fd_accdb_t *       accdb,
+                         fd_accdb_fork_id_t fork_id,
+                         uchar const *      pubkey,
+                         ulong              seen_name,
+                         ulong *            out_name,
+                         ulong *            out_lamports,
+                         int *              out_executable,
+                         uchar *            out_owner,
+                         ulong *            out_data_len,
+                         ulong *            out_dirty_chunks_since );
+
 /* fd_accdb_prefetch hints that cnt accounts are about to be acquired at
    fork_id: it brings their index entries and the first bytes of those
    that are in the cache closer to this core.  It takes no reference,

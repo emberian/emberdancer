@@ -760,6 +760,7 @@ fd_get_system_account_kind( fd_acc_t const * acc ) {
   }
 
   /* https://github.com/anza-xyz/solana-sdk/blob/nonce-account%40v5.0.0/nonce-account/src/lib.rs#L77-L88 */
+  fd_exec_payer_data_read_all( acc );
   fd_nonce_state_versions_t state[1];
   if( FD_UNLIKELY( fd_nonce_state_versions_decode( state, acc->data, acc->data_len ) ) ) {
     return FD_SYSTEM_PROGRAM_NONCE_ACCOUNT_KIND_UNKNOWN;

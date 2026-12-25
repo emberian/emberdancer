@@ -232,6 +232,21 @@ struct early_room {
 };
 typedef struct early_room early_room_t;
 
+/* Per-account header & data-read witness for Tier-1 unread-data
+   severing and Tier-3 64-bit read_chunks validation via
+   trjitt_early_account_tier. */
+struct early_acct_meta {
+  ulong read_chunks;
+  ulong lamports;
+  uint  data_len;
+  uchar executable;
+  uchar data_read_touched;
+  uchar data_written;
+  uchar pad_;
+  uchar owner[ 32UL ];
+};
+typedef struct early_acct_meta early_acct_meta_t;
+
 struct __attribute__((aligned(128))) early_out {
   __typeof__(((fd_txn_out_t *)0)->err)     err;
   __typeof__(((fd_txn_out_t *)0)->details) details;
@@ -250,6 +265,7 @@ struct __attribute__((aligned(128))) early_out {
   early_room_t room[ FD_EXEC_PAYER_ROOM_MAX ];
   uint   key_off;   /* offsets from this struct; [0, nonce_off) has everything result_holds needs */
   uint   name_off;
+  uint   meta_off;
   uint   ov_in_off;
   uint   store_off;
   uint   nonce_off;
@@ -261,9 +277,10 @@ typedef struct early_out early_out_t;
 
 /* An account to store.  Of one that the transaction failed on (fee payer
    and nonce) only idx is used. */
-#define STORE_DATA_SAME (0) /* the data did not change, but for data_len */
-#define STORE_DATA_ALL  (1) /* data_len bytes at data_off */
-#define STORE_DATA_RUNS (2) /* run_cnt times a { uint lo, sz } and the bytes, aligned 8 */
+#define STORE_DATA_SAME    (0) /* the data did not change, but for data_len */
+#define STORE_DATA_ALL     (1) /* data_len bytes at data_off (written) */
+#define STORE_DATA_RUNS    (2) /* run_cnt times a { uint lo, sz } and the bytes, aligned 8 */
+#define STORE_DATA_SAME_OV (3) /* data unchanged; inline copy at data_off is for ov_publish only */
 struct early_store {
   ushort idx;
   uchar  executable;
@@ -1036,6 +1053,8 @@ fd_exec_early_stats_sum( fd_exec_early_t const *   early,
     out->gated_waits      += m->gated_waits;
     out->cross_runs       += m->cross_runs;
     out->cross_taken      += m->cross_taken;
+    out->tier1_taken      += m->tier1_taken;
+    out->tier3_taken      += m->tier3_taken;
   }
   out->cross_mispredict = FD_VOLATILE_CONST( early->guess_mispredict_cnt );
 }
@@ -1242,7 +1261,7 @@ ov_find_latest( fd_exec_early_t *   early,
   }
   uchar const * base = (uchar const *)r;
   early_store_t st = *(early_store_t const *)( base+r_store_off+best.store_k*sizeof(early_store_t) );
-  if( FD_UNLIKELY( st.idx>=r_acct_cnt || st.how!=STORE_DATA_ALL || st.data_len>OVERLAY_ACCT_MAX_SZ || st.data_len>data_max ) ) return 0;
+  if( FD_UNLIKELY( st.idx>=r_acct_cnt || ( st.how!=STORE_DATA_ALL && st.how!=STORE_DATA_SAME_OV ) || st.data_len>OVERLAY_ACCT_MAX_SZ || st.data_len>data_max ) ) return 0;
   fd_pubkey_t const * keys = (fd_pubkey_t const *)( base+r_key_off );
   if( FD_UNLIKELY( !fd_pubkey_eq( &keys[ st.idx ], key ) ) ) return 0;
 
@@ -1281,7 +1300,7 @@ ov_publish( early_block_t *     b,
 
   for( uint k=0U; k<r->store_cnt; k++ ) {
     early_store_t const * st = &stores[ k ];
-    if( st->how!=STORE_DATA_ALL || st->data_len>OVERLAY_ACCT_MAX_SZ ) continue;
+    if( ( st->how!=STORE_DATA_ALL && st->how!=STORE_DATA_SAME_OV ) || st->data_len>OVERLAY_ACCT_MAX_SZ ) continue;
     fd_pubkey_t const * key = &keys[ st->idx ];
     ulong               kh  = pubkey_hash64( key );
     early_ov_ref_t *    dir = b->ov[ ov_idx_of( key ) ];
@@ -1362,7 +1381,7 @@ data_how( fd_acc_t const * acc,
   *sz      = 0UL;
   if( FD_UNLIKELY( !acc->lamports || !acc->data_len ) ) return STORE_DATA_ALL;
   if( acc->data==acc->prior_data ) {
-    if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_ALL; }
+    if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_SAME_OV; }
     return STORE_DATA_SAME;
   }
   if( acc->_dirty_shift && acc->data_len<=acc->prior_data_len ) {
@@ -1401,6 +1420,7 @@ result_keep( fd_exec_early_tile_t * tile,
   ulong  sz        = fd_ulong_align_up( sizeof(early_out_t), 8UL );
   ulong  key_off   = sz; sz += ( cnt+pd_cnt )*sizeof(fd_pubkey_t);
   ulong  name_off  = sz; sz += ( cnt+pd_cnt )*sizeof(ulong);
+  ulong  meta_off  = sz; sz += cnt*sizeof(early_acct_meta_t);
   ulong  ov_in_off = sz; sz += (ulong)tile->ov_in_cnt*sizeof(early_ov_in_t);
   ulong  ov_data_off = sz;
   for( uint m=0U; m<tile->ov_in_cnt; m++ ) sz += fd_ulong_align_up( tile->ov_in[ m ].data_len, 8UL );
@@ -1484,6 +1504,7 @@ result_keep( fd_exec_early_tile_t * tile,
   r->room_cnt = room_cnt;
   r->key_off                     = (uint)key_off;
   r->name_off                    = (uint)name_off;
+  r->meta_off                    = (uint)meta_off;
   r->ov_in_off                   = (uint)ov_in_off;
   r->store_off                   = (uint)store_off;
   r->nonce_off                   = (uint)nonce_off;
@@ -1493,6 +1514,36 @@ result_keep( fd_exec_early_tile_t * tile,
   uchar * base = (uchar *)r;
   memcpy( base+key_off,  tile->key,  ( cnt+pd_cnt )*sizeof(fd_pubkey_t) );
   memcpy( base+name_off, tile->name, ( cnt+pd_cnt )*sizeof(ulong)       );
+
+  early_acct_meta_t * meta = (early_acct_meta_t *)( base+meta_off );
+  int track_ok = ( tile->payer.track_cnt==cnt );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_acc_t const * acc = out->accounts.account[ i ];
+    ulong            lam = acc ? acc->prior_lamports : 0UL;
+    meta[ i ].lamports     = lam;
+    meta[ i ].data_len     = ( acc && lam ) ? (uint)acc->prior_data_len : 0U;
+    meta[ i ].executable   = (uchar)( acc && lam && acc->prior_executable );
+    meta[ i ].data_written = 0U;
+    meta[ i ].pad_         = 0U;
+    if( acc && lam ) memcpy( meta[ i ].owner, acc->prior_owner, 32UL );
+    else             memset( meta[ i ].owner, 0,                32UL );
+    if( FD_LIKELY( track_ok && acc && tile->payer.track[ i ].acc==acc ) ) {
+      meta[ i ].data_read_touched = tile->payer.track[ i ].data_read_touched;
+      meta[ i ].read_chunks       = tile->payer.track[ i ].read_chunks;
+    } else {
+      meta[ i ].data_read_touched = (uchar)( meta[ i ].data_len>0U );
+      meta[ i ].read_chunks       = meta[ i ].data_len>0U ? ~0UL : 0UL;
+    }
+  }
+  if( FD_LIKELY( !out->err.txn_err ) ) {
+    for( ulong k=0UL; k<store_cnt; k++ ) {
+      if( ( how[ k ]==STORE_DATA_ALL || how[ k ]==STORE_DATA_RUNS ) &&
+          out->accounts.account[ idx[ k ] ] &&
+          out->accounts.account[ idx[ k ] ]->data_len>0UL ) {
+        meta[ idx[ k ] ].data_written = 1U;
+      }
+    }
+  }
 
   early_ov_in_t * ov_dst = (early_ov_in_t *)( base+ov_in_off );
   ulong ov_cur = ov_data_off;
@@ -1520,7 +1571,7 @@ result_keep( fd_exec_early_tile_t * tile,
     st[ k ].data_len   = acc->data_len;
     st[ k ].lamports   = acc->lamports;
     memcpy( st[ k ].owner, acc->owner, 32UL );
-    if( how[ k ]==STORE_DATA_ALL ) {
+    if( how[ k ]==STORE_DATA_ALL || how[ k ]==STORE_DATA_SAME_OV ) {
       memcpy( base+data_off, acc->data, acc->data_len );
       data_off += fd_ulong_align_up( acc->data_len, 8UL );
     } else if( how[ k ]==STORE_DATA_RUNS ) {
@@ -1901,12 +1952,15 @@ result_holds( fd_exec_early_tile_t * tile,
               early_block_t *        b,
               early_out_t const *    r,
               int                    at_turn,
-              ulong                  room_now[ FD_EXEC_PAYER_ROOM_MAX ] ) {
-  ulong               cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
-  ulong const *       name = fd_type_pun_const( (uchar const *)r+r->name_off );
-  fd_pubkey_t const * key  = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
+              ulong                  room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+              uint *                 out_tier_flags ) {
+  ulong                     cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
+  ulong const *             name = fd_type_pun_const( (uchar const *)r+r->name_off );
+  fd_pubkey_t const *       key  = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
+  early_acct_meta_t const * meta = (early_acct_meta_t const *)( (uchar const *)r+r->meta_off );
   ulong now[ 2UL*ACCT_MAX ];
   uchar own[ 2UL*ACCT_MAX ];
+  if( out_tier_flags ) *out_tier_flags = 0U;
   for( uchar m=0; m<r->room_cnt; m++ ) room_now[ m ] = r->room[ m ].start;
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
 
@@ -1925,31 +1979,52 @@ result_holds( fd_exec_early_tile_t * tile,
 
   if( FD_LIKELY( changed==ULONG_MAX ) ) return FD_EXEC_EARLY_TURN_TAKEN;
 
-  /* Tier-2 generalized balance-room validation: verify every changed
-     account against its proved [least, most] room. */
-  int only_payer_changed = ( changed==0UL );
+  /* Multi-tier per-account validation via proved trjitt_early_account_tier:
+     Tier 1 (unread account.data severing + [lam_lo, lam_hi] balance room),
+     Tier 2 (generalized [least, most] balance shifts),
+     Tier 3 ((read_chunks & dirty_chunks_since) == 0 disjoint chunks). */
+  int  only_payer_changed = ( changed==0UL );
+  uint tier_flags         = 0U;
   for( ulong i=0UL; i<cnt; i++ ) {
     uchar ov_arg = ( r->ov_in_cnt && name[ i ]==NAME_OVERLAY ) ? (uchar)ov_eq[ i ] : 0U;
-    uchar ok_ver = trjitt_early_ver_ok( name[ i ], now[ i ], ov_arg );
-    if( FD_LIKELY( ok_ver ) ) continue;
+    if( FD_LIKELY( trjitt_early_ver_ok( name[ i ], now[ i ], ov_arg ) ) ) continue;
     if( FD_UNLIKELY( i>=r->acct_cnt ) ) return FD_EXEC_EARLY_TURN_STALE;
+    early_acct_meta_t const * am = &meta[ i ];
+    ulong got, lamports, data_len, dirty_chunks_since;
+    int   executable;
+    uchar owner[ 32UL ];
+    if( FD_UNLIKELY( !fd_accdb_read_meta_tier( accdb, fork_id, key[ i ].uc, name[ i ],
+                                               &got, &lamports, &executable, owner,
+                                               &data_len, &dirty_chunks_since ) ) ) {
+      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    }
+    if( FD_UNLIKELY( r->is_guess || name[ i ]==NAME_OVERLAY ) ) dirty_chunks_since = ~0UL;
+    if( FD_UNLIKELY( am->data_written && dirty_chunks_since!=0UL ) ) {
+      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    }
     uchar m = 0U;
     for( ; m<r->room_cnt; m++ ) if( r->room[ m ].idx==(ushort)i ) break;
-    if( FD_UNLIKELY( m>=r->room_cnt || r->room[ m ].least>r->room[ m ].most ) ) {
+    ulong lam_lo = ( m<r->room_cnt ) ? r->room[ m ].least : am->lamports;
+    ulong lam_hi = ( m<r->room_cnt ) ? r->room[ m ].most  : am->lamports;
+    uchar hdr_same = (uchar)(
+      data_len==(ulong)am->data_len &&
+      !!executable==!!am->executable &&
+      ( !lamports==!am->lamports ) &&
+      ( !lamports || !memcmp( owner, am->owner, 32UL ) )
+    );
+    uint8_t tier = trjitt_early_account_tier(
+        name[ i ], now[ i ], ov_arg,
+        hdr_same, am->data_read_touched,
+        lam_lo, lam_hi, lamports,
+        am->read_chunks, dirty_chunks_since );
+    if( FD_UNLIKELY( !tier ) ) {
       return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
     }
-    ulong got, lamports, data_len;
-    int   executable;
-    uchar owner[ 32UL ], data[ 1 ];
-    if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key[ i ].uc, 0UL, &got, &lamports, &executable, owner, data, &data_len ) ) ) {
-      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
-    }
-    uchar same = (uchar)( !data_len && !!executable==!!r->room[ m ].executable && !memcmp( owner, r->room[ m ].owner, 32UL ) );
-    if( FD_UNLIKELY( !same || !trjitt_early_room_ok( r->room[ m ].least, r->room[ m ].most, lamports ) ) ) {
-      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
-    }
-    room_now[ m ] = lamports;
+    if( tier==2U && am->data_len>0U ) tier_flags |= 1U;
+    else if( tier==3U )               tier_flags |= 2U;
+    if( m<r->room_cnt ) room_now[ m ] = lamports;
   }
+  if( out_tier_flags ) *out_tier_flags = tier_flags;
   return FD_EXEC_EARLY_TURN_TAKEN_MOVED;
 }
 
@@ -2033,7 +2108,7 @@ find_suspect( fd_exec_early_tile_t * tile,
     *looked = 1;
     tile->metrics.looked++;
     ulong room_now[ FD_EXEC_PAYER_ROOM_MAX ];
-    if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, room_now ) ) ) ) {
+    if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, room_now, NULL ) ) ) ) {
       tags_enter( b, idx, (fd_pubkey_t const *)( tile->look_ov+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
       if( FD_UNLIKELY( !--left ) ) break;
       continue;
@@ -2506,6 +2581,7 @@ result_differs( early_out_t const * r,
     ulong         at   = 0UL; /* everything before is equal */
     int           eq   = 1;
     if( s->how==STORE_DATA_ALL ) eq = !memcmp( data, acc->data, s->data_len );
+    else if( s->how==STORE_DATA_SAME || s->how==STORE_DATA_SAME_OV ) eq = !memcmp( acc->data, acc->prior_data, acc->data_len );
     else {
       for( uint q=0U; q<s->run_cnt && eq; q++ ) {
         ulong lo  = FD_LOAD( uint, data     );
@@ -2594,8 +2670,9 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
       matched = fd_txn_blockhash_is_recent( bank, txn_in );
     }
   }
+  uint tier_flags = 0U;
   if( FD_LIKELY( matched ) ) {
-    turn = result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 1 /* at_turn */, room_now );
+    turn = result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 1 /* at_turn */, room_now, &tier_flags );
     /* The same message may have come before in the block (or parent) */
     if( FD_LIKELY( turn_takes( turn ) && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
       if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) {
@@ -2607,8 +2684,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   tile->metrics.turn[ turn ]++;
 
   if( FD_LIKELY( turn_takes( turn ) && r ) ) {
-    if( r->ov_in_cnt ) tile->metrics.overlay_taken++;
-    if( r->is_guess  ) tile->metrics.cross_taken++;
+    if( r->ov_in_cnt )   tile->metrics.overlay_taken++;
+    if( r->is_guess  )   tile->metrics.cross_taken++;
+    if( tier_flags & 1U ) tile->metrics.tier1_taken++;
+    if( tier_flags & 2U ) tile->metrics.tier3_taken++;
   }
 
   int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;

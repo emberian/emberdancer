@@ -73,6 +73,7 @@ fd_borrowed_account_drop( fd_borrowed_account_t * borrowed_acct ) {
 
 static inline uchar const *
 fd_borrowed_account_get_data( fd_borrowed_account_t const * borrowed_acct ) {
+  fd_exec_payer_data_read_all( borrowed_acct->acc );
   return borrowed_acct->acc->data;
 }
 
@@ -383,7 +384,7 @@ fd_borrowed_account_can_data_be_resized( fd_borrowed_account_t const * borrowed_
 /* fd_borrowed_account_is_zeroed returns 1 if every byte of the account
    data is zero (or the account has no data) and 0 otherwise. */
 
-FD_FN_PURE int
+int
 fd_borrowed_account_is_zeroed( fd_borrowed_account_t const * borrowed_acct );
 
 FD_PROTOTYPES_END

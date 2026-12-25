@@ -898,6 +898,12 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   if( FD_UNLIKELY( is_deprecated || !instr->data_sz ) ) return 0;
   uchar const tag = instr->data[ 0 ];
   if( proved_only && ( prog_kind!=FD_TOKEN_KIND_SPL || ( tag!=3U && tag!=12U ) ) ) return 0;
+  if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    for( ushort i=0U; i<instr->acct_cnt; i++ ) {
+      ushort ti = instr->accounts[ i ].index_in_transaction;
+      if( FD_LIKELY( ti<txn_out->accounts.cnt ) ) fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
+    }
+  }
   if( tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U ) return conveyor_try_token_lifecycle( instr_ctx, prog_kind, out_instr_err );
   if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 8U || tag == 10U || tag == 11U ) ) return conveyor_try_t22_burn_thaw( instr_ctx, out_instr_err );
   if( FD_UNLIKELY( instr->data_sz < 9U ) ) return 0;

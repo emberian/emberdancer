@@ -37,6 +37,7 @@
 
 #include "trjitt_early.h"
 #include "../accdb/fd_accdb.h"
+#include "../accdb/fd_wavestate.h"
 
 /* Who saw the balance */
 #define FD_EXEC_PAYER_SEEN_RUNTIME (1) /* the runtime or a native program */
@@ -47,9 +48,21 @@
 #define FD_EXEC_PAYER_VM_MAX    (16UL) /* programs that call each other */
 #define FD_EXEC_PAYER_EXTRA_MAX (7UL)  /* additional plain zero-data accounts watched per txn */
 #define FD_EXEC_PAYER_ROOM_MAX  (1UL + FD_EXEC_PAYER_EXTRA_MAX)
+#define FD_EXEC_PAYER_TRACK_MAX (MAX_TX_ACCOUNT_LOCKS)
 
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
+
+struct fd_exec_read_track {
+  fd_acc_t const * acc;
+  ulong            read_chunks;        /* 64-bit chunk mask of account.data bytes read */
+  ulong            data_len;           /* initial data_len when registered */
+  uchar            chunk_shift;        /* fd_wavestate_chunk_shift(data_len) */
+  uchar            data_read_touched;  /* 1 iff any byte of account.data was read */
+  uchar            lazy_opened;        /* 1 once scalar load trap opened region[1] */
+  uchar            pad_[ 5 ];
+};
+typedef struct fd_exec_read_track fd_exec_read_track_t;
 
 struct fd_exec_payer_room {
   fd_acc_t const * acc;
@@ -76,14 +89,24 @@ struct fd_exec_payer {
   ulong                extra_cnt;
   fd_exec_payer_room_t extra[ FD_EXEC_PAYER_EXTRA_MAX ];
 
-  /* Where the programs that are running have watched balances */
+  /* Per-transaction account.data read tracking (Tier-1 unread severing
+     + Tier-3 64-bit read_chunks).  Indexed by txn account index. */
+  ulong                 track_cnt;
+  fd_exec_read_track_t  track[ FD_EXEC_PAYER_TRACK_MAX ];
+
+  /* Where the programs that are running have watched balances and
+     region[1] account.data regions */
   ulong            vm_cnt;
   struct {
+    fd_vm_t const * vm;
     uint  cnt;
     uint  slot  [ FD_EXEC_PAYER_ROOM_MAX ];
     uint  region[ FD_EXEC_PAYER_ROOM_MAX ];
     ulong haddr [ FD_EXEC_PAYER_ROOM_MAX ];
     ulong vaddr [ FD_EXEC_PAYER_ROOM_MAX ];
+    uint  data_cnt;
+    uint  data_region[ FD_EXEC_PAYER_TRACK_MAX ];
+    uchar data_track [ FD_EXEC_PAYER_TRACK_MAX ];
   } vm[ FD_EXEC_PAYER_VM_MAX ];
 };
 typedef struct fd_exec_payer fd_exec_payer_t;
@@ -215,6 +238,84 @@ fd_exec_payer_watch_extra( fd_acc_t const * acc,
   }
 }
 
+/* Per-account data read tracking helpers */
+
+static inline void
+fd_exec_payer_track_init( fd_exec_payer_t *  p,
+                          ulong              cnt,
+                          fd_acc_t * const * accs ) {
+  if( FD_LIKELY( !p ) ) return;
+  ulong n = cnt<FD_EXEC_PAYER_TRACK_MAX ? cnt : FD_EXEC_PAYER_TRACK_MAX;
+  p->track_cnt = n;
+  for( ulong i=0UL; i<n; i++ ) {
+    fd_acc_t const * a    = accs[ i ];
+    ulong            dlen = a ? a->prior_data_len : 0UL;
+    p->track[ i ].acc               = a;
+    p->track[ i ].read_chunks       = 0UL;
+    p->track[ i ].data_len          = dlen;
+    p->track[ i ].chunk_shift       = (uchar)fd_wavestate_chunk_shift( dlen );
+    p->track[ i ].data_read_touched = 0U;
+    p->track[ i ].lazy_opened       = (uchar)( !dlen );
+  }
+}
+
+static inline fd_exec_read_track_t *
+fd_exec_payer_track_find( fd_exec_payer_t * p,
+                          fd_acc_t const *  acc ) {
+  if( FD_LIKELY( !p || !acc ) ) return NULL;
+  for( ulong i=0UL; i<p->track_cnt; i++ ) {
+    if( p->track[ i ].acc==acc ) return &p->track[ i ];
+  }
+  return NULL;
+}
+
+static inline void
+fd_exec_payer_data_read_all( fd_acc_t const * acc ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p || !acc ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_LIKELY( t ) ) {
+    t->data_read_touched = 1U;
+    t->read_chunks       = ~0UL;
+    t->lazy_opened       = 1U;
+  }
+}
+
+static inline void
+fd_exec_payer_data_read_range( fd_exec_payer_t * p,
+                               fd_acc_t const *  acc,
+                               ulong             off,
+                               ulong             sz ) {
+  if( FD_LIKELY( !p || !acc || !sz ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_LIKELY( t ) ) {
+    t->data_read_touched = 1U;
+    t->read_chunks      |= fd_wavestate_chunk_range_mask( off, sz, (uint)t->chunk_shift );
+  }
+}
+
+static inline void
+fd_exec_payer_data_lazy_open( fd_exec_payer_t * p,
+                              fd_acc_t const *  acc ) {
+  if( FD_LIKELY( !p || !acc ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_LIKELY( t ) ) {
+    t->data_read_touched = 1U;
+    t->read_chunks       = ~0UL;
+    t->lazy_opened       = 1U;
+  }
+}
+
+static inline int
+fd_exec_payer_data_is_lazy( fd_exec_payer_t const * p,
+                            fd_acc_t const *        acc ) {
+  if( FD_LIKELY( !p || !acc ) ) return 0;
+  for( ulong i=0UL; i<p->track_cnt; i++ ) {
+    if( p->track[ i ].acc==acc ) return !p->track[ i ].lazy_opened;
+  }
+  return 0;
+}
+
 /* fd_exec_payer_vm_enter and _leave enclose the execution of a program
    that is watched. */
 
@@ -222,8 +323,8 @@ void
 fd_exec_payer_vm_enter( fd_exec_payer_t * p,
                         fd_vm_t const *   vm );
 
-static inline void
-fd_exec_payer_vm_leave( fd_exec_payer_t * p ) { p->vm_cnt--; }
+void
+fd_exec_payer_vm_leave( fd_exec_payer_t * p );
 
 static inline int
 fd_exec_payer_slot_hidden( fd_exec_payer_t const * p,
@@ -291,6 +392,14 @@ fd_exec_payer_interpreted( void ) {
     ulong k = p->vm_cnt-1UL;
     for( uint i=0U; i<p->vm[ k ].cnt; i++ ) {
       fd_exec_payer_saw_slot( p, p->vm[ k ].slot[ i ], FD_EXEC_PAYER_SEEN_INTERP );
+    }
+    for( uint d=0U; d<p->vm[ k ].data_cnt; d++ ) {
+      uchar ti = p->vm[ k ].data_track[ d ];
+      if( FD_LIKELY( ti<p->track_cnt ) ) {
+        p->track[ ti ].data_read_touched = 1U;
+        p->track[ ti ].read_chunks       = ~0UL;
+        p->track[ ti ].lazy_opened       = 1U;
+      }
     }
   }
 }

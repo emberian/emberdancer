@@ -10,7 +10,6 @@ static void
 access_hook( ulong haddr,
              ulong sz,
              uchar is_write ) {
-  (void)is_write;
   fd_exec_payer_t * p = fd_exec_payer_tls;
   if( FD_LIKELY( !p || fd_vm_mvcc_tls_runtime_access ) ) return;
   for( ulong i=0UL; i<p->vm_cnt; i++ ) {
@@ -19,6 +18,25 @@ access_hook( ulong haddr,
       ulong at = p->vm[ i ].haddr[ j ];
       if( FD_UNLIKELY( at && haddr<at+8UL && at<haddr+sz ) ) {
         fd_exec_payer_saw_slot( p, p->vm[ i ].slot[ j ], FD_EXEC_PAYER_SEEN_SYSCALL );
+      }
+    }
+    if( !is_write && sz && p->vm[ i ].vm ) {
+      fd_vm_t const * vm = p->vm[ i ].vm;
+      uint dcnt = p->vm[ i ].data_cnt;
+      for( uint d=0U; d<dcnt; d++ ) {
+        uint r_idx = p->vm[ i ].data_region[ d ];
+        if( FD_UNLIKELY( r_idx>=vm->input_mem_regions_cnt ) ) continue;
+        fd_vm_input_region_t const * reg = &vm->input_mem_regions[ r_idx ];
+        ulong r_lo = reg->haddr;
+        ulong r_sz = (ulong)reg->region_sz;
+        if( FD_LIKELY( !r_sz || haddr>=r_lo+r_sz || haddr+sz<=r_lo ) ) continue;
+        ulong lo = haddr>r_lo ? haddr-r_lo : 0UL;
+        ulong hi = ( haddr+sz<r_lo+r_sz ? haddr+sz : r_lo+r_sz ) - r_lo;
+        uchar ti = p->vm[ i ].data_track[ d ];
+        if( FD_LIKELY( ti<p->track_cnt && hi>lo ) ) {
+          p->track[ ti ].data_read_touched = 1U;
+          p->track[ ti ].read_chunks      |= fd_wavestate_chunk_range_mask( lo, hi-lo, (uint)p->track[ ti ].chunk_shift );
+        }
       }
     }
   }
@@ -45,6 +63,7 @@ fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
   payer->least      = 1UL; /* no balance will do, until it is watched */
   payer->most       = 0UL;
   payer->extra_cnt  = 0UL;
+  payer->track_cnt  = 0UL;
   payer->vm_cnt     = 0UL;
   fd_exec_payer_tls = payer;
 }
@@ -67,17 +86,39 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
                         fd_vm_t const *   vm ) {
   FD_TEST( p->vm_cnt<FD_EXEC_PAYER_VM_MAX );
   ulong k = p->vm_cnt++;
-  p->vm[ k ].cnt = 0U;
-  if( FD_UNLIKELY( ( !p->acc && !p->extra_cnt ) || !vm->acc_region_metas ) ) return;
+  p->vm[ k ].vm       = vm;
+  p->vm[ k ].cnt      = 0U;
+  p->vm[ k ].data_cnt = 0U;
+  if( FD_UNLIKELY( ( !p->acc && !p->extra_cnt && !p->track_cnt ) || !vm->acc_region_metas ) ) return;
 
   /* Set only now: loading accounts asks whether there is a hook */
   fd_vm_mvcc_tls_access_hook = access_hook;
   fd_vm_mvcc_tls_filter_hook = filter_hook;
 
-  uint found_mask = 0U;
+  uint  found_mask = 0U;
+  ulong data_mask  = 0UL;
   for( ulong i=0UL; i<vm->instr_ctx->instr->acct_cnt; i++ ) {
     fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ i ];
     if( FD_UNLIKELY( !meta->acc ) ) continue;
+
+    /* Track region[1] (account.data) for host read syscalls and
+       interpreter fallback. */
+    uint dr = meta->region_idx + 1U;
+    if( FD_LIKELY( dr<vm->input_mem_regions_cnt &&
+                   vm->input_mem_regions[ dr ].acc_region_meta_idx==i ) ) {
+      for( ulong ti=0UL; ti<p->track_cnt; ti++ ) {
+        if( p->track[ ti ].acc==meta->acc ) {
+          if( !( ( data_mask>>ti ) & 1UL ) && p->vm[ k ].data_cnt<FD_EXEC_PAYER_TRACK_MAX ) {
+            data_mask |= ( 1UL<<ti );
+            uint dpos = p->vm[ k ].data_cnt++;
+            p->vm[ k ].data_region[ dpos ] = dr;
+            p->vm[ k ].data_track [ dpos ] = (uchar)ti;
+          }
+          break;
+        }
+      }
+    }
+
     uint slot = UINT_MAX;
     if( meta->acc==p->acc ) {
       slot = 0U;
@@ -97,5 +138,14 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
     p->vm[ k ].region[ pos ] = r;
     p->vm[ k ].haddr [ pos ] = vm->input_mem_regions[ r ].haddr+( off-vm->input_mem_regions[ r ].vaddr_offset );
     p->vm[ k ].vaddr [ pos ] = meta->vm_lamports_addr;
+  }
+}
+
+void
+fd_exec_payer_vm_leave( fd_exec_payer_t * p ) {
+  p->vm_cnt--;
+  if( !p->vm_cnt ) {
+    fd_vm_mvcc_tls_access_hook = NULL;
+    fd_vm_mvcc_tls_filter_hook = NULL;
   }
 }

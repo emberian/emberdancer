@@ -135,6 +135,8 @@ struct fd_exec_early_metrics {
   ulong cross_runs;       /* cross-block speculative runs kept */
   ulong cross_taken;      /* cross-block results taken at their turn */
   ulong cross_mispredict; /* cross-block guess batches discarded at block open */
+  ulong tier1_taken;      /* results validated via Tier-1 unread account.data severing */
+  ulong tier3_taken;      /* results validated via Tier-3 disjoint 64-bit read_chunks */
 };
 typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
 

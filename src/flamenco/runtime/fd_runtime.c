@@ -1242,6 +1242,7 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
       }
 
       if( txn_out->accounts.vote_update[i] ) {
+        fd_exec_payer_data_read_all( account );
         int is_valid = account->lamports &&
                        fd_vsv_is_correct_size_owner_and_init( account->owner, account->data, account->data_len );
         fd_vote_stakes_update_state( vote_stakes, bank->vote_stakes_fork_id, pubkey, is_valid );

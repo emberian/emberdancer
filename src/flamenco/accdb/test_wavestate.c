@@ -580,6 +580,65 @@ test_concurrent_stress( void ) {
   FD_LOG_NOTICE(( "pass: test_concurrent_stress" ));
 }
 
+static void
+test_dirty_chunks_and_read_meta_tier( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+
+  uchar k[ 32 ], owner[ 32 ], d0[ 512 ], d1[ 512 ], d2[ 512 ];
+  make_key( k, 900UL );
+  make_key( owner, 901UL );
+  fill_pattern( d0, 512UL, 1UL );
+  memcpy( d1, d0, 512UL );
+  d1[ 8 ] ^= 0x55U;   /* chunk 0 (bytes 0..63) */
+  memcpy( d2, d1, 512UL );
+  d2[ 200 ] ^= 0xAAU; /* chunk 3 (bytes 192..255) */
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, f1, e.root );
+  write_acct_ab( db, f1, k, 500UL, owner, d0, 512UL, 0 );
+  fd_wavestate_settle( db, f1 );
+
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, f2, f1 );
+
+  fd_pubkey_t pk; memcpy( pk.uc, k, 32UL );
+  ulong n0 = 0UL, n1 = 0UL, n2 = 0UL;
+  uchar own = 0U;
+  fd_accdb_names( db, f2, 1UL, &pk, &n0, &own );
+  FD_TEST( n0!=FD_ACCDB_NAME_NONE && !own );
+
+  /* First commit in f2: only chunk 0 modified */
+  write_acct_ab( db, f2, k, 500UL, owner, d1, 512UL, 0 );
+  fd_accdb_names( db, f2, 1UL, &pk, &n1, &own );
+  FD_TEST( n1!=n0 && own );
+
+  ulong got_name = 0UL, lamp = 0UL, dlen = 0UL, dirty_since = 0UL;
+  int   exec = 0;
+  uchar got_owner[ 32 ];
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n0, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( got_name==n1 && lamp==500UL && dlen==512UL && !exec && !memcmp( got_owner, owner, 32UL ) );
+  FD_TEST( dirty_since==( 1UL<<0 ) );
+
+  /* Second commit in f2: only chunk 3 modified */
+  write_acct_ab( db, f2, k, 500UL, owner, d2, 512UL, 0 );
+  fd_accdb_names( db, f2, 1UL, &pk, &n2, &own );
+  FD_TEST( n2!=n1 );
+
+  /* Relative to n1 (single commit): exact last_dirty_chunks == bit 3 */
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n1, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( got_name==n2 && dirty_since==( 1UL<<3 ) );
+
+  /* Relative to n0 (two commits): exact block union == bit 0 | bit 3 */
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n0, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( got_name==n2 && dirty_since==( ( 1UL<<0 ) | ( 1UL<<3 ) ) );
+
+  fd_wavestate_settle( db, f2 );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_dirty_chunks_and_read_meta_tier" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -589,6 +648,7 @@ main( int argc, char ** argv ) {
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();
+  test_dirty_chunks_and_read_meta_tier();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;

@@ -8,6 +8,7 @@
 #include "../fd_vote_program.h"
 #include "../../fd_runtime.h"
 #include "../../fd_system_ids.h"
+#include "../../fd_exec_payer.h"
 
 /* https://github.com/anza-xyz/solana-sdk/blob/vote-interface%40v7.3.0/vote-interface/src/state/mod.rs#L43 */
 #define DEFAULT_PRIOR_VOTERS_OFFSET 114
@@ -51,6 +52,7 @@ last_lockout( fd_vote_state_versioned_t * self ) {
 int
 fd_vsv_get_state( fd_acc_t const *            acc,
                   fd_vote_state_versioned_t * versioned ) {
+  fd_exec_payer_data_read_all( acc );
   if( FD_UNLIKELY( !fd_vote_state_versioned_deserialize( versioned, acc->data, acc->data_len ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_INVALID_ACC_DATA;
   }

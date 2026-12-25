@@ -8,8 +8,9 @@
 #include "../../util/simd/fd_avx.h"
 #endif
 
-FD_FN_PURE int
+int
 fd_borrowed_account_is_zeroed( fd_borrowed_account_t const * borrowed_acct ) {
+  fd_exec_payer_data_read_all( borrowed_acct->acc );
   uchar const * data    = borrowed_acct->acc->data;
   ulong         data_sz = borrowed_acct->acc->data_len;
 
@@ -63,6 +64,7 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
   }
 
   *borrowed_acct->touched = 1;
+  fd_exec_payer_data_read_all( borrowed_acct->acc );
   fd_accdb_acc_own( borrowed_acct->acc );
 
   if ( data_out != NULL )

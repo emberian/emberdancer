@@ -249,8 +249,8 @@ test_twice( void ) {
   early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
   FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
   early_out_t const * r = (early_out_t const *)( H->shm->mem+H->shm->res[ ENT_ID( b->ent[ 1 ].state )%RES_MAX ].off%RES_MEM_SZ );
-  ulong payer_now;
-  FD_TEST( result_holds( T, g_mini->runtime->accdb, bank->accdb_fork_id, b, r, 1, &payer_now )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
+  ulong room_now[ FD_EXEC_PAYER_ROOM_MAX ];
+  FD_TEST( result_holds( T, g_mini->runtime->accdb, bank->accdb_fork_id, b, r, 1, room_now, NULL )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
 
   ulong dup0 = T->metrics.stale_dup;
   fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 1UL };
