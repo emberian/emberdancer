@@ -221,6 +221,8 @@ struct fission_lib {
   void *   (* path_store_new   )( sim_options_t const * sim, uint keep_rent_exempt, uint max_paths );
   void     (* path_store_free  )( void * ps );
   int      (* path_run         )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, void * stamps, sim_clock_t const * clock, void * memo, path_outcome_t * out );
+  int      (* path_run_write   )( void * ps, sim_tx_t const * tx, path_acct_t const * accts, void * stamps, sim_clock_t const * clock, void * memo,
+                                  void (* write)( void * user, uint acct, ulong off, void const * bytes, ulong sz ), void * user, path_outcome_t * out );
   ulong    (* path_memo_sz     )( uint entries );
   void *   (* path_memo_init   )( void * mem, ulong sz );
   long     (* path_record      )( void * ps, void const * snap, sim_tx_t const * tx, path_acct_t const * accts );
