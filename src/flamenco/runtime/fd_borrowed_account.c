@@ -210,7 +210,7 @@ fd_borrowed_account_set_executable( fd_borrowed_account_t * borrowed_acct,
   /* To become executable an account must be rent exempt
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L295-L298 */
   fd_rent_t const * rent = &borrowed_acct->instr_ctx->bank->f.rent;
-  if( FD_UNLIKELY( borrowed_acct->acc->lamports<fd_rent_exempt_minimum_balance( rent, borrowed_acct->acc->data_len ) ) ) {
+  if( FD_UNLIKELY( !fd_borrowed_account_has_lamports( borrowed_acct, fd_rent_exempt_minimum_balance( rent, borrowed_acct->acc->data_len ) ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_EXECUTABLE_ACCOUNT_NOT_RENT_EXEMPT;
   }
 

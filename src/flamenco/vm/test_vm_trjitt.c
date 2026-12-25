@@ -8,6 +8,8 @@
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_runtime.h"
 #include "../runtime/fd_executor_err.h"
+#include "../runtime/fd_exec_payer.h"
+#include "../runtime/info/fd_instr_info.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
@@ -1246,6 +1248,237 @@ test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) 
                   st_ev.tls_recycled, st_ev.evictions ));
 }
 
+/* 6. The fee payer's balance (../runtime/fd_exec_payer.h).  Programs load,
+   store and make memory syscalls around the 8 bytes that have it, in the
+   first input region or a later one.  One that says it has not seen the
+   balance has to do the same on another one. */
+
+#define PAY_PROG_MAX (128UL)
+#define PAY_LAM      (72UL)  /* where a header has the lamports */
+#define PAY_HDR      (96UL)
+#define PAY_DATA     (200UL)
+
+struct pay_world {
+  uchar                   hdr [ 2 ][ PAY_HDR  ] __attribute__((aligned(16)));
+  uchar                   data[ 2 ][ PAY_DATA ] __attribute__((aligned(16)));
+  uchar                   touched[ 2 ];
+  fd_acc_t                acc    [ 2 ];
+  fd_vm_acc_region_meta_t metas  [ 2 ];
+  fd_vm_input_region_t    regions[ 4 ];
+};
+typedef struct pay_world pay_world_t;
+
+static ulong const pay_at[ 4 ] = { 0UL, PAY_HDR, 1024UL, 1024UL+PAY_HDR };
+
+static void
+pay_world_init( pay_world_t * w,
+                ulong         payer,
+                ulong         lamports ) {
+  memset( w, 0, sizeof(pay_world_t) );
+  for( ulong a=0UL; a<2UL; a++ ) {
+    for( ulong i=0UL; i<PAY_HDR;  i++ ) w->hdr [ a ][ i ] = (uchar)( fd_ulong_hash( i+(a<<32)      )>>9 );
+    for( ulong i=0UL; i<PAY_DATA; i++ ) w->data[ a ][ i ] = (uchar)( fd_ulong_hash( i+(a<<32)+999UL )>>9 );
+    ulong lam = a==payer ? lamports : 77UL;
+    FD_STORE( ulong, w->hdr[ a ]+PAY_LAM, lam );
+    w->touched[ a ] = 1;
+    w->acc    [ a ] = (fd_acc_t){ .lamports = lam, .data = w->data[ a ], .data_len = PAY_DATA };
+    w->metas  [ a ] = (fd_vm_acc_region_meta_t){ .region_idx = (uint)( 2UL*a ), .acc = &w->acc[ a ], .touched = &w->touched[ a ],
+                                                 .vm_lamports_addr = FD_VM_MEM_MAP_INPUT_REGION_START+pay_at[ 2UL*a ]+PAY_LAM };
+    w->regions[ 2UL*a     ] = (fd_vm_input_region_t){ .vaddr_offset = pay_at[ 2UL*a     ], .haddr = (ulong)w->hdr [ a ], .region_sz = (uint)PAY_HDR,  .address_space_reserved = PAY_HDR,  .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+    w->regions[ 2UL*a+1UL ] = (fd_vm_input_region_t){ .vaddr_offset = pay_at[ 2UL*a+1UL ], .haddr = (ulong)w->data[ a ], .region_sz = (uint)PAY_DATA, .address_space_reserved = PAY_DATA, .is_writable = 1U, .acc_region_meta_idx = a };
+  }
+}
+
+/* An offset in the input region for sz bytes that lie in one region,
+   mostly around the lamports of an account */
+static ulong
+pay_addr( fd_rng_t * rng,
+          ulong      sz ) {
+  ulong r   = fd_rng_ulong_roll( rng, 4UL );
+  ulong len = r&1UL ? PAY_DATA : PAY_HDR;
+  if( !(r&1UL) && fd_rng_uint_roll( rng, 3U ) ) {
+    ulong lo = fd_ulong_sat_sub( PAY_LAM, sz+2UL );
+    return pay_at[ r ]+fd_ulong_min( lo+fd_rng_ulong_roll( rng, PAY_LAM+11UL-lo ), len-sz );
+  }
+  return pay_at[ r ]+fd_rng_ulong_roll( rng, len-sz+1UL );
+}
+
+/* touch[ 0 ] and touch[ 1 ] are set if the program itself, or a syscall
+   for it, touches the lamports of account payer */
+static ulong
+pay_prog( fd_rng_t * rng,
+          ulong *    p,
+          ulong      payer,
+          int        touch[ 2 ] ) {
+  static uchar const ldx[ 4 ] = { FD_SBPF_OP_LDXB, FD_SBPF_OP_LDXH, FD_SBPF_OP_LDXW, FD_SBPF_OP_LDXDW };
+  static uchar const stx[ 4 ] = { FD_SBPF_OP_STXB, FD_SBPF_OP_STXH, FD_SBPF_OP_STXW, FD_SBPF_OP_STXDW };
+  ulong lam = pay_at[ 2UL*payer ]+PAY_LAM;
+  ulong n   = 0UL;
+  touch[ 0 ] = touch[ 1 ] = 0;
+# define I( op, d, s, o, i ) p[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+# define HIT( at, sz ) ( (at)<lam+8UL && lam<(at)+(sz) )
+  I( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  );
+  I( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U );
+  I( FD_SBPF_OP_MOV64_IMM, 9UL, 0UL, 0, 1U  ); /* r9 depends on everything loaded */
+  ulong ops = 1UL+fd_rng_ulong_roll( rng, 6UL );
+  for( ulong k=0UL; k<ops; k++ ) {
+    uint kind = fd_rng_uint_roll( rng, 4U );
+    if( kind<3U ) {
+      ulong w  = fd_rng_ulong_roll( rng, 4UL );
+      ulong at = pay_addr( rng, 1UL<<w );
+      touch[ 0 ] |= HIT( at, 1UL<<w );
+      I( FD_SBPF_OP_MOV64_REG, 7UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, at );
+      if( kind ) {
+        I( ldx[ w ],             1UL, 7UL, 0, 0U );
+        I( FD_SBPF_OP_ADD64_REG, 9UL, 9UL, 0, 0U );
+        I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0, 0U );
+      } else {
+        I( stx[ w ],             7UL, 9UL, 0, 0U );
+      }
+    } else {
+      uint  which = fd_rng_uint_roll( rng, 3U ); /* sol_memset_ to, sol_memmove_ to, sol_memmove_ from */
+      ulong sz    = 1UL+fd_rng_ulong_roll( rng, 40UL );
+      ulong at    = pay_addr( rng, sz );
+      touch[ 1 ] |= HIT( at, sz );
+      I( FD_SBPF_OP_MOV64_REG, 1UL, which==2U ? 10UL : 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 1UL, 0UL, 0, which==2U ? (uint)-64 : (uint)at );
+      if( !which ) I( FD_SBPF_OP_MOV64_IMM, 2UL, 0UL, 0, 0xA5U );
+      else {
+        I( FD_SBPF_OP_MOV64_REG, 2UL, which==2U ? 6UL : 10UL, 0, 0U );
+        I( FD_SBPF_OP_ADD64_IMM, 2UL, 0UL, 0, which==2U ? (uint)at : (uint)-64 );
+      }
+      I( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL, 0, sz );
+      I( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, which ? 0x434371f8U : 0x3770fb22U );
+      I( FD_SBPF_OP_LDXDW,     1UL, 10UL, -64, 0U );
+      I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0, 0U );
+    }
+  }
+  I( FD_SBPF_OP_MOV64_REG, 0UL, 9UL, 0, 0U );
+  I( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+# undef HIT
+# undef I
+  FD_TEST( n<=PAY_PROG_MAX );
+  return n;
+}
+
+/* watch: 0 for a run like any other, else its payer is watched */
+static struct mem_result
+pay_run( fd_exec_instr_ctx_t * instr_ctx,
+         pay_world_t *         w,
+         ulong const *         prog,
+         ulong                 prog_cnt,
+         ulong                 id,
+         ulong                 payer,
+         int                   watch,
+         int                   show,
+         fd_exec_payer_t *     p ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0x990000UL+id, 0x9UL, 50UL );
+  fd_txn_out_t * out = instr_ctx->txn_out;
+  out->details.accounts_resize_delta = 0L;
+  out->err.exec_err      = 0;
+  out->err.exec_err_kind = FD_EXECUTOR_ERR_KIND_NONE;
+  ulong regs[ FD_VM_REG_CNT ] = {0};
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100000UL, (uchar const *)prog, prog_cnt*8UL, prog, prog_cnt, 0UL, prog_cnt*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, 4U, w->metas, 0, 0, regs ) );
+  struct mem_result r;
+  if( watch ) {
+    fd_exec_payer_begin( p, show );
+    fd_exec_payer_watch( &w->acc[ payer ] );
+    fd_exec_payer_vm_enter( p, vm );
+  }
+  r.err = fd_vm_exec_cached( vm, &rec );
+  if( watch ) {
+    fd_exec_payer_vm_leave( p );
+    fd_exec_payer_end();
+  }
+  r.exec_err = out->err.exec_err;
+  r.r0       = vm->reg[ 0 ];
+  r.cu       = vm->cu;
+  return r;
+}
+
+/* The same outcome, and the same memory but for the balance if skip */
+static int
+pay_same( struct mem_result const * a,
+          pay_world_t const *       wa,
+          struct mem_result const * b,
+          pay_world_t const *       wb,
+          ulong                     payer,
+          int                       skip ) {
+  if( a->err!=b->err || a->exec_err!=b->exec_err || a->r0!=b->r0 || a->cu!=b->cu || memcmp( wa->data, wb->data, sizeof(wa->data) ) ) return 0;
+  for( ulong h=0UL; h<2UL; h++ ) for( ulong i=0UL; i<PAY_HDR; i++ ) {
+    if( skip && h==payer && i>=PAY_LAM && i<PAY_LAM+8UL ) continue;
+    if( wa->hdr[ h ][ i ]!=wb->hdr[ h ][ i ] ) return 0;
+  }
+  return 1;
+}
+
+static void
+test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
+  static pay_world_t w[ 4 ];
+  static fd_instr_info_t instr[ 1 ];
+  __typeof__(instr_ctx->instr) was = instr_ctx->instr;
+  instr->acct_cnt  = 2;
+  instr_ctx->instr = instr;
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 77U, 0UL ) );
+  int   jit = fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP;
+  ulong unseen = 0UL, fault = 0UL, syscall = 0UL;
+  for( ulong id=0UL; id<400UL; id++ ) {
+    ulong prog[ PAY_PROG_MAX ];
+    int   touch[ 2 ];
+    ulong payer = id&1UL;
+    ulong cnt   = pay_prog( rng, prog, payer, touch );
+    ulong lam   = fd_rng_ulong( rng );
+    fd_exec_payer_t p[ 1 ];
+
+    /* Until there is native code */
+    pay_world_init( &w[ 0 ], payer, lam );
+    struct mem_result want = pay_run( instr_ctx, &w[ 0 ], prog, cnt, id, payer, 0, 0, NULL );
+    FD_TEST( want.err==FD_VM_SUCCESS );
+    if( !jit ) continue;
+    fd_vm_trjitt_wait_idle( 5000UL );
+    fd_vm_trjitt_stats_t st0, st1;
+    fd_vm_trjitt_get_stats( &st0 );
+
+    pay_world_init( &w[ 1 ], payer, lam );
+    struct mem_result got = pay_run( instr_ctx, &w[ 1 ], prog, cnt, id, payer, 1, 0, p );
+    FD_TEST( p->fault==touch[ 0 ] && p->start==lam );
+    if( touch[ 0 ] ) {
+      FD_TEST( got.err==FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      fault++;
+    } else {
+      FD_TEST( pay_same( &want, &w[ 0 ], &got, &w[ 1 ], payer, 0 ) );
+      FD_TEST( p->seen==( touch[ 1 ] ? FD_EXEC_PAYER_SEEN_SYSCALL : 0 ) );
+      if( touch[ 1 ] ) {
+        FD_TEST( p->least==lam && p->most==lam );
+        syscall++;
+      } else {
+        FD_TEST( !p->least && p->most==ULONG_MAX );
+        pay_world_init( &w[ 2 ], payer, fd_rng_ulong( rng ) );
+        struct mem_result other = pay_run( instr_ctx, &w[ 2 ], prog, cnt, id, payer, 0, 0, NULL );
+        FD_TEST( pay_same( &got, &w[ 1 ], &other, &w[ 2 ], payer, 1 ) );
+        unseen++;
+      }
+    }
+
+    /* And once more with the balance shown */
+    pay_world_init( &w[ 3 ], payer, lam );
+    got = pay_run( instr_ctx, &w[ 3 ], prog, cnt, id, payer, 1, 1, p );
+    FD_TEST( !p->fault && p->least==lam && p->most==lam && ( p->seen & FD_EXEC_PAYER_SEEN_PROGRAM ) );
+    FD_TEST( pay_same( &want, &w[ 0 ], &got, &w[ 3 ], payer, 0 ) );
+    fd_vm_trjitt_get_stats( &st1 );
+    FD_TEST( st1.native_calls-st0.native_calls>=2UL );
+  }
+  if( jit ) FD_TEST( unseen>50UL && fault>50UL && syscall>20UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  instr_ctx->instr = was;
+  FD_LOG_NOTICE(( "PASS: test_payer: %lu programs that do not see the balance, %lu that touch it, %lu whose syscalls do", unseen, fault, syscall ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1280,6 +1513,7 @@ main( int     argc,
   test_data_moves_at_first_store( instr_ctx );
   test_memory_syscalls( instr_ctx );
   test_tracked_chunks( instr_ctx );
+  test_payer( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

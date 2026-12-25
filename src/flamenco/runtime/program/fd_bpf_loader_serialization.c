@@ -311,7 +311,7 @@ deserialize_changed( fd_exec_instr_ctx_t * ctx,
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, idx, &view_acc );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/serialization.rs#L657-L659 */
-  if( in->lamports!=fd_borrowed_account_get_lamports( &view_acc ) ) {
+  if( in->lamports!=view_acc.acc->lamports ) { /* no question about the fee payer: see fd_exec_payer.h */
     int err = fd_borrowed_account_set_lamports( &view_acc, in->lamports );
     if( FD_UNLIKELY( err ) ) return err;
   }
@@ -532,7 +532,7 @@ fd_bpf_loader_input_deserialize_for_abiv0( fd_exec_instr_ctx_t * ctx,
       FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, i, &view_acc );
 
       ulong lamports = FD_LOAD( ulong, input_cursor );
-      if( FD_UNLIKELY( fd_borrowed_account_get_lamports( &view_acc )!=lamports ) ) {
+      if( FD_UNLIKELY( view_acc.acc->lamports!=lamports ) ) { /* no question about the fee payer: see fd_exec_payer.h */
         int err = fd_borrowed_account_set_lamports( &view_acc, lamports );
         if( FD_UNLIKELY( err ) ) {
           return err;

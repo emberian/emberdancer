@@ -82,9 +82,9 @@ fd_system_program_transfer_verified( fd_exec_instr_ctx_t * ctx,
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_processor.rs#L228-L236 */
 
-  if( transfer_amount > fd_borrowed_account_get_lamports( &from ) ) {
+  if( !fd_borrowed_account_has_lamports( &from, transfer_amount ) ) {
     /* Max msg_sz: 45 - 6 + 20 + 20 = 79 < 127 => we can use printf */
-    fd_log_collector_printf_dangerous_max_127( ctx, "Transfer: insufficient lamports %lu, need %lu", fd_borrowed_account_get_lamports( &from ), transfer_amount );
+    fd_log_collector_printf_dangerous_max_127( ctx, "Transfer: insufficient lamports %lu, need %lu", from.acc->lamports, transfer_amount );
     ctx->txn_out->err.custom_err = FD_SYSTEM_PROGRAM_ERR_RESULT_WITH_NEGATIVE_LAMPORTS;
     return FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
   }
@@ -282,7 +282,7 @@ fd_system_program_create_account( fd_exec_instr_ctx_t * ctx,
 
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_processor.rs#L164-L171 */
 
-    if( FD_UNLIKELY( fd_borrowed_account_get_lamports( &to ) ) ) {
+    if( FD_UNLIKELY( fd_borrowed_account_has_lamports( &to, 1UL ) ) ) {
       /* Max msg_sz: 41 - 2 + 125 = 164 */
       FD_BASE58_ENCODE_32_BYTES( to.acc->pubkey, to_b58 );
       FD_FMT_ADDRESS( to_b58, base, address_fmt );

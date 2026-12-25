@@ -3,6 +3,7 @@
 
 #include "fd_bank.h"
 #include "fd_executor_err.h"
+#include "fd_exec_payer.h"
 #include "context/fd_exec_instr_ctx.h"
 #include "sysvar/fd_sysvar_rent.h"
 #include "program/fd_program_util.h"
@@ -103,13 +104,26 @@ fd_borrowed_account_get_owner( fd_borrowed_account_t const * borrowed_acct ) {
 /* fd_borrowed_account_get_lamports mirrors Agave function
    solana_sdk::transaction_context::BorrowedAccount::get_lamports.
 
-   Returns the current number of lamports in the account.
+   Returns the current number of lamports in the account.  If all that
+   matters is whether there are enough, use
+   fd_borrowed_account_has_lamports (see fd_exec_payer.h).
 
    https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L115 */
 
 static inline ulong
 fd_borrowed_account_get_lamports( fd_borrowed_account_t const * borrowed_acct ) {
+  fd_exec_payer_see( borrowed_acct->acc );
   return borrowed_acct->acc->lamports;
+}
+
+/* fd_borrowed_account_has_lamports returns whether there are at least
+   that many lamports in the account. */
+
+static inline int
+fd_borrowed_account_has_lamports( fd_borrowed_account_t const * borrowed_acct,
+                                  ulong                         lamports ) {
+  fd_exec_payer_ask( borrowed_acct->acc, borrowed_acct->acc->lamports, lamports );
+  return borrowed_acct->acc->lamports>=lamports;
 }
 
 /* Setters */
@@ -190,6 +204,7 @@ static inline int
 fd_borrowed_account_checked_add_lamports( fd_borrowed_account_t * borrowed_acct,
                                           ulong                   lamports ) {
   ulong balance_post = 0UL;
+  if( FD_LIKELY( lamports ) ) fd_exec_payer_ask( borrowed_acct->acc, borrowed_acct->acc->lamports, 0UL-lamports ); /* with 2^64-lamports it overflows */
   int err = fd_ulong_checked_add( borrowed_acct->acc->lamports,
                                   lamports,
                                   &balance_post );
@@ -213,6 +228,7 @@ static inline int
 fd_borrowed_account_checked_sub_lamports( fd_borrowed_account_t * borrowed_acct,
                                           ulong                   lamports ) {
   ulong balance_post = 0UL;
+  fd_exec_payer_ask( borrowed_acct->acc, borrowed_acct->acc->lamports, lamports );
   int err = fd_ulong_checked_sub( borrowed_acct->acc->lamports,
                                   lamports,
                                   &balance_post );
@@ -250,7 +266,7 @@ fd_borrowed_account_is_rent_exempt_at_data_length( fd_borrowed_account_t const *
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L282 */
   fd_rent_t const * rent        = &borrowed_acct->instr_ctx->bank->f.rent;
   ulong             min_balance = fd_rent_exempt_minimum_balance( rent, borrowed_acct->acc->data_len );
-  return borrowed_acct->acc->lamports>=min_balance;
+  return fd_borrowed_account_has_lamports( borrowed_acct, min_balance );
 }
 
 /* fd_borrowed_account_is_executable mirrors Agave function

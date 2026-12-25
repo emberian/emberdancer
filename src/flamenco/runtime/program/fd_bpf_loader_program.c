@@ -512,7 +512,10 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   long const regime1 = fd_tickcount();
 
+  fd_exec_payer_t * payer = fd_exec_payer_tls;
+  if( FD_UNLIKELY( payer ) ) fd_exec_payer_vm_enter( payer, vm );
   int exec_err = fd_vm_exec_cached( vm, cache_entry );
+  if( FD_UNLIKELY( payer ) ) fd_exec_payer_vm_leave( payer );
   instr_ctx->txn_out->details.compute_budget.compute_meter = vm->cu;
 
   long const regime2 = fd_tickcount();

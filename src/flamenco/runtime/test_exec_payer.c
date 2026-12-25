@@ -1,0 +1,122 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* A made-up run asks about and changes a balance.  For every balance in
+   the room it must go the same way, and what is left must differ by as
+   much; and the balances next to the room must make it go another way
+   (or the room would be smaller than it could be). */
+
+#include "fd_borrowed_account.h"
+
+#define STEP_MAX (12UL)
+
+struct step { int kind; ulong x; };
+
+/* Returns a digest of all answers; *left is the balance at the end */
+static ulong
+run( struct step const * step,
+     ulong               cnt,
+     fd_acc_t *          acc,
+     ulong *             left ) {
+  fd_borrowed_account_t b[ 1 ] = {{ .acc = acc }};
+  ulong h = 1UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong x   = step[ i ].x;
+    int   yes = 0;
+    switch( step[ i ].kind ) {
+    case 0: yes = fd_borrowed_account_has_lamports( b, x ); break;
+    case 1: /* as fd_borrowed_account_checked_sub_lamports */
+      fd_exec_payer_ask( acc, acc->lamports, x );
+      yes = acc->lamports>=x;
+      if( yes ) acc->lamports -= x;
+      break;
+    default: /* as fd_borrowed_account_checked_add_lamports */
+      if( x ) fd_exec_payer_ask( acc, acc->lamports, 0UL-x );
+      yes = acc->lamports+x>=x;
+      if( yes ) acc->lamports += x;
+      break;
+    }
+    h = 2UL*h+(ulong)yes;
+  }
+  *left = acc->lamports;
+  return h;
+}
+
+int
+main( int     argc,
+      char ** argv ) {
+  fd_boot( &argc, &argv );
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
+
+  ulong moved = 0UL, edges = 0UL;
+  for( ulong iter=0UL; iter<1000000UL; iter++ ) {
+    int   wide  = !( iter&7UL );
+    ulong start = wide ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, 1000UL );
+    ulong cnt   = fd_rng_ulong_roll( rng, STEP_MAX+1UL );
+    struct step step[ STEP_MAX ];
+    for( ulong i=0UL; i<cnt; i++ ) {
+      step[ i ].kind = (int)fd_rng_uint_roll( rng, 3U );
+      step[ i ].x    = wide ? fd_rng_ulong( rng )>>fd_rng_uint_roll( rng, 64U ) : fd_rng_ulong_roll( rng, 600UL );
+    }
+
+    fd_acc_t        acc[ 1 ] = {0};
+    fd_exec_payer_t p  [ 1 ];
+    ulong           left;
+    acc->lamports = start;
+    fd_exec_payer_begin( p, 0 );
+    fd_exec_payer_ask( acc, start, 5UL ); /* nobody is watched yet */
+    fd_exec_payer_watch( acc );
+    ulong h = run( step, cnt, acc, &left );
+    fd_exec_payer_end();
+    FD_TEST( p->least<=start && start<=p->most && !p->seen && !p->fault );
+
+    for( ulong k=0UL; k<4UL; k++ ) {
+      ulong span = p->most-p->least;
+      ulong s2   = k==0UL ? p->least : k==1UL ? p->most : p->least+( span==ULONG_MAX ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, span+1UL ) );
+      ulong left2;
+      acc->lamports = s2;
+      FD_TEST( run( step, cnt, acc, &left2 )==h );
+      FD_TEST( left2==trjitt_early_balance( start, left, s2 ) );
+      moved += s2!=start;
+    }
+    for( ulong k=0UL; k<2UL; k++ ) {
+      if( k ? p->most==ULONG_MAX : !p->least ) continue;
+      ulong left2;
+      acc->lamports = k ? p->most+1UL : p->least-1UL;
+      FD_TEST( run( step, cnt, acc, &left2 )!=h );
+      edges++;
+    }
+  }
+  FD_TEST( moved>1000000UL && edges>1000000UL );
+
+  /* Seeing the number leaves only this one, whatever is asked later */
+  fd_acc_t              acc[ 1 ] = {0};
+  fd_borrowed_account_t b  [ 1 ] = {{ .acc = acc }};
+  fd_exec_payer_t       p  [ 1 ];
+  acc->lamports = 100UL;
+  fd_exec_payer_begin( p, 0 );
+  fd_exec_payer_watch( acc );
+  FD_TEST( fd_borrowed_account_has_lamports( b, 40UL ) && p->least==40UL && p->most==ULONG_MAX );
+  FD_TEST( fd_borrowed_account_get_lamports( b )==100UL && p->least==100UL && p->most==100UL && p->seen==FD_EXEC_PAYER_SEEN_RUNTIME );
+  FD_TEST( fd_borrowed_account_has_lamports( b, 10UL ) && p->least==100UL && p->most==100UL );
+  fd_exec_payer_end();
+
+  /* Another account does not matter, and without a watched one there is
+     no room */
+  fd_acc_t other[ 1 ] = {0};
+  b->acc = other;
+  fd_exec_payer_begin( p, 0 );
+  FD_TEST( p->least>p->most );
+  fd_exec_payer_watch( acc );
+  (void)fd_borrowed_account_get_lamports( b );
+  fd_exec_payer_end();
+  FD_TEST( !p->least && p->most==ULONG_MAX );
+  fd_exec_payer_begin( p, 1 );
+  fd_exec_payer_watch( acc );
+  fd_exec_payer_end();
+  FD_TEST( p->least==100UL && p->most==100UL && p->seen==FD_EXEC_PAYER_SEEN_PROGRAM );
+
+  FD_LOG_NOTICE(( "%lu other balances in the room, %lu next to it", moved, edges ));
+  fd_rng_delete( fd_rng_leave( rng ) );
+  FD_LOG_NOTICE(( "pass" ));
+  fd_halt();
+  return 0;
+}

@@ -2,6 +2,7 @@
 #include "fd_vm_private.h"
 #include "fd_vm_trjitt.h"
 #include "fd_vm_taint.h"
+#include "../runtime/fd_exec_payer.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../runtime/fd_exec_workload.h"
 #include "../runtime/tests/fd_dump_pb.h"
@@ -12,6 +13,7 @@ FD_TL int  fd_vm_mvcc_tls_runtime_access                                        
 
 int
 fd_vm_exec_notrace_interp( fd_vm_t * vm ) {
+  fd_exec_payer_interpreted();
 
 # undef FD_VM_INTERP_EXE_TRACING_ENABLED
 # undef FD_VM_INTERP_MVCC_TRACKING_ENABLED
@@ -50,6 +52,7 @@ fd_vm_block_enter( fd_vm_jitcode_run_t * run,
 int
 fd_vm_exec_blocks_interp( fd_vm_t *             vm,
                           fd_vm_jitcode_run_t * run ) {
+  fd_exec_payer_interpreted();
 
 # undef FD_VM_INTERP_EXE_TRACING_ENABLED
 # define FD_VM_INTERP_BLOCKS_ENABLED 1

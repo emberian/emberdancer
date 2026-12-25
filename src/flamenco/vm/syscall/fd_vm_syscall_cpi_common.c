@@ -151,7 +151,9 @@ VM_SYCALL_CPI_UPDATE_CALLEE_ACC_FUNC( fd_vm_t *                          vm,
   *out_must_update_caller = 0;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1286-L1288 */
-  if( fd_borrowed_account_get_lamports( callee_acc )!=FD_LOAD( ulong, caller_account->lamports ) ) {
+  /* A copy that the program has not touched, compared with the account:
+     nothing that the fee payer's balance could decide (fd_exec_payer.h) */
+  if( callee_acc->acc->lamports!=FD_LOAD( ulong, caller_account->lamports ) ) {
     err = fd_borrowed_account_set_lamports( callee_acc, FD_LOAD( ulong, caller_account->lamports ) );
     if( FD_UNLIKELY( err ) ) {
       FD_VM_ERR_FOR_LOG_INSTR( vm, err );

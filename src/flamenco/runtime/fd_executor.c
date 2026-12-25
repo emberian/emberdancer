@@ -1,3 +1,4 @@
+#include "fd_exec_payer.h"
 #include "fd_executor.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
@@ -301,6 +302,14 @@ fd_validate_fee_payer( fd_acc_t *        acc,
   if( FD_UNLIKELY( system_account_kind==FD_SYSTEM_PROGRAM_NONCE_ACCOUNT_KIND_NONCE ) ) {
     min_balance = fd_rent_exempt_minimum_balance( rent, FD_SYSTEM_PROGRAM_NONCE_DLEN );
   }
+
+  /* All that is asked here about the balance (see fd_exec_payer.h) */
+  ulong rent_min = fd_rent_exempt_minimum_balance( rent, acc->data_len );
+  fd_exec_payer_ask( acc, acc->lamports, 1UL );
+  fd_exec_payer_ask( acc, acc->lamports, rent_min );
+  fd_exec_payer_ask( acc, acc->lamports, fd_ulong_sat_add( min_balance, fee ) );
+  fd_exec_payer_ask( acc, acc->lamports, fd_ulong_sat_add( 1UL,         fee ) );
+  fd_exec_payer_ask( acc, acc->lamports, fd_ulong_sat_add( rent_min,    fee ) );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L423-L430 */
   if( FD_UNLIKELY( min_balance>acc->lamports || fee>acc->lamports-min_balance ) ) {
@@ -865,6 +874,7 @@ fd_executor_validate_transaction_fee_payer( fd_bank_t *         bank,
 
   fd_acc_t * fee_payer = txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
   ulong      total_fee = fd_ulong_sat_add( txn_out->details.execution_fee, txn_out->details.priority_fee );
+  fd_exec_payer_watch( fee_payer );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L863-L870 */
 
@@ -1659,6 +1669,18 @@ fd_executor_txn_check( fd_bank_t *    bank,
        balance. */
     ulong starting_lamports = i!=FD_FEE_PAYER_TXN_IDX ? txn_out->accounts.starting_lamports[ i ]
                                                       : txn_out->accounts.fee_payer_rollback_lamports;
+
+    /* What is asked below about the balance of the fee payer, and that
+       it does not end below zero (see fd_exec_payer.h) */
+    if( FD_UNLIKELY( i==FD_FEE_PAYER_TXN_IDX && fd_exec_payer_tls ) ) {
+      ulong min_pre  = fd_rent_exempt_minimum_balance( &bank->f.rent, txn_out->accounts.starting_data_len[ i ] );
+      ulong min_post = fd_rent_exempt_minimum_balance( &bank->f.rent, acc->data_len );
+      fd_exec_payer_ask( acc, starting_lamports, 1UL      );
+      fd_exec_payer_ask( acc, starting_lamports, min_pre  );
+      fd_exec_payer_ask( acc, acc->lamports,     0UL      );
+      fd_exec_payer_ask( acc, acc->lamports,     1UL      );
+      fd_exec_payer_ask( acc, acc->lamports,     min_post );
+    }
 
     /* Tips for bundles are collected in the bank: a user submitting a
        bundle must include a instruction that transfers lamports to
