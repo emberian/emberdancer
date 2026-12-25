@@ -6836,6 +6836,20 @@ message MetricsIpechoRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Results of early runs, by who saw the fee payer's balance
+message MetricsExecrpEarlyResultRetained {
+  // Nothing saw the balance, only whether there is enough
+  uint64 unseen = 1;
+  // The runtime or a native program saw it
+  uint64 runtime = 2;
+  // A system call saw it
+  uint64 syscall = 3;
+  // An interpreted program had it in its input
+  uint64 interpreted = 4;
+  // Native code touched it
+  uint64 program = 5;
+}
+
 // Transactions whose turn came, by what they found of an early run
 message MetricsExecrpEarlyTurnProcessed {
   // Committed from an early result
@@ -6846,10 +6860,12 @@ message MetricsExecrpEarlyTurnProcessed {
   uint64 running = 3;
   // Early runs had ended without a result to take
   uint64 refused = 4;
-  // Only the fee payer had changed since the early run
+  // Only the fee payer had changed since the early run, and the result did not hold for it
   uint64 stale_payer = 5;
   // Another account had changed since the early run
   uint64 stale = 6;
+  // Committed from an early result, with the fee payer's balance moved
+  uint64 taken_moved = 7;
 }
 
 // Runs of transactions before their turn, by what became of them
@@ -13699,6 +13715,12 @@ message MetricsExecrp {
   uint64 early_copied_bytes = 88;
   // Account data in the results of early runs
   uint64 early_retained_bytes = 89;
+  // Results of early runs, by who saw the fee payer's balance
+  MetricsExecrpEarlyResultRetained early_result_retained = 90;
+  // Early runs made twice because native code touched the fee payer's balance
+  uint64 early_payer_run_repeated = 91;
+  // Results of early runs looked at again because something they read was changed
+  uint64 early_result_rechecked = 92;
 }
 
 // Metrics of one votor tile instance, one row per sweep

@@ -539,21 +539,38 @@
             "type": "Tuple",
             "description": "Transactions whose turn came, by what they found of an early run",
             "aliases": {
-                "all": ["taken", "none", "running", "refused", "stale_payer", "stale"]
+                "all": ["taken", "none", "running", "refused", "stale_payer", "stale", "taken_moved"]
             },
             "fields": {
                 "taken":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Committed from an early result" },
                 "none":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No early run had begun" },
                 "running":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "An early run was under way" },
                 "refused":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Early runs had ended without a result to take" },
-                "stale_payer": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Only the fee payer had changed since the early run" },
-                "stale":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Another account had changed since the early run" }
+                "stale_payer": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Only the fee payer had changed since the early run, and the result did not hold for it" },
+                "stale":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Another account had changed since the early run" },
+                "taken_moved": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Committed from an early result, with the fee payer's balance moved" }
             }
         },
         "early_run_repeated":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs that replaced a result found stale before its turn" },
         "early_run_duration_nanos":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent running transactions before their turn" },
         "early_check_duration_nanos":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent looking for transactions to run early and whether results still hold" },
         "early_copied_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data copied for early runs" },
-        "early_retained_bytes":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data in the results of early runs" }
+        "early_retained_bytes":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data in the results of early runs" },
+        "early_result_retained": {
+            "type": "Tuple",
+            "description": "Results of early runs, by who saw the fee payer's balance",
+            "aliases": {
+                "all": ["unseen", "runtime", "syscall", "interpreted", "program"]
+            },
+            "fields": {
+                "unseen":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Nothing saw the balance, only whether there is enough" },
+                "runtime":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The runtime or a native program saw it" },
+                "syscall":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A system call saw it" },
+                "interpreted": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "An interpreted program had it in its input" },
+                "program":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Native code touched it" }
+            }
+        },
+        "early_payer_run_repeated":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs made twice because native code touched the fee payer's balance" },
+        "early_result_rechecked":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Results of early runs looked at again because something they read was changed" }
     }
 }

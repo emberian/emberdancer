@@ -228,6 +228,9 @@ metrics_write( fd_execrp_tile_t * ctx ) {
     fd_exec_early_metrics_t const * early = fd_exec_early_metrics( ctx->early );
     FD_MCNT_ENUM_COPY( EXECRP, EARLY_RUN_COMPLETED,  early->run  );
     FD_MCNT_ENUM_COPY( EXECRP, EARLY_TURN_PROCESSED, early->turn );
+    FD_MCNT_ENUM_COPY( EXECRP, EARLY_RESULT_RETAINED, early->payer );
+    FD_MCNT_SET( EXECRP, EARLY_PAYER_RUN_REPEATED,   early->payer_again  );
+    FD_MCNT_SET( EXECRP, EARLY_RESULT_RECHECKED,     early->looked       );
     FD_MCNT_SET( EXECRP, EARLY_RUN_REPEATED,         early->again        );
     FD_MCNT_SET( EXECRP, EARLY_RUN_DURATION_NANOS,   early->run_ticks    );
     FD_MCNT_SET( EXECRP, EARLY_CHECK_DURATION_NANOS, early->check_ticks  );
@@ -357,7 +360,7 @@ execute_txn( fd_execrp_tile_t *  ctx,
   } else {
     fd_runtime_cancel_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
   }
-  if( FD_LIKELY( ctx->early ) ) fd_exec_early_committed( ctx->early );
+  if( FD_LIKELY( ctx->early ) ) fd_exec_early_committed( ctx->early, ctx->runtime );
 
   long const txn_end_ticks = fd_tickcount();
 

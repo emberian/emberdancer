@@ -1946,8 +1946,17 @@ deliberate exception with lint-allow="<rule id>")
     <int value="1" name="None" label="No early run had begun" />
     <int value="2" name="Running" label="An early run was under way" />
     <int value="3" name="Refused" label="Early runs had ended without a result to take" />
-    <int value="4" name="StalePayer" label="Only the fee payer had changed since the early run" />
+    <int value="4" name="StalePayer" label="Only the fee payer had changed since the early run, and the result did not hold for it" />
     <int value="5" name="Stale" label="Another account had changed since the early run" />
+    <int value="6" name="TakenMoved" label="Committed from an early result, with the fee payer's balance moved" />
+</enum>
+
+<enum name="EarlyPayerSeenState">
+    <int value="0" name="Unseen" label="Nothing saw the balance, only whether there is enough" />
+    <int value="1" name="Runtime" label="The runtime or a native program saw it" />
+    <int value="2" name="Syscall" label="A system call saw it" />
+    <int value="3" name="Interpreted" label="An interpreted program had it in its input" />
+    <int value="4" name="Program" label="Native code touched it" />
 </enum>
 
 <tile name="execrp">
@@ -1970,6 +1979,9 @@ deliberate exception with lint-allow="<rule id>")
 
     <counter name="EarlyRunCompleted" enum="EarlyRunResult" summary="Runs of transactions before their turn, by what became of them" />
     <counter name="EarlyTurnProcessed" enum="EarlyTurnResult" summary="Transactions whose turn came, by what they found of an early run" />
+    <counter name="EarlyResultRetained" enum="EarlyPayerSeenState" summary="Results of early runs, by who saw the fee payer's balance" />
+    <counter name="EarlyPayerRunRepeated" summary="Early runs made twice because native code touched the fee payer's balance" />
+    <counter name="EarlyResultRechecked" summary="Results of early runs looked at again because something they read was changed" />
     <counter name="EarlyRunRepeated" summary="Early runs that replaced a result found stale before its turn" />
     <counter name="EarlyRunDurationNanos" source="ticks" summary="Time spent running transactions before their turn" />
     <counter name="EarlyCheckDurationNanos" source="ticks" summary="Time spent looking for transactions to run early and whether results still hold" />

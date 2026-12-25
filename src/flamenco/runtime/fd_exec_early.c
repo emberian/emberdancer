@@ -3,7 +3,7 @@
 #include "fd_exec_early.h"
 #include "fd_exec_conveyor.h"
 #include "fd_executor.h"
-#include "trjitt_early.h"
+#include "fd_exec_payer.h"
 #include "fd_system_ids.h"
 #include "program/fd_bpf_loader_program.h"
 #include "sysvar/fd_sysvar_cache.h"
@@ -58,6 +58,18 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 #define ENT_TILE( w )         ( ( (w)>>3 )&255UL )
 #define ENT_ID( w )           ( (w)>>11 )
 
+/* Who read an account: TAG_CNT sets of transactions, chosen by the
+   account's address.  Transaction i is bit i%TAG_SPAN, so only that many
+   from the first one whose turn has not come can be told apart, and no
+   others are run. */
+#define TAG_CNT  (4096UL)
+#define TAG_SPAN (512UL)
+#define TAG_WORD (TAG_SPAN/64UL)
+FD_STATIC_ASSERT( FD_EXEC_EARLY_WINDOW<=TAG_SPAN, tag );
+
+/* Results that one poll looks at */
+#define LOOK_MAX (4UL)
+
 struct early_ent {
   ulong state;
   uint  off;    /* where the packed transaction is in the block's memory */
@@ -71,7 +83,9 @@ struct __attribute__((aligned(128))) early_block {
   uint  mem_used;
   uint  low __attribute__((aligned(128))); /* every transaction before had its turn.  A hint, may be too low. */
   uint  turns;     /* transactions that had their turn and are committed */
+  ulong       suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
   early_ent_t ent[ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
+  ulong       tag[ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
   uchar       mem[ TXN_MEM_SZ ];
 };
 typedef struct early_block early_block_t;
@@ -109,6 +123,11 @@ struct __attribute__((aligned(128))) early_out {
   ulong nonce_idx;
   ulong nonce_rollback_data_len;
   ulong fee_payer_rollback_lamports;
+  ulong payer_start;  /* the fee payer's balance before the fee, and the ones that would have done */
+  ulong payer_least;
+  ulong payer_most;
+  uchar payer_owner[ 32UL ];
+  int   payer_executable;
   uint  key_off;   /* offsets from this struct */
   uint  name_off;
   uint  store_off;
@@ -175,9 +194,6 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   ulong res_tail;
   ulong mem_head;
   ulong mem_tail;
-  ulong next_check;  /* result to look at next */
-  uint  seen_turns;  /* block.turns when all results had been looked at */
-  uint  left;        /* results to look at until then */
 
   /* The next transaction of a chain is on its way soon after the last one
      is done, and must not find the tile in an early run. */
@@ -189,6 +205,7 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   fd_txn_in_t         txn_in;
   fd_txn_p_t          txn;
   fd_exec_spec_bind_t bind;
+  fd_exec_payer_t     payer;
   fd_acc_t            staged[ ACCT_MAX ];
   uchar *             copy;  /* COPY_SZ */
   uchar *             own;   /* ACCT_MAX times OWN_SZ */
@@ -197,6 +214,10 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   fd_pubkey_t         key [ 2UL*ACCT_MAX ];
   ulong               name[ 2UL*ACCT_MAX ];
   uchar               is_own[ 2UL*ACCT_MAX ];
+  uint                turns; /* early_block.turns before that */
+
+  /* The part of another tile's result that says what it read */
+  uchar look[ sizeof(early_out_t)+2UL*ACCT_MAX*( sizeof(fd_pubkey_t)+sizeof(ulong) )+8UL ] __attribute__((aligned(128)));
 
   fd_exec_early_metrics_t metrics;
 };
@@ -279,6 +300,8 @@ block_new( fd_exec_early_t * early,
   b->mem_used = 0U;
   b->low      = 0U;
   b->turns    = 0U;
+  memset( b->suspect, 0, sizeof(b->suspect) );
+  memset( b->tag,     0, sizeof(b->tag)     );
   FD_VOLATILE( b->bank_idx ) = bank_idx;
   return b;
 }
@@ -564,6 +587,14 @@ result_keep( fd_exec_early_tile_t * tile,
   r->nonce_idx                   = out->accounts.nonce_idx_in_txn;
   r->nonce_rollback_data_len     = out->accounts.nonce_rollback_data_len;
   r->fee_payer_rollback_lamports = out->accounts.fee_payer_rollback_lamports;
+  fd_acc_t const * payer = out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
+  int              plain = payer && !payer->prior_data_len; /* one with data is a nonce account, and has to stay as it was */
+  r->payer_start                 = plain ? tile->payer.start : 0UL;
+  r->payer_least                 = plain ? tile->payer.least : 1UL;
+  r->payer_most                  = plain ? tile->payer.most  : 0UL;
+  r->payer_executable            = plain && payer->prior_executable;
+  memset( r->payer_owner, 0, 32UL );
+  if( FD_LIKELY( plain ) ) memcpy( r->payer_owner, payer->prior_owner, 32UL );
   r->key_off                     = (uint)key_off;
   r->name_off                    = (uint)name_off;
   r->store_off                   = (uint)store_off;
@@ -612,16 +643,18 @@ result_keep( fd_exec_early_tile_t * tile,
   return id;
 }
 
-/* early_run executes the transaction on what is there now.  Returns the
-   id of its result, or ULONG_MAX and why there is none.  Leaves nothing
-   acquired. */
+/* early_run_once executes the transaction on what is there now.  Returns
+   the id of its result, or ULONG_MAX and why there is none: RUN_CNT if
+   it has to be run again with show_payer (see fd_exec_payer.h).  Leaves
+   nothing acquired. */
 static ulong
-early_run( fd_exec_early_tile_t * tile,
-           fd_runtime_t *         rt,
-           fd_bank_t *            bank,
-           fd_txn_in_t const *    in,
-           fd_txn_out_t *         out,
-           int *                  why ) {
+early_run_once( fd_exec_early_tile_t * tile,
+                fd_runtime_t *         rt,
+                fd_bank_t *            bank,
+                fd_txn_in_t const *    in,
+                fd_txn_out_t *         out,
+                int                    show_payer,
+                int *                  why ) {
   fd_txn_t const *   txn     = TXN( in->txn );
   fd_accdb_fork_id_t fork_id = bank->accdb_fork_id;
   fd_runtime_sysvar_cache_refresh( rt, bank );
@@ -670,7 +703,9 @@ early_run( fd_exec_early_tile_t * tile,
   __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
   out->err.is_committable = 1;
   fd_exec_spec_tls_bind = &tile->bind;
+  fd_exec_payer_begin( &tile->payer, show_payer );
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
+  fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
   rt->metrics = metrics;
 
@@ -678,6 +713,8 @@ early_run( fd_exec_early_tile_t * tile,
   *why = FD_EXEC_EARLY_RUN_UNCOMMITTABLE;
   if( FD_UNLIKELY( tile->bind.stopped ) ) {
     *why = FD_EXEC_EARLY_RUN_STOPPED;
+  } else if( FD_UNLIKELY( tile->payer.fault ) ) {
+    *why = FD_EXEC_EARLY_RUN_CNT;
   } else if( FD_LIKELY( out->accounts.is_setup && out->err.is_committable ) ) {
     ulong pd_cnt = programdata_names( tile, rt->accdb, fork_id, out );
     if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) id = result_keep( tile, bank, in->index_in_slot, out, pd_cnt, why );
@@ -690,6 +727,29 @@ early_run( fd_exec_early_tile_t * tile,
   rt->accounts.account_cnt    = 0UL;
   rt->accounts.executable_cnt = 0UL;
   out->accounts.is_setup      = 0;
+  return id;
+}
+
+/* early_run is early_run_once, twice if need be. */
+static ulong
+early_run( fd_exec_early_tile_t * tile,
+           fd_runtime_t *         rt,
+           fd_bank_t *            bank,
+           fd_txn_in_t const *    in,
+           fd_txn_out_t *         out,
+           int *                  why ) {
+  ulong id = early_run_once( tile, rt, bank, in, out, 0, why );
+  if( FD_UNLIKELY( *why==FD_EXEC_EARLY_RUN_CNT ) ) {
+    tile->metrics.payer_again++;
+    id = early_run_once( tile, rt, bank, in, out, 1, why );
+    FD_TEST( *why!=FD_EXEC_EARLY_RUN_CNT );
+  }
+  if( FD_LIKELY( id!=ULONG_MAX ) ) {
+    int seen = tile->payer.seen;
+    tile->metrics.payer[ !seen                             ? FD_EXEC_EARLY_PAYER_UNSEEN  :
+                         seen & FD_EXEC_PAYER_SEEN_PROGRAM ? FD_EXEC_EARLY_PAYER_PROGRAM : /* made again for that, whoever else looked */
+                         fd_uint_find_lsb( (uint)seen )+1 ]++;
+  }
   return id;
 }
 
@@ -706,51 +766,133 @@ txn_unpack( fd_exec_early_tile_t * tile,
   tile->txn_in.index_in_slot = index_in_slot;
 }
 
-/* names_changed returns the index of the first of the result's accounts
-   that does not have its name any more, looking at the fee payer last,
-   or ULONG_MAX if all have. */
-static ulong
-names_changed( fd_accdb_t *        accdb,
-               fd_accdb_fork_id_t  fork_id,
-               early_out_t const * r ) {
-  ulong         cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
-  ulong const * name = fd_type_pun_const( (uchar const *)r+r->name_off );
+/* result_holds returns FD_EXEC_EARLY_TURN_TAKEN if all of the result's
+   accounts have their names, _TAKEN_MOVED if only the fee payer has
+   another one and the balance it has now would have done as well, and
+   _STALE_PAYER or _STALE otherwise.  payer_now is that balance if it
+   moved, and else the one the run began with. */
+static int
+result_holds( fd_accdb_t *        accdb,
+              fd_accdb_fork_id_t  fork_id,
+              early_out_t const * r,
+              ulong *             payer_now ) {
+  ulong               cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
+  ulong const *       name = fd_type_pun_const( (uchar const *)r+r->name_off );
+  fd_pubkey_t const * key  = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
   ulong now[ 2UL*ACCT_MAX ];
   uchar own[ 2UL*ACCT_MAX ];
-  fd_accdb_names( accdb, fork_id, cnt, (fd_pubkey_t const *)( (uchar const *)r+r->key_off ), now, own );
-  return trjitt_early_changed( name, now, cnt );
+  *payer_now = r->payer_start;
+  fd_accdb_names( accdb, fork_id, cnt, key, now, own );
+  ulong changed = trjitt_early_changed( name, now, cnt );
+  if( FD_LIKELY( changed==ULONG_MAX ) ) return FD_EXEC_EARLY_TURN_TAKEN;
+  if( FD_LIKELY( changed            ) ) return FD_EXEC_EARLY_TURN_STALE;
+  if( FD_UNLIKELY( r->payer_least>r->payer_most ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
+
+  /* What an account without data is in full */
+  ulong got, lamports, data_len;
+  int   executable;
+  uchar owner[ 32UL ], data[ 1 ];
+  if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key[ FD_FEE_PAYER_TXN_IDX ].uc, 0UL, &got, &lamports, &executable, owner, data, &data_len ) ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
+  uchar same = (uchar)( !data_len && !!executable==!!r->payer_executable && !memcmp( owner, r->payer_owner, 32UL ) );
+  if( FD_UNLIKELY( !trjitt_early_payer( same, r->payer_least, r->payer_most, lamports ) ) ) return FD_EXEC_EARLY_TURN_STALE_PAYER;
+  *payer_now = lamports;
+  return FD_EXEC_EARLY_TURN_TAKEN_MOVED;
 }
 
-/* find_stale looks at some of the tile's own results for one that will
-   not hold, and claims its transaction for another run.  Returns its
-   index in the block or ULONG_MAX.  A result only becomes stale by a
-   commit, so nothing is looked at twice between two of them. */
+static inline int
+turn_takes( int turn ) {
+  return turn==FD_EXEC_EARLY_TURN_TAKEN || turn==FD_EXEC_EARLY_TURN_TAKEN_MOVED;
+}
+
+static inline ulong *
+tag_of( early_block_t *     b,
+        fd_pubkey_t const * key ) {
+  return b->tag[ ( ( key->ul[ 0 ]^key->ul[ 1 ]^key->ul[ 2 ]^key->ul[ 3 ] )*0x9E3779B97F4A7C15UL )>>52 ];
+}
+FD_STATIC_ASSERT( TAG_CNT==1UL<<12, tag );
+
+/* set_insert does nothing if i is there already, so that a set many
+   insert the same into is not fought over */
+static inline void
+set_insert( ulong * set,
+            ulong   i ) {
+  ulong * w   = &set[ ( i%TAG_SPAN )/64UL ];
+  ulong   bit = 1UL<<( i%64UL );
+  if( !( FD_VOLATILE_CONST( *w )&bit ) ) FD_ATOMIC_FETCH_AND_OR( w, bit );
+}
+
+/* tags_enter enters transaction idx under the accounts it read.  turns
+   is block.turns from before the look at their names.  A commit counts
+   the turn first and then looks at the tags, so it finds this one or is
+   found here. */
+static void
+tags_enter( early_block_t *     b,
+            ulong               idx,
+            fd_pubkey_t const * key,
+            ulong               cnt,
+            uint                turns ) {
+  for( ulong i=0UL; i<cnt; i++ ) set_insert( tag_of( b, &key[ i ] ), idx );
+  FD_HW_MFENCE();  /* StoreLoad */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( b->turns )!=turns ) ) set_insert( b->suspect, idx );
+}
+
+/* find_suspect looks at some of the results that read something that was
+   changed since, whoever made them, the nearest to their turn first.  If
+   one does not hold it claims its transaction for another run, and
+   returns its index in the block, else ULONG_MAX.  looked is set if any
+   was looked at. */
 static ulong
-find_stale( fd_exec_early_tile_t * tile,
-            fd_runtime_t *         rt,
-            fd_bank_t *            bank,
-            early_block_t *        b ) {
-  uint turns = FD_VOLATILE_CONST( b->turns );
-  if( !tile->left ) {
-    if( turns==tile->seen_turns ) return ULONG_MAX;
-    tile->seen_turns = turns;
-    tile->left       = (uint)( tile->res_head-tile->res_tail );
-    tile->next_check = tile->res_tail;
-  }
-  FD_COMPILER_MFENCE();  /* turns before the names */
-  for( ; tile->left; ) {
-    ulong id = tile->next_check++;
-    tile->left--;
-    if( FD_UNLIKELY( id<tile->res_tail || id>=tile->res_head ) ) continue;
-    early_res_t * res = &tile->shm->res[ id%RES_MAX ];
-    if( FD_LIKELY( FD_VOLATILE_CONST( res->state )!=( ( id<<2 )|RES_KEPT ) ) ) continue;
-    early_out_t const * r = (early_out_t const *)( tile->shm->mem+res->off%RES_MEM_SZ );
-    if( FD_UNLIKELY( r->bank_seq!=bank->bank_seq ) ) continue;
-    if( FD_LIKELY( names_changed( rt->accdb, bank->accdb_fork_id, r )==ULONG_MAX ) ) return ULONG_MAX; /* enough for one poll */
-    ulong idx  = r->index_in_slot;
-    ulong done = ENT_DONE_AT( tile->tile_idx, id );
-    if( FD_UNLIKELY( FD_ATOMIC_CAS( &b->ent[ idx ].state, done, ENT_RUN )!=done ) ) continue; /* its turn has come */
-    FD_ATOMIC_CAS( &res->state, ( id<<2 )|RES_KEPT, ( id<<2 )|RES_FREE );
+find_suspect( fd_exec_early_tile_t * tile,
+              fd_runtime_t *         rt,
+              fd_bank_t *            bank,
+              early_block_t *        b,
+              int *                  looked ) {
+  ulong low  = FD_VOLATILE_CONST( b->low );
+  ulong left = LOOK_MAX;
+  *looked = 0;
+  for( ulong at=low; at<low+TAG_SPAN; ) {
+    ulong * w    = &b->suspect[ ( at%TAG_SPAN )/64UL ];
+    ulong   bits = FD_VOLATILE_CONST( *w )>>( at%64UL );
+    if( FD_LIKELY( !bits ) ) { at = ( at|63UL )+1UL; continue; }
+    at += (ulong)fd_ulong_find_lsb( bits );
+    if( FD_UNLIKELY( at>=low+TAG_SPAN ) ) break;
+    ulong idx = at++;
+    ulong bit = 1UL<<( idx%64UL );
+    if( FD_UNLIKELY( !( FD_ATOMIC_FETCH_AND_AND( w, ~bit )&bit ) ) ) continue; /* another tile has it */
+    if( FD_UNLIKELY( idx>=FD_VOLATILE_CONST( b->txn_cnt ) ) ) continue;
+    early_ent_t * e    = &b->ent[ idx ];
+    ulong         word = FD_VOLATILE_CONST( e->state );
+    if( FD_UNLIKELY( ENT_ST( word )!=ENT_DONE ) ) continue;
+
+    /* Copy what it read.  Its turn may come meanwhile, and must find the
+       result, so it is not taken for this.  If it was given up while we
+       copied, nothing of the copy is used. */
+    early_tile_shm_t *  shm   = tile_shm( tile->early, ENT_TILE( word ) );
+    ulong               id    = ENT_ID( word );
+    early_res_t *       res   = &shm->res[ id%RES_MAX ];
+    ulong               kept  = ( id<<2 )|RES_KEPT;
+    early_out_t *       r     = (early_out_t *)tile->look;
+    uint                turns = FD_VOLATILE_CONST( b->turns );
+    FD_COMPILER_MFENCE();  /* turns before the names, and the state before the result */
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) continue;
+    FD_COMPILER_MFENCE();
+    early_out_t const * from  = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
+    ulong               sz    = FD_VOLATILE_CONST( from->nonce_off ); /* the keys and names are before that */
+    if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>sizeof(tile->look) ) ) continue;
+    memcpy( r, from, sz );
+    FD_COMPILER_MFENCE();
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept || r->bank_seq!=bank->bank_seq || r->index_in_slot!=(uint)idx ) ) continue;
+
+    *looked = 1;
+    tile->metrics.looked++;
+    ulong payer_now;
+    if( FD_LIKELY( turn_takes( result_holds( rt->accdb, bank->accdb_fork_id, r, &payer_now ) ) ) ) {
+      tags_enter( b, idx, (fd_pubkey_t const *)( tile->look+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
+      if( FD_UNLIKELY( !--left ) ) break;
+      continue;
+    }
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &e->state, word, ENT_RUN )!=word ) ) continue; /* its turn has come */
+    FD_ATOMIC_CAS( &res->state, kept, ( id<<2 )|RES_FREE );
     return idx;
   }
   return ULONG_MAX;
@@ -766,6 +908,7 @@ find_new( early_block_t * b ) {
   while( first<cnt && ENT_ST( FD_VOLATILE_CONST( b->ent[ first ].state ) )==ENT_TURN ) first++;
   if( first!=low ) FD_VOLATILE( b->low ) = (uint)first;
   ulong left = FD_EXEC_EARLY_WINDOW;
+  cnt = fd_ulong_min( cnt, first+TAG_SPAN );
   for( ulong i=first; i<cnt && left; i++ ) {
     ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
     left -= (ulong)( st!=ENT_TURN );
@@ -799,9 +942,9 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
   if( FD_LIKELY( bank && bank->bank_seq==open>>8 && bank->lthash_mode!=FD_BANK_LTHASH_MODE_INBAND && bank->parent_accdb_fork_id.val!=USHORT_MAX &&
                  !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
     long  t0    = fd_tickcount();
-    ulong idx   = find_stale( tile, rt, bank, b );
+    ulong idx   = find_suspect( tile, rt, bank, b, &busy );
     int   again = idx!=ULONG_MAX;
-    if( !again ) idx = find_new( b );
+    if( !again && !busy ) idx = find_new( b );
     long  t1    = fd_tickcount();
     tile->metrics.check_ticks += (ulong)( t1-t0 );
     if( idx!=ULONG_MAX ) {
@@ -813,6 +956,8 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
       txn_unpack( tile, b, idx );
       early_ent_t * e = &b->ent[ idx ];
       int   why;
+      tile->turns = FD_VOLATILE_CONST( b->turns );
+      FD_COMPILER_MFENCE();  /* turns before the names */
       ulong id   = early_run( tile, rt, bank, &tile->txn_in, txn_out, &why );
       ulong next;
       if( FD_LIKELY( id!=ULONG_MAX ) ) {
@@ -828,6 +973,9 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
           FD_VOLATILE( tile->shm->res[ id%RES_MAX ].state ) = ( id<<2 )|RES_FREE; /* nobody was told */
           why = FD_EXEC_EARLY_RUN_LATE;
         }
+      } else if( FD_LIKELY( id!=ULONG_MAX ) ) {
+        early_out_t const * r = (early_out_t const *)( tile->shm->mem+tile->shm->res[ id%RES_MAX ].off%RES_MEM_SZ ); /* only this tile gives it up */
+        tags_enter( b, idx, (fd_pubkey_t const *)( (uchar const *)r+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, tile->turns );
       }
       tile->metrics.run[ why ]++;
       tile->metrics.run_ticks += (ulong)( fd_tickcount()-t1 );
@@ -845,11 +993,13 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
  * ============================================================================ */
 
 /* result_apply leaves in rt and out what the execution would have left
-   there, with the accounts to store acquired. */
+   there, with the accounts to store acquired.  payer_now is from
+   result_holds. */
 static void
 result_apply( fd_runtime_t *      rt,
               fd_bank_t *         bank,
               early_out_t const * r,
+              ulong               payer_now,
               fd_txn_out_t *      out,
               long                start ) {
   uchar const * base = (uchar const *)r;
@@ -875,7 +1025,7 @@ result_apply( fd_runtime_t *      rt,
   memcpy( out->accounts.vote_update,  r->vote_update,  cnt );
   out->accounts.nonce_idx_in_txn            = r->nonce_idx;
   out->accounts.nonce_rollback_data_len     = r->nonce_rollback_data_len;
-  out->accounts.fee_payer_rollback_lamports = r->fee_payer_rollback_lamports;
+  out->accounts.fee_payer_rollback_lamports = trjitt_early_balance( r->payer_start, r->fee_payer_rollback_lamports, payer_now );
   memcpy( out->accounts.nonce_rollback_data, base+r->nonce_off, r->nonce_rollback_data_len );
 
   early_store_t const * st       = (early_store_t const *)( base+r->store_off );
@@ -895,7 +1045,7 @@ result_apply( fd_runtime_t *      rt,
     out->accounts.account_acquired[ i ] = 1;
     out->accounts.touched         [ i ] = 1;
     if( FD_UNLIKELY( r->err.txn_err ) ) continue; /* the commit rolls them back */
-    acc->lamports   = st[ k ].lamports;
+    acc->lamports   = i==FD_FEE_PAYER_TXN_IDX ? trjitt_early_balance( r->payer_start, st[ k ].lamports, payer_now ) : st[ k ].lamports;
     acc->executable = st[ k ].executable;
     memcpy( acc->owner, st[ k ].owner, 32UL );
     uchar const * data = base+st[ k ].data_off;
@@ -921,6 +1071,7 @@ result_apply( fd_runtime_t *      rt,
    just made of the same transaction, or returns NULL. */
 static char const *
 result_differs( early_out_t const * r,
+                ulong               payer_now,
                 fd_txn_out_t *      out ) {
   uchar const * base = (uchar const *)r;
   ulong         cnt  = r->acct_cnt;
@@ -941,7 +1092,7 @@ result_differs( early_out_t const * r,
   if( out->accounts.nonce_idx_in_txn!=r->nonce_idx ) return "the nonce account";
   if( out->err.txn_err ) {
     if( out->err.is_noop ) return NULL;
-    if( out->accounts.fee_payer_rollback_lamports!=r->fee_payer_rollback_lamports ) return "the balance of the fee payer";
+    if( out->accounts.fee_payer_rollback_lamports!=trjitt_early_balance( r->payer_start, r->fee_payer_rollback_lamports, payer_now ) ) return "the balance of the fee payer";
     if( r->nonce_idx!=ULONG_MAX && ( out->accounts.nonce_rollback_data_len!=r->nonce_rollback_data_len ||
                                      memcmp( out->accounts.nonce_rollback_data, base+r->nonce_off, r->nonce_rollback_data_len ) ) ) return "the nonce";
     return NULL;
@@ -963,7 +1114,7 @@ result_differs( early_out_t const * r,
     if( FD_UNLIKELY( k==r->store_cnt || st[ k ].idx!=i ) ) return "which accounts change";
     early_store_t const * s = &st[ k++ ];
     if( !!su!=!!r->stake_update[ i ] || !!vu!=!!r->vote_update[ i ] ) return "the stake and vote updates";
-    if( s->lamports!=acc->lamports ) return "a balance";
+    if( ( i==FD_FEE_PAYER_TXN_IDX ? trjitt_early_balance( r->payer_start, s->lamports, payer_now ) : s->lamports )!=acc->lamports ) return "a balance";
     if( s->data_len!=acc->data_len || s->executable!=!!acc->executable || memcmp( s->owner, acc->owner, 32UL ) ) return "an owner, a size or a flag";
     uchar const * data = base+s->data_off;
     ulong         at   = 0UL; /* everything before is equal */
@@ -1020,9 +1171,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     }
   }
 
-  early_res_t *       res   = NULL;
-  early_out_t const * r     = NULL;
-  ulong               taken = 0UL;
+  early_res_t *       res       = NULL;
+  early_out_t const * r         = NULL;
+  ulong               taken     = 0UL;
+  ulong               payer_now = 0UL;
   switch( ENT_ST( word ) ) {
   case ENT_RUN: turn = FD_EXEC_EARLY_TURN_RUNNING; break;
   case ENT_BAD: turn = FD_EXEC_EARLY_TURN_REFUSED; break;
@@ -1042,21 +1194,20 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   /* If a dead block was closed under us, its place may have a new one's
      transactions */
   if( FD_LIKELY( r && r->bank_seq==bank->bank_seq && r->index_in_slot==(uint)idx ) ) {
-    ulong changed = names_changed( rt->accdb, bank->accdb_fork_id, r );
-    turn = changed==ULONG_MAX ? FD_EXEC_EARLY_TURN_TAKEN : !changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
+    turn = result_holds( rt->accdb, bank->accdb_fork_id, r, &payer_now );
     /* The same message may have come before in the block */
-    if( FD_LIKELY( turn==FD_EXEC_EARLY_TURN_TAKEN && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
+    if( FD_LIKELY( turn_takes( turn ) && rt->status_cache && r->nonce_idx==ULONG_MAX ) ) {
       if( FD_UNLIKELY( fd_txncache_query( rt->status_cache, bank->txncache_fork_id, r->details.blockhash.uc, r->details.blake_txn_msg_hash.uc ) ) ) turn = FD_EXEC_EARLY_TURN_STALE;
     }
   }
   tile->metrics.turn[ turn ]++;
 
-  int took = turn==FD_EXEC_EARLY_TURN_TAKEN && early->mode!=FD_EXEC_EARLY_VERIFY;
-  if( FD_LIKELY( took ) ) result_apply( rt, bank, r, txn_out, start );
+  int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;
+  if( FD_LIKELY( took ) ) result_apply( rt, bank, r, payer_now, txn_out, start );
   else                    fd_runtime_prepare_and_execute_txn( rt, bank, txn_in, txn_out );
 
-  if( FD_UNLIKELY( turn==FD_EXEC_EARLY_TURN_TAKEN && early->mode==FD_EXEC_EARLY_VERIFY ) ) {
-    char const * differs = result_differs( r, txn_out );
+  if( FD_UNLIKELY( turn_takes( turn ) && early->mode==FD_EXEC_EARLY_VERIFY ) ) {
+    char const * differs = result_differs( r, payer_now, txn_out );
     if( FD_UNLIKELY( differs ) ) {
       FD_BASE58_ENCODE_64_BYTES( txn_in->txn->payload+TXN( txn_in->txn )->signature_off, sig );
       FD_LOG_ERR(( "slot %lu transaction %lu (%s): an early run and the one at its turn differ in %s", bank->f.slot, idx, sig, differs ));
@@ -1071,8 +1222,22 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
 }
 
 void
-fd_exec_early_committed( fd_exec_early_tile_t * tile ) {
-  if( FD_LIKELY( tile->turn_block ) ) FD_ATOMIC_FETCH_AND_ADD( &tile->turn_block->turns, 1U );
+fd_exec_early_committed( fd_exec_early_tile_t * tile,
+                         fd_runtime_t const *   rt ) {
+  early_block_t * b = tile->turn_block;
+  if( FD_LIKELY( b ) ) {
+    FD_ATOMIC_FETCH_AND_ADD( &b->turns, 1U ); /* a fence: the commit, the count, the tags */
+    for( ulong i=0UL; i<rt->accounts.account_cnt; i++ ) {
+      fd_acc_t const * acc = &rt->accounts.account[ i ];
+      if( FD_LIKELY( !acc->commit ) ) continue;
+      fd_pubkey_t key; memcpy( key.uc, acc->pubkey, 32UL );
+      ulong * tag = tag_of( b, &key );
+      for( ulong w=0UL; w<TAG_WORD; w++ ) {
+        if( FD_LIKELY( !FD_VOLATILE_CONST( tag[ w ] ) ) ) continue;
+        FD_ATOMIC_FETCH_AND_OR( &b->suspect[ w ], FD_ATOMIC_XCHG( &tag[ w ], 0UL ) );
+      }
+    }
+  }
   tile->turn_block  = NULL;
   tile->quiet_until = fd_tickcount()+tile->quiet_ticks;
 }

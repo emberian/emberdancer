@@ -41,6 +41,18 @@
      code, address cache        a program or a seed
      block cost limits          tested at commit, as always
 
+   One payer often sends many transactions in a row, and each of them
+   changes its balance.  So a run is watched for what it asks about that
+   balance (fd_exec_payer.h), and if nothing but the fee payer has
+   changed, and of it only the balance, to one that gives the same
+   answers, then the result holds too, with the difference added.
+
+   Every result is entered in a table under the accounts it read.  A
+   commit looks up there what it changed, and the results it finds are
+   looked at again by the tiles that run ahead, and made again if they do
+   not hold any more.  This is only so that they are ready in time: what
+   decides is the comparison at the turn.
+
    Transactions that name a program loader are never run early.
 
    fd_exec_early_t is memory that the replay tile and all execution
@@ -90,14 +102,27 @@
 #define FD_EXEC_EARLY_TURN_NONE         (1) /* no early run was started */
 #define FD_EXEC_EARLY_TURN_RUNNING      (2) /* one was under way */
 #define FD_EXEC_EARLY_TURN_REFUSED      (3) /* one ended without a result to take */
-#define FD_EXEC_EARLY_TURN_STALE_PAYER  (4) /* only the fee payer had changed */
+#define FD_EXEC_EARLY_TURN_STALE_PAYER  (4) /* only the fee payer had changed, but not only its balance, or by too much */
 #define FD_EXEC_EARLY_TURN_STALE        (5) /* another account had changed */
-#define FD_EXEC_EARLY_TURN_CNT          (6)
+#define FD_EXEC_EARLY_TURN_TAKEN_MOVED  (6) /* committed from an early result, the fee payer's balance had moved */
+#define FD_EXEC_EARLY_TURN_CNT          (7)
+
+/* Who saw the fee payer's balance in a run that left a result.  If more
+   than one did, PROGRAM, or else the first of these. */
+#define FD_EXEC_EARLY_PAYER_UNSEEN  (0)
+#define FD_EXEC_EARLY_PAYER_RUNTIME (1) /* the runtime or a native program */
+#define FD_EXEC_EARLY_PAYER_SYSCALL (2) /* a system call */
+#define FD_EXEC_EARLY_PAYER_INTERP  (3) /* an interpreted program had it */
+#define FD_EXEC_EARLY_PAYER_PROGRAM (4) /* native code */
+#define FD_EXEC_EARLY_PAYER_CNT     (5)
 
 struct fd_exec_early_metrics {
   ulong run [ FD_EXEC_EARLY_RUN_CNT  ];
   ulong turn[ FD_EXEC_EARLY_TURN_CNT ];
+  ulong payer[ FD_EXEC_EARLY_PAYER_CNT ];
+  ulong payer_again;  /* runs made a second time because native code touched the fee payer's balance */
   ulong again;        /* runs that replaced a result found stale before the turn */
+  ulong looked;       /* results looked at again because something they read was changed */
   ulong run_ticks;    /* spent in early runs */
   ulong check_ticks;  /* spent looking whether results are stale */
   ulong copied_bytes; /* account data copied for early runs */
@@ -207,11 +232,13 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
                        fd_txn_out_t *         txn_out );
 
 /* fd_exec_early_committed is to be called once the transaction that
-   fd_exec_early_execute was last called for is committed or canceled:
-   results that others made on what it changed are worth another look. */
+   fd_exec_early_execute was last called for is committed or canceled,
+   with the runtime as that left it: results that others made on what it
+   changed are worth another look. */
 
 void
-fd_exec_early_committed( fd_exec_early_tile_t * tile );
+fd_exec_early_committed( fd_exec_early_tile_t * tile,
+                         fd_runtime_t const *   runtime );
 
 fd_exec_early_metrics_t const *
 fd_exec_early_metrics( fd_exec_early_tile_t const * tile );

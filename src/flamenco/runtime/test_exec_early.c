@@ -7,6 +7,9 @@
 #include "tests/fd_svm_mini.h"
 #include "../../ballet/txn/fd_txn_build.h"
 #include "program/fd_system_program.h"
+#include "fd_txncache_shmem.h"
+#include "fd_txncache_private.h"
+#include <unistd.h>
 
 #define FUNDS (10000000000UL)
 #define ACCTS (8UL)
@@ -95,7 +98,7 @@ turn( fd_exec_early_tile_t * tile,
   else       fd_runtime_prepare_and_execute_txn( g_mini->runtime, bank, &in, &g_out );
   FD_TEST( g_out.err.is_committable );
   fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
-  if( tile ) fd_exec_early_committed( tile );
+  if( tile ) fd_exec_early_committed( tile, g_mini->runtime );
   return took;
 }
 
@@ -126,7 +129,7 @@ test_turns( void ) {
   transfer( &g_txn[ 0 ], &bh, 0UL, 1UL,         1000000UL,  0 );
   transfer( &g_txn[ 1 ], &bh, 2UL, 1UL,         2000000UL,  0 ); /* its recipient changes */
   transfer( &g_txn[ 2 ], &bh, 3UL, 4UL,         3000000UL,  0 ); /* nothing of it does */
-  transfer( &g_txn[ 3 ], &bh, 0UL, 5UL,         4000000UL,  0 ); /* its payer changes */
+  transfer( &g_txn[ 3 ], &bh, 0UL, 5UL,         4000000UL,  0 ); /* its payer's balance changes */
   transfer( &g_txn[ 4 ], &bh, 6UL, ACCTS,       5000000UL,  0 ); /* the recipient is not there */
   transfer( &g_txn[ 5 ], &bh, 7UL, ACCTS,       6000000UL,  0 ); /* and then it is */
   transfer( &g_txn[ 6 ], &bh, 2UL, 3UL,         2UL*FUNDS,  0 ); /* fails, and pays */
@@ -147,13 +150,13 @@ test_turns( void ) {
   FD_TEST( !bank->f.txn_count );
   fd_exec_early_publish( early, bank->idx, 9UL, &g_txn[ 9 ], 1 );
 
-  static int const want[ 10 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN,
+  static int const want[ 10 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_TAKEN,
                                   FD_EXEC_EARLY_TURN_STALE, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_REFUSED, FD_EXEC_EARLY_TURN_NONE };
   for( ulong i=0UL; i<10UL; i++ ) {
     ulong before[ FD_EXEC_EARLY_TURN_CNT ];
     memcpy( before, T->metrics.turn, sizeof(before) );
     int took = turn( T, bank, i );
-    FD_TEST( took==( want[ i ]==FD_EXEC_EARLY_TURN_TAKEN ) );
+    FD_TEST( took==turn_takes( want[ i ] ) );
     for( int k=0; k<FD_EXEC_EARLY_TURN_CNT; k++ ) {
       /* 6: its payer changed, and 3, which it pays, as well */
       int w = i==6UL ? FD_EXEC_EARLY_TURN_STALE : want[ i ];
@@ -167,6 +170,90 @@ test_turns( void ) {
   fd_exec_early_close( early, bank->idx );
   fd_exec_early_close( early, bank->idx ); /* twice is once */
   FD_TEST( !poll( H ) );
+}
+
+/* One payer, and everything is run before the first turn: which results
+   hold for the balance that is there when their turn comes */
+static void
+test_payer( int mode ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  static int const want[ 7 ] = { FD_EXEC_EARLY_TURN_TAKEN, FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_STALE,
+                                 FD_EXEC_EARLY_TURN_STALE_PAYER, FD_EXEC_EARLY_TURN_TAKEN_MOVED, FD_EXEC_EARLY_TURN_STALE_PAYER };
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,     0 );
+  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, FUNDS-5000UL,  0 ); /* there was just enough, now there is not */
+  transfer( &g_txn[ 2 ], &bh, 0UL, 3UL, 1000000UL,     0 );
+  transfer( &g_txn[ 3 ], &bh, 5UL, 0UL, FUNDS/2UL,     0 );
+  transfer( &g_txn[ 4 ], &bh, 0UL, 4UL, FUNDS+1UL,     0 ); /* there was not enough, now there is */
+  transfer( &g_txn[ 5 ], &bh, 0UL, 6UL, 100UL*FUNDS,   0 ); /* never is, and pays */
+  transfer( &g_txn[ 6 ], &bh, 0UL, 7UL, FUNDS/2UL,     0 ); /* the balance is below what this one takes */
+  for( ulong i=0UL; i<7UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  for( ulong i=0UL; i<7UL; i++ ) {
+    ulong before = T->metrics.turn[ want[ i ] ];
+    FD_TEST( turn( T, bank, i )==( mode==FD_EXEC_EARLY_ON && turn_takes( want[ i ] ) ) );
+    FD_TEST( T->metrics.turn[ want[ i ] ]==before+1UL );
+    turn( NULL, ref, i );
+    same_state( bank, ref );
+  }
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* A message that comes twice in a block.  Its second transaction fails
+   and changes nothing but the fee payer's balance, so its early result
+   would hold if the status cache were not asked at the turn. */
+static void
+test_twice( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+
+  ulong   shsz = fd_txncache_shmem_footprint( 4UL, 256UL, 2UL*sizeof(fd_txncache_txnpage_t) );
+  ulong   sz   = shsz+fd_txncache_footprint( 4UL );
+  uchar * mem  = mmap( NULL, sz, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( mem!=MAP_FAILED );
+  int fd = memfd_create( "txncache", 0U );
+  FD_TEST( fd>=0 );
+  fd_txncache_t * tc = fd_txncache_join( fd_txncache_new( mem+shsz, fd_txncache_shmem_join( fd_txncache_shmem_new( mem, 4UL, 256UL, 2UL*sizeof(fd_txncache_txnpage_t), 0UL ) ), fd ) );
+  FD_TEST( tc );
+  fd_txncache_fork_id_t tc_root = fd_txncache_attach_child( tc, (fd_txncache_fork_id_t){ .val = USHORT_MAX } );
+  fd_txncache_finalize_fork( tc, tc_root, 0UL, bh.uc );
+  fd_txncache_fork_id_t was = bank->txncache_fork_id;
+  bank->txncache_fork_id = fd_txncache_attach_child( tc, tc_root );
+  g_mini->runtime->status_cache = tc;
+
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 100UL*FUNDS, 0 );
+  g_txn[ 1 ] = g_txn[ 0 ];
+  for( ulong i=0UL; i<2UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  FD_TEST( turn( T, bank, 0UL ) );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+  FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+  early_out_t const * r = (early_out_t const *)( H->shm->mem+H->shm->res[ ENT_ID( b->ent[ 1 ].state )%RES_MAX ].off%RES_MEM_SZ );
+  ulong payer_now;
+  FD_TEST( result_holds( g_mini->runtime->accdb, bank->accdb_fork_id, r, &payer_now )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
+
+  fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 1UL };
+  g_out.err.is_committable = 1;
+  FD_TEST( !fd_exec_early_execute( T, g_mini->runtime, bank, &in, &g_out ) );
+  FD_TEST( !g_out.err.is_committable && g_out.err.txn_err==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
+  fd_runtime_cancel_txn( g_mini->runtime, bank, &in, &g_out );
+  fd_exec_early_committed( T, g_mini->runtime );
+  fd_exec_early_close( early, bank->idx );
+
+  g_mini->runtime->status_cache = NULL;
+  bank->txncache_fork_id = was;
+  FD_TEST( !close( fd ) && !munmap( mem, sz ) );
 }
 
 /* A result found stale is made again before its turn, and holds then */
@@ -306,8 +393,9 @@ test_differs( void ) {
   fd_txn_in_t in = { .txn = &g_txn[ 0 ], .index_in_slot = 0UL };
   g_out.err.is_committable = 1;
   fd_runtime_prepare_and_execute_txn( g_mini->runtime, bank, &in, &g_out );
-  FD_TEST( !result_differs( r, &g_out ) );
-# define DIFFERS( field ) do { (field)++; FD_TEST( result_differs( r, &g_out ) ); (field)--; } while(0)
+  FD_TEST( !result_differs( r, r->payer_start, &g_out ) );
+# define DIFFERS( field ) do { (field)++; FD_TEST( result_differs( r, r->payer_start, &g_out ) ); (field)--; } while(0)
+  FD_TEST( result_differs( r, r->payer_start+1UL, &g_out ) );
   DIFFERS( st[ 0 ].lamports );
   DIFFERS( st[ 1 ].lamports );
   DIFFERS( st[ 1 ].owner[ 7 ] );
@@ -320,7 +408,7 @@ test_differs( void ) {
   DIFFERS( r->err.txn_err );
   DIFFERS( r->is_writable[ 2 ] );
 # undef DIFFERS
-  FD_TEST( !result_differs( r, &g_out ) );
+  FD_TEST( !result_differs( r, r->payer_start, &g_out ) );
   fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
   fd_exec_early_close( early, bank->idx );
 }
@@ -367,6 +455,9 @@ main( int     argc,
   }
 
   test_turns();
+  test_payer( FD_EXEC_EARLY_ON     );
+  test_payer( FD_EXEC_EARLY_VERIFY );
+  test_twice();
   test_again();
   test_late();
   test_stop();
