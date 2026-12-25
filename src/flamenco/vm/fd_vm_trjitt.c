@@ -244,7 +244,7 @@ typedef struct fd_vm_trjitt_open_memo fd_vm_trjitt_open_memo_t;
    fragment traps compile on-demand with zero cross-tile lock contention,
    zero cross-tile data/instruction races, and L2-hot code locality. */
 #define FD_TRJITT_TLS_LAZY_CAP     (16U)
-#define FD_TRJITT_LAZY_SLOTS_DEF   (100000UL)
+#define FD_TRJITT_LAZY_SLOTS_DEF   (500000UL)
 
 struct fd_vm_trjitt_tls_lazy {
   uchar               code_sha256[ 32 ];
@@ -3426,7 +3426,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
     return fd_vm_exec_notrace_interp( v );
   }
 
-  /* Mega-ELF auto-tiering (>= EMBERDANCER_LAZY_SLOTS, default 100k slots):
+  /* Mega-ELF auto-tiering (>= EMBERDANCER_LAZY_SLOTS, default 500k slots):
      bypass monolithic Quick/Full compilation and run via a thread-private
      CabiLazy instance (zero cross-tile lock contention or I-cache races). */
   uint const max_call_depth = (uint)FD_VM_MAX_CALL_DEPTH;

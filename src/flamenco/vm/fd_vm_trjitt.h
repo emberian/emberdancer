@@ -29,7 +29,7 @@
                  compile hot contracts in Quick mode first (ordered by CU/call
                  heat), publish atomically, and promote hot contracts (>= 2M CU
                  or >= 64 calls) to Full in the background. Mega-ELFs with
-                 >= EMBERDANCER_LAZY_SLOTS (default 100,000) sBPF slots
+                 >= EMBERDANCER_LAZY_SLOTS (default 500,000) sBPF slots
                  auto-tier to per-tile CabiLazy instances (0 cross-tile races,
                  on-demand basic-block compilation without monolithic Quick/Full
                  I-cache bloat).
