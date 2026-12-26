@@ -2964,6 +2964,138 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_online_venue_specialize (Stage 1 SlotSpecFast + Stage 2 KindSynth + handover + WaveState CoW/LAZY_READ + shared jitcode)" ));
 }
 
+/* What a specialized program leaves behind when it gives up.  It runs as
+   a trace of the calls that were sampled (Stage 2).  A call that takes a
+   path not seen then goes back to the start of the ordinary program,
+   which must find the registers and the accounts of a fresh call.  Each
+   program derives an address, whose system call goes through the host,
+   and what comes of it decides about the path, so that the specialized
+   program cannot give up before it.
+
+     kind 0: with the flag in the instruction data the seeds are at an
+             address that is not a multiple of 8.  The system call fails.
+     kind 1: the other path is for seeds that give no address: the system
+             call returns 1
+     kind 2: the address is written over account data that was read
+             before, and its first bit decides
+
+   A program that does not find r0 and r1 as they have to be ends at once,
+   and with success. */
+static void
+test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
+  if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() ) return;
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  fd_vm_trjitt_set_verify_specialize( 0 );
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join( fd_vm_new( _vm  ) );
+  fd_vm_t     _ref[ 1 ]; fd_vm_t     * ref = fd_vm_join( fd_vm_new( _ref ) );
+  ulong all_bad = 0UL;
+
+  for( ulong kind=0UL; kind<3UL; kind++ ) {
+    ulong const pool_off = 96UL + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE + 96UL;
+    ulong prog[ 64 ];
+    ulong n = 0UL;
+#   define PI( op, d, s, o, i ) prog[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+    PI( FD_SBPF_OP_MOV64_IMM, 3, 0,   0, 4 );
+    PI( FD_SBPF_OP_LSH64_IMM, 3, 0,   0, 32 );
+    PI( FD_SBPF_OP_JNE_REG,   1, 3,   1, 0 );
+    PI( FD_SBPF_OP_JEQ_IMM,   0, 0,   2, 0 );
+    PI( FD_SBPF_OP_MOV64_IMM, 0, 0,   0, 0 );
+    PI( FD_SBPF_OP_EXIT,      0, 0,   0, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 6, 2,   0, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 9, 1,   0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 9, 0,   0, pool_off );                                     /* the account's data */
+    PI( FD_SBPF_OP_LDXDW,     8, 9,   8, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 7, 9,   0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 7, 0,   0, VENUE_POOL_DSZ+MAX_PERMITTED_DATA_INCREASE );   /* what is behind it */
+    if( !kind ) {
+      PI( FD_SBPF_OP_LDXDW,     5, 6,  16, 0 );
+      PI( FD_SBPF_OP_LSH64_IMM, 5, 0,   0, 2 );
+      PI( FD_SBPF_OP_ADD64_REG, 7, 5,   0, 0 );
+    }
+    PI( FD_SBPF_OP_LDXDW,     3, 6,   8, 0 );
+    PI( FD_SBPF_OP_STXDW,    10, 3,  -8, 0 );                                            /* the seed: the amount */
+    PI( FD_SBPF_OP_MOV64_REG, 3, 10,  0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 3, 0,   0, -8 );
+    PI( FD_SBPF_OP_STXDW,     7, 3,   0, 0 );
+    PI( FD_SBPF_OP_MOV64_IMM, 3, 0,   0, 8 );
+    PI( FD_SBPF_OP_STXDW,     7, 3,   8, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 1, 7,   0, 0 );
+    PI( FD_SBPF_OP_MOV64_IMM, 2, 0,   0, 1 );
+    PI( FD_SBPF_OP_MOV64_REG, 3, 10,  0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 3, 0,   0, -64 );
+    PI( FD_SBPF_OP_MOV64_REG, 4, kind==2UL ? 9 : 10, 0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 4, 0,   0, kind==2UL ? 0 : -128 );
+    PI( FD_SBPF_OP_CALL_IMM,  0, 0,   0, 0x9377323cU );                                  /* sol_create_program_address */
+    if( kind<2UL ) PI( FD_SBPF_OP_MOV64_REG, 5, 0, 0, 0 );
+    else {
+      PI( FD_SBPF_OP_LDXB,      5, 9,   0, 0 );
+      PI( FD_SBPF_OP_AND64_IMM, 5, 0,   0, 1 );
+    }
+    PI( FD_SBPF_OP_ADD64_REG, 8, 0,   0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 8, 0,   0, 1 );
+    PI( FD_SBPF_OP_JNE_IMM,   5, 0,   3, 0 );
+    PI( FD_SBPF_OP_STXDW,     9, 8,   8, 0 );
+    PI( FD_SBPF_OP_MOV64_IMM, 0, 0,   0, 0 );
+    PI( FD_SBPF_OP_EXIT,      0, 0,   0, 0 );
+    PI( FD_SBPF_OP_STXDW,     9, 8,  16, 0 );                                            /* not sampled */
+    PI( FD_SBPF_OP_MOV64_IMM, 0, 0,   0, 0 );
+    PI( FD_SBPF_OP_EXIT,      0, 0,   0, 0 );
+#   undef PI
+
+    fd_progcache_rec_t rec;
+    make_rec( &rec, 0xA11CE700UL+kind, 0xBEEF700UL+kind, 790UL+kind );
+    fd_vm_trjitt_stats_t s0, s1;
+    fd_vm_trjitt_get_stats( &s0 );
+    ulong bad    = 0UL;
+    ulong amount = 15UL;
+    for( ulong c=0UL; c<150UL; c++ ) {
+      ulong other = c>=90UL;
+      ulong flag  = other && !kind;
+      venue_fixture_t fx, fx_ref;
+      int e2;
+      for(;;) { /* an amount, which is the seed, for the path wanted */
+        amount++;
+        venue_fixture_setup( &fx_ref, instr_ctx, 9000UL+c, 20000UL+c, VENUE_DISC_POOL, 1000UL+c, 2000UL, VENUE_DISC_INSTR, amount, flag, 0, 0U, 0UL );
+        ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+        instr_ctx->instr = &fx_ref.instr;
+        FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                             (uchar const *)prog, n * 8UL, prog, n, 0UL, n * 8UL,
+                             0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+        e2 = fd_vm_exec_notrace_interp( ref );
+        FD_TEST( ( e2==FD_VM_SUCCESS )==!flag );
+        if( flag ) break;
+        /* What was read before plus 1 or 2 is at 8 on the one path and at 16 on the other */
+        ulong at16 = FD_LOAD( ulong, fx_ref.pool_own+16UL )-1000UL-c;
+        ulong at8  = FD_LOAD( ulong, fx_ref.pool_own+ 8UL )-1000UL-c;
+        int   went = at16==1UL || at16==2UL;
+        FD_TEST( went || at8==1UL );
+        if( went==(int)other && ( kind<2UL || at16!=2UL ) ) break;
+      }
+
+      venue_fixture_setup( &fx, instr_ctx, 9000UL+c, 20000UL+c, VENUE_DISC_POOL, 1000UL+c, 2000UL, VENUE_DISC_INSTR, amount, flag, 0, 0U, 0UL );
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)prog, n * 8UL, prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      int e1 = fd_vm_exec_cached( vm, &rec );
+
+      if( FD_UNLIKELY( e1!=e2 || vm->cu!=ref->cu || ( !e1 && ( vm->reg[ 0 ]!=ref->reg[ 0 ] || memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) ) ) ) ) {
+        if( !bad++ ) FD_LOG_WARNING(( "kind %lu call %lu: ends with %d and %lu units left, expected %d and %lu", kind, c, e1, vm->cu, e2, ref->cu ));
+      }
+      if( c==1UL || c==65UL || c==69UL || c==80UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    }
+    fd_vm_trjitt_get_stats( &s1 );
+    FD_LOG_NOTICE(( "kind %lu: %lu calls specialized, %lu handed over, %lu wrong", kind, s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_kind_handovers-s0.spec_kind_handovers, bad ));
+    FD_TEST( s1.spec_kind_hits>s0.spec_kind_hits && s1.spec_kind_handovers-s0.spec_kind_handovers>=60UL );
+    all_bad += bad;
+  }
+  FD_TEST( !all_bad );
+  instr_ctx->instr = saved_instr;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3004,6 +3136,7 @@ main( int     argc,
   test_open_chunks( instr_ctx );
   test_mega_elf_lazy_autotier_multithread();
   test_online_venue_specialize( instr_ctx );
+  test_specialize_handover( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

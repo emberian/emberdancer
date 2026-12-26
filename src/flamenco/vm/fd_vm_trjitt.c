@@ -5456,7 +5456,9 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
   inv.hole_cnt         = 0U;
   inv.regions          = inv.inline_regions + FD_TRJITT_REGION_LEAD;
 
-  memcpy( inv.ctx.regs, v->reg, FD_VM_REG_CNT * sizeof(uint64_t) );
+  ulong entry_reg[ FD_VM_REG_CNT ]; /* system calls change v->reg */
+  memcpy( entry_reg, v->reg, sizeof(entry_reg) );
+  memcpy( inv.ctx.regs, entry_reg, sizeof(entry_reg) );
   inv.ctx.cu                 = (int64_t)entry_cu;
   inv.ctx.exit_code          = 0U;
   inv.ctx.syscall_id         = 0U;
@@ -5582,7 +5584,8 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
     if( FD_UNLIKELY( !undone ) ) FD_LOG_CRIT(( "kind journal rollback failed" ));
     TRJITT_COUNT( tls, stat_spec_kind_handovers );
 
-    memcpy( inv.ctx.regs, v->reg, FD_VM_REG_CNT * sizeof(uint64_t) );
+    memcpy( v->reg,       entry_reg, sizeof(entry_reg) );
+    memcpy( inv.ctx.regs, entry_reg, sizeof(entry_reg) );
     inv.ctx.cu          = (int64_t)entry_cu;
     inv.syscall_cu_spent = 0UL;
     inv.ctx.exit_code   = 0U;
@@ -6411,6 +6414,9 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
                     /* Entry evicted/recycled mid-call: free job slot without touching recycled e->spec_*! */
                     __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
                   } else if( err == FD_VM_SUCCESS && v->reg[ 0 ] == 0UL ) {
+                    /* Only calls that succeed are sampled, also because the library
+                       leaves out system calls of a prefix that the host would refuse:
+                       it does not know how regions are aligned. */
                     smp->quiet = !(tls && tls->saw_nonquiet);
                     if( cap_idx == 0 ) {
                       __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
@@ -6831,6 +6837,9 @@ trjitt_exec_shared( fd_vm_t *                  v,
                 /* Entry evicted/recycled mid-call: free job slot without corrupting recycled heat[idx]! */
                 __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
               } else if( err == FD_VM_SUCCESS && v->reg[ 0 ] == 0UL ) {
+                /* Only calls that succeed are sampled, also because the library
+                   leaves out system calls of a prefix that the host would refuse:
+                   it does not know how regions are aligned. */
                 smp->quiet = !tls->saw_nonquiet;
                 if( cap_idx == 0 ) {
                   __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
