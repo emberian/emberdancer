@@ -200,6 +200,51 @@ test_syscalls( void ) {
   FD_TEST( t->violation_cnt==1UL );
 }
 
+/* What is stored over a counter stays where it is when the counter is
+   higher.  The value may be as clean as it likes. */
+static void
+test_overwrite( void ) {
+  struct { uchar opcode; ulong addr; int bad; } const store[] = {
+    { 0x7a, A,         1 }, /* stdw, an immediate */
+    { 0x7b, B,         1 }, /* stxdw, a clean register */
+    { 0x63, A+4UL,     1 }, /* half of it */
+    { 0x73, B+7UL,     1 }, /* its last byte */
+    { 0x7b, A-8UL,     0 }, /* the word before */
+    { 0x73, B+8UL,     0 }, /* the byte after */
+    { 0x7b, HEAP,      0 },
+  };
+  for( ulong i=0UL; i<sizeof(store)/sizeof(store[0]); i++ ) {
+    reset();
+    vm->reg[ 4 ] = store[ i ].addr;
+    vm->reg[ 5 ] = 7UL;
+    op( store[ i ].opcode, 4UL, 5UL, 0, 7U );
+    if( FD_UNLIKELY( t->violation_cnt!=(ulong)store[ i ].bad || ( store[ i ].bad && strcmp( t->violation, "store over a counter" ) ) ) )
+      FD_LOG_ERR(( "store case %lu: %lu %s", i, t->violation_cnt, t->violation ? t->violation : "none" ));
+  }
+
+  struct { uint key; ulong r1; ulong r2; ulong r3; ulong r4; ulong r5; int bad; } const call[] = {
+    { 0x717cc4a3U, A-4UL,    HEAP,  8UL,   0UL,     0UL,   1 }, /* memcpy of clean bytes */
+    { 0x434371f8U, B,        STACK, 8UL,   0UL,     0UL,   1 }, /* memmove */
+    { 0x717cc4a3U, IN,       HEAP,  64UL,  0UL,     0UL,   0 }, /* up to the counter */
+    { 0x717cc4a3U, B+8UL,    HEAP,  64UL,  0UL,     0UL,   0 }, /* and from behind it */
+    { 0x3770fb22U, IN,       0UL,   65UL,  0UL,     0UL,   1 }, /* memset */
+    { 0x3770fb22U, IN,       0UL,   64UL,  0UL,     0UL,   0 },
+    { 0x5fdcde31U, HEAP,     STACK, 8UL,   A+6UL,   0UL,   1 }, /* the result of memcmp */
+    { 0x11f49d86U, HEAP,     0UL,   A-31UL, 0UL,    0UL,   1 }, /* a hash */
+    { 0x11f49d86U, HEAP,     0UL,   A-32UL, 0UL,    0UL,   0 },
+    { 0x48504a38U, HEAP,     0UL,   HEAP,  HEAP,    B+7UL, 1 }, /* the bump of an address */
+    { 0x5d2245e4U, A,        8UL,   HEAP,  0UL,     0UL,   1 }, /* return data */
+    { 0x5d2245e4U, HEAP,     8UL,   B,     0UL,     0UL,   1 }, /* and whose it is */
+  };
+  for( ulong i=0UL; i<sizeof(call)/sizeof(call[0]); i++ ) {
+    reset();
+    vm->reg[ 1 ] = call[ i ].r1; vm->reg[ 2 ] = call[ i ].r2; vm->reg[ 3 ] = call[ i ].r3; vm->reg[ 4 ] = call[ i ].r4; vm->reg[ 5 ] = call[ i ].r5;
+    op( CALL, 0UL, 0UL, 0, call[ i ].key );
+    if( FD_UNLIKELY( t->violation_cnt!=(ulong)call[ i ].bad || ( call[ i ].bad && strcmp( t->violation, "store over a counter" ) ) ) )
+      FD_LOG_ERR(( "overwriting syscall case %lu: %lu %s", i, t->violation_cnt, t->violation ? t->violation : "none" ));
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -207,6 +252,7 @@ main( int     argc,
   test_flow();
   test_compare();
   test_syscalls();
+  test_overwrite();
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

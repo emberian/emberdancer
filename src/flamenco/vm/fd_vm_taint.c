@@ -67,6 +67,20 @@ mem_tainted( fd_vm_taint_t * t,
   return 0;
 }
 
+/* on_counter returns 1 if [vaddr,vaddr+sz) has a byte of a counter. */
+
+static int
+on_counter( fd_vm_taint_t const * t,
+            ulong                 vaddr,
+            ulong                 sz ) {
+  if( vaddr>>32!=FD_VM_INPUT_REGION ) return 0;
+  for( ulong i=0UL; i<t->watch_cnt; i++ ) {
+    ulong w = t->watch[ i ];
+    if( vaddr>=w ? vaddr-w<8UL : w-vaddr<sz ) return 1;
+  }
+  return 0;
+}
+
 /* Index of the counter whose eight bytes, in order, are at vaddr, or -1 */
 
 static int
@@ -114,6 +128,18 @@ need_clean( struct step const * s,
             ulong               sz,
             char const *        what ) {
   if( sz && mem_tainted( s->t, vaddr, sz ) ) violation( s->t, s->pc, s->instr, what );
+}
+
+/* What is stored over a counter does not rise with it, however clean
+   it is: the result is not the one shifted, and the runtime compares
+   lamports that a program left behind with the account's.  (A program
+   may store what happens to be there now.) */
+
+static void
+need_off_counters( struct step const * s,
+                   ulong               vaddr,
+                   ulong               sz ) {
+  if( sz && on_counter( s->t, vaddr, sz ) ) violation( s->t, s->pc, s->instr, "store over a counter" );
 }
 
 /* An array of (address, length) byte slices, and the slices */
@@ -203,6 +229,7 @@ syscall( struct step const * s,
   case 0x717cc4a3U:
   case 0x434371f8U: {
     ulong dst = r[ 1 ], src = r[ 2 ], sz = r[ 3 ];
+    need_off_counters( s, dst, sz );
     if( sz>FD_VM_STACK_MAX ) { need_clean( s, src, sz, "copy too large to follow" ); break; }
     uchar *       ds  = shadow( t, dst, sz );
     uchar const * ss  = shadow( t, src, sz );
@@ -214,6 +241,7 @@ syscall( struct step const * s,
   }
 
   case 0x3770fb22U: {
+    need_off_counters( s, r[ 1 ], r[ 3 ] );
     uchar * ds = shadow( t, r[ 1 ], r[ 3 ] );
     if( ds ) memset( ds, 0, r[ 3 ] );
     break;
@@ -222,6 +250,7 @@ syscall( struct step const * s,
   case 0x5fdcde31U:
     need_clean( s, r[ 1 ], r[ 3 ], "memcmp" );
     need_clean( s, r[ 2 ], r[ 3 ], "memcmp" );
+    need_off_counters( s, r[ 4 ], 4UL );
     break;
 
   case 0xd7449092U: cpi( s, r ); break;
@@ -233,10 +262,22 @@ syscall( struct step const * s,
   case 0x48504a38U:
     need_clean_slices( s, r[ 1 ], r[ 2 ], "address seed" );
     need_clean( s, r[ 3 ], 32UL, "address seed" );
+    need_off_counters( s, r[ 4 ], 32UL );
+    if( key==0x48504a38U ) need_off_counters( s, r[ 5 ], 1UL );
     break;
   case 0x11f49d86U:
-  case 0xd7793abbU: need_clean_slices( s, r[ 1 ], r[ 2 ], "hash" ); break;
+  case 0xd7793abbU:
+    need_clean_slices( s, r[ 1 ], r[ 2 ], "hash" );
+    need_off_counters( s, r[ 3 ], 32UL );
+    break;
   case 0xa226d3ebU: need_clean( s, r[ 1 ], r[ 2 ], "return data" ); break;
+
+  /* Writes at most this much.  (The sysvar calls refuse to write to
+     the input region.) */
+  case 0x5d2245e4U:
+    need_off_counters( s, r[ 1 ], r[ 2 ] );
+    need_off_counters( s, r[ 3 ], 32UL );
+    break;
   default: break;
   }
 }
@@ -319,6 +360,7 @@ fd_vm_taint_step( fd_vm_taint_t * t,
       if( FD_UNLIKELY( v && rs && sz==8UL ) ) for( ulong i=0UL; i<8UL; i++ ) m[ i ] = (uchar)( 1UL+8UL*t->raw_idx[ s ]+i );
     }
     else if( FD_UNLIKELY( v ) ) violation( t, pc, instr, "store into the input region" );
+    else if( FD_UNLIKELY( on_counter( t, vm->reg[ d ]+off, sz ) ) ) violation( t, pc, instr, "store over a counter" );
     break;
   }
 
