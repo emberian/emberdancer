@@ -238,7 +238,10 @@ struct __attribute__((aligned(64))) fd_vm_jitspec {
   uint                 kind_n_facts;
   uint                 kind_facts_bytes;
   uint                 kind_facts_off;
-  uint                 _pad_k;
+  uint                 kind_cut_off; /* 0 or stack offset of r0..r10 and the sentinel */
+  uint                 kind_cut_pc;
+  uint                 kind_cut_idx; /* one-based leader table index */
+  uint                 resume_idx;   /* likewise for the sparse prefix */
 
   /* Stage 1: Sub-ms pool- & user-general sparse prefix (SlotSpecFast) */
   uint                 has_fast_prefix;
@@ -256,7 +259,7 @@ struct __attribute__((aligned(64))) fd_vm_jitspec {
   uint                 skipped_log_off;
   uint                 stage_bytes; /* copy sources saved before input writes */
   ulong                resume_code_off;
-  ulong                resume_code_sz;
+  ulong                resume_code_sz; /* zero for a shared base leader */
 
   ulong                total_sz;
 };
@@ -709,6 +712,7 @@ struct fd_vm_jitcode_prog {
   ulong         rodata_sz;
   uint const *  order;           /* starts of the blocks to place first, a hint */
   ulong         order_cnt;
+  fd_vm_jitcode_t * base_pool;   /* shared specialization only, borrow under its read lock */
 };
 typedef struct fd_vm_jitcode_prog fd_vm_jitcode_prog_t;
 

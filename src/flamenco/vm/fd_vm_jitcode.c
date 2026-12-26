@@ -1323,6 +1323,7 @@ serve_spec( fd_vm_jitcode_svc_t * svc,
   fd_vm_jitcode_prog_t prog[ 1 ];
   fd_vm_jitspec_t *    spec = NULL;
   if( FD_LIKELY( snapshot( svc, req, prog ) ) ) {
+    prog->base_pool = code;
     spec = svc->compiler->specialize( svc->compiler->ctx, prog, prog->rodata, prog->rodata_sz, policy_tier( code ), job );
   }
 

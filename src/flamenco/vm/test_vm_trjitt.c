@@ -18,6 +18,7 @@
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1657,17 +1658,26 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_exec_payer_vm_leave( p );
 
   FD_TEST( p->track[ 0 ].data_read_touched==1U );
-  FD_TEST( p->track[ 0 ].lazy_opened==0U );
-  FD_TEST( p->track[ 0 ].lazy_steps==2U );
-  FD_TEST( p->track[ 0 ].lazy_open_len==40U && !p->track[ 1 ].read_chunks );
-  FD_TEST( p->track[ 0 ].read_lo==0UL && p->track[ 0 ].read_hi==40UL );
-  FD_TEST( fd_exec_payer_data_is_lazy( p, &acc )==1 );
-  FD_TEST( fd_exec_payer_data_lazy_len( p, &acc, 165U )==40U );
-
+  /* Library-dispatched Lazy and Compact conservatively mark the
+     whole account in trjitt_exec_native_prog. The direct entry
+     supports progressive loads. Check both contracts explicitly. */
+  int opaque = fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_LAZY || fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_COMPACT;
   fd_exec_payer_data_room_t * room = fd_exec_payer_data_room( &acc, 64UL );
-  FD_TEST( room!=NULL && !room->seen && room->off==64U && room->start==tok_amount );
-  fd_exec_payer_data_ask( &acc, 64UL, 250000UL );
-  FD_TEST( !room->seen && room->least==250000UL && room->most==ULONG_MAX );
+  if( opaque ) {
+    FD_TEST( p->track[ 0 ].lazy_opened && p->track[ 0 ].read_chunks==~0UL && p->track[ 0 ].read_hi==ULONG_MAX );
+    FD_TEST( !p->track[ 1 ].read_chunks && !room );
+  } else {
+    FD_TEST( p->track[ 0 ].lazy_opened==0U );
+    FD_TEST( p->track[ 0 ].lazy_steps==2U );
+    FD_TEST( p->track[ 0 ].lazy_open_len==40U && !p->track[ 1 ].read_chunks );
+    FD_TEST( p->track[ 0 ].read_lo==0UL && p->track[ 0 ].read_hi==40UL );
+    FD_TEST( fd_exec_payer_data_is_lazy( p, &acc )==1 );
+    FD_TEST( fd_exec_payer_data_lazy_len( p, &acc, 165U )==40U );
+
+    FD_TEST( room!=NULL && !room->seen && room->off==64U && room->start==tok_amount );
+    fd_exec_payer_data_ask( &acc, 64UL, 250000UL );
+    FD_TEST( !room->seen && room->least==250000UL && room->most==ULONG_MAX );
+  }
 
   /* Now load [64..72): must trap LAZY_READ and cancel the room */
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
@@ -1677,8 +1687,8 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( fd_vm_exec_cached( vm, &rec_amount )==FD_VM_SUCCESS && vm->reg[ 0 ]==tok_amount );
   fd_exec_payer_vm_leave( p );
 
-  FD_TEST( p->track[ 0 ].lazy_open_len==72U && p->track[ 0 ].read_hi==72UL );
-  FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
+  if( !opaque ) FD_TEST( p->track[ 0 ].lazy_open_len==72U && p->track[ 0 ].read_hi==72UL );
+  if( !opaque ) FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
   fd_exec_payer_end();
 
   instr->accounts[ 0 ].index_in_transaction = 0U;
@@ -1693,11 +1703,16 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( fd_vm_exec_cached( vm, &rec_mo )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_mo );
   fd_exec_payer_vm_leave( p );
 
-  FD_TEST( p->track[ 0 ].lazy_opened==0U );
-  FD_TEST( p->track[ 0 ].lazy_steps==FD_EXEC_PAYER_LAZY_STEP_MAX );
-  FD_TEST( p->track[ 0 ].lazy_open_len==64U && p->track[ 0 ].read_hi==64UL );
   room = fd_exec_payer_data_room( &acc, 64UL );
-  FD_TEST( room!=NULL && !room->seen );
+  if( opaque ) {
+    FD_TEST( p->track[ 0 ].lazy_opened && p->track[ 0 ].read_chunks==~0UL && p->track[ 0 ].read_hi==ULONG_MAX );
+    FD_TEST( !room );
+  } else {
+    FD_TEST( p->track[ 0 ].lazy_opened==0U );
+    FD_TEST( p->track[ 0 ].lazy_steps==FD_EXEC_PAYER_LAZY_STEP_MAX );
+    FD_TEST( p->track[ 0 ].lazy_open_len==64U && p->track[ 0 ].read_hi==64UL );
+    FD_TEST( room!=NULL && !room->seen );
+  }
 
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
                        (uchar const *)prog_amount, sizeof(prog_amount), prog_amount, 2UL, 0UL, sizeof(prog_amount),
@@ -1707,14 +1722,14 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_exec_payer_vm_leave( p );
 
   FD_TEST( p->track[ 0 ].lazy_opened==1U && p->track[ 0 ].read_chunks==~0UL && p->track[ 0 ].read_hi==ULONG_MAX );
-  FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
+  if( !opaque ) FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
   fd_exec_payer_end();
 
   fd_vm_trjitt_get_stats( &st1 );
   FD_TEST( st1.native_calls - st0.native_calls >= 4UL );
 
   instr_ctx->instr = saved_instr;
-  FD_LOG_NOTICE(( "PASS: test_lazy_read_progressive_prefix (165B token mint+owner prefix preserves [64..72) room; load [64..72) traps & cancels)" ));
+  FD_LOG_NOTICE(( "PASS: test_lazy_read_progressive_prefix (%s)", opaque ? "whole-account reads" : "progressive reads" ));
 }
 
 /* 6c. Accounts that an early run opens chunk by chunk (fd_exec_payer.h).
@@ -1918,6 +1933,7 @@ opn_same( struct mem_result const * a,
 static void
 test_open_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
   if( fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_INTERP || !fd_vm_trjitt_lib_handle() ) return;
+  int whole = fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_LAZY || fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_COMPACT;
 # define PROGS (1536UL)
 # define BATCH (64UL)
   static ulong       prog[ PROGS ][ OPN_PROG_MAX ];
@@ -1957,9 +1973,15 @@ test_open_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
       struct mem_result r = opn_run( instr_ctx, &w[ 0 ], q, n, 0xFFFFUL, 1, p );
       FD_TEST( !r.err );
       fd_exec_read_track_t const * t = &p->track[ 0 ];
-      if( FD_UNLIKELY( t->read_chunks!=( 1UL<<48 | 3UL<<4 ) || t->open_chunks!=t->read_chunks || t->lazy_opened ) ) FD_LOG_ERR(( "read %016lx, open %016lx", t->read_chunks, t->open_chunks ));
-      FD_TEST( ( opn_written( &w[ 0 ].acc[ 0 ] ) & ~( 1UL<<5 ) )==( 1UL<<48 | 1UL<<4 ) );
-      FD_TEST( !p->track[ 1 ].read_chunks && !p->track[ 2 ].read_chunks && !opn_written( &w[ 0 ].acc[ 1 ] ) );
+      if( whole ) {
+        for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) FD_TEST( p->track[a].lazy_opened && p->track[a].read_chunks==~0UL );
+      } else {
+        if( FD_UNLIKELY( t->read_chunks!=( 1UL<<48 | 3UL<<4 ) || t->open_chunks!=t->read_chunks || t->lazy_opened ) ) FD_LOG_ERR(( "read %016lx, open %016lx", t->read_chunks, t->open_chunks ));
+        FD_TEST( !p->track[ 1 ].read_chunks && !p->track[ 2 ].read_chunks && !opn_written( &w[ 0 ].acc[ 1 ] ) );
+      }
+      ulong written = opn_written( &w[ 0 ].acc[ 0 ] );
+      if( whole ) FD_TEST( written==~0UL );
+      else        FD_TEST( (written & ~(1UL<<5))==(1UL<<48 | 1UL<<4) );
     }
   }
 
@@ -2060,7 +2082,9 @@ test_open_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
   }
   fd_rng_delete( fd_rng_leave( rng ) );
   instr_ctx->instr = was;
-  FD_TEST( ok>PROGS && ok<2UL*PROGS && opaque<seen/4UL && moved );
+  FD_TEST( ok>PROGS && ok<2UL*PROGS );
+  if( whole ) FD_TEST( opaque==seen && !moved );
+  else        FD_TEST( opaque<seen/4UL && moved );
   FD_LOG_NOTICE(( "PASS: test_open_chunks (%lu of %lu runs without error; of %lu accounts that were read %lu had all of it opened, and %lu chunks on average)",
                   ok, 2UL*PROGS, seen, opaque, chunks/seen ));
 # undef BATCH
@@ -2472,6 +2496,109 @@ venue_fixture_setup( venue_fixture_t *     f,
   f->regions[ 4 ] = (fd_vm_input_region_t){ .vaddr_offset = offset, .haddr = (ulong)start, .region_sz = (uint)tail_sz, .address_space_reserved = tail_sz, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
 }
 
+/* Each discriminator reaches the same dynamic reserve calculation.
+   Nonzero r3 excludes Kind so we actually exercise the prefix. Moving
+   a load past the last guard changes the cut from leader to interior. */
+static ulong
+reserve_program( ulong * text,
+                 int     interior,
+                 ulong   rounds,
+                 int     loop ) {
+  ulong n = 0UL;
+  ulong pool = 96UL + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE + 96UL;
+# define R( op, d, s, o, i ) text[ n++ ] = fd_vm_instr( FD_SBPF_OP_##op, d, s, (short)(o), (uint)(i) )
+  R( MOV64_REG, 7, 1, 0, 0 );
+  R( ADD64_IMM, 7, 0, 0, pool );
+  R( LDXDW,     5, 2, 0, 0 );   /* discriminator */
+  R( LDXDW,     8, 2, 8, 0 );
+  R( STXDW,    10, 8,-8, 0 );
+  R( LDXDW,     4, 7, 8, 0 );
+  R( LDXDW,     9, 2,16, 0 );   /* variable mode */
+  for( ulong i=0UL; i<12UL; i++ ) R( ADD64_IMM, 5, 0, 0, 1 );
+  R( JGT_IMM,   5, 0, 1, 12 );
+  R( EXIT,      0, 0, 0, 0 );
+  if( interior ) R( MOV64_REG, 6, 5, 0, 0 );
+  R( ADD64_REG, 4, 8, 0, 0 );
+  R( ADD64_REG, 4, interior ? 6 : 5, 0, 0 );
+  for( ulong i=0UL; i<rounds; i++ ) {
+    R( MUL64_IMM, 4, 0, 0, 997 );
+    R( DIV64_IMM, 4, 0, 0, 1000 );
+    R( ADD64_REG, 4, 8, 0, 0 );
+  }
+  R( STXDW,     7, 4, 8, 0 );
+  if( loop ) {
+    R( MOV64_IMM, 6, 0, 0, 0 );
+    R( JEQ_IMM,   9, 0, 3, 0 );
+    R( ADD64_REG, 4, 8, 0, 0 );
+    R( ADD64_IMM, 6, 0, 0, 1 );
+    R( JLT_REG,   6, 9,-3, 0 );
+  } else {
+    R( JNE_IMM,   9, 0, 1, 0 );
+    R( EXIT,      0, 0, 0, 0 );
+  }
+  R( LDXDW,     8,10,-8, 0 );
+  R( ADD64_REG, 4, 8, 0, 0 );
+  R( STXDW,     7, 4,16, 0 );
+  R( EXIT,      0, 0, 0, 0 );
+# undef R
+  return n;
+}
+
+static void
+test_reserve_handover( fd_exec_instr_ctx_t * ctx ) {
+  if( fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_INTERP ) return;
+  __typeof__(ctx->instr) saved = ctx->instr;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  fd_vm_trjitt_set_verify_specialize( 0 );
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t _vm[ 2 ];
+  fd_vm_t * v[ 2 ] = { fd_vm_join( fd_vm_new( _vm ) ), fd_vm_join( fd_vm_new( _vm+1 ) ) };
+  int direct = !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_compile_resumable_with_registries" ) &&
+               !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_resume_index" );
+  int cuts = direct && !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_kind_build_forward_with_registries" );
+  /* Leader, mid-block, cold branch, cold loop, already covered loop. */
+  for( ulong which=0UL; which<5UL; which++ ) {
+    ulong text[ 128 ];
+    ulong n = reserve_program( text, which==1UL, 8UL+which, which>=3UL );
+    fd_progcache_rec_t rec;
+    make_rec( &rec, 0xA117000UL+which, 0xBEE1000UL+which, 761UL+which );
+    fd_vm_trjitt_stats_t before, after;
+    fd_vm_trjitt_get_stats( &before );
+    for( ulong c=0UL; c<320UL; c++ ) {
+      ulong cu = c<96UL ? 50000UL : (c-96UL)/2UL;
+      ulong mode = which>=3UL ? (which==3UL && c<96UL ? 0UL : 2UL+c%5UL) : (ulong)(c>=96UL && (c&1UL));
+      venue_fixture_t fx[ 2 ];
+      int err[ 2 ];
+      for( ulong j=0UL; j<2UL; j++ ) {
+        venue_fixture_setup( fx+j, ctx, c, 9000UL+c, VENUE_DISC_POOL, 7000UL+c, 5000UL,
+                             1UL+c%4UL, c+20UL, mode, 0, 0U, 0UL );
+        ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx[j].instr_data_vaddr, which<2UL };
+        ctx->instr = &fx[j].instr;
+        FD_TEST( fd_vm_init( v[j], ctx, FD_VM_HEAP_DEFAULT, cu,
+                             (uchar const *)text, n*8UL, text, n, 0UL, n*8UL, 0UL, NULL,
+                             FD_SBPF_V3, NULL, sha, fx[j].regions, 5U, fx[j].metas, 0, 0, regs ) );
+        err[j] = j ? fd_vm_exec_cached( v[j], &rec ) : fd_vm_exec_notrace_interp( v[j] );
+      }
+      FD_TEST( err[0]==err[1] && v[0]->cu==v[1]->cu && v[0]->reg[0]==v[1]->reg[0] );
+      if( !err[0] ) FD_TEST( !memcmp( fx[0].pool_own, fx[1].pool_own, VENUE_POOL_DSZ ) );
+      if( c==1UL || (c>=64UL && c<96UL) ) wait_compilers();
+    }
+    fd_vm_trjitt_get_stats( &after );
+    FD_LOG_NOTICE(( "reserve %lu: %lu shapes, %lu direct of %lu, %lu forward of %lu, %lu hits", which, after.spec_compiles-before.spec_compiles,
+                    after.spec_fast_direct-before.spec_fast_direct, after.spec_fast_hits-before.spec_fast_hits,
+                    after.spec_kind_forward-before.spec_kind_forward, after.spec_kind_handovers-before.spec_kind_handovers, after.spec_kind_hits-before.spec_kind_hits ));
+    if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_TIERED ) continue;
+    FD_TEST( after.spec_compiles-before.spec_compiles==4UL );
+    if( which<2UL ) {
+      FD_TEST( after.spec_fast_hits>before.spec_fast_hits );
+      FD_TEST( after.spec_fast_direct-before.spec_fast_direct == (which || !direct ? 0UL : after.spec_fast_hits-before.spec_fast_hits) );
+    } else if( which==4UL ) {
+      FD_TEST( after.spec_kind_hits>before.spec_kind_hits && after.spec_kind_forward==before.spec_kind_forward );
+    } else if( cuts ) FD_TEST( after.spec_kind_forward>before.spec_kind_forward );
+  }
+  ctx->instr = saved;
+}
+
 static void
 test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() ) return;
@@ -2631,10 +2758,11 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( st1.store_extends-st0.store_extends<=1UL );
   FD_TEST( st1.spec_verified  - st0.spec_verified  == 16UL );
 
-  /* Phase C: Planted cold-branch miss (mode_flag == 7):
-     KindSynth journals store to pool[+8], hits cold branch mode != 0,
-     undoes pool[+8] via kind_undo, cleans stack lines, and hands over
-     monotonically to Stage 1 SlotSpecFast at resume_pc! */
+  /* The cold branch has already updated reserve_a. A certified cut
+     commits the update and skips Stage 1. Older libraries must undo. */
+  int cuts = !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_resume_index" ) &&
+             !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_kind_build_forward_with_registries" ) &&
+             !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_compile_resumable_with_registries" );
   {
     fd_vm_trjitt_stats_t b0, b1;
     fd_vm_trjitt_get_stats( &b0 );
@@ -2656,7 +2784,7 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
                          0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
     FD_TEST( fd_vm_exec_notrace_interp( ref ) == FD_VM_SUCCESS );
 
-    /* If kind_undo failed to roll back [pool + 8], [pool + 8] would be 7000 + 500 + 500 = 8000 instead of 7500! */
+    /* A replay without undo would add the same amount twice. */
     FD_TEST( FD_LOAD( ulong, fx.pool_own +  8UL ) == 7500UL );
     FD_TEST( FD_LOAD( ulong, fx.pool_own + 16UL ) == 9500UL );
     FD_TEST( FD_LOAD( ulong, fx.pool_own + 24UL ) == 0x7777UL );
@@ -2665,7 +2793,8 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
 
     fd_vm_trjitt_get_stats( &b1 );
     FD_TEST( b1.spec_kind_handovers - b0.spec_kind_handovers == 1UL );
-    FD_TEST( b1.spec_fast_hits      - b0.spec_fast_hits      == 1UL );
+    FD_TEST( b1.spec_kind_forward - b0.spec_kind_forward == (ulong)cuts );
+    FD_TEST( b1.spec_fast_hits - b0.spec_fast_hits == (ulong)!cuts );
   }
 
   /* Phase D: Planted pre-guard misses (wrong ix disc, wrong pool disc, wrong owner, wrong data_len)
@@ -2993,7 +3122,8 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( jc->stats.spec_compiles >= 1UL && jc->stats.spec_fast_prefix >= 1UL && jc->stats.spec_kinds >= 1UL );
     FD_TEST( s1.spec_kind_hits      > s0.spec_kind_hits );
     FD_TEST( s1.spec_kind_handovers > s0.spec_kind_handovers );
-    FD_TEST( s1.spec_fast_hits      > s0.spec_fast_hits );
+    if( cuts ) FD_TEST( s1.spec_kind_forward > s0.spec_kind_forward );
+    else       FD_TEST( s1.spec_fast_hits    > s0.spec_fast_hits );
 
     /* Detach shared mode and restore private tiered mode */
     fd_vm_jitcode_svc_fini( svc );
@@ -3143,7 +3273,9 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
       if( c==1UL || c==65UL || c==69UL || c==80UL ) wait_compilers();
     }
     fd_vm_trjitt_get_stats( &s1 );
-    FD_LOG_NOTICE(( "kind %lu: %lu calls specialized, %lu handed over, %lu wrong", kind, s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_kind_handovers-s0.spec_kind_handovers, bad ));
+    FD_LOG_NOTICE(( "kind %lu: %lu calls specialized, %lu handed over (%lu forward), %lu wrong", kind,
+                    s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_kind_handovers-s0.spec_kind_handovers,
+                    s1.spec_kind_forward-s0.spec_kind_forward, bad ));
     FD_TEST( s1.spec_kind_hits>s0.spec_kind_hits && s1.spec_kind_handovers-s0.spec_kind_handovers>=60UL );
     all_bad += bad;
   }
@@ -3721,6 +3853,7 @@ test_specialize_gives_up( fd_exec_instr_ctx_t * instr_ctx,
   static fd_exec_payer_t pay[ 2 ];
   static ulong const lens [ 5 ] = { 165UL, 200UL, 1024UL, 5000UL, GU_POOL_MAX };
   static ulong const sizes[ 14 ] = { 0UL, 1UL, 8UL, 64UL, 65UL, 120UL, 512UL, 513UL, 3000UL, 20000UL, 200000UL, 262144UL, 262145UL, 0xffffffUL };
+  ulong forwards = 0UL;
   ulong bad = 0UL, runs = 0UL, failed = 0UL, with_kind = 0UL, hits = 0UL, over = 0UL, over_ok = 0UL, over_err = 0UL, fast = 0UL, skipped = 0UL, bad_marks = 0UL, refused = 0UL, over_early = 0UL, marked = 0UL, others = 0UL, loud = 0UL;
   for( ulong s=seed0; s<seed0+progs; s++ ) {
     fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)s, 7UL ) );
@@ -3761,7 +3894,9 @@ test_specialize_gives_up( fd_exec_instr_ctx_t * instr_ctx,
       fd_vm_trjitt_get_stats( &s0 );
       gu_run( instr_ctx, &w[ 1 ], p, &in, &rec, in.early ? &pay[ 0 ] : NULL );
       fd_vm_trjitt_get_stats( &s1 );
-      ulong gave_up = s1.spec_kind_handovers-s0.spec_kind_handovers;
+      ulong committed = s1.spec_kind_forward-s0.spec_kind_forward;
+      ulong gave_up = s1.spec_kind_handovers-s0.spec_kind_handovers-committed;
+      forwards += committed;
       char const * what = gu_diff( &w[ 0 ], &w[ 1 ] );
       if( !what && in.unown && memcmp( w[ 0 ].shared, w[ 1 ].shared, sizeof(w[ 0 ].shared) ) ) what = "shared version";
       if( FD_UNLIKELY( what ) ) {
@@ -3824,8 +3959,8 @@ test_specialize_gives_up( fd_exec_instr_ctx_t * instr_ctx,
   instr_ctx->txn_out->err = saved_err;
   instr_ctx->txn_out->details.return_data = saved_ret;
   instr_ctx->txn_out->details.accounts_resize_delta = 0L;
-  FD_LOG_NOTICE(( "%lu programs (%lu specialized at their end, %lu not, %lu of no use), %lu calls, %lu of them fail; %lu specialized, %lu gave up (%lu then ended well, %lu failed, %lu early), %lu skipped a prefix; %lu programs tell the host something, %lu early runs read a part, %lu run again with other bytes; %lu differ, %lu marks missing",
-                  progs, with_kind, refused, skipped, runs, failed, hits, over, over_ok, over_err, over_early, fast, loud, marked, others, bad, bad_marks ));
+  FD_LOG_NOTICE(( "%lu programs (%lu specialized at their end, %lu not, %lu of no use), %lu calls, %lu of them fail; %lu specialized, %lu forward, %lu gave up (%lu then ended well, %lu failed, %lu early), %lu skipped a prefix; %lu programs tell the host something, %lu early runs read a part, %lu run again with other bytes; %lu differ, %lu marks missing",
+                  progs, with_kind, refused, skipped, runs, failed, hits, forwards, over, over_ok, over_err, over_early, fast, loud, marked, others, bad, bad_marks ));
   FD_TEST( !bad && !bad_marks );
   FD_TEST( progs<8UL || ( over_ok && over_err && hits && marked && others ) );
   FD_LOG_NOTICE(( "PASS: test_specialize_gives_up" ));
@@ -3974,6 +4109,7 @@ main( int     argc,
   test_lazy_read_progressive_prefix( instr_ctx );
   test_open_chunks( instr_ctx );
   test_mega_elf_lazy_autotier_multithread();
+  test_reserve_handover( instr_ctx );
   test_online_venue_specialize( instr_ctx );
   test_specialize_handover( instr_ctx );
   test_prefix_unaligned_seeds( instr_ctx );

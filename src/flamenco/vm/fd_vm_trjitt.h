@@ -76,7 +76,9 @@ struct fd_vm_trjitt_stats {
   ulong spec_compiles;       /* online hot-venue specializations published */
   ulong spec_fast_hits;      /* calls accelerated by Stage 1 SlotSpecFast */
   ulong spec_kind_hits;      /* calls accelerated by Stage 2 KindSynth */
-  ulong spec_kind_handovers; /* Stage 2 cold-branch misses handed over to Stage 1 / base */
+  ulong spec_kind_handovers; /* Stage 2 transfers, including ordinary give-ups */
+  ulong spec_kind_forward;   /* transfers from a certified cut, no undo */
+  ulong spec_fast_direct;    /* Stage 1 transfers into a shared base */
   ulong spec_guard_misses;   /* pre-guard misses falling through to 1-to-1 base native image */
   ulong spec_verified;       /* --verify lockstep specialized vs 1-to-1 runs compared */
 };
