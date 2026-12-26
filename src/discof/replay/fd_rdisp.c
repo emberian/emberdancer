@@ -1095,7 +1095,8 @@ fd_rdisp_abandon_block( fd_rdisp_t          * disp,
 
 static void
 add_edges( fd_rdisp_t           * disp,
-           fd_rdisp_txn_t       * ele,
+           edge_t                 txn_ref,
+           uint const * const *   heads,
            fd_acct_addr_t const * addr,
            ulong                  addr_cnt,
            uint                   staging_lane,
@@ -1175,7 +1176,8 @@ fd_rdisp_promote_block( fd_rdisp_t *          disp,
       next = unstaged_txn_ll_iter_next( iter, block->ll, disp->pool );
 
     fd_rdisp_txn_t      * ele = unstaged_txn_ll_iter_ele( iter, block->ll, disp->pool );
-    fd_rdisp_unstaged_t * uns = disp->unstaged + unstaged_txn_ll_iter_idx( iter, block->ll, disp->pool );
+    ulong                 idx = unstaged_txn_ll_iter_idx( iter, block->ll, disp->pool );
+    fd_rdisp_unstaged_t * uns = disp->unstaged + idx;
     FD_TEST( ele->in_degree==IN_DEGREE_UNSTAGED );
 
     ele->in_degree    = 0U;
@@ -1183,8 +1185,8 @@ fd_rdisp_promote_block( fd_rdisp_t *          disp,
 
     /* Ignore LtHash accounts here since we have the precise list in
        ustlt_needed. */
-    add_edges( disp, ele, uns->keys,                   uns->writable_cnt, (uint)staging_lane, 1, 0, NULL, 0UL );
-    add_edges( disp, ele, uns->keys+uns->writable_cnt, uns->readonly_cnt, (uint)staging_lane, 0, 0, NULL, 0UL );
+    add_edges( disp, (uint)(idx<<8), NULL, uns->keys,                   uns->writable_cnt, (uint)staging_lane, 1, 0, NULL, 0UL );
+    add_edges( disp, (uint)(idx<<8), NULL, uns->keys+uns->writable_cnt, uns->readonly_cnt, (uint)staging_lane, 0, 0, NULL, 0UL );
 
     ele->edge_cnt_etc &= 0x3FFFU;
     ele->edge_cnt_etc |= (uint)staging_lane<<14;
@@ -1401,7 +1403,8 @@ lookup_pubkey( fd_rdisp_t * disp,
 
 static void
 add_edges( fd_rdisp_t           * disp,
-           fd_rdisp_txn_t       * ele,
+           edge_t                 txn_ref,
+           uint const * const *   heads,
            fd_acct_addr_t const * addrs,
            ulong                  addr_cnt,
            uint                   lane,
@@ -1409,6 +1412,8 @@ add_edges( fd_rdisp_t           * disp,
            int                    update_score,
            fd_rdisp_neww_t *      new_wr,
            ulong                  new_wr_offset ) {
+  fd_rdisp_txn_t * ele = FOLLOW_EDGE_TXN( disp, txn_ref );
+
   /* When we first start, the low 14 bits are 0x3FFF, so that gives us
      w_cnt==0, r_cnt==0, as desired.  Then otherwise, the low 7 bits are
      w_cnt_1, so adding 1 gives w_cnt.  If we've actually added
@@ -1425,8 +1430,12 @@ add_edges( fd_rdisp_t           * disp,
     fd_acct_addr_t const * addr = addrs+i;
     acct_info_t * ai = NULL;
 
-    /* Step 1: lookup the pubkey */
-    ulong idx = lookup_pubkey( disp, addr );
+    /* Step 1: reuse the prefetched chain address.  Read the current
+       head as earlier insertions can change it.  An active head hit
+       needs no map or free-list updates. */
+    ulong idx = heads ? *heads[ new_wr_offset+i ] : UINT_MAX;
+    if( FD_UNLIKELY( idx==UINT_MAX || disp->acct_pool[ idx ].cached==ACCT_INFO_CACHED ||
+                     !acct_map_key_eq( addr, &disp->acct_pool[ idx ].key ) ) ) idx = lookup_pubkey( disp, addr );
     ai = disp->acct_pool+idx;
     /* At this point, in all cases, the acct_info is now in the ACTIVE
        state.  It's in acct_map and not in free_acct_dlist. */
@@ -1457,73 +1466,48 @@ add_edges( fd_rdisp_t           * disp,
       ele->score *= fd_float_if( writable, score_change, 1.0f );
     }
 
-    /* Step 2: add edge. There are 4 cases depending on whether this is
-       a writer or not and whether the previous reference was a writer
-       or not. */
-    int      _ignore;
-
+    /* Step 2: link the edge.  A terminal edge names this account.
+       Link a writer parent directly (writable edges come first).
+       A first reference has no parent and needs no sentinel updates. */
+    /* A pseudo-transaction has just one account, at index zero. */
     edge_t   ref_to_pa = ai->last_reference[ lane ];
-    ulong    displ0    = ((ulong)ele - (ulong)disp->pool     )/sizeof(fd_rdisp_txn_t);
-    ulong    displ1    = ((ulong)ele - (ulong)disp->ptxn_pool)/sizeof(fd_rdisp_ptxn_t);
-    edge_t   ref_to_me = (uint)fd_ulong_if( displ0>disp->depth, EDGE_MAKE_SPECIAL(PTXN, displ1), (displ0<<8)|acct_idx );
-    edge_t * pa        = FOLLOW_EDGE( disp, ai->last_reference[ lane ], _ignore );
+    edge_t   ref_to_me = txn_ref | (uint)acct_idx;
     edge_t * me        = ele->edges + edge_idx;
+    int      states    = ai->states;
+    int      _ignore;
+    *me = EDGE_MAKE_SPECIAL( LAST, (uint)idx );
 
-    /* In the case that this is the first txn in the DAG, pa will point
-       to edges[0] of the sentinel element, pool[0].  We don't care
-       about what is stored there, so just set it up as a dummy element
-       to make the rest of the code work properly in this case too.  If
-       this is a read, we want me->sibli to ref_to_me in case 4; if this
-       is a write, we want to set me->sibli to 0 in case 2, but we need
-       to make sure pb==pa. */
-    disp->pool->edges[0] = EDGE_MAKE_SPECIAL(LAST, (uint)idx);
-    disp->pool->edges[1] = fd_uint_if( writable, 0U, ref_to_me );
-    disp->pool->edges[2] = fd_uint_if( writable, 0U, ref_to_me );
-
-    int states = ai->states;
-
-    if( writable ) { /* also should be known at compile time */
-      if( ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_WRITE ) ) { /* unclear prob */
-        /* Case 1: w-w. The parent is the special last pointer.  Point
-           the parent to me, and set me to the last pointer. */
-        *me = *pa;
-        *pa = ref_to_me;
-      } else {
-        /* Case 2: r-w. This is the tricky case because there could be
-           multiple readers.  We need to set all the last readers' child
-           pointers to me. */
-        *me = *pa;
+    if( !ref_to_pa ) {
+      if( !writable ) me[1] = me[2] = ref_to_me;
+    } else if( ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_WRITE ) ) {
+      disp->pool[ ref_to_pa>>8 ].edges[ ref_to_pa & 0xFFU ] = ref_to_me;
+      if( !writable ) {
+        me[1] = me[2] = ref_to_me;
+        states = ACCT_INFO_STATE_SET( states, lane, LAST_REF_WAS_READ );
+      }
+    } else {
+      edge_t * pa = FOLLOW_EDGE( disp, ref_to_pa, _ignore );
+      if( writable ) {
+        /* All sibling readers precede this writer.  The first incoming
+           edge is counted below, along with ordinary dependencies. */
         *pa = ref_to_me;
         edge_t * pb = FOLLOW_EDGE( disp, pa[1], _ignore );
-        /* Intentionally skip the first in_degree increment, because it
-           will be done later */
         while( pb!=pa ) {
           *pb = ref_to_me;
           ele->in_degree++;
           pb = FOLLOW_EDGE( disp, pb[1], _ignore );
         }
-        states = ACCT_INFO_STATE_SET( states, lane, LAST_REF_WAS_WRITE );
-      }
-      /* An account in the ready class is getting rewritten.  So we bump
-         it out of the ready class. */
-      if( disp->mq && fd_rdisp_mq_test( disp->mq, idx, lane ) && fd_rdisp_mq_test_prio0( disp->mq, idx, lane ) ) fd_rdisp_mq_adjust( disp->mq, idx, lane, mq_prio( disp, ai, 0 ) );
-    } else {
-      if( ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_WRITE ) ) { /* unclear prob */
-        /* Case 3: w-r. Similar to case 1, but need to initialize my
-           next and prev sibling pointers too. */
-        *me = *pa;
-        *pa = ref_to_me;
-        me[1] = ref_to_me; /* next */
-        me[2] = ref_to_me; /* prev */
-        states = ACCT_INFO_STATE_SET( states, lane, LAST_REF_WAS_READ );
       } else {
-        /* Case 4: r-r. Add myself as a sibling instead of a child */
-        *me = *pa;
-        FOLLOW_EDGE( disp, pa[1], _ignore )[2] = ref_to_me;  /* prev->next->prev = me   */
-        me[1] = pa[1];                                       /* me->next   = prev->next */
-        me[2] = ref_to_pa;                                   /* me->prev   = prev       */
-        pa[1] = ref_to_me;                                   /* prev->next = me         */
+        /* Splice into the ring of readers. */
+        FOLLOW_EDGE( disp, pa[1], _ignore )[2] = ref_to_me;
+        me[1] = pa[1];
+        me[2] = ref_to_pa;
+        pa[1] = ref_to_me;
       }
+    }
+    if( writable ) {
+      states = ACCT_INFO_STATE_SET( states, lane, LAST_REF_WAS_WRITE );
+      if( disp->mq && fd_rdisp_mq_test( disp->mq, idx, lane ) && fd_rdisp_mq_test_prio0( disp->mq, idx, lane ) ) fd_rdisp_mq_adjust( disp->mq, idx, lane, mq_prio( disp, ai, 0 ) );
     }
 
     /* Step 3: Update new_wr */
@@ -1541,7 +1525,7 @@ add_edges( fd_rdisp_t           * disp,
        either.  At this point, we can tell if that is the case based on
        states.  */
     int any_write = ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_READ ) | ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_WRITE );
-    ele->in_degree += (uint)((ai->last_reference[ lane ]!=0U) & any_write);
+    ele->in_degree += (uint)((ref_to_pa!=0U) & any_write);
     ai->last_reference[ lane ] = ref_to_me;
     ai->states                 = (uchar)states;
     edge_idx += fd_uint_if( writable, 1U, 3U );
@@ -1611,8 +1595,8 @@ add_unstaged_edges( fd_rdisp_t * disp,
 static inline __attribute__((always_inline)) void
 prefetch_accts( fd_rdisp_t const *     disp,
                 fd_acct_addr_t const * addrs,
-                ulong                  cnt ) {
-  uint const * heads[ MAX_ACCT_PER_TXN ];
+                ulong                  cnt,
+                uint const **          heads ) {
   uint const * chain = acct_map_private_chain_const( disp->acct_map );
   ulong seed         = acct_map_seed     ( disp->acct_map );
   ulong chain_cnt    = acct_map_chain_cnt( disp->acct_map );
@@ -1649,8 +1633,10 @@ fd_rdisp_add_txn( fd_rdisp_t          *  disp,
 
   fd_acct_addr_t const * imm_addrs = fd_txn_get_acct_addrs( txn, payload );
 
-  /*                   */ prefetch_accts( disp, imm_addrs, fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_IMM ) );
-  if( FD_LIKELY( alts ) ) prefetch_accts( disp, alts, fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALT ) );
+  uint const * heads[ MAX_ACCT_PER_TXN ];
+  ulong imm_cnt = fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_IMM );
+  prefetch_accts( disp, imm_addrs, imm_cnt, heads );
+  if( FD_LIKELY( alts ) ) prefetch_accts( disp, alts, fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALT ), heads+imm_cnt );
   __builtin_prefetch( disp->acct_pool + free_dlist_idx_peek_head( disp->free_acct_dlist, disp->acct_pool ), 1, 3 );
 
   ulong idx = pool_idx_acquire( disp->pool );
@@ -1698,14 +1684,15 @@ fd_rdisp_add_txn( fd_rdisp_t          *  disp,
        know the transaction passed fd_txn_parse) to correct this value. */
     rtxn->edge_cnt_etc = ((block->linear_block_number<<16) | (lane<<14)) - 1U;
 
-    add_edges(   disp, rtxn, imm_addrs,          ws, lane, 1, 1, new_writable, 0UL            );
-    add_edges(   disp, rtxn, imm_addrs+ws+rs,    wn, lane, 1, 1, new_writable, ws+rs          );
+    edge_t txn_ref = (uint)(idx<<8);
+    add_edges(   disp, txn_ref, heads, imm_addrs,          ws, lane, 1, 1, new_writable, 0UL            );
+    add_edges(   disp, txn_ref, heads, imm_addrs+ws+rs,    wn, lane, 1, 1, new_writable, ws+rs          );
     if( FD_LIKELY( alts ) )
-      add_edges( disp, rtxn, alts,               wa, lane, 1, 1, new_writable, ws+rs+wn+rn    );
-    add_edges(   disp, rtxn, imm_addrs+ws,       rs, lane, 0, 1, new_writable, ws             );
-    add_edges(   disp, rtxn, imm_addrs+ws+rs+wn, rn, lane, 0, 1, new_writable, ws+rs+wn       );
+      add_edges( disp, txn_ref, heads, alts,               wa, lane, 1, 1, new_writable, ws+rs+wn+rn    );
+    add_edges(   disp, txn_ref, heads, imm_addrs+ws,       rs, lane, 0, 1, new_writable, ws             );
+    add_edges(   disp, txn_ref, heads, imm_addrs+ws+rs+wn, rn, lane, 0, 1, new_writable, ws+rs+wn       );
     if( FD_LIKELY( alts ) )
-      add_edges( disp, rtxn, alts+wa,            ra, lane, 0, 1, new_writable, ws+rs+wn+rn+wa );
+      add_edges( disp, txn_ref, heads, alts+wa,            ra, lane, 0, 1, new_writable, ws+rs+wn+rn+wa );
   }
   if( FD_UNLIKELY( rtxn->score>FD_RDISP_MAX_SCORE ) ) rtxn->score=FD_RDISP_MAX_SCORE;
 
@@ -2027,7 +2014,9 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
            them from that set in O(1).  Those two requirements don't
            leave us with many alternatives besides a doubly linked list. */
 
-        if( FD_UNLIKELY( EDGE_IS_LAST( *child_edge ) ) ) {
+        /* A terminal writer remains LAST_REF_WAS_WRITE.  Only the
+           reader case below can change state. */
+        if( !child_is_writer && FD_UNLIKELY( EDGE_IS_LAST( *child_edge ) ) ) {
           /* For example, either:
              1. completing D if G didn't exist
              2. completing E or F with G in the DAG
@@ -2146,7 +2135,7 @@ add_staged_pseudo_txn( fd_rdisp_t *           disp,
   /* add_edges is more general than what we need, but it's better to
      have all the logic in one place.  We don't need to pass new_wr
      because it's only a reader, so it won't be accessed anyway. */
-  add_edges( disp, (fd_rdisp_txn_t *)fd_type_pun( ptxn ), &(ai->key), 1UL, lane, 0, 0, NULL, 0UL );
+  add_edges( disp, ptxn_idx, NULL, &(ai->key), 1UL, lane, 0, 0, NULL, 0UL );
   /* since we're kind of cheating with edge_cnt_etc, we need to fix it
      here.  Additionally, type punning ptxn like that is a bit
      fast-and-loose with the C spec, so add a compiler fence to make
@@ -2306,7 +2295,7 @@ fd_rdisp_add_extra_pseudo_txn( fd_rdisp_t           * disp,
       ptxn->in_degree = 0U;
       ptxn->score = ptxn_score( block->last_serializing );
       ptxn->edge_cnt_etc = ((block->linear_block_number<<16) | (lane<<14)) - 1U;
-      add_edges( disp, (fd_rdisp_txn_t *)fd_type_pun( ptxn ), &(ai->key), 1UL, lane, 0, 0, NULL, 0UL );
+      add_edges( disp, ptxn_idx, NULL, &(ai->key), 1UL, lane, 0, 0, NULL, 0UL );
       FD_COMPILER_MFENCE();
       ptxn->edge_cnt_etc += 1U<<7;
       ptxn->last = EDGE_MAKE_SPECIAL(LAST, (uint)idx);
