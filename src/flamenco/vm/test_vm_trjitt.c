@@ -3232,6 +3232,596 @@ test_prefix_unaligned_seeds( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_prefix_unaligned_seeds (%lu runs, %lu refused, %lu specialized)", runs, refused, st1.spec_fast_hits - st0.spec_fast_hits ));
 }
 
+/* 13. Programs made at random that give up at random places.  Each is
+       called until a specialized program for it is there, and then on
+       paths that were not sampled, with lengths and offsets that were
+       not, and with every kind of budget.  All that a call leaves has to
+       be what the interpreter leaves: result, units, accounts and their
+       lengths, touched flags, return data, logs, and of an error what
+       the loader looks at.  The paths that end well hash the whole stack
+       and heap into the account, so that a byte left there shows. */
+
+#define GU_TEXT_MAX (2048UL)
+#define GU_POOL_MAX (9001UL)
+#define GU_ROOM     (GU_POOL_MAX+MAX_PERMITTED_DATA_INCREASE+64UL)
+#define GU_STACK_LO (0x200000000UL)
+#define GU_HEAP_LO  (0x300000000UL)
+
+struct gu_world {
+  venue_fixture_t    fx;
+  uchar              shared[ GU_ROOM ] __attribute__((aligned(64)));
+  uchar              own   [ GU_ROOM ] __attribute__((aligned(64)));
+  fd_log_collector_t log;
+  int                err;
+  ulong              r0;
+  ulong              cu;
+  ulong              segv_vaddr;
+  ulong              segv_len;
+  uchar              segv_type;
+  int                exec_err;
+  int                exec_err_kind;
+  long               resize;
+  fd_txn_return_data_t ret;
+};
+typedef struct gu_world gu_world_t;
+
+struct gu_prog {
+  ulong text[ GU_TEXT_MAX ];
+  ulong n;
+  ulong pool_len;
+  ulong mode_cnt; /* 1..mode_cnt are paths that are not sampled */
+  int   loud;     /* a sampled path has a system call that the host keeps something of */
+};
+typedef struct gu_prog gu_prog_t;
+
+static void
+gu_op( gu_prog_t * p, uint op, uint d, uint s, long o, ulong i ) {
+  FD_TEST( p->n<GU_TEXT_MAX );
+  p->text[ p->n++ ] = fd_vm_instr( op, d, s, (short)o, (uint)i );
+}
+
+/* reg = base of a region + off */
+static void
+gu_addr( gu_prog_t * p, uint reg, ulong va ) {
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, reg, 0, 0, va>>32 );
+  gu_op( p, FD_SBPF_OP_LSH64_IMM, reg, 0, 0, 32 );
+  if( (uint)va ) gu_op( p, FD_SBPF_OP_ADD64_IMM, reg, 0, 0, (uint)va );
+}
+
+/* reg = the call's length or its offset, which are data */
+static void
+gu_len( gu_prog_t * p, uint reg ) {
+  gu_op( p, FD_SBPF_OP_LDXW,      reg, 6, 18, 0 );
+  gu_op( p, FD_SBPF_OP_AND64_IMM, reg, 0, 0, 0xffffff );
+}
+
+static void
+gu_off( gu_prog_t * p, uint reg, uint mask ) {
+  gu_op( p, FD_SBPF_OP_LDXH,      reg, 6, 21, 0 );
+  gu_op( p, FD_SBPF_OP_AND64_IMM, reg, 0, 0, mask );
+}
+
+/* reg = where a system call may write: account, stack or heap */
+static void
+gu_dst( gu_prog_t * p, fd_rng_t * rng, uint reg, ulong sz, ulong align ) {
+  ulong k = fd_rng_ulong_roll( rng, 8UL );
+  if( k<5UL ) {
+    ulong o = fd_ulong_align_dn( 8UL+fd_rng_ulong_roll( rng, 152UL-sz ), align );
+    gu_op( p, FD_SBPF_OP_MOV64_REG, reg, 9, 0, 0 );
+    gu_op( p, FD_SBPF_OP_ADD64_IMM, reg, 0, 0, o );
+    if( k==4UL ) { gu_off( p, 0, 0x3ff8 ); gu_op( p, FD_SBPF_OP_ADD64_REG, reg, 0, 0, 0 ); }
+  } else if( k<7UL ) {
+    gu_op( p, FD_SBPF_OP_MOV64_REG, reg, 10, 0, 0 );
+    gu_op( p, FD_SBPF_OP_ADD64_IMM, reg, 0, 0, (uint)-(int)( 1024UL+8UL*fd_rng_ulong_roll( rng, 128UL ) ) );
+  } else {
+    gu_addr( p, reg, GU_HEAP_LO+8UL*fd_rng_ulong_roll( rng, 3000UL ) );
+  }
+}
+
+/* reg = anywhere on the stack, by data: also where code made for the
+   program keeps words of its own */
+static void
+gu_wide( gu_prog_t * p, fd_rng_t * rng, uint reg ) {
+  gu_addr( p, reg, GU_STACK_LO+8UL*fd_rng_ulong_roll( rng, 4000UL ) );
+  gu_off( p, 0, 0xfffe );
+  gu_op( p, FD_SBPF_OP_LSH64_IMM, 0,   0, 0, 2 );
+  gu_op( p, FD_SBPF_OP_ADD64_REG, reg, 0, 0, 0 );
+}
+
+static void
+gu_call( gu_prog_t * p, uint id ) {
+  gu_op( p, FD_SBPF_OP_CALL_IMM, 0, 0, 0, id );
+}
+
+/* The hash of all of the stack and the heap to the account */
+static void
+gu_dump( gu_prog_t * p ) {
+  gu_addr( p, 1, GU_HEAP_LO+32000UL );
+  gu_addr( p, 3, GU_STACK_LO );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3,  0, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0,  0, FD_VM_STACK_MAX );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3,  8, 0 );
+  gu_addr( p, 3, GU_HEAP_LO );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3, 16, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0,  0, FD_VM_HEAP_DEFAULT );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3, 24, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0,  0, 2 );
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 3, 9,  0, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 3, 0,  0, 16 );
+  gu_call( p, 0x11f49d86U ); /* sol_sha256 */
+}
+
+static void
+gu_seeds( gu_prog_t * p, fd_rng_t * rng, uint skew_mode ) {
+  /* { r10-512, 8 } at r10-544.  In one of the modes the array is not aligned */
+  gu_op( p, FD_SBPF_OP_LDXDW,     3, 6,    8, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 3, 0,    0, fd_rng_uint_roll( rng, 1000U ) );
+  gu_op( p, FD_SBPF_OP_STXDW,    10, 3, -512, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 1, 10,   0, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0,    0, (uint)-544 );
+  gu_op( p, FD_SBPF_OP_LDXB,      3, 6,   17, 0 );
+  if( skew_mode ) gu_op( p, FD_SBPF_OP_ADD64_REG, 1, 3, 0, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 3, 10,   0, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 3, 0,    0, (uint)-512 );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3,    0, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0,    0, 8 );
+  gu_op( p, FD_SBPF_OP_STXDW,     1, 3,    8, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0,    0, 1 );
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 3, 10,   0, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 3, 0,    0, (uint)-600 );
+}
+
+static void
+gu_make( gu_prog_t * p, fd_rng_t * rng, ulong pool_off ) {
+  ulong br[ 32 ];
+  p->n = 0UL; p->mode_cnt = 0UL; p->loud = 0;
+  /* A branch on data so early that no prefix is worth skipping: what a
+     run that gives up leaves in the registers is not written over then */
+  if( fd_rng_uint_roll( rng, 2U ) ) {
+    gu_op( p, FD_SBPF_OP_LDXDW,     5, 2, 8, 0 );
+    gu_op( p, FD_SBPF_OP_AND64_IMM, 5, 0, 0, 1 );
+    gu_op( p, FD_SBPF_OP_JEQ_IMM,   5, 0, 1, 0 );
+    gu_op( p, FD_SBPF_OP_ADD64_IMM, 4, 0, 0, 77 );
+  }
+  /* What the registers were, all of them */
+  gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 0, 0, 0 );
+  for( uint r=3U; r<10U; r++ ) if( r!=7U ) { gu_op( p, FD_SBPF_OP_LSH64_IMM, 7, 0, 0, 3 ); gu_op( p, FD_SBPF_OP_ADD64_REG, 7, r, 0, 0 ); }
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 6, 2, 0, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_REG, 9, 1, 0, 0 );
+  gu_op( p, FD_SBPF_OP_ADD64_IMM, 9, 0, 0, pool_off );
+  gu_addr( p, 8, GU_HEAP_LO );
+  gu_op( p, FD_SBPF_OP_STXDW, 9, 7, 152, 0 );
+
+  ulong ops = 3UL+fd_rng_ulong_roll( rng, 8UL );
+  for( ulong i=0UL; i<ops; i++ ) {
+    long o  = (long)( 8UL+fd_rng_ulong_roll( rng, 144UL ) );
+    long o2 = (long)( 8UL+fd_rng_ulong_roll( rng, 144UL ) );
+    long s  = -8L*(long)( 1UL+fd_rng_ulong_roll( rng, 500UL ) );
+    switch( fd_rng_ulong_roll( rng, 25UL ) ) {
+    case 0: case 1:
+      gu_op( p, FD_SBPF_OP_LDXDW,     3, 9, o2, 0 );
+      gu_op( p, FD_SBPF_OP_LDXDW,     4, 6,  8, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 3, 4,  0, 0 );
+      gu_op( p, FD_SBPF_OP_STXDW,     9, 3,  o, 0 );
+      gu_op( p, FD_SBPF_OP_XOR64_REG, 7, 3,  0, 0 );
+      break;
+    case 2: { /* few bytes, also the last ones of the account */
+      static uint const st[ 3 ] = { FD_SBPF_OP_STXB, FD_SBPF_OP_STXH, FD_SBPF_OP_STXW };
+      ulong w = fd_rng_ulong_roll( rng, 3UL );
+      long  e = (long)( p->pool_len-( 1UL<<w ) );
+      gu_op( p, FD_SBPF_OP_LDXDW, 3, 6, 8, 0 );
+      gu_op( p, st[ w ], 9, 3, fd_rng_uint_roll( rng, 2U ) ? e : o, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 3, 0, 0 );
+      break;
+    }
+    case 3: case 4: /* somewhere in the account, or past it */
+      gu_off( p, 3, 0x3ff8 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 3, 9, 0, 0 );
+      if( fd_rng_uint_roll( rng, 2U ) ) { gu_op( p, FD_SBPF_OP_LDXDW, 4, 3, 8, 0 ); gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 4, 0, 0 ); }
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 7, 0, 0, 1 );
+      gu_op( p, FD_SBPF_OP_STXDW,     3, 7, 8, 0 );
+      break;
+    case 5:
+      gu_op( p, FD_SBPF_OP_STXDW, 10, 7, s, 0 );
+      gu_off( p, 3, 0xff8 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 3, 10, 0, 0 );
+      gu_op( p, FD_SBPF_OP_STXDW, 3, 7, -4096, 0 );
+      gu_op( p, FD_SBPF_OP_LDXDW, 4, 10, s, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 4, 0, 0 );
+      break;
+    case 6:
+      gu_op( p, FD_SBPF_OP_STXDW, 8, 7, 8L*(long)fd_rng_ulong_roll( rng, 3000UL ), 0 );
+      gu_off( p, 3, 0xffff );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 3, 8, 0, 0 );
+      gu_op( p, FD_SBPF_OP_STXW, 3, 6, 0, 0 );
+      break;
+    case 7: { /* as much of the stack or the heap as the call says */
+      ulong va = fd_rng_uint_roll( rng, 2U ) ? GU_STACK_LO+fd_rng_ulong_roll( rng, 5000UL ) : GU_HEAP_LO+fd_rng_ulong_roll( rng, 5000UL );
+      gu_addr( p, 1, va );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0, 0, fd_rng_uint_roll( rng, 256U ) );
+      gu_len( p, 3 );
+      gu_call( p, 0x3770fb22U ); /* sol_memset_ */
+      break;
+    }
+    case 8: { /* what was written there, to the account */
+      ulong sz = 1UL+fd_rng_ulong_roll( rng, 100UL );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 2, 10, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 2, 0, 0, (uint)-(int)( 1024UL+fd_rng_ulong_roll( rng, 500UL ) ) );
+      gu_op( p, FD_SBPF_OP_STXDW, 2, 7, 0, 0 );
+      gu_dst( p, rng, 1, sz, 1UL );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0, 0, sz );
+      gu_call( p, 0x434371f8U ); /* sol_memmove_ */
+      break;
+    }
+    case 9: { /* a length that is data, into the account or out of it */
+      int out = (int)fd_rng_uint_roll( rng, 2U );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 2, out ? 10 : 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 2, 0, 0, out ? (uint)-2048 : (uint)( o-(o&7L) ) );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 1, out ? 9 : 10, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, out ? (uint)o : (uint)-3000 );
+      gu_len( p, 3 );
+      gu_call( p, 0x717cc4a3U ); /* sol_memcpy_ */
+      break;
+    }
+    case 10:
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 1, 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, (ulong)o );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 2, 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 2, 0, 0, (ulong)o2 );
+      gu_dst( p, rng, 4, 4UL, 4UL );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 1UL+fd_rng_ulong_roll( rng, 40UL ) );
+      gu_call( p, 0x5fdcde31U ); /* sol_memcmp_ */
+      break;
+    case 11: case 12:
+      gu_seeds( p, rng, 1U );
+      gu_dst( p, rng, 4, 32UL, 1UL );
+      gu_call( p, 0x9377323cU ); /* sol_create_program_address */
+      /* On the curve or not differs from call to call */
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 0, 0, 0 );
+      break;
+    case 13: case 14:
+      gu_seeds( p, rng, 1U );
+      gu_dst( p, rng, 4, 32UL, 1UL );
+      gu_dst( p, rng, 5, 1UL,  1UL );
+      gu_call( p, 0x48504a38U ); /* sol_try_find_program_address */
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 0, 0, 0 );
+      break;
+    case 15:
+      gu_seeds( p, rng, 1U );
+      gu_dst( p, rng, 3, 32UL, 1UL );
+      gu_call( p, 0x11f49d86U ); /* sol_sha256 */
+      break;
+    case 16: { /* its length differs from call to call */
+      gu_dst( p, rng, 1, 40UL, 1UL );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 40 );
+      gu_dst( p, rng, 3, 32UL, 1UL );
+      gu_call( p, 0x5d2245e4U ); /* sol_get_return_data */
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 0, 0, 0 );
+      break;
+    }
+    case 17:
+      gu_call( p, 0x85532d94U ); /* sol_get_stack_height */
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 0, 0, 0 );
+      break;
+    case 18: /* frames far down, and a word there */
+      gu_addr( p, 3, GU_STACK_LO+8UL*fd_rng_ulong_roll( rng, 32000UL ) );
+      gu_op( p, FD_SBPF_OP_STXDW, 3, 6, 0, 0 );
+      gu_op( p, FD_SBPF_OP_LDXDW, 4, 3, 0, 0 );
+      break;
+    case 19:
+      gu_wide( p, rng, 3 );
+      gu_op( p, FD_SBPF_OP_STXDW, 3, 7, 0, 0 );
+      break;
+    case 20:
+      gu_wide( p, rng, 3 );
+      gu_op( p, FD_SBPF_OP_LDXDW, 4, 3, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_REG, 7, 4, 0, 0 );
+      break;
+    case 21:
+      gu_wide( p, rng, 1 );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 1U+fd_rng_uint_roll( rng, 255U ) );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 1U+fd_rng_uint_roll( rng, 200U ) );
+      gu_call( p, 0x3770fb22U ); /* sol_memset_ */
+      break;
+    case 22:
+      gu_wide( p, rng, 2 );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 1, 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, 8 );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 1U+fd_rng_uint_roll( rng, 128U ) );
+      gu_call( p, 0x717cc4a3U ); /* sol_memcpy_ */
+      break;
+    case 23:
+      if( fd_rng_uint_roll( rng, 3U ) ) break;
+      p->loud = 1;
+      gu_op( p, FD_SBPF_OP_STXDW, 9, 7, 144, 0 );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 1, 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, 144-24 );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 32 );
+      gu_call( p, fd_rng_uint_roll( rng, 2U ) ? 0xa226d3ebU : 0x7ef088caU ); /* set_return_data, log_pubkey */
+      break;
+    default:
+      gu_op( p, FD_SBPF_OP_STXDW, 9, 7, o, 0 );
+      break;
+    }
+    if( p->mode_cnt<8UL && fd_rng_uint_roll( rng, 2U ) ) {
+      gu_op( p, FD_SBPF_OP_LDXB, 3, 6, 16, 0 );
+      br[ p->mode_cnt++ ] = p->n;
+      gu_op( p, FD_SBPF_OP_JEQ_IMM, 3, 0, 0, p->mode_cnt );
+    }
+  }
+  if( !p->mode_cnt ) {
+    gu_op( p, FD_SBPF_OP_LDXB, 3, 6, 16, 0 );
+    br[ p->mode_cnt++ ] = p->n;
+    gu_op( p, FD_SBPF_OP_JEQ_IMM, 3, 0, 0, p->mode_cnt );
+  }
+  gu_op( p, FD_SBPF_OP_STXDW,     9, 7, 144, 0 );
+  gu_op( p, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+  gu_op( p, FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+
+  for( ulong m=0UL; m<p->mode_cnt; m++ ) {
+    p->text[ br[ m ] ] = fd_vm_instr( FD_SBPF_OP_JEQ_IMM, 3, 0, (short)( p->n-br[ m ]-1UL ), (uint)( m+1UL ) );
+    gu_op( p, FD_SBPF_OP_STXDW, 9, 7, 144, 0 );
+    ulong how = fd_rng_ulong_roll( rng, 11UL );
+    switch( how ) {
+    case 0: /* what the host keeps: a line of the log */
+    case 1: /* the return data */
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 1, 9, 0, 0 );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, 144 );
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 2, 0, 0, 8 );
+      gu_op( p, FD_SBPF_OP_CALL_IMM, 0, 0, 0, how ? 0xa226d3ebU : 0x7ef088caU ); /* set_return_data, log_pubkey */
+      gu_dump( p );
+      break;
+    case 2: /* the account grows, and the path before is gone over again */
+      gu_op( p, FD_SBPF_OP_STXDW, 9, 7, (long)( p->pool_len+fd_rng_ulong_roll( rng, 9000UL ) ), 0 );
+      gu_dump( p );
+      break;
+    case 3: /* no such address */
+      gu_op( p, FD_SBPF_OP_LDXDW, 3, 9, (long)( p->pool_len+fd_rng_ulong_roll( rng, 9000UL ) ), 0 );
+      break;
+    case 4: /* a system call that is refused */
+      gu_seeds( p, rng, 0U );
+      gu_op( p, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, 3 );
+      gu_op( p, FD_SBPF_OP_MOV64_REG, 4, 9, 0, 0 );
+      gu_call( p, 0x9377323cU );
+      break;
+    case 5:
+      gu_op( p, FD_SBPF_OP_JA, 0, 0, -1, 0 );
+      break;
+    case 6:
+      gu_op( p, FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 0 );
+      gu_op( p, FD_SBPF_OP_DIV64_REG, 7, 3, 0, 0 );
+      break;
+    default:
+      gu_dump( p );
+      break;
+    }
+    gu_op( p, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, how==7UL ? 77 : 0 );
+    gu_op( p, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  }
+}
+
+struct gu_in {
+  ulong seed;
+  ulong amount;
+  ulong flag;
+  ulong cu;
+  int   unown; /* the account's data has to be copied before the first store */
+  int   track; /* and the chunks stored to are noted */
+  int   early; /* it is an early run, whose reads count */
+  ulong other; /* chunks of the account that have other bytes */
+};
+typedef struct gu_in gu_in_t;
+
+static void
+gu_run( fd_exec_instr_ctx_t * instr_ctx,
+        gu_world_t *          w,
+        gu_prog_t const *     p,
+        gu_in_t const *       in,
+        fd_progcache_rec_t *  rec, /* NULL: interpreter */
+        fd_exec_payer_t *     payer ) {
+  venue_fixture_t * f = &w->fx;
+  venue_fixture_setup( f, instr_ctx, in->seed, 10000UL+in->seed, VENUE_DISC_POOL, 0UL, 0UL, VENUE_DISC_INSTR, in->amount, in->flag, in->unown, 0U, p->pool_len );
+  for( ulong i=0UL; i<sizeof(w->shared); i++ ) w->shared[ i ] = (uchar)( i<p->pool_len ? fd_ulong_hash( i^( in->seed<<20 ) )>>9 : 0xEEUL );
+  FD_STORE( ulong, w->shared, VENUE_DISC_POOL );
+  uint shift = fd_wavestate_chunk_shift( p->pool_len );
+  if( in->other ) for( ulong i=0UL; i<p->pool_len; i++ ) if( ( in->other>>fd_ulong_min( i>>shift, 63UL ) ) & 1UL ) w->shared[ i ] ^= 0xA5;
+  memcpy( w->own, w->shared, sizeof(w->own) );
+  if( in->unown ) memset( w->own, 0xDD, sizeof(w->own) );
+  f->acc[ 1 ].prior_data = w->shared;
+  f->acc[ 1 ]._own       = w->own;
+  f->acc[ 1 ].data       = in->unown ? w->shared : w->own;
+  f->regions[ 3 ].haddr  = (ulong)f->acc[ 1 ].data;
+  if( in->track ) f->acc[ 1 ]._dirty_shift = FD_EXEC_PAYER_VM_SHIFT_MIN;
+  if( in->early ) f->acc[ 1 ]._dirty_shift = (uchar)shift; /* as fd_exec_early.c */
+
+  fd_txn_out_t * out = instr_ctx->txn_out;
+  out->details.accounts_resize_delta = 0L;
+  memset( &out->err, 0, sizeof(out->err) );
+  memset( &out->details.return_data, 0, sizeof(out->details.return_data) );
+  out->details.return_data.len = in->amount%41UL;
+  memset( out->details.return_data.data, (int)in->seed, out->details.return_data.len );
+  memset( out->details.return_data.program_id.uc, 0x5A, 32UL );
+  fd_log_collector_init( &w->log, 1 );
+  fd_log_collector_t * was = instr_ctx->runtime->log.log_collector;
+  instr_ctx->runtime->log.log_collector = &w->log;
+  instr_ctx->instr = &f->instr;
+
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join( fd_vm_new( _vm ) );
+  ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, f->instr_data_vaddr };
+  if( payer ) {
+    fd_acc_t * accs[ 3 ] = { &f->acc[ 0 ], &f->acc[ 1 ], &f->prog_acc };
+    fd_exec_payer_begin_mask( payer, 0U );
+    fd_exec_payer_track_init( payer, 3UL, accs );
+  }
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, in->cu, (uchar const *)p->text, p->n*8UL, p->text, p->n, 0UL, p->n*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, f->regions, 5U, f->metas, 0, 0, regs ) );
+  if( payer ) fd_exec_payer_vm_enter( payer, vm );
+  w->err = rec ? fd_vm_exec_cached( vm, rec ) : fd_vm_exec_notrace_interp( vm );
+  if( payer ) { fd_exec_payer_vm_leave( payer ); fd_exec_payer_end(); }
+  instr_ctx->runtime->log.log_collector = was;
+  w->r0            = vm->reg[ 0 ];
+  w->cu            = vm->cu;
+  w->segv_vaddr    = vm->segv_vaddr;
+  w->segv_len      = vm->segv_access_len;
+  w->segv_type     = vm->segv_access_type;
+  w->exec_err      = out->err.exec_err;
+  w->exec_err_kind = out->err.exec_err_kind;
+  w->resize        = out->details.accounts_resize_delta;
+  w->ret           = out->details.return_data;
+}
+
+/* What differs, or NULL */
+static char const *
+gu_diff( gu_world_t const * a,
+         gu_world_t const * b ) {
+  if( a->err!=b->err ) return "error";
+  if( a->cu !=b->cu  ) return "units";
+  if( a->log.buf_sz!=b->log.buf_sz || a->log.log_sz!=b->log.log_sz || a->log.warn!=b->log.warn || memcmp( a->log.buf, b->log.buf, a->log.buf_sz ) ) return "log";
+  if( a->ret.len!=b->ret.len || memcmp( a->ret.data, b->ret.data, a->ret.len ) || memcmp( &a->ret.program_id, &b->ret.program_id, 32UL ) ) return "return data";
+  if( a->exec_err!=b->exec_err || a->exec_err_kind!=b->exec_err_kind ) return "error of the instruction";
+  if( a->err ) {
+    /* See fd_bpf_execute: which error the transaction ends with */
+    if( ( a->err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || a->exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
+        ( a->segv_vaddr!=b->segv_vaddr || ( a->segv_vaddr!=ULONG_MAX && ( a->segv_len!=b->segv_len || a->segv_type!=b->segv_type ) ) ) ) return "place of the access violation";
+    return NULL; /* the stores are undone */
+  }
+  if( a->r0!=b->r0 ) return "r0";
+  if( a->resize!=b->resize ) return "growth";
+  fd_acc_t const * x = &a->fx.acc[ 1 ]; fd_acc_t const * y = &b->fx.acc[ 1 ];
+  if( x->data_len!=y->data_len || a->fx.regions[ 3 ].region_sz!=b->fx.regions[ 3 ].region_sz ) return "length";
+  if( memcmp( x->data, y->data, x->data_len ) ) return "account";
+  if( memcmp( a->fx.user_own, b->fx.user_own, VENUE_USER_DSZ ) ) return "account that is only read";
+  if( memcmp( a->fx.ser_buf, b->fx.ser_buf, sizeof(a->fx.ser_buf) ) ) return "input";
+  if( a->fx.touched[ 0 ]!=b->fx.touched[ 0 ] || a->fx.touched[ 1 ]!=b->fx.touched[ 1 ] ) return "touched";
+  return NULL;
+}
+
+static void
+test_specialize_gives_up( fd_exec_instr_ctx_t * instr_ctx,
+                          ulong                 seed0,
+                          ulong                 progs ) {
+  if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() ) return;
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  __typeof__(instr_ctx->txn_out->err) saved_err = instr_ctx->txn_out->err;
+  fd_txn_return_data_t saved_ret = instr_ctx->txn_out->details.return_data;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  fd_vm_trjitt_set_verify_specialize( 0 );
+  static gu_prog_t  p[ 1 ];
+  static gu_world_t w[ 3 ];
+  static fd_exec_payer_t pay[ 2 ];
+  static ulong const lens [ 5 ] = { 165UL, 200UL, 1024UL, 5000UL, GU_POOL_MAX };
+  static ulong const sizes[ 14 ] = { 0UL, 1UL, 8UL, 64UL, 65UL, 120UL, 512UL, 513UL, 3000UL, 20000UL, 200000UL, 262144UL, 262145UL, 0xffffffUL };
+  ulong bad = 0UL, runs = 0UL, failed = 0UL, with_kind = 0UL, hits = 0UL, over = 0UL, over_ok = 0UL, over_err = 0UL, fast = 0UL, skipped = 0UL, bad_marks = 0UL, refused = 0UL, over_early = 0UL, marked = 0UL, others = 0UL, loud = 0UL;
+  for( ulong s=seed0; s<seed0+progs; s++ ) {
+    fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)s, 7UL ) );
+    p->pool_len = lens[ fd_rng_ulong_roll( rng, 5UL ) ];
+    gu_make( p, rng, 96UL+VENUE_USER_DSZ+MAX_PERMITTED_DATA_INCREASE+8UL+88UL );
+    fd_progcache_rec_t rec;
+    make_rec( &rec, 0x61BE000000UL+s, 0x61BF000000UL+s, 5000UL+s );
+    fd_vm_trjitt_stats_t k0, s0, s1;
+    fd_vm_trjitt_get_stats( &k0 );
+    int usable = 1;
+    for( ulong c=0UL; c<200UL; c++ ) {
+      gu_in_t in = { .seed = 1UL+fd_rng_ulong_roll( rng, 1UL<<30 ), .amount = fd_rng_ulong( rng )>>40, .cu = 1400000UL };
+      ulong mode = 0UL, n = 1UL+fd_rng_ulong_roll( rng, 64UL ), off = 8UL*fd_rng_ulong_roll( rng, 2UL ), skew = 0UL;
+      if( c>=80UL ) {
+        uint r = fd_rng_uint( rng );
+        if( r&3U      ) mode = 1UL+fd_rng_ulong_roll( rng, p->mode_cnt );
+        if( !(r& 28U) ) n    = sizes[ fd_rng_ulong_roll( rng, 14UL ) ];
+        if( !(r& 96U) ) off  = fd_rng_ulong( rng )&0xffffUL;
+        if( !(r&1792U)) skew = 1UL+fd_rng_ulong_roll( rng, 8UL );
+        in.unown = !!( r&2048U );
+        in.track = !!( r&4096U );
+        in.early = !( r&24576U );
+        if( in.early ) { in.unown = 1; in.track = 0; }
+      }
+      in.flag = mode | skew<<8 | n<<16 | off<<40;
+      gu_run( instr_ctx, &w[ 0 ], p, &in, NULL, NULL );
+      if( c<80UL ) {
+        if( w[ 0 ].err || w[ 0 ].r0 ) { usable = 0; break; }
+      } else {
+        /* Too few units, by any number, and just enough */
+        ulong used = in.cu-w[ 0 ].cu;
+        uint  r    = fd_rng_uint_roll( rng, 8U );
+        if( r<4U ) {
+          in.cu = r==0U ? used : r==1U ? fd_ulong_sat_sub( used, 1UL+fd_rng_ulong_roll( rng, 20UL ) ) : fd_rng_ulong_roll( rng, fd_ulong_min( used, r==2U ? 3000UL : used )+1UL );
+          gu_run( instr_ctx, &w[ 0 ], p, &in, NULL, NULL );
+        }
+      }
+      fd_vm_trjitt_get_stats( &s0 );
+      gu_run( instr_ctx, &w[ 1 ], p, &in, &rec, in.early ? &pay[ 0 ] : NULL );
+      fd_vm_trjitt_get_stats( &s1 );
+      ulong gave_up = s1.spec_kind_handovers-s0.spec_kind_handovers;
+      char const * what = gu_diff( &w[ 0 ], &w[ 1 ] );
+      if( !what && in.unown && memcmp( w[ 0 ].shared, w[ 1 ].shared, sizeof(w[ 0 ].shared) ) ) what = "shared version";
+      if( FD_UNLIKELY( what ) ) {
+        if( bad<40UL ) FD_LOG_WARNING(( "program %lu call %lu (mode %lu n %lu off %lu skew %lu cu %lu unown %d track %d early %d, gave up %lu, kind %lu fast %lu): %s differs: err %d and %d, left %lu and %lu, exec_err %d/%d and %d/%d, touched %u and %u",
+                                        s, c, mode, n, off, skew, in.cu, in.unown, in.track, in.early, gave_up, s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_fast_hits-s0.spec_fast_hits, what,
+                                        w[ 0 ].err, w[ 1 ].err, w[ 0 ].cu, w[ 1 ].cu, w[ 0 ].exec_err, w[ 0 ].exec_err_kind, w[ 1 ].exec_err, w[ 1 ].exec_err_kind, (uint)w[ 0 ].fx.touched[ 1 ], (uint)w[ 1 ].fx.touched[ 1 ] ));
+        bad++;
+      }
+      runs++; failed += !!w[ 0 ].err;
+      over += gave_up; over_ok += gave_up && !w[ 0 ].err; over_err += gave_up && w[ 0 ].err; over_early += gave_up && in.early;
+      if( in.early ) {
+        /* What the ordinary program reads and stores to, a specialized
+           one says as well */
+        fd_vm_trjitt_set_online_specialize( 0 );
+        gu_run( instr_ctx, &w[ 2 ], p, &in, &rec, &pay[ 1 ] );
+        fd_vm_trjitt_set_online_specialize( 1 );
+        fd_exec_read_track_t const * t = &pay[ 0 ].track[ 1 ], * u = &pay[ 1 ].track[ 1 ];
+        ulong dt = opn_written( &w[ 1 ].fx.acc[ 1 ] ), du = opn_written( &w[ 2 ].fx.acc[ 1 ] );
+        marked += t->read_chunks && t->read_chunks!=~0UL;
+        if( gave_up && ( ( u->read_chunks & ~t->read_chunks ) || ( u->data_read_touched && !t->data_read_touched ) || ( !w[ 0 ].err && ( du & ~dt ) ) ) ) {
+          if( bad_marks++<20UL ) FD_LOG_WARNING(( "program %lu call %lu mode %lu: marks: read %016lx, ordinary %016lx, stored %016lx, ordinary %016lx (err %d)", s, c, mode, t->read_chunks, u->read_chunks, dt, du, w[ 0 ].err ));
+        }
+        /* Whatever is in the chunks that it neither says it read nor
+           stored to, the program does the same: that is what its result
+           is taken for when others wrote there */
+        ulong all = fd_wavestate_chunk_range_mask( 0UL, p->pool_len, fd_wavestate_chunk_shift( p->pool_len ) );
+        ulong wr  = w[ 1 ].err ? 0UL : dt;
+        in.other = all & ~( t->read_chunks | wr );
+        if( in.other ) {
+          others++;
+          gu_run( instr_ctx, &w[ 2 ], p, &in, NULL, NULL );
+          char const * dep = w[ 2 ].err!=w[ 1 ].err ? "error" : w[ 2 ].cu!=w[ 1 ].cu ? "units" : !w[ 1 ].err && w[ 2 ].r0!=w[ 1 ].r0 ? "r0" :
+                             w[ 2 ].log.buf_sz!=w[ 1 ].log.buf_sz || memcmp( w[ 2 ].log.buf, w[ 1 ].log.buf, w[ 1 ].log.buf_sz ) ? "log" : NULL;
+          if( !dep && !w[ 1 ].err ) {
+            if( w[ 2 ].fx.acc[ 1 ].data_len!=w[ 1 ].fx.acc[ 1 ].data_len ) dep = "length";
+            else for( ulong i=0UL; i<p->pool_len; i++ ) {
+              if( ( ( wr>>fd_ulong_min( i>>fd_wavestate_chunk_shift( p->pool_len ), 63UL ) ) & 1UL ) && w[ 2 ].fx.acc[ 1 ].data[ i ]!=w[ 1 ].fx.acc[ 1 ].data[ i ] ) { dep = "account"; break; }
+            }
+          }
+          if( FD_UNLIKELY( dep ) ) {
+            if( bad_marks++<20UL ) FD_LOG_WARNING(( "program %lu call %lu mode %lu (gave up %lu, kind %lu fast %lu): %s depends on chunks that it does not say it read: read %016lx, stored %016lx (err %d and %d)",
+                                                    s, c, mode, gave_up, s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_fast_hits-s0.spec_fast_hits, dep, t->read_chunks, dt, w[ 1 ].err, w[ 2 ].err ));
+          }
+        }
+      }
+      if( c==1UL || c==65UL || c==69UL || c==79UL ) wait_compilers();
+      if( c==79UL ) {
+        fd_vm_trjitt_get_stats( &s1 );
+        if( s1.spec_kind_hits==k0.spec_kind_hits && s1.spec_kind_handovers==k0.spec_kind_handovers ) refused++;
+        else with_kind++;
+      }
+    }
+    skipped += !usable; loud += usable && p->loud;
+    fd_vm_trjitt_get_stats( &s1 );
+    hits += s1.spec_kind_hits-k0.spec_kind_hits;
+    fast += s1.spec_fast_hits-k0.spec_fast_hits;
+    fd_rng_delete( fd_rng_leave( rng ) );
+  }
+  instr_ctx->instr = saved_instr;
+  instr_ctx->txn_out->err = saved_err;
+  instr_ctx->txn_out->details.return_data = saved_ret;
+  instr_ctx->txn_out->details.accounts_resize_delta = 0L;
+  FD_LOG_NOTICE(( "%lu programs (%lu specialized at their end, %lu not, %lu of no use), %lu calls, %lu of them fail; %lu specialized, %lu gave up (%lu then ended well, %lu failed, %lu early), %lu skipped a prefix; %lu programs tell the host something, %lu early runs read a part, %lu run again with other bytes; %lu differ, %lu marks missing",
+                  progs, with_kind, refused, skipped, runs, failed, hits, over, over_ok, over_err, over_early, fast, loud, marked, others, bad, bad_marks ));
+  FD_TEST( !bad && !bad_marks );
+  FD_TEST( progs<8UL || ( over_ok && over_err && hits && marked && others ) );
+  FD_LOG_NOTICE(( "PASS: test_specialize_gives_up" ));
+}
+
 /* 14. Programs with the same text and other read-only data, in the shared
        code region: an upgrade that changes a constant, under one address.
        What a specialization has worked in from the one must not be used
@@ -3378,6 +3968,7 @@ main( int     argc,
   test_online_venue_specialize( instr_ctx );
   test_specialize_handover( instr_ctx );
   test_prefix_unaligned_seeds( instr_ctx );
+  test_specialize_gives_up( instr_ctx, 1UL, 48UL );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
   test_specialize_other_rodata( instr_ctx );

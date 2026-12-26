@@ -5278,7 +5278,16 @@ trjitt_jitspec_kind_undo( fd_vm_jitspec_t const * spec,
     at -= 16UL;
     ulong va = FD_LOAD( ulong, jnl + at );
     if( !va ) continue;
-    if( FD_UNLIKELY( va < FD_VM_MEM_MAP_INPUT_REGION_START ) ) return 0;
+    if( FD_UNLIKELY( va < FD_VM_MEM_MAP_INPUT_REGION_START ) ) {
+      /* Where code of a kind does not know which region a store goes to,
+         or fills or copies bytes itself, it notes words of the stack and
+         the heap too.  Both were zero, and trjitt_jitspec_kind_clean,
+         which is next, zeroes all that was written there. */
+      ulong region = va >> 32;
+      ulong cap    = region == FD_VM_STACK_REGION ? inv->ctx.stack_len : region == FD_VM_HEAP_REGION ? inv->ctx.heap_len : 0UL;
+      if( FD_UNLIKELY( (va & FD_VM_OFFSET_MASK) + 8UL > cap ) ) return 0;
+      continue;
+    }
     ulong rel = va - FD_VM_MEM_MAP_INPUT_REGION_START;
     int   ok  = 0;
     for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
