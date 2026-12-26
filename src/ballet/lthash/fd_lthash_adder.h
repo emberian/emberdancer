@@ -146,8 +146,10 @@ fd_lthash_adder_push_solana_account(
   /* Fixed size header */
   FD_STORE( ulong, p, lamports );
   p += sizeof(ulong);
-  /* Variable size content */
-  fd_memcpy( p, data, data_sz );
+  /* Variable size content.  data may be NULL if there is none, which
+     memcpy does not allow even for size 0: the compiler would conclude
+     that data_sz is not 0, and drop the caller's code for that case. */
+  if( data_sz ) fd_memcpy( p, data, data_sz );
   p += data_sz;
   /* Fixed size footer */
   p[0] = executable;          p +=  1;
