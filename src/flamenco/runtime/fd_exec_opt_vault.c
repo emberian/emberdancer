@@ -470,7 +470,12 @@ opt_vault_vm_filter_cb( fd_vm_t const * vm ) {
  * Cohort (one per wave pool, kept for the pool's lifetime)
  * ============================================================================ */
 
-#define FD_OPT_VAULT_PRIV_CAP   (FD_OPT_VAULT_MAX_ACCT_BYTES + MAX_PERMITTED_DATA_INCREASE + 4096UL)
+/* A transaction may make a shared account as long as an account can
+   be: a wallet that signs can be allocated in one instruction, and a
+   program can grow its account in every instruction.  Its private image
+   is written in place, so each has room for that.  It is address space,
+   and hardly any of it is ever touched. */
+#define FD_OPT_VAULT_PRIV_CAP   (FD_ULONG_ALIGN_UP( FD_RUNTIME_ACC_SZ_MAX + MAX_PERMITTED_DATA_INCREASE + 4096UL, 4096UL ))
 #define FD_OPT_VAULT_LA48_LIMIT (1UL << 47)
 
 struct fd_opt_shared_master {
@@ -520,7 +525,6 @@ struct __attribute__((aligned(64))) fd_opt_vault_cohort {
 
   fd_opt_vault_spec_ctx_t      worker_ctxs[ FD_OPT_VAULT_MAX_WORKERS ];
   uchar *                      priv_base[ FD_OPT_VAULT_MAX_WORKERS ];
-  int                          priv_mmap[ FD_OPT_VAULT_MAX_WORKERS ];
   int                          worker_orig_exec_err[ FD_OPT_VAULT_MAX_WORKERS ];
   ulong                        worker_vm_ticks[ FD_OPT_VAULT_MAX_WORKERS ];
 };
@@ -528,36 +532,27 @@ typedef struct fd_opt_vault_cohort fd_opt_vault_cohort_t;
 
 #define FD_OPT_VAULT_WORKER_PRIV_SZ (FD_OPT_VAULT_PRIV_CAP * (ulong)FD_OPT_VAULT_MAX_SHARED_ACCTS)
 
+/* Zeroed address space below 2^47 (native code takes account data
+   there only), or NULL. */
 static uchar *
 opt_vault_alloc_la48( ulong sz,
-                      uint  slot_hint,
-                      int * out_used_mmap ) {
-  *out_used_mmap = 0;
-#ifdef MAP_ANONYMOUS
-  ulong hint = 0x0000220000000000UL + (ulong)slot_hint * 0x0000000100000000UL;
-  void * p = mmap( (void *)hint, (size_t)sz, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
-  if( p != MAP_FAILED ) {
-    if( (ulong)p + sz <= FD_OPT_VAULT_LA48_LIMIT ) {
-      *out_used_mmap = 1;
-      return (uchar *)p;
-    }
+                      uint  slot_hint ) {
+  void * hint = (void *)( 0x0000220000000000UL + (ulong)slot_hint * 0x0000000100000000UL );
+  for( int tries = 0; tries < 2; tries++ ) {
+    void * p = mmap( tries ? NULL : hint, (size_t)sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0 );
+    if( p == MAP_FAILED ) continue;
+    if( (ulong)p + sz <= FD_OPT_VAULT_LA48_LIMIT ) return (uchar *)p;
     munmap( p, (size_t)sz );
   }
-#endif
-  void * hp = NULL;
-  if( posix_memalign( &hp, 64UL, (size_t)sz ) != 0 || !hp ) return NULL;
-  memset( hp, 0, (size_t)sz );
-  return (uchar *)hp;
+  return NULL;
 }
 
 static void
 opt_vault_cohort_delete( void * _cohort ) {
   fd_opt_vault_cohort_t * cohort = (fd_opt_vault_cohort_t *)_cohort;
   for( uint w = 0U; w < FD_OPT_VAULT_MAX_WORKERS; w++ ) {
-    if( !cohort->priv_base[ w ] ) continue;
-    if( cohort->priv_mmap[ w ] ) munmap( cohort->priv_base[ w ], (size_t)FD_OPT_VAULT_WORKER_PRIV_SZ );
-    else                         free( cohort->priv_base[ w ] );
+    if( cohort->priv_base[ w ] ) munmap( cohort->priv_base[ w ], (size_t)FD_OPT_VAULT_WORKER_PRIV_SZ );
   }
   fd_exec_spec_crew_fini( &cohort->crew );
   free( cohort );
@@ -579,7 +574,7 @@ opt_vault_cohort_acquire( fd_exec_wave_pool_t * pool,
   }
   for( uint w = 0U; w < num_workers; w++ ) {
     if( cohort->priv_base[ w ] ) continue;
-    uchar * pb = opt_vault_alloc_la48( FD_OPT_VAULT_WORKER_PRIV_SZ, w, &cohort->priv_mmap[ w ] );
+    uchar * pb = opt_vault_alloc_la48( FD_OPT_VAULT_WORKER_PRIV_SZ, w );
     if( FD_UNLIKELY( !pb ) ) return NULL;
     cohort->priv_base[ w ] = pb;
     for( uint s = 0U; s < FD_OPT_VAULT_MAX_SHARED_ACCTS; s++ ) {

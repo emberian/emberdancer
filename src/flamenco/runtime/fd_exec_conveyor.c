@@ -2055,7 +2055,11 @@ fd_exec_spec_crew_stop( fd_exec_spec_crew_t * crew ) {
  * Pillars 1A, 2 & 3: L1-Pinned Conveyor + Speculative Revert + MVCC Cohort Engine
  * ============================================================================ */
 
-#define FD_CONVEYOR_PRIV_CAP    (FD_SUBACCT_MVCC_MAX_SLAB_BYTES + MAX_PERMITTED_DATA_INCREASE + 4096UL)
+/* A transaction may make the hot account as long as an account can be
+   (a program grows its account in every instruction, a wallet that
+   signs is allocated in one), and its private image is written in
+   place.  This is address space: what is touched is what is used. */
+#define FD_CONVEYOR_PRIV_CAP    (FD_RUNTIME_ACC_SZ_MAX + MAX_PERMITTED_DATA_INCREASE + 4096UL)
 #define FD_CONVEYOR_LA48_LIMIT  (1UL << 47)
 
 /* The conveyor takes a block only when at least this share of its
@@ -2112,11 +2116,11 @@ conveyor_alloc_la48( ulong sz,
   ulong const map_sz = (sz + 4095UL) & ~4095UL;
 #ifdef MAP_ANONYMOUS
   ulong hint = 0x0000180000000000UL + (ulong)slot_hint * 0x0000000800000000UL;
-  void * p = mmap( (void *)hint, (size_t)map_sz, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
-  if( p != MAP_FAILED ) {
-    ulong end = (ulong)p + map_sz;
-    if( end <= FD_CONVEYOR_LA48_LIMIT ) {
+  for( int tries = 0; tries < 2; tries++ ) {
+    void * p = mmap( tries ? NULL : (void *)hint, (size_t)map_sz, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0 );
+    if( p == MAP_FAILED ) continue;
+    if( (ulong)p + map_sz <= FD_CONVEYOR_LA48_LIMIT ) {
       *out_used_mmap = 1;
       return (uchar *)p;
     }

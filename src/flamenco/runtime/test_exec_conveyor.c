@@ -1027,6 +1027,22 @@ test_slab_grows_in_a_batch( diff_env_t * env ) {
   FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_conflict_retries >= 3UL );
 }
 
+/* One transaction makes the slab longer than any length a batch starts
+   from, in as many instructions as it takes.  The member that does it
+   writes its own copy of the slab, in place. */
+static void
+test_slab_outgrows_the_batch( diff_env_t * env ) {
+  diff_spec_t specs[ 8 ];
+  fd_exec_wave_tx_summary_t ref[ 8 ];
+  fd_exec_conveyor_stats_t  st;
+  for( uint i = 0U; i < 8U; i++ ) specs[ i ] = slab_tx( 40U + i, 40U + i, 5UL + i );
+  specs[ 7 ] = grow_tx( 30U );
+  diff_run_case( env, 720UL, specs, 8U, 100UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( !ref[ i ].res );
+  FD_TEST( diff_slab_len == 4096UL + 30UL*10240UL );
+  FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_batches >= 2UL );
+}
+
 /* Stamp( bin ) on [ slab, receipt ]: adds the clock's slot, asked for by
    system call, to a line of the slab, and leaves it in the receipt. */
 static uchar *
@@ -1359,6 +1375,8 @@ main( int     argc,
   test_unrelated_txns_in_batches( env );
   FD_LOG_NOTICE(( "the slab grows in the middle of a batch" ));
   test_slab_grows_in_a_batch( env );
+  FD_LOG_NOTICE(( "the slab grows past every limit in one transaction" ));
+  test_slab_outgrows_the_batch( env );
   FD_LOG_NOTICE(( "batch admission agrees with pairwise conflicts" ));
   test_batch_admission();
   FD_LOG_NOTICE(( "another block, another clock" ));

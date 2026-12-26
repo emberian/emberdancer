@@ -549,6 +549,7 @@ test_validate_rule( void ) {
 #define OP_TIP       (4) /* System transfer payer -> a of amt */
 #define OP_XFER22    (5) /* Token-2022 transfer a -> b of amt, of which fee is withheld at b */
 #define OP_FORWARD   (6) /* fee forwarder: System transfer payer -> a of amt by CPI; b is the mode, fee the stored value */
+#define OP_ALLOC     (7) /* System allocate of amt bytes to a, which signs */
 
 /* Account roles a transaction's operations name */
 #define K_SRC      (0)  /* this transaction's own token account */
@@ -607,6 +608,8 @@ typedef struct {
 #define BOT_LAMPORTS_DEFAULT (10000000000UL)
 #define TIP_LAMPORTS_DEFAULT (5000000UL)
 
+/* data holds the first bytes of an account that is longer.  The rest
+   is in the bank's LtHash, which is compared too. */
 typedef struct {
   ulong lamports;
   ulong data_len;
@@ -743,6 +746,7 @@ build_tx( env_t *           env,
       case OP_READ_LAMP: roles[ nroles++ ] = op->a; need_rd = 1; break;
       case OP_TIP:       roles[ nroles++ ] = op->a; need_sys = 1; break;
       case OP_FORWARD:   roles[ nroles++ ] = op->a; need_fw = 1; need_sys = 1; break;
+      case OP_ALLOC:     roles[ nroles++ ] = op->a; need_sys = 1; break;
       default:           FD_LOG_ERR(( "bad op" ));
     }
     for( int n = 0; n < nroles; n++ ) {
@@ -828,6 +832,17 @@ build_tx( env_t *           env,
         memcpy( data[ k ] + 9, &op->fee, 8UL );
         ix->data_sz = 17U;
         break;
+      case OP_ALLOC: {
+        FD_TEST( op->a == K_PAYER ); /* the one signer */
+        ix->prog_idx = (uchar)sys_idx;
+        ix->acct_cnt = 1U;
+        ix->acct_idxs[ 0 ] = 0U;
+        uint disc = 8U; /* SystemInstruction::Allocate */
+        memcpy( data[ k ],     &disc,    4UL );
+        memcpy( data[ k ] + 4, &op->amt, 8UL );
+        ix->data_sz = 12U;
+        break;
+      }
       default: FD_LOG_ERR(( "bad op" ));
     }
   }
@@ -843,10 +858,9 @@ snap_acct( fd_accdb_t *        accdb,
   fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, pk->uc );
   out->lamports = ro.lamports;
   if( ro.lamports ) {
-    FD_TEST( ro.data_len <= sizeof(out->data) );
     out->data_len = ro.data_len;
     memcpy( out->owner, ro.owner, 32UL );
-    if( ro.data_len ) memcpy( out->data, ro.data, ro.data_len );
+    if( ro.data_len ) memcpy( out->data, ro.data, fd_ulong_min( ro.data_len, sizeof(out->data) ) );
   }
   fd_accdb_unread_one( accdb, &ro );
 }
@@ -1311,6 +1325,43 @@ test_shared_wallet_empty_between_waves( env_t * env ) {
   FD_TEST( st.serial_txns_run == 8UL );
 }
 
+/* The wallet signs for its own allocation.  The transaction that does
+   it runs on a private copy of the wallet, like every other one of its
+   wave, and the copy becomes as long as the instruction says: in a
+   transaction that fails afterwards (tx 5 then overdraws its token
+   account), and in one that succeeds (tx 7, the last, after which the
+   wallet pays no more fees). */
+static void
+test_shared_wallet_allocated( env_t * env ) {
+  tx_spec_t specs[ 8 ];
+  fd_exec_wave_tx_summary_t ref[ 8 ];
+  fd_exec_opt_vault_stats_t st;
+
+  for( uint i = 0U; i < 8U; i++ ) {
+    specs[ i ] = spec_one( OP_XFER, K_SRC, K_DST, 10UL + i );
+    specs[ i ].shared_payer = 1;
+    specs[ i ].own_auth     = 1;
+  }
+  memset( &specs[ 5 ], 0, sizeof(specs[ 5 ]) );
+  specs[ 5 ].ops[ specs[ 5 ].op_cnt++ ] = (op_t){ OP_ALLOC, K_PAYER, 0, 1UL<<20, 0UL };
+  specs[ 5 ].ops[ specs[ 5 ].op_cnt++ ] = (op_t){ OP_XFER, K_SRC, K_DST, 5000000UL, 0UL };
+  specs[ 5 ].shared_payer = 1;
+  specs[ 5 ].own_auth     = 1;
+  env->workers = 4U;
+  run_case( env, 840UL, specs, 8U, 0UL, 10UL, 0UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( ( ref[ i ].res != 0 ) == ( i == 5U ) );
+  FD_TEST( st.opt_blocks == 1UL );
+
+  specs[ 5 ] = specs[ 4 ];
+  specs[ 5 ].ops[ 0 ].amt = 15UL;
+  specs[ 7 ] = spec_one( OP_ALLOC, K_PAYER, 0, 1UL<<20 );
+  specs[ 7 ].shared_payer = 1;
+  env->workers = 4U;
+  run_case( env, 850UL, specs, 8U, 0UL, 10UL, 0UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( ref[ i ].res == 0 );
+  FD_TEST( st.opt_blocks == 1UL && st.changed_fallbacks >= 1UL );
+}
+
 /* Case 9: a program that is handed the shared fee recipient only to
    pass it to the System program.  It never looks at the recipient's
    lamports, so its transactions are accepted as executed.  Then:
@@ -1507,6 +1558,8 @@ main( int     argc,
   test_shared_fee_payer_depleted( env, rent_min );
   FD_LOG_NOTICE(( "the shared wallet empty between two waves" ));
   test_shared_wallet_empty_between_waves( env );
+  FD_LOG_NOTICE(( "the shared wallet allocated by a transaction of a wave" ));
+  test_shared_wallet_allocated( env );
   FD_LOG_NOTICE(( "a program forwarding a shared fee recipient to the System program" ));
   test_fee_forwarder( env );
   FD_LOG_NOTICE(( "copies of a transaction paid by the shared wallet" ));
