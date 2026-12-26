@@ -266,7 +266,7 @@ FD_FN_UNUSED static ulong
 fd_alut_slot_max( uchar const * alut_data,
                   ulong         slot ) {
   ulong deactivation_slot = FD_LOAD( ulong, alut_data+4UL );
-  return fd_ulong_min( deactivation_slot, slot )+FD_ALUT_SLOT_WINDOW;
+  return fd_ulong_sat_add( fd_ulong_min( deactivation_slot, slot ), FD_ALUT_SLOT_WINDOW );
 }
 
 /* fd_alut_interp_new creates a new ALUT interpreter.

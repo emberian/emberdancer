@@ -93,6 +93,7 @@ static ulong          mock_sched_add_done_idx;
 static ulong          mock_sched_capacity;
 static int            mock_sched_lane_wait; /* fd_sched_fec_waits_for_lane's answer while the sched is mocked */
 static int            mock_sched_drained;
+static int            mock_sched_exec_busy;
 static fd_sched_txn_info_t mock_sched_txn_info;
 static fd_txn_p_t     mock_sched_txn;
 static ulong          mock_sched_txn_idx;
@@ -127,6 +128,7 @@ int mock_sched_fec_ingest_fn( fd_sched_t * s, fd_sched_fec_t * f ) {
 }
 ulong mock_sched_can_ingest_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_capacity; }
 int   mock_sched_is_drained_fn  ( fd_sched_t * s FD_PARAM_UNUSED ) { return mock_sched_drained; }
+int   mock_sched_exec_busy_fn   ( fd_sched_t const * s FD_PARAM_UNUSED ) { return mock_sched_exec_busy; }
 int   mock_sched_owes_poll_fn   ( fd_sched_t * s FD_PARAM_UNUSED ) { return 0; }
 void  mock_sched_abandon_fn     ( fd_sched_t * s FD_PARAM_UNUSED, ulong i, int invalid FD_PARAM_UNUSED ) {
   mock_sched_abandon_cnt++;
@@ -204,6 +206,7 @@ mock_sched_get_txn_info_fn( fd_sched_t * s FD_PARAM_UNUSED,
 #define fd_sched_fec_ingest        mock_sched_fec_ingest_fn
 #define fd_sched_can_ingest_cnt    mock_sched_can_ingest_fn
 #define fd_sched_is_drained        mock_sched_is_drained_fn
+#define fd_sched_has_in_flight_exec mock_sched_exec_busy_fn
 #define fd_sched_owes_poll         mock_sched_owes_poll_fn
 #define fd_sched_block_abandon     mock_sched_abandon_fn
 #define fd_sched_cancel            mock_sched_cancel_fn
@@ -475,6 +478,7 @@ setup_timing( fd_replay_tile_t * ctx,
   FD_TEST( ctx->ref_rec );
   for( ulong i=0UL; i<FD_SCHED_MAX_EXEC_TILE_CNT; i++ ) ctx->task_pending[ i ].bank_idx = ULONG_MAX;
   ctx->timing_slot_of_bank = test_timing_of_bank;
+  for( ulong i=0UL; i<FD_REPLAY_TXN_TIMING_SLOTS; i++ ) ctx->timing_bank[ i ] = ULONG_MAX;
   for( ulong i=0UL; i<TEST_BANKS_MAX; i++ ) ctx->timing_slot_of_bank[ i ] = fd_timing_slot_pool_idx_null( ctx->timing_slot_pool );
 }
 
@@ -625,6 +629,7 @@ setup_ctx( fd_replay_tile_t * ctx,
   mock_sched_capacity         = ULONG_MAX;
   mock_sched_lane_wait        = 0;
   mock_sched_drained          = 1;
+  mock_sched_exec_busy        = 0;
   mock_epoch_boundary_enabled = 0;
   mock_leader_for_slot_override = 0;
   mock_leader_schedule_loaded   = 0;
@@ -653,6 +658,9 @@ init_root( fd_replay_tile_t * ctx,
   block_id_ele->latest_mr      = *mr_root;
   block_id_ele->dmr            = *mr_root;
 }
+
+/* A v0 transaction with both instructions and address table lookups. */
+FD_IMPORT_BINARY( completion_txn, "src/ballet/txn/fixtures/transaction2.bin" );
 
 static void
 test_txn_completion_publish( fd_wksp_t * wksp ) {
@@ -685,8 +693,14 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   fd_cost_tracker_store_pin( cost_tracker_store, bank->cost_tracker_fork_id )->block_cost_limit = 48000000UL;
 
   mock_sched_txn_idx = 37UL;
-  fd_memset( &mock_sched_txn, 0x5a, sizeof(mock_sched_txn) );
-  mock_sched_txn.payload_sz = 321UL;
+  fd_memset( &mock_sched_txn, 0, sizeof(mock_sched_txn) );
+  FD_TEST( completion_txn_sz<=sizeof(mock_sched_txn.payload) );
+  fd_memcpy( mock_sched_txn.payload, completion_txn, completion_txn_sz );
+  mock_sched_txn.payload_sz      = (ushort)completion_txn_sz;
+  mock_sched_txn.start_shred_idx = 3U;
+  mock_sched_txn.end_shred_idx   = 5U;
+  ulong desc_sz = fd_txn_parse( mock_sched_txn.payload, mock_sched_txn.payload_sz, TXN( &mock_sched_txn ), NULL );
+  FD_TEST( desc_sz && desc_sz==fd_txn_footprint( 2UL, 3UL ) );
 
   mock_sched_txn_info = (fd_sched_txn_info_t) {
     .flags                    = FD_SCHED_TXN_SIGVERIFY_DONE,
@@ -760,7 +774,12 @@ test_txn_completion_publish( fd_wksp_t * wksp ) {
   FD_TEST( meta->sz==sizeof(fd_replay_txn_executed_t) );
 
   fd_replay_txn_executed_t const * out = fd_chunk_to_laddr_const( ctx->replay_out->mem, meta->chunk );
-  FD_TEST( !memcmp( out->txn, &mock_sched_txn, sizeof(mock_sched_txn) ) );
+  /* Only the payload prefix, fixed metadata and parsed descriptor are live. */
+  FD_TEST( out->txn->payload_sz==completion_txn_sz );
+  FD_TEST( !memcmp( out->txn->payload, completion_txn, completion_txn_sz ) );
+  ulong meta_off = offsetof(fd_txn_p_t,payload_sz);
+  FD_TEST( !memcmp( (uchar const *)out->txn+meta_off, (uchar const *)&mock_sched_txn+meta_off, offsetof(fd_txn_p_t,_)-meta_off ) );
+  FD_TEST( !memcmp( out->txn->_, mock_sched_txn._, desc_sz ) );
   FD_TEST( out->txn_err==msg->txn_exec->txn_err );
   FD_TEST( out->is_committable==msg->txn_exec->is_committable );
   FD_TEST( out->is_fees_only==msg->txn_exec->is_fees_only );
@@ -1032,12 +1051,17 @@ test_parse_yields( fd_wksp_t * wksp ) {
   mock_sched_fec_parse_left = 10UL;
   ctx->execrp_idle_cnt      = 1000UL;
   FD_TEST( 1==returnable_frag( ctx, 0UL, 9UL, REPAIR_SIG_FEC, fd_laddr_to_chunk( wksp, wksp ), 0UL, 0UL, 0UL, 0UL, stem ) );
+  mock_sched_exec_busy = 1;
   FD_TEST( !exec_done_waits( ctx, stem ) );
   line[ 1 ].seq = 5UL;
+  mock_sched_exec_busy = 0;
+  FD_TEST( !exec_done_waits( ctx, stem ) ); /* no tile owes a completion */
+  mock_sched_exec_busy = 1;
   FD_TEST( exec_done_waits( ctx, stem ) );
   FD_TEST( try_parse( ctx, stem ) && mock_sched_fec_parse_left==9UL );
   FD_TEST( ctx->metrics.fec_parse_yielded_cnt==1UL && ctx->execrp_idle_cnt==1000UL );
   in[ 0 ].seq = 6UL;
+  mock_sched_exec_busy = 0;
   FD_TEST( try_parse( ctx, stem ) && !mock_sched_fec_parse_left );
   FD_TEST( ctx->metrics.fec_parse_yielded_cnt==1UL && ctx->metrics.fec_parse_sliced_cnt==2UL && !ctx->execrp_idle_cnt );
   mock_sched_fec_parse_left = 10UL;
@@ -1069,6 +1093,7 @@ test_task_timing( fd_wksp_t * wksp ) {
   fd_replay_txn_timing_slot_t * slot = fd_timing_slot_pool_ele( ctx->timing_slot_pool, tslot );
   fd_replay_task_timing_t *     rec  = ctx->task_rec+tslot*FD_REPLAY_TASK_TIMING_MAX;
   fd_replay_lthash_ref_t *      ref  = ctx->ref_rec +tslot*FD_REPLAY_LTHASH_REF_MAX;
+  FD_TEST( ctx->timing_bank[ tslot ]==bank->idx );
   FD_TEST( !slot->task_cnt && !slot->ref_cnt );
 
   /* The first account's writer sits far enough into the block that its
@@ -1193,6 +1218,7 @@ test_task_timing( fd_wksp_t * wksp ) {
   dispatch_task( ctx, test_stem, poh );
   FD_TEST( slot->task_cnt==task_cnt+1UL && rec[ task_cnt ].done_ticks==LONG_MAX );
   timing_slot_release( ctx, bank->idx );
+  FD_TEST( ctx->timing_bank[ tslot ]==ULONG_MAX );
   process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_POH_HASH<<32) | 0UL );
   FD_TEST( ctx->task_pending[ 0 ].bank_idx==ULONG_MAX && rec[ task_cnt ].done_ticks==LONG_MAX );
 
@@ -1399,9 +1425,8 @@ test_task_timing_demotion( fd_wksp_t * wksp ) {
   FD_LOG_NOTICE(( "pass: test_task_timing_demotion" ));
 }
 
-/* A tile with no event link has nowhere to report tasks.  It leaves the
-   task and reference arrays out of its footprint, and it neither notes
-   nor records a task.  Transactions are captured as before. */
+/* Without an event link the tile omits all three capture arrays and
+   never leases a timing slot, even when transactions complete. */
 static void
 test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   static fd_topo_tile_t tile[ 1 ];
@@ -1415,7 +1440,9 @@ test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   ulong linked_sz = scratch_footprint( tile );
   tile->event_link_id = ULONG_MAX;
   ulong unlinked_sz = scratch_footprint( tile );
-  ulong rec_sz = FD_REPLAY_TXN_TIMING_SLOTS*( FD_REPLAY_TASK_TIMING_MAX*sizeof(fd_replay_task_timing_t) + FD_REPLAY_LTHASH_REF_MAX*sizeof(fd_replay_lthash_ref_t) );
+  ulong rec_sz = FD_REPLAY_TXN_TIMING_SLOTS*( tile->replay.max_txn_per_slot*sizeof(fd_replay_txn_timing_t)
+                                            + FD_REPLAY_TASK_TIMING_MAX*sizeof(fd_replay_task_timing_t)
+                                            + FD_REPLAY_LTHASH_REF_MAX*sizeof(fd_replay_lthash_ref_t) );
   /* The two layouts may also differ by alignment padding. */
   FD_TEST( linked_sz+scratch_align()>unlinked_sz+rec_sz && linked_sz<unlinked_sz+rec_sz+2UL*scratch_align() );
 
@@ -1423,6 +1450,7 @@ test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   setup_ctx( ctx, wksp );
   static fd_execrp_result_t result[ 1 ];
   ctx->execrp_result = result;
+  ctx->timing_rec    = NULL;
   ctx->task_rec      = NULL;
   ctx->ref_rec       = NULL;
 
@@ -1430,9 +1458,7 @@ test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   FD_TEST( bank );
   bank->refcnt = 0UL;
   timing_slot_acquire( ctx, bank->idx );
-  ulong tslot = ctx->timing_slot_of_bank[ bank->idx ];
-  FD_TEST( tslot!=fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) );
-  fd_replay_txn_timing_slot_t * slot = fd_timing_slot_pool_ele( ctx->timing_slot_pool, tslot );
+  FD_TEST( ctx->timing_slot_of_bank[ bank->idx ]==fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) );
 
   fd_acct_addr_t acct[ 1 ]; memset( acct, 0xa5, sizeof(acct) );
   uint refs[ 1 ] = { FD_SCHED_LTHASH_REF( 7UL, 3UL ) };
@@ -1448,7 +1474,7 @@ test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   dispatch_task( ctx, test_stem, sub );
   FD_TEST( ctx->task_pending[ 0 ].bank_idx==ULONG_MAX );
   process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_LTHASH_SUB<<32) | 0UL );
-  FD_TEST( !bank->refcnt && !slot->task_cnt && !slot->ref_cnt );
+  FD_TEST( !bank->refcnt );
 
   fd_sched_task_t poh[ 1 ]; memset( poh, 0, sizeof(poh) );
   poh->task_type          = FD_SCHED_TT_POH_HASH;
@@ -1458,11 +1484,12 @@ test_task_timing_no_event_link( fd_wksp_t * wksp ) {
   FD_TEST( ctx->task_pending[ 0 ].bank_idx==ULONG_MAX );
   done->poh_hash->cnt = 2UL;
   process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_POH_HASH<<32) | 0UL );
-  FD_TEST( !slot->task_cnt && !slot->ref_cnt );
+  FD_TEST( !bank->refcnt );
 
   fd_sched_txn_info_t txn_info[ 1 ]; memset( txn_info, 0, sizeof(txn_info) );
   timing_record_txn( ctx, bank->idx, txn_info );
-  FD_TEST( slot->cnt==1UL );
+  FD_TEST( fd_timing_slot_pool_free( ctx->timing_slot_pool )==FD_REPLAY_TXN_TIMING_SLOTS );
+  for( ulong i=0UL; i<FD_REPLAY_TXN_TIMING_SLOTS; i++ ) FD_TEST( ctx->timing_bank[ i ]==ULONG_MAX );
 
   FD_LOG_NOTICE(( "pass: test_task_timing_no_event_link" ));
 }

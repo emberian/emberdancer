@@ -8,6 +8,7 @@
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../flamenco/alpenglow/fd_block_marker_serde.h"
 #include "../../flamenco/runtime/fd_runtime_const.h"
+#include "../../flamenco/runtime/fd_alut.h"
 
 #define TEST_EXEC_CNT         4UL
 #define TEST_ROOT_SLOT        1000UL
@@ -3972,6 +3973,60 @@ test_chain_class( void *             ctx,
   return ((ulong const *)ctx)[ txn->payload[ 2 ] ];
 }
 
+/* One writer followed by 35 readers of the same 32 keys.  All of
+   them fit the ready list, but 1120 edges exceed the probe budget.
+   Neither initial dispatch nor extension may claim a partial result. */
+static void
+test_chain_fanout( int use_ws ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  void * mem = NULL;
+  if( use_ws ) {
+    mem = fd_wksp_alloc_laddr( test_wksp, fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 2048UL, 4UL ), TEST_WKSP_TAG );
+    FD_TEST( mem );
+    fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 4096UL, 2048UL, 4UL, 42UL ) );
+    FD_TEST( ws );
+    fd_sched_set_wavestate( sched, ws );
+  }
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  fd_sched_set_chain_ahead( sched, 2UL );
+  ulong class[ 36 ];
+  fd_sched_set_chain_class( sched, test_chain_class, class );
+  fd_pubkey_t shared[ 32 ];
+  for( ulong i=0UL; i<32UL; i++ ) shared[ i ] = (fd_pubkey_t){ .ul = { 100UL+i } };
+  static uchar payload[ 18 ][ FD_TXN_MTU ];
+  static uchar encoded[ 32768 ];
+  for( ulong batch=0UL; batch<2UL; batch++ ) {
+    uchar const * txns[ 18 ];
+    ulong sz[ 18 ];
+    for( ulong i=0UL; i<18UL; i++ ) {
+      ulong n = batch*18UL+i;
+      class[ n ] = FD_SCHED_CLASS_FAST;
+      fd_pubkey_t payer = { .ul = { 1UL+n } };
+      txns[ i ] = payload[ i ];
+      sz[ i ] = build_legacy_test_txn( payload[ i ], &payer, shared, 32UL, (uchar)n );
+      if( n ) payload[ i ][ 1UL+FD_TXN_SIGNATURE_SZ+2UL ] = 33U; /* all unsigned keys read-only */
+    }
+    ulong len = encode_lthash_batch( encoded, txns, sz, 18UL );
+    ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, encoded, len, !batch, !!batch );
+  }
+  fd_hash_t start[ 1 ]; hash_from_seed( start, 123UL );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start );
+  static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+  fd_sched_task_t head[ 1 ];
+  FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
+  FD_TEST( lthash_drive_hold( sched, ctx, 20UL, FD_SCHED_TT_TXN_EXEC, head, NULL ) );
+  FD_TEST( fd_sched_has_in_flight_exec( sched ) && !head->txn_exec->chain_cnt );
+  FD_TEST( !fd_sched_get_txn( sched, head->txn_exec->txn_idx )->payload[ 2 ] );
+  fd_sched_chain_next_t next[ 1 ];
+  FD_TEST( fd_sched_chain_next( sched, next )==-1 );
+  lthash_drive_task( sched, head, ctx );
+  lthash_drive( sched, ctx, 500UL );
+  FD_TEST( ctx->txn_exec_cnt==36UL && ctx->block_end_cnt==1UL && fd_sched_is_drained( sched ) );
+  FD_TEST( lthash_state_has( sched, "lthash_entry_cnt %lu,", use_ws ? 0UL : 68UL ) );
+  delete_sched( sched );
+  if( mem ) fd_wksp_free_laddr( mem );
+}
+
 /* Replays one block of seven transactions, which wait for each other
    like this (left to right):
 
@@ -4229,6 +4284,11 @@ run_chain_ahead_limit_case( int abandon ) {
       FD_TEST( next->exec_idx==tile && next->pos==cnt && cnt<FD_SCHED_CHAIN_MAX && fd_sched_get_txn( sched, next->txn_idx )->payload[ 2 ]==next_tag++ );
       fd_sched_chain_joined( sched, next, 1 );
       idx[ cnt++ ] = next->txn_idx;
+      if( next_tag==txn_cnt ) {
+        /* All assigned, even as the outstanding suffix shrinks. */
+        FD_TEST( fd_sched_has_in_flight_exec( sched ) );
+        FD_TEST( !fd_sched_chain_next( sched, next ) );
+      }
       continue;
     }
     if( done==cnt ) continue;
@@ -4311,6 +4371,8 @@ run_parse_dies_case( int bad ) {
 
 static void
 test_chains( void ) {
+  test_chain_fanout( 0 );
+  test_chain_fanout( 1 );
   ulong stats[ 3 ] = {0};
   for( ulong seed=0UL; seed<150UL; seed++ ) run_chain_ahead_case( seed, 1UL+seed%3UL, stats );
   FD_LOG_NOTICE(( "chains: %lu transactions given to a tile at work, %lu too late, the longest chain has %lu", stats[ 0 ], stats[ 1 ], stats[ 2 ] ));
@@ -5548,8 +5610,9 @@ run_cert_verify_case( int abandon ) {
   }
   FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
 
+  FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
   ulong tiles = fd_sched_footer_dispatch( sched, 2UL, 2UL );
-  FD_TEST( fd_ulong_popcnt( tiles )==2 );
+  FD_TEST( fd_ulong_popcnt( tiles )==2 && fd_sched_has_in_flight_exec( sched ) );
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL ) );
   ingest_lthash_fec( sched, 3UL, 2UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT+1UL, NULL, 0UL, 1, 0 );
   FD_TEST( !fd_sched_task_next_ready( sched, task ) ); /* child waits, no CRIT */
@@ -5565,7 +5628,9 @@ run_cert_verify_case( int abandon ) {
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, (ulong)t0, NULL ) );
   FD_TEST( !fd_sched_task_next_ready( sched, task ) );
   FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
+  FD_TEST( fd_sched_has_in_flight_exec( sched ) ); /* only a reward slice remains */
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, (ulong)t1, NULL ) ); /* a reward slice completes like a cert */
+  FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
   if( abandon ) {
     FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
     FD_TEST( !fd_sched_task_next_ready( sched, task ) );
@@ -5962,18 +6027,25 @@ run_lthash_writer_bound_full_case( void ) {
    in-flight transaction, and abandons cleanly if the parent dies while
    a child lookahead task is still on a tile. */
 static void
-run_cross_block_lookahead_case( int abandon_parent ) {
+run_cross_block_lookahead_case( int abandon_parent,
+                                int chain ) {
   fd_sched_t * sched = new_sched( 8UL );
   fd_sched_set_bypass_poh_verify( sched, 1 );
 
+  /* With a chain and an independent writer, two of four tiles are
+     busy.  The parent has no unassigned work, so one idle tile can
+     serve the child while the other remains reserved. */
+  ulong class[ 5 ] = { 0UL, FD_SCHED_CLASS_FAST, 0UL, 0UL, FD_SCHED_CLASS_FAST };
+  if( chain ) fd_sched_set_chain_class( sched, test_chain_class, class );
   fd_pubkey_t acct[ 4 ];
   for( ulong i=0UL; i<4UL; i++ ) { fd_memset( acct[ i ].uc, (int)(0x70+i), sizeof(fd_pubkey_t) ); }
   uchar t0[ FD_TXN_MTU ]; ulong t0_sz = build_legacy_test_txn( t0, acct+0, NULL, 0UL, 0x01 );
   uchar t1[ FD_TXN_MTU ]; ulong t1_sz = build_legacy_test_txn( t1, acct+1, acct+2, 1UL, 0x02 );
   uchar t2[ FD_TXN_MTU ]; ulong t2_sz = build_legacy_test_txn( t2, acct+3, NULL, 0UL, 0x03 );
-  uchar const * txns2[ 1 ] = { t0 };       ulong szs2[ 1 ] = { t0_sz };
+  uchar t4[ FD_TXN_MTU ]; ulong t4_sz = build_legacy_test_txn( t4, acct+0, NULL, 0UL, 0x04 );
+  uchar const * txns2[ 3 ] = { t0, t4, t2 }; ulong szs2[ 3 ] = { t0_sz, t4_sz, t2_sz };
   uchar const * txns3[ 2 ] = { t1, t2 };   ulong szs3[ 2 ] = { t1_sz, t2_sz };
-  uchar encoded2[ 8192 ]; ulong sz2 = encode_lthash_batch( encoded2, txns2, szs2, 1UL );
+  uchar encoded2[ 8192 ]; ulong sz2 = encode_lthash_batch( encoded2, txns2, szs2, chain ? 3UL : 1UL );
   uchar encoded3[ 8192 ]; ulong sz3 = encode_lthash_batch( encoded3, txns3, szs3, 2UL );
 
   fd_hash_t start_poh[ 1 ]; hash_from_seed( start_poh, 0x51a2b3c4d5e6f708UL );
@@ -5984,7 +6056,8 @@ run_cross_block_lookahead_case( int abandon_parent ) {
 
   static test_lthash_ctx_t ctx[ 1 ]; fd_memset( ctx, 0, sizeof(test_lthash_ctx_t) );
   fd_sched_task_t task[ 1 ];
-  fd_sched_task_t held_t0[ 1 ];
+  fd_sched_task_t held_t0[ 1 ], independent[ 1 ];
+  int have_independent = 0;
   fd_sched_task_t held_child_sv[ 1 ];
   int have_t0 = 0, have_child_sv = 0;
   ulong child_poh_cnt = 0UL, child_sv_cnt = 0UL;
@@ -5994,7 +6067,14 @@ run_cross_block_lookahead_case( int abandon_parent ) {
 
   while( fd_sched_task_next_ready( sched, task ) ) {
     if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
-      FD_TEST( task->txn_exec->bank_idx==2UL && !have_t0 );
+      FD_TEST( task->txn_exec->bank_idx==2UL );
+      if( chain && !task->txn_exec->chain_cnt ) {
+        FD_TEST( !have_independent );
+        *independent = *task;
+        have_independent = 1;
+        continue;
+      }
+      FD_TEST( !have_t0 && task->txn_exec->chain_cnt==(ulong)chain );
       *held_t0 = *task;
       have_t0  = 1;
       continue;
@@ -6019,7 +6099,15 @@ run_cross_block_lookahead_case( int abandon_parent ) {
     FD_TEST( have_child_sv );
     fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
     lthash_drive_task( sched, held_child_sv, ctx );
+  }
+  if( chain ) {
+    FD_TEST( have_independent );
+    lthash_drive_task( sched, independent, ctx );
     lthash_drive_task( sched, held_t0, ctx );
+    held_t0->txn_exec->txn_idx = held_t0->txn_exec->chain[ 0 ];
+  }
+  lthash_drive_task( sched, held_t0, ctx );
+  if( abandon_parent ) {
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
     FD_TEST( !fd_sched_task_next_ready( sched, task ) );
     FD_TEST( fd_sched_is_drained( sched ) );
@@ -6030,7 +6118,6 @@ run_cross_block_lookahead_case( int abandon_parent ) {
   /* Child block 3 already finished all PoH and sigverify while block 2
      held T0, so after T0 completes and block 3 activates, block 3 issues
      zero additional PoH or sigverify tasks. */
-  lthash_drive_task( sched, held_t0, ctx );
   while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
   while( fd_sched_task_next_ready( sched, task ) ) {
     if( task->task_type==FD_SCHED_TT_POH_HASH )      FD_TEST( task->poh_hash->bank_idx!=3UL );
@@ -6038,7 +6125,7 @@ run_cross_block_lookahead_case( int abandon_parent ) {
     lthash_drive_task( sched, task, ctx );
     while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
   }
-  FD_TEST( ctx->txn_exec_cnt==3UL && ctx->block_end_cnt==2UL );
+  FD_TEST( ctx->txn_exec_cnt==(chain ? 5UL : 3UL) && ctx->block_end_cnt==2UL );
   FD_TEST( fd_sched_is_drained( sched ) );
   delete_sched( sched );
 }
@@ -6309,8 +6396,10 @@ run_cases( void ) {
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_batch_case( 8UL ); /* the group is capped at FD_ED25519_VERIFIER_GROUP */
   if( FD_ED25519_VERIFIER_GROUP==8UL ) run_sigverify_known_case();
   run_sigverify_abandon_case();
-  run_cross_block_lookahead_case( 0 );
-  run_cross_block_lookahead_case( 1 );
+  run_cross_block_lookahead_case( 0, 0 );
+  run_cross_block_lookahead_case( 0, 1 );
+  run_cross_block_lookahead_case( 1, 0 );
+  run_cross_block_lookahead_case( 1, 1 );
   test_parse_defer();
   run_cross_block_cert_lookahead_case( 0 );
   run_cross_block_cert_lookahead_case( 1 );
@@ -6328,6 +6417,13 @@ main( int     argc,
   ulong        numa_idx = fd_env_strip_cmdline_ulong( &argc, &argv, "--numa-idx", NULL, fd_shmem_numa_idx( 0UL ) );
   test_wksp = fd_wksp_new_anonymous( fd_cstr_to_shmem_page_sz( _page_sz ), page_cnt, fd_shmem_cpu_idx( numa_idx ), "wksp", 0UL );
   FD_TEST( test_wksp );
+
+  uchar table[ FD_LOOKUP_TABLE_META_SIZE ] = {0};
+  FD_STORE( ulong, table+4UL, ULONG_MAX );
+  FD_TEST( fd_alut_slot_max( table, 5000UL )==5000UL+FD_ALUT_SLOT_WINDOW );
+  FD_TEST( fd_alut_slot_max( table, ULONG_MAX-FD_ALUT_SLOT_WINDOW+1UL )==ULONG_MAX );
+  FD_STORE( ulong, table+4UL, 4991UL );
+  FD_TEST( fd_alut_slot_max( table, ULONG_MAX )==4991UL+FD_ALUT_SLOT_WINDOW );
 
   test_sched_footprint();
   run_cases();

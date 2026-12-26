@@ -400,7 +400,7 @@ typedef struct fd_rdisp_ptxn fd_rdisp_ptxn_t;
 #define ACCT_INFO_CACHED UINT_MAX
 FD_STATIC_ASSERT( ((FD_RDISP_MAX_DEPTH<<8)|0xFFUL)<(ulong)ACCT_INFO_CACHED, acct_info_cached ); /* no edge_t is the mark */
 
-struct acct_info {
+struct __attribute__((aligned(64))) acct_info {
   /* key, next, and prev are the map_chain fields. Used in the ACTIVE
      and CACHED states.  next and prev set to 0 when in the FREE state.
      Element 0 is a sentinel and isn't inserted to the free_acct_dlist,
@@ -468,7 +468,8 @@ struct acct_info {
 };
 typedef struct acct_info acct_info_t;
 
-FD_STATIC_ASSERT( sizeof(acct_info_t)==64UL, acct_info_t );
+FD_STATIC_ASSERT( sizeof(acct_info_t)==64UL,  acct_info_t );
+FD_STATIC_ASSERT( alignof(acct_info_t)==64UL, acct_info_align );
 
 #define MAP_NAME          acct_map
 #define MAP_ELE_T         acct_info_t
@@ -653,6 +654,16 @@ typedef struct {
    are in at least one of acct_map and the free_acct_dlist.  See
    acct_info_t for more information about this. */
 
+#define EMA_ALPHA     (0.005f)
+#define EMA_DECAY_CNT (4096UL)
+
+#if !FD_RDISP_DISABLE_EMA
+static inline float
+ema_decay( ulong delta ) {
+  return powf( 1.0f-EMA_ALPHA, 0.05f+(float)delta );
+}
+#endif
+
 struct fd_rdisp {
   ulong depth;
   ulong block_depth;
@@ -689,6 +700,8 @@ struct fd_rdisp {
   ustlt_t          * ustlt_pool; /* a flat array, not an fd_pool */
   ustlt_map_t      * ustlt_map;
   ustlt_dlist_t      ustlt_free[ 1 ];
+
+  float decay[ EMA_DECAY_CNT ]; /* index delta-1, immutable after construction */
 };
 
 typedef struct fd_rdisp fd_rdisp_t;
@@ -771,6 +784,9 @@ fd_rdisp_new( void * mem,
   disp->acct_extra        = acct_extra;
   disp->global_insert_cnt = 0UL;
   disp->unstaged_lblk_num = 0UL;
+#if !FD_RDISP_DISABLE_EMA
+  for( ulong i=0UL; i<EMA_DECAY_CNT; i++ ) disp->decay[ i ] = ema_decay( i+1UL );
+#endif
 
   fd_rdisp_txn_t * temp_pool_join = pool_join( pool_new( _pool, depth+1UL ) );
   for( ulong i=0UL; i<depth+1UL; i++ ) temp_pool_join[ i ].in_degree = IN_DEGREE_FREE;
@@ -1304,14 +1320,14 @@ fd_rdisp_rekey_block( fd_rdisp_t *           disp,
    that it is in [0, 1), which is why floating point arithmetic is
    acceptable here. */
 static inline float
-update_ema( acct_info_t * info,
-            ulong         global_insert_cnt ) {
+update_ema( fd_rdisp_t const * disp,
+            acct_info_t *      info ) {
 #if FD_RDISP_DISABLE_EMA
   (void)info;
-  (void)global_insert_cnt;
+  (void)disp;
   return 0.0f;
 #else
-#define ALPHA 0.005f
+  ulong global_insert_cnt = disp->global_insert_cnt;
   /* The normal EMA update equation is
                 e_i = (alpha) * x_i + (1-alpha)*e_{i-1},
      where alpha is a constant in (0,1).  Let L be the last reference of
@@ -1329,14 +1345,16 @@ update_ema( acct_info_t * info,
      that even with inexact float math, we never get to 1.0, so we bias
      the exponent up slightly. */
   ulong last_ref = (ulong)info->last_ref;
-  ulong delta = fd_ulong_max( (global_insert_cnt - last_ref) & 0xFFFFFFUL, 1UL );
-  float ema_refs = ALPHA + powf( 1.0f-ALPHA, 0.05f+(float)delta ) * info->ema_refs;
-
-  info->ema_refs = ema_refs;
   info->last_ref = (uint)(global_insert_cnt & 0xFFFFFFUL);
-#undef ALPHA
+  if( FD_UNLIKELY( info->ema_refs==0.0f ) ) {
+    info->ema_refs = EMA_ALPHA;
+    return EMA_ALPHA;
+  }
 
-  return ema_refs;
+  ulong delta = fd_ulong_max( (global_insert_cnt - last_ref) & 0xFFFFFFUL, 1UL );
+  float decay = FD_LIKELY( delta<=EMA_DECAY_CNT ) ? disp->decay[ delta-1UL ] : ema_decay( delta );
+  info->ema_refs = EMA_ALPHA + decay * info->ema_refs;
+  return info->ema_refs;
 #endif
 }
 
@@ -1436,7 +1454,7 @@ add_edges( fd_rdisp_t           * disp,
        earlier, we'll use the probability of non-conflict as the
        fractional part of the score. */
     if( FD_LIKELY( update_score ) ) {
-      float score_change = 1.0f - update_ema( ai, disp->global_insert_cnt );
+      float score_change = 1.0f - update_ema( disp, ai );
       ele->score *= fd_float_if( writable, score_change, 1.0f );
     }
 
@@ -1555,7 +1573,7 @@ add_unstaged_edges( fd_rdisp_t * disp,
       /* since these are unstaged, we don't bother moving accounts
          around */
       float score_change = 1.0f;
-      if( FD_LIKELY( idx!=ULONG_MAX ) ) score_change = 1.0f - update_ema( disp->acct_pool+idx, disp->global_insert_cnt );
+      if( FD_LIKELY( idx!=ULONG_MAX ) ) score_change = 1.0f - update_ema( disp, disp->acct_pool+idx );
       ele->score *= fd_float_if( writable & update_score, score_change, 1.0f );
     }
     if( ((!!writable) & FD_LIKELY( !!new_wr )) ) {
@@ -1778,37 +1796,48 @@ fd_rdisp_chain_claim( fd_rdisp_t * disp,
 }
 
 int
-fd_rdisp_chain_add( fd_rdisp_t const * disp,
-                    fd_rdisp_chain_t * chain,
-                    ulong              txn_idx ) {
+fd_rdisp_chain_add_popped( fd_rdisp_t const * disp,
+                           fd_rdisp_chain_t * chain,
+                           ulong              txn_idx ) {
   fd_rdisp_txn_t const * rtxn = disp->pool + txn_idx;
   ulong w_cnt = 1UL + ((rtxn->edge_cnt_etc    ) & 0x7FU);
   ulong r_cnt =        (rtxn->edge_cnt_etc>> 7) & 0x7FU;
   ulong lane  =        (rtxn->edge_cnt_etc>>14) & 0x3U;
   fd_rdisp_blockinfo_t const * block = block_slist_ele_peek_head_const( disp->lanes[ lane ].block_ll, disp->block_pool );
 
-  for( uint i=0U; i<chain->ready_cnt; i++ ) if( chain->ready[ i ]==(uint)txn_idx ) { chain->ready[ i ] = chain->ready[ --chain->ready_cnt ]; break; }
-
   /* Visits the edges that fd_rdisp_complete_txn takes away, and counts
      them instead. */
   ulong edge_idx = 0UL;
+  uint  prev     = 0U; /* pool index zero is reserved */
+  ulong s        = 0UL;
   for( ulong i=0UL; i<w_cnt+r_cnt; i++ ) {
     edge_t const e0 = rtxn->edges[ edge_idx ];
     edge_idx += fd_ulong_if( i<w_cnt, 1UL, 3UL );
     if( EDGE_IS_LAST( e0 ) ) continue;
     edge_t next_e = e0;
     while( 1 ) {
+      if( FD_UNLIKELY( chain->visit_cnt>=FD_RDISP_CHAIN_VISIT_MAX ) ) return 0;
+      chain->visit_cnt++;
       int child_is_writer;
       edge_t         const * child_edge = FOLLOW_EDGE( disp, next_e, child_is_writer );
       if( FD_LIKELY( !EDGE_IS_PTXN( next_e ) ) ) {
         uint                   child     = next_e>>8;
         fd_rdisp_txn_t const * child_txn = disp->pool + child;
-        ulong s = fd_uint_hash( child ) & ((1UL<<FD_RDISP_CHAIN_LG_SLOT)-1UL);
-        while( chain->slot[ s ].txn_idx && chain->slot[ s ].txn_idx!=child ) s = (s+1UL) & ((1UL<<FD_RDISP_CHAIN_LG_SLOT)-1UL);
-        if( !chain->slot[ s ].txn_idx ) {
-          if( FD_UNLIKELY( chain->slot_cnt>=(1U<<(FD_RDISP_CHAIN_LG_SLOT-1)) ) ) return 0;
-          chain->slot[ s ].txn_idx = child;
-          chain->slot_cnt++;
+        if( child!=prev ) {
+          prev = child;
+          ulong const mask = (1UL<<FD_RDISP_CHAIN_LG_SLOT)-1UL;
+          s = fd_uint_hash( child ) & mask;
+          while( chain->valid[ s>>6 ] & (1UL<<(s&63UL)) ) {
+            if( chain->slot[ s ].txn_idx==child ) break;
+            s = (s+1UL) & mask;
+          }
+          if( !(chain->valid[ s>>6 ] & (1UL<<(s&63UL))) ) {
+            if( FD_UNLIKELY( chain->slot_cnt>=(1U<<(FD_RDISP_CHAIN_LG_SLOT-1)) ) ) return 0;
+            chain->valid[ s>>6 ] |= 1UL<<(s&63UL);
+            chain->slot[ s ].txn_idx  = child;
+            chain->slot[ s ].edge_cnt = 0U;
+            chain->slot_cnt++;
+          }
         }
         /* All that enters it comes from members, it is of the same
            block, and no serializing transaction is in between. */
@@ -1824,6 +1853,14 @@ fd_rdisp_chain_add( fd_rdisp_t const * disp,
     }
   }
   return 1;
+}
+
+int
+fd_rdisp_chain_add( fd_rdisp_t const * disp,
+                    fd_rdisp_chain_t * chain,
+                    ulong              txn_idx ) {
+  fd_rdisp_chain_pop( chain, txn_idx );
+  return fd_rdisp_chain_add_popped( disp, chain, txn_idx );
 }
 
 void

@@ -76,7 +76,9 @@ fd_prog_state_touch( fd_progcache_rec_t * ele,
                         __ATOMIC_RELEASE );
     return;
   }
-  __atomic_fetch_or( &ele[ rec_idx ].state, (uchar)( FD_PROGCACHE_REC_LIVE|FD_PROGCACHE_REC_VISITED ), __ATOMIC_RELAXED );
+  uchar want = (uchar)( FD_PROGCACHE_REC_LIVE|FD_PROGCACHE_REC_VISITED );
+  if( FD_LIKELY( (cur & want)==want ) ) return;
+  __atomic_fetch_or( &ele[ rec_idx ].state, want, __ATOMIC_RELAXED );
 }
 
 /* fd_prog_state_is_loading returns 1 if a peer is still loading rec's program.  The

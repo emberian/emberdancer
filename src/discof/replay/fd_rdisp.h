@@ -601,29 +601,56 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
 
 #define FD_RDISP_CHAIN_READY_MAX (64UL)
 #define FD_RDISP_CHAIN_LG_SLOT   (10)
+#define FD_RDISP_CHAIN_VISIT_MAX (1024U) /* across all members of one speculative probe */
+
+FD_STATIC_ASSERT( FD_RDISP_CHAIN_VISIT_MAX<=USHORT_MAX, chain_visits_fit );
+FD_STATIC_ASSERT( (1UL<<(FD_RDISP_CHAIN_LG_SLOT-1))<=USHORT_MAX, chain_slots_fit );
 
 struct fd_rdisp_chain {
-  uint ready[ FD_RDISP_CHAIN_READY_MAX ];
-  uint ready_cnt;
-  uint slot_cnt; /* used in slot */
-  struct { uint txn_idx; uint edge_cnt; } slot[ 1UL<<FD_RDISP_CHAIN_LG_SLOT ]; /* how many edges from members enter a transaction; empty if txn_idx is 0 */
+  uint   ready[ FD_RDISP_CHAIN_READY_MAX ];
+  uint   ready_cnt;
+  ushort slot_cnt;
+  ushort visit_cnt; /* repeated edges to the same child count separately */
+  ulong  valid[ (1UL<<FD_RDISP_CHAIN_LG_SLOT)/64UL ];
+  struct { uint txn_idx; uint edge_cnt; } slot[ 1UL<<FD_RDISP_CHAIN_LG_SLOT ]; /* initialized iff valid */
 };
 typedef struct fd_rdisp_chain fd_rdisp_chain_t;
 
 static inline void
 fd_rdisp_chain_init( fd_rdisp_chain_t * chain ) {
-  memset( chain, 0, sizeof(fd_rdisp_chain_t) );
+  chain->ready_cnt = 0U;
+  chain->slot_cnt  = 0U;
+  chain->visit_cnt = 0U;
+  memset( chain->valid, 0, sizeof(chain->valid) );
 }
 
 /* fd_rdisp_chain_add makes txn_idx, a transaction (not a
    pseudo-transaction) of a STAGED block, the next member.  It is
    DISPATCHED if it is the first one, and otherwise was in ready.
-   Returns 0 if there are too many successors to keep track of, in which
+   Returns 0 if the successor or edge budget is exhausted.  In that
    case the chain must end with this member. */
 int
 fd_rdisp_chain_add( fd_rdisp_t const * disp,
                     fd_rdisp_chain_t * chain,
                     ulong              txn_idx );
+
+/* Split form of chain_add for the scheduler.  Pop first to distinguish
+   previously ready transactions from those made ready by this member. */
+static inline uint
+fd_rdisp_chain_pop( fd_rdisp_chain_t * chain,
+                    ulong              txn_idx ) {
+  for( uint i=0U; i<chain->ready_cnt; i++ ) {
+    if( chain->ready[ i ]!=(uint)txn_idx ) continue;
+    chain->ready[ i ] = chain->ready[ --chain->ready_cnt ];
+    break;
+  }
+  return chain->ready_cnt;
+}
+
+int
+fd_rdisp_chain_add_popped( fd_rdisp_t const * disp,
+                           fd_rdisp_chain_t * chain,
+                           ulong              txn_idx );
 
 /* fd_rdisp_has_next_ready_txn returns 1 if fd_rdisp_get_next_ready would
    return a transaction, and 0 if it would return a pseudo-transaction or

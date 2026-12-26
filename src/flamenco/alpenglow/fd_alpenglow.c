@@ -156,19 +156,21 @@ fd_alpenglow_cert_verify( fd_bank_t const *              bank,
     return -1;
   }
 
-  ulong stake = 0UL;
-  for( ulong rank=fd_bls_set_const_iter_init( cert->signer_set ); !fd_bls_set_const_iter_done( rank ); rank=fd_bls_set_const_iter_next( cert->signer_set, rank ) ) {
-    stake += set->stakes[ rank ];
+  if( quorum_numer ) {
+    ulong stake = 0UL;
+    for( ulong rank=fd_bls_set_const_iter_init( cert->signer_set ); !fd_bls_set_const_iter_done( rank ); rank=fd_bls_set_const_iter_next( cert->signer_set, rank ) ) {
+      stake += set->stakes[ rank ];
+    }
+    if( FD_UNLIKELY( (uint128)stake*(uint128)FD_VOTOR_QUORUM_THRESHOLD_DENOM<(uint128)set->total_stake*(uint128)quorum_numer ) ) {
+      FD_LOG_WARNING(( "slot %lu: footer cert for slot %lu has %lu of %lu stake, below %lu/%lu",
+                       bank_slot, cert_slot, stake, set->total_stake, quorum_numer, FD_VOTOR_QUORUM_THRESHOLD_DENOM ));
+      return -1;
+    }
   }
+
   fd_bls_pub_t pub[1];
   fd_bls_pub_sum_cached( pub, set->bls_keys, set->validator_cnt, cert->signer_set,
                          set->epoch!=ULONG_MAX ? &set->key_sum : NULL );
-  if( FD_UNLIKELY( quorum_numer && (uint128)stake*(uint128)FD_VOTOR_QUORUM_THRESHOLD_DENOM<(uint128)set->total_stake*(uint128)quorum_numer ) ) {
-    FD_LOG_WARNING(( "slot %lu: footer cert for slot %lu has %lu of %lu stake, below %lu/%lu",
-                     bank_slot, cert_slot, stake, set->total_stake, quorum_numer, FD_VOTOR_QUORUM_THRESHOLD_DENOM ));
-    return -1;
-  }
-
   fd_bls_sig_t sig[1];
   if( FD_UNLIKELY( fd_bls_sig_de_compressed( sig, cert->sig ) ) ) { /* uncompress + g2 subgroup check */
     FD_LOG_WARNING(( "slot %lu: footer cert for slot %lu has a malformed signature", bank_slot, cert_slot ));
@@ -809,8 +811,12 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
           .update_votes = 1, .vote_slot = plan->final_slot, .vote_ts_ns = plan->final_ts_ns,
         } );
       }
-      ulong m = iter_kind==plan->memo_kind ? r : memo_rank( bank, plan->memo_kind, &ele->pubkey );
-      vote_account_store( bank, accdb, capture_ctx, &acc, vs, cache && m!=ULONG_MAX ? cache->memo+m : NULL, q );
+      fd_footer_cache_memo_t * memo = NULL;
+      if( cache ) {
+        ulong m = iter_kind==plan->memo_kind ? r : memo_rank( bank, plan->memo_kind, &ele->pubkey );
+        if( m!=ULONG_MAX ) memo = cache->memo+m;
+      }
+      vote_account_store( bank, accdb, capture_ctx, &acc, vs, memo, q );
     }
     if( FD_UNLIKELY( !have_ranked_vote ) ) {
       if( rwd ) FD_LOG_WARNING(( "slot %lu: no ranked validators for reward slot %lu",    bank_slot, plan->reward_slot ));
@@ -873,8 +879,12 @@ fd_alpenglow_rewards_apply_leader( fd_bank_t *                         bank,
 
   uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
   fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
-  ulong m = memo_rank( bank, plan->memo_kind, &plan->leader_vote_pubkey );
-  vote_account_store( bank, accdb, capture_ctx, &acc, vs, cache && m!=ULONG_MAX ? cache->memo+m : NULL, q );
+  fd_footer_cache_memo_t * memo = NULL;
+  if( cache ) {
+    ulong m = memo_rank( bank, plan->memo_kind, &plan->leader_vote_pubkey );
+    if( m!=ULONG_MAX ) memo = cache->memo+m;
+  }
+  vote_account_store( bank, accdb, capture_ctx, &acc, vs, memo, q );
   fd_lthash_add( delta, fd_vote_queue_fini( q ) );
 }
 

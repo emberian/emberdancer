@@ -1,7 +1,7 @@
 #include <stdalign.h>
 #include <stdlib.h>
 
-#include "fd_rdisp.h"
+#include "fd_rdisp.c" /* account pool layout and EMA */
 #if FD_HAS_HOSTED
 #include <errno.h>
 #include <fcntl.h>
@@ -835,6 +835,83 @@ test_ready_pseudo_txn( fd_rng_t * rng ) {
   fd_rdisp_delete( fd_rdisp_leave( disp ) );
 }
 
+static void
+test_acct_layout( void ) {
+  ulong const depths[] = { 478UL, 4096UL, 65536UL };
+  ulong const extras[] = { 0UL, 4UL*FD_RDISP_MAX_WRITERS_PER_BLOCK };
+  ulong sz = fd_rdisp_footprint( 65536UL, 2048UL, extras[ 1 ] );
+  void * mem = aligned_alloc( fd_rdisp_align(), sz );
+  FD_TEST( mem );
+  for( ulong i=0UL; i<3UL; i++ ) for( ulong j=0UL; j<2UL; j++ ) {
+    fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( mem, depths[ i ], 2048UL, extras[ j ], SEED ) );
+    FD_TEST( disp && fd_ulong_is_aligned( (ulong)disp->acct_pool, 64UL ) );
+    fd_rdisp_delete( fd_rdisp_leave( disp ) );
+  }
+  free( mem );
+}
+
+#if !FD_RDISP_DISABLE_EMA
+static void
+test_ema( void ) {
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, 478UL, 4UL, 0UL, SEED ) );
+  FD_TEST( disp );
+  acct_info_t info[ 1 ] = {0};
+  float ref = 0.0f;
+  ulong last = 0UL;
+  disp->global_insert_cnt = 0xFFFFFEUL;
+  for( ulong i=0UL; i<=4099UL; i++ ) {
+    /* All table entries, the first fallback, wrap and a zero low-bit gap. */
+    disp->global_insert_cnt += i==4099UL ? 1UL<<24 : i;
+    ulong delta = fd_ulong_max( (disp->global_insert_cnt-last) & 0xFFFFFFUL, 1UL );
+    float decay = powf( 1.0f-0.005f, 0.05f+(float)delta );
+    ref = 0.005f + decay * ref;
+    last = disp->global_insert_cnt;
+    if( delta<=4096UL ) FD_TEST( fd_float_eq( decay, disp->decay[ delta-1UL ] ) );
+    FD_TEST( fd_float_eq( ref, update_ema( disp, info ) ) );
+    FD_TEST( info->last_ref==(last & 0xFFFFFFUL) );
+  }
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+#endif
+
+static void
+test_chain_fanout( fd_rng_t * rng ) {
+  fd_rdisp_chain_t chain[ 1 ];
+  FD_STATIC_ASSERT( offsetof(fd_rdisp_chain_t,slot)-offsetof(fd_rdisp_chain_t,ready_cnt)==136UL, chain_reset_sz );
+  memset( chain, 0xff, sizeof(chain) ); /* a reused slot can contain anything */
+  fd_rdisp_chain_init( chain );
+  FD_TEST( chain->ready[ 0 ]==UINT_MAX && chain->slot[ 0 ].edge_cnt==UINT_MAX );
+  ulong const widths[]  = { 1UL, 8UL, 32UL, 62UL };
+  ulong const readers[] = { 1UL, 64UL, 65UL, 512UL };
+  for( ulong k=0UL; k<4UL; k++ ) for( ulong r=0UL; r<4UL; r++ ) {
+    ulong width = widths[ k ];
+    ulong cnt   = readers[ r ];
+    fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, 514UL, 4UL, 0UL, SEED ) );
+    FD_TEST( disp && !fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+    ushort keys[ 62 ];
+    for( ulong j=0UL; j<width; j++ ) keys[ j ] = (ushort)(0x8001UL+j);
+    ulong head = add_txn2( disp, rng, tag( 0UL ), keys, width );
+    for( ulong j=0UL; j<width; j++ ) keys[ j ] &= 0x7fffU;
+    for( ulong j=0UL; j<cnt; j++ ) FD_TEST( add_txn2( disp, rng, tag( 0UL ), keys, width ) );
+    FD_TEST( head && fd_rdisp_get_next_ready( disp, tag( 0UL ) )==head );
+    fd_rdisp_chain_init( chain );
+    int ok = fd_rdisp_chain_add( disp, chain, head );
+    FD_TEST( ok==(cnt<=FD_RDISP_CHAIN_READY_MAX && width*cnt<=FD_RDISP_CHAIN_VISIT_MAX) );
+    FD_TEST( chain->visit_cnt==fd_ulong_min( FD_RDISP_CHAIN_VISIT_MAX,
+                                             (width-1UL)*cnt + fd_ulong_min( cnt, FD_RDISP_CHAIN_READY_MAX+1UL ) ) );
+    if( ok ) FD_TEST( chain->ready_cnt==cnt );
+    FD_TEST( !fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+    fd_rdisp_complete_txn( disp, head, 1 );
+    for( ulong j=0UL; j<cnt; j++ ) {
+      ulong idx = fd_rdisp_get_next_ready( disp, tag( 0UL ) );
+      FD_TEST( idx );
+      fd_rdisp_complete_txn( disp, idx, 1 );
+    }
+    FD_TEST( !fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+    fd_rdisp_delete( fd_rdisp_leave( disp ) );
+  }
+}
+
 /* Chains.  Tiles take a transaction, or it and others that wait for it,
    and complete them one after the other. */
 
@@ -997,7 +1074,12 @@ main( int     argc,
   FD_LOG_NOTICE(( "Using --random-iterations %lu", rand_iters ));
 
   FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL, 0UL ) ));
-  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1693591424UL );
+  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1693591424UL+sizeof(((fd_rdisp_t *)0)->decay) );
+
+  test_acct_layout();
+#if !FD_RDISP_DISABLE_EMA
+  test_ema();
+#endif
 
   test_mainnet( block_file, exec_tiles, 20UL, 0UL, 1 );
 
@@ -1665,6 +1747,7 @@ main( int     argc,
 
   random_test( rng, rand_iters );
   test_chain( rng, 400UL );
+  test_chain_fanout( rng );
 
   /* test fd_rdisp_score over every integer part a block can reach.
      Pseudo-transactions count toward a block's inserted_cnt, so integer

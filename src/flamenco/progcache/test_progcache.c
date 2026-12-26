@@ -371,6 +371,9 @@ FD_UNIT_TEST( use_holds ) {
   test_account_t v3_pd1, v3_pd2;
   test_account_init_v3_data( &v3_pd1, v3_buf1, sizeof(v3_buf1), &v3_key, valid_program_data, valid_program_data_sz, 10UL );
   test_account_init_v3_data( &v3_pd2, v3_buf2, sizeof(v3_buf2), &v3_key, valid_program_data, valid_program_data_sz, 11UL );
+  ulong lookups = cache->metrics->lookup_cnt;
+  ulong misses  = cache->metrics->miss_cnt;
+  ulong hits    = cache->metrics->hit_cnt;
   fd_progcache_rec_t * r1 = fd_progcache_use( cache, next, &v3_key, &load_env, v3_pd1.entry );
   FD_TEST( r1 && r1->deploy_slot==10UL && r1->lock.value==1 );
   fd_progcache_unuse( cache, r1 );
@@ -381,6 +384,9 @@ FD_UNIT_TEST( use_holds ) {
   fd_progcache_rec_t * r2 = fd_progcache_use( cache, next2, &v3_key, &load_env, v3_pd2.entry );
   FD_TEST( r2 && r2!=r1 && r2->deploy_slot==11UL && r1->lock.value==0 && r2->lock.value==1 );
   fd_progcache_unuse( cache, r2 );
+  /* Two deployment revisions, with a shared hit on the descendant. */
+  FD_TEST( cache->metrics->lookup_cnt==lookups+3UL );
+  FD_TEST( cache->metrics->miss_cnt==misses+2UL && cache->metrics->hit_cnt==hits+1UL );
 # undef USE
 
   fd_progcache_unhold( cache );
@@ -1510,6 +1516,20 @@ FD_UNIT_TEST( loader_v3_epoch_boundary_skipped_slots ) {
   fd_progcache_cancel_fork( env->progcache->join, fork_a_deploy );
 
   test_env_destroy( env );
+}
+
+FD_UNIT_TEST( clock_touch ) {
+  fd_progcache_rec_t rec[1] = {0};
+  fd_prog_state_load_begin( rec, 0UL );
+  FD_TEST( fd_prog_state_is_loading( rec ) );
+  uchar live = FD_PROGCACHE_REC_LIVE|FD_PROGCACHE_REC_VISITED;
+  fd_prog_state_touch( rec, 0UL );
+  FD_TEST( rec->state==(live|FD_PROGCACHE_REC_MAPPED) );
+  fd_prog_state_touch( rec, 0UL ); /* already visited */
+  FD_TEST( rec->state==(live|FD_PROGCACHE_REC_MAPPED) );
+  rec->state = FD_PROGCACHE_REC_LIVE;
+  fd_prog_state_touch( rec, 0UL );
+  FD_TEST( rec->state==live ); /* does not restore MAPPED */
 }
 
 /* test_clock_evict_all_visited: First pass clears visited bits,

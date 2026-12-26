@@ -175,7 +175,8 @@ test_v5_in_place( fd_svm_mini_t * mini,
 
 static void
 test_rewards_slices( fd_svm_mini_t * mini,
-                     fd_rng_t *      rng ) {
+                     fd_rng_t *      rng,
+                     int             cross_epoch ) {
   static fd_vote_state_versioned_t v4[1], v5[1];
   static uchar                     tmp [ FD_VOTE_STATE_V4_SZ ];
   static uchar                     data[ SLICE_TEST_VAL_CNT ][ FD_VOTE_STATE_V4_SZ ];
@@ -183,6 +184,7 @@ test_rewards_slices( fd_svm_mini_t * mini,
 
   fd_svm_mini_params_t params[1];
   fd_svm_mini_params_default( params );
+  if( cross_epoch ) params->root_slot += params->slots_per_epoch;
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
   /* ranked validators with V4 and V5 images, in the rooted state */
@@ -210,9 +212,13 @@ test_rewards_slices( fd_svm_mini_t * mini,
     fd_bls_pub_t pub[1]; fd_bls_sec_to_pub( &sk, pub );
     uchar bls[ FD_BLS_PUBKEY_COMPRESSED_SZ ]; fd_bls_pub_compress( pub, bls );
     fd_vote_stakes_snap_insert_t_2( vote_stakes, fork_id, vote+i, &node, 100UL*(i+1UL), 0U, bls, FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &LOC_FRA );
+    /* Reverse the old snapshot's stake order so its ranks cannot
+       stand in for current memo indices. */
+    if( cross_epoch ) fd_vote_stakes_snap_insert_t_n( vote_stakes, fork_id, 3UL, vote+i, &node, 100UL*(SLICE_TEST_VAL_CNT-i), 0U, bls, FD_VOTE_DEFAULT_BLOCK_REVENUE_COMMISSION_BPS, 0UL, NULL, NULL, &LOC_FRA );
     total_stake += 100UL*(i+1UL);
   }
   fd_vote_stakes_finalize( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2 );
+  if( cross_epoch ) fd_vote_stakes_finalize( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_3 );
 
   /* every validator signs both certs but 2 (reward) and 5 (final), and
      7 signs neither.  3 leads */
@@ -220,13 +226,15 @@ test_rewards_slices( fd_svm_mini_t * mini,
   memset( plan, 0, sizeof(fd_alpenglow_rewards_plan_t) );
   plan->has_reward  = 1;
   plan->has_final   = 1;
-  plan->reward_kind = plan->final_kind = plan->memo_kind = FD_VOTE_STAKES_ITER_T_2;
+  plan->reward_kind = plan->memo_kind = FD_VOTE_STAKES_ITER_T_2;
+  plan->final_kind  = cross_epoch ? FD_VOTE_STAKES_ITER_T_3 : FD_VOTE_STAKES_ITER_T_2;
   fd_bls_set_null( plan->reward_set );
   fd_bls_set_null( plan->final_set );
   for( ulong i=0UL; i<SLICE_TEST_VAL_CNT; i++ ) {
     fd_vote_stakes_ele_t ele[1];
     FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, fork_id, vote+i, ele ) && ele->rank!=FD_VOTE_STAKES_ALPENGLOW_RANK_NULL );
     if( i!=2UL && i!=7UL ) fd_bls_set_insert( plan->reward_set, ele->rank );
+    if( cross_epoch ) FD_TEST( fd_vote_stakes_query_t_3( vote_stakes, fork_id, vote+i, ele ) && ele->rank!=FD_VOTE_STAKES_ALPENGLOW_RANK_NULL );
     if( i!=5UL && i!=7UL ) fd_bls_set_insert( plan->final_set,  ele->rank );
   }
   plan->reward_slot        = 1000UL;
@@ -300,7 +308,7 @@ main( int     argc,
 
   test_v5_update_matches_v4( rng );
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
-  for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng );
+  for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL) );
 
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

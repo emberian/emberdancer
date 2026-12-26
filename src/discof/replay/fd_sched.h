@@ -89,6 +89,7 @@ typedef struct fd_sched fd_sched_t;
 #define FD_SCHED_LTHASH_TXN_WRITERS_MAX  (FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT)
 #define FD_SCHED_LTHASH_START_WRITES_MAX (FD_RDISP_MAX_WRITERS_PER_BLOCK-FD_SCHED_LTHASH_TXN_WRITERS_MAX)
 
+/* fork_id is the stable published root, an ancestor of the parsed block. */
 struct fd_sched_alut_ctx {
   fd_accdb_t *       accdb;
   fd_accdb_fork_id_t fork_id;
@@ -515,6 +516,11 @@ fd_sched_can_ingest_cnt( fd_sched_t * sched );
    if no lane can be freed, the new block remains unstaged. */
 int
 fd_sched_fec_waits_for_lane( fd_sched_t * sched, ulong parent_bank_idx, int is_first_in_block );
+
+/* True if any exec tile owes a completion, including lookahead and
+   footer tasks.  Queued work alone does not count. */
+int
+fd_sched_has_in_flight_exec( fd_sched_t const * sched );
 
 /* Returns 1 if sched has no queued or in-flight work, 0 otherwise.  A
    non-drained scheduler may still return no task while it waits for

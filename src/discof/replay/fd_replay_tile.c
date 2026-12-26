@@ -158,8 +158,8 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
   l = FD_LAYOUT_APPEND( l, fd_timing_slot_pool_align(),         fd_timing_slot_pool_footprint( FD_REPLAY_TXN_TIMING_SLOTS ) );
-  l = FD_LAYOUT_APPEND( l, alignof(fd_replay_txn_timing_t),     FD_REPLAY_TXN_TIMING_SLOTS*tile->replay.max_txn_per_slot*sizeof(fd_replay_txn_timing_t) );
   if( FD_LIKELY( tile->event_link_id!=ULONG_MAX ) ) {
+    l = FD_LAYOUT_APPEND( l, alignof(fd_replay_txn_timing_t),     FD_REPLAY_TXN_TIMING_SLOTS*tile->replay.max_txn_per_slot*sizeof(fd_replay_txn_timing_t) );
     l = FD_LAYOUT_APPEND( l, alignof(fd_replay_task_timing_t),    FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_TASK_TIMING_MAX*sizeof(fd_replay_task_timing_t) );
     l = FD_LAYOUT_APPEND( l, alignof(fd_replay_lthash_ref_t),     FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_LTHASH_REF_MAX*sizeof(fd_replay_lthash_ref_t) );
   }
@@ -641,6 +641,7 @@ timing_slot_release( fd_replay_tile_t * ctx,
                      ulong              bank_idx ) {
   ulong tslot = ctx->timing_slot_of_bank[ bank_idx ];
   if( FD_LIKELY( tslot!=fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) ) ) {
+    ctx->timing_bank[ tslot ] = ULONG_MAX;
     fd_timing_slot_pool_idx_release( ctx->timing_slot_pool, tslot );
     ctx->timing_slot_of_bank[ bank_idx ] = fd_timing_slot_pool_idx_null( ctx->timing_slot_pool );
   }
@@ -651,6 +652,7 @@ timing_slot_release( fd_replay_tile_t * ctx,
 static inline void
 timing_slot_acquire( fd_replay_tile_t * ctx,
                      ulong              bank_idx ) {
+  if( FD_UNLIKELY( !ctx->timing_rec ) ) return;
   FD_TEST( ctx->timing_slot_of_bank[ bank_idx ]==fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) );
   if( FD_UNLIKELY( !fd_timing_slot_pool_free( ctx->timing_slot_pool ) ) ) return;
   ulong tslot = fd_timing_slot_pool_idx_acquire( ctx->timing_slot_pool );
@@ -660,12 +662,14 @@ timing_slot_acquire( fd_replay_tile_t * ctx,
   slot->ref_cnt    = 0UL;
   slot->demote_cnt = 0UL;
   ctx->timing_slot_of_bank[ bank_idx ] = tslot;
+  ctx->timing_bank[ tslot ]            = bank_idx;
 }
 
 static inline void
 timing_record_txn( fd_replay_tile_t *          ctx,
                    ulong                       bank_idx,
                    fd_sched_txn_info_t const * txn_info ) {
+  if( FD_UNLIKELY( !ctx->timing_rec ) ) return;
   FD_TEST( txn_info->index_in_slot<ctx->max_txn_per_slot );
   ulong tslot = ctx->timing_slot_of_bank[ bank_idx ];
   if( FD_UNLIKELY( tslot==fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) ) ) return;
@@ -1606,7 +1610,7 @@ publish_txn_executed( fd_replay_tile_t *  ctx,
   timing_record_txn( ctx, bank_idx, txn_info );
 
   fd_replay_txn_executed_t * txn_executed = fd_type_pun( fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk ) );
-  *txn_executed->txn = *fd_sched_get_txn( ctx->sched, txn_idx );
+  fd_txn_p_copy( txn_executed->txn, fd_sched_get_txn( ctx->sched, txn_idx ) );
   txn_executed->txn_err = txn_info->txn_err;
   txn_executed->is_committable = !!(txn_info->flags&FD_SCHED_TXN_IS_COMMITTABLE);
   txn_executed->is_fees_only = !!(txn_info->flags&FD_SCHED_TXN_IS_FEES_ONLY);
@@ -3360,8 +3364,9 @@ dispatch_task( fd_replay_tile_t *  ctx,
       exec_msg->cnt      = task->txn_sigverify->cnt;
       for( ulong i=0UL; i<task->txn_sigverify->cnt; i++ ) {
         ulong txn_idx = task->txn_sigverify->txn_idx[ i ];
+        fd_sched_txn_info_t const * info = fd_sched_get_txn_info( ctx->sched, txn_idx );
         exec_msg->txn_idx [ i ] = txn_idx;
-        exec_msg->memo_seq[ i ] = txn_memo_seq( ctx, txn_idx );
+        exec_msg->memo_seq[ i ] = (info->flags & FD_SCHED_TXN_EXEC_DONE) ? 0UL : txn_memo_seq( ctx, txn_idx );
         fd_txn_p_copy( exec_msg->txn+i, fd_sched_get_txn( ctx->sched, txn_idx ) );
       }
       ulong exec_msg_sz = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+task->txn_sigverify->cnt*sizeof(fd_txn_p_t);
@@ -3963,8 +3968,11 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   fd_banks_advance_root( ctx->banks, advanceable_root_idx, stake_history );
   if( FD_UNLIKELY( root_epoch_changed ) ) refresh_vote_account_staked( ctx, bank );
 
-  for( ulong b=0UL; b<ctx->max_live_slots; b++ ) {
-    if( FD_UNLIKELY( ctx->timing_slot_of_bank[ b ]!=fd_timing_slot_pool_idx_null( ctx->timing_slot_pool ) && !fd_banks_bank_query( ctx->banks, b ) ) ) timing_slot_release( ctx, b );
+  if( ctx->timing_rec ) {
+    for( ulong t=0UL; t<FD_REPLAY_TXN_TIMING_SLOTS; t++ ) {
+      ulong b = ctx->timing_bank[ t ];
+      if( b!=ULONG_MAX && !fd_banks_bank_query( ctx->banks, b ) ) timing_slot_release( ctx, b );
+    }
   }
 
   int snap_incremental;
@@ -4068,6 +4076,7 @@ static int
 exec_done_waits( fd_replay_tile_t const *  ctx,
                  fd_stem_context_t const * stem ) {
   if( FD_UNLIKELY( !stem->in ) ) return 0;
+  if( !fd_sched_has_in_flight_exec( ctx->sched ) ) return 0;
   for( ulong i=0UL; i<ctx->in_cnt; i++ ) {
     fd_stem_tile_in_t const * in = &stem->in[ i ];
     if( ctx->in_kind[ in->idx ]!=IN_KIND_EXECRP ) continue;
@@ -5319,7 +5328,8 @@ unprivileged_init( fd_topo_t const *      topo,
   void * dump_proto_ctx_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_dump_proto_ctx_t),        sizeof(fd_dump_proto_ctx_t) );
   void * block_completed_ev = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_event_block_completed_t), sizeof(fd_event_block_completed_t) );
   void * timing_pool_mem    = FD_SCRATCH_ALLOC_APPEND( l, fd_timing_slot_pool_align(),         fd_timing_slot_pool_footprint( FD_REPLAY_TXN_TIMING_SLOTS ) );
-  void * timing_rec_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_replay_txn_timing_t),     FD_REPLAY_TXN_TIMING_SLOTS*tile->replay.max_txn_per_slot*sizeof(fd_replay_txn_timing_t) );
+  void * timing_rec_mem     = tile->event_link_id!=ULONG_MAX ?
+                              FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_replay_txn_timing_t),     FD_REPLAY_TXN_TIMING_SLOTS*tile->replay.max_txn_per_slot*sizeof(fd_replay_txn_timing_t) ) : NULL;
   void * task_rec_mem       = tile->event_link_id!=ULONG_MAX ?
                               FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_replay_task_timing_t),    FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_TASK_TIMING_MAX*sizeof(fd_replay_task_timing_t) ) : NULL;
   void * ref_rec_mem        = tile->event_link_id!=ULONG_MAX ?
@@ -5464,6 +5474,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->task_rec            = task_rec_mem;
   ctx->ref_rec             = ref_rec_mem;
   ctx->timing_slot_of_bank = timing_of_bank_mem;
+  for( ulong i=0UL; i<FD_REPLAY_TXN_TIMING_SLOTS; i++ ) ctx->timing_bank[ i ] = ULONG_MAX;
   for( ulong i=0UL; i<tile->replay.max_live_slots; i++ ) ctx->timing_slot_of_bank[ i ] = fd_timing_slot_pool_idx_null( ctx->timing_slot_pool );
   for( ulong i=0UL; i<FD_SCHED_MAX_EXEC_TILE_CNT; i++ ) ctx->task_pending[ i ].bank_idx = ULONG_MAX;
 

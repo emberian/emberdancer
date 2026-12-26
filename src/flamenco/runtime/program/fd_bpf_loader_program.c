@@ -701,6 +701,20 @@ fd_bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
   return fd_bpf_execute_vm_only( instr_ctx, cache_entry, is_deprecated );
 }
 
+/* Prewarming another fork must not release the foreground fork's
+   retained records just to derive a feature slot. */
+static inline void
+prewarm_pull( fd_progcache_t *    cache,
+              fd_bank_t const *   bank,
+              fd_pubkey_t const * program_id,
+              fd_acc_t const *    account ) {
+  fd_prog_load_env_t env[1];
+  if( FD_LIKELY( cache->held_fork==bank->progcache_fork_id ) ) fd_progcache_load_env( cache, env, bank );
+  else                                                       fd_prog_load_env_from_bank( env, bank );
+  fd_progcache_rec_t * rec = fd_progcache_pull( cache, bank->progcache_fork_id, program_id, env, account );
+  if( rec ) fd_progcache_rec_close( cache, rec );
+}
+
 void
 fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
                                fd_bank_t *         bank,
@@ -719,12 +733,9 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
   int plain       = prog.lamports && ( !memcmp( prog.owner, &fd_solana_bpf_loader_program_id,            sizeof(fd_pubkey_t) ) ||
                                        !memcmp( prog.owner, &fd_solana_bpf_loader_deprecated_program_id, sizeof(fd_pubkey_t) ) );
 
-  fd_prog_load_env_t load_env[1];
   if( plain ) {
     /* The program account holds the ELF itself. */
-    fd_prog_load_env_from_bank( load_env, bank );
-    fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &prog );
-    if( rec ) fd_progcache_rec_close( progcache, rec );
+    prewarm_pull( progcache, bank, program_id, &prog );
     fd_accdb_unread_one( accdb, &prog );
     return;
   }
@@ -752,9 +763,7 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
       fd_bpf_loader_program_get_state( &programdata, pd_state )==FD_EXECUTOR_INSTR_SUCCESS &&
       pd_state->discriminant==FD_BPF_STATE_PROGRAM_DATA &&
       pd_state->inner.program_data.slot<bank->f.slot ) {
-    fd_prog_load_env_from_bank( load_env, bank );
-    fd_progcache_rec_t * rec = fd_progcache_pull( progcache, bank->progcache_fork_id, program_id, load_env, &programdata );
-    if( rec ) fd_progcache_rec_close( progcache, rec );
+    prewarm_pull( progcache, bank, program_id, &programdata );
   }
   fd_accdb_unread_one( accdb, &programdata );
 }

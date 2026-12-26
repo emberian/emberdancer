@@ -532,12 +532,13 @@ struct fd_replay_tile {
      nothing.  Slot depth is max_txn_per_slot, so the records sit in a
      side array sized at footprint time.  The slot also captures the
      block's other exec tile tasks and the accounts its LtHash tasks
-     hashed. */
+     hashed.  Without an event link all three record arrays are NULL. */
   fd_replay_txn_timing_slot_t * timing_slot_pool;    /* fd_pool, FD_REPLAY_TXN_TIMING_SLOTS elements */
   fd_replay_txn_timing_t *      timing_rec;          /* [FD_REPLAY_TXN_TIMING_SLOTS*max_txn_per_slot], slot i at i*max_txn_per_slot */
   fd_replay_task_timing_t *     task_rec;            /* [FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_TASK_TIMING_MAX], slot i at i*FD_REPLAY_TASK_TIMING_MAX */
   fd_replay_lthash_ref_t *      ref_rec;             /* [FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_LTHASH_REF_MAX], slot i at i*FD_REPLAY_LTHASH_REF_MAX */
   ulong *                       timing_slot_of_bank; /* [max_live_slots] bank_idx -> pool idx or idx_null */
+  ulong                         timing_bank[ FD_REPLAY_TXN_TIMING_SLOTS ]; /* pool idx -> bank_idx or ULONG_MAX */
   fd_replay_task_pending_t      task_pending[ FD_SCHED_MAX_EXEC_TILE_CNT ]; /* Indexed by exec tile. */
 
   /* Whether the runtime has been booted either from snapshot loading

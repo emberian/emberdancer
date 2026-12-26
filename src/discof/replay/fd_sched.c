@@ -263,6 +263,9 @@ lthash_chain_cnt( void ) {
   return fd_ulong_max( lthash_map_chain_cnt_est( FD_RDISP_MAX_WRITERS_PER_BLOCK )>>1, 1UL );
 }
 
+FD_STATIC_ASSERT( FD_SCHED_MAX_EXEC_TILE_CNT<=USHORT_MAX, exec_tile_cnt_fits );
+FD_STATIC_ASSERT( FD_SCHED_MAX_EXEC_TILE_CNT*(FD_SCHED_CHAIN_MAX-1UL)<=USHORT_MAX, chain_extra_cnt_fits );
+
 struct fd_sched_block {
   ulong               slot;
   ulong               parent_slot;
@@ -272,8 +275,8 @@ struct fd_sched_block {
 
   /* Counters. */
   uint                txn_parsed_cnt;
-  /*                  txn_queued_cnt = txn_parsed_cnt-txn_in_flight_cnt-txn_done_cnt */
-  uint                txn_exec_in_flight_cnt;
+  ushort              txn_exec_in_flight_cnt;   /* busy transaction tiles */
+  ushort              txn_exec_chain_extra_cnt; /* assigned beyond each tile's first outstanding transaction */
   uint                txn_exec_done_cnt;
   uint                txn_sigverify_in_flight_cnt;  /* number of individual transactions in in-flight sigverify batches */
   uint                txn_sigverify_done_cnt;
@@ -887,6 +890,19 @@ block_will_signal_end( fd_sched_block_t * block ) {
   return block->fec_eos && !block->block_end_signaled;
 }
 
+static inline ulong
+exec_unassigned_cnt( fd_sched_block_t const * block ) {
+  return (ulong)block->txn_parsed_cnt - block->txn_exec_done_cnt
+       - block->txn_exec_in_flight_cnt - block->txn_exec_chain_extra_cnt;
+}
+
+/* Includes every task type, including rewards reserved as footer work. */
+static inline ulong
+exec_idle_mask( fd_sched_t const * sched ) {
+  return sched->txn_exec_ready_bitset[ 0 ] & sched->sigverify_ready_bitset[ 0 ] &
+         sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] & sched->lthash_ready_bitset[ 0 ];
+}
+
 /* Is there something known to be dispatchable in the block?  This is an
    important liveness property.  A block that doesn't contain any known
    dispatchable tasks will be deactivated or demoted.  The block
@@ -900,7 +916,7 @@ static inline int
 block_is_dispatchable( fd_sched_block_t * block ) {
   return !block->block_start_signaled ||
          block_will_signal_end( block ) ||
-         block->txn_parsed_cnt-block->txn_exec_in_flight_cnt-block->txn_exec_done_cnt>0U || /* exec_queued_cnt */
+         exec_unassigned_cnt( block )>0U || /* exec_queued_cnt */
          block->txn_parsed_cnt-block->txn_sigverify_in_flight_cnt-block->txn_sigverify_done_cnt>0U || /* sigverify_queued_cnt */
          block->mblk_cnt-block->poh_mblk_in_flight_cnt-block->poh_hashing_done_cnt>0U || /* poh_queued_cnt */
          block->sub_queued_cnt>0U ||
@@ -1052,8 +1068,8 @@ static void
 slot_state_eval( fd_sched_t * sched, fd_sched_block_t * block ) {
   if( FD_LIKELY( !block->state_open ) ) return;
 
-  ulong queued_cnt = block->txn_parsed_cnt-block->txn_exec_in_flight_cnt-block->txn_exec_done_cnt;
-  ulong free_tiles = sched->txn_exec_ready_bitset[ 0 ] & sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] & sched->lthash_ready_bitset[ 0 ];
+  ulong queued_cnt = exec_unassigned_cnt( block );
+  ulong free_tiles = exec_idle_mask( sched );
   uchar next;
   if(      block->block_end_signaled )           next = FD_SCHED_SLOT_STATE_FINISH;
   else if( queued_cnt && !free_tiles )           next = FD_SCHED_SLOT_STATE_BLOCKED_TILES;
@@ -1235,9 +1251,7 @@ pick_tile_msb( fd_sched_t const * sched,
 static inline void
 sync_idle( fd_sched_t const * sched ) {
   if( FD_LIKELY( sched->idle ) ) {
-    FD_VOLATILE( *sched->idle ) = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] &
-                                  sched->footer_ready_bitset[ 0 ]    & sched->lthash_ready_bitset[ 0 ] &
-                                  sched->txn_exec_ready_bitset[ 0 ];
+    FD_VOLATILE( *sched->idle ) = exec_idle_mask( sched );
   }
 }
 
@@ -1284,7 +1298,7 @@ exec_ready_bitsets_check( fd_sched_t * sched ) {
 static void
 exec_busy_check( fd_sched_t * sched, fd_sched_block_t * block ) {
   exec_ready_bitsets_check( sched );
-  ulong total_exec_busy_cnt = sched->exec_cnt-(ulong)fd_ulong_popcnt( sched->txn_exec_ready_bitset[ 0 ]&sched->sigverify_ready_bitset[ 0 ]&sched->poh_ready_bitset[ 0 ]&sched->footer_ready_bitset[ 0 ]&sched->lthash_ready_bitset[ 0 ] );
+  ulong total_exec_busy_cnt = sched->exec_cnt-(ulong)fd_ulong_popcnt( exec_idle_mask( sched ) );
   if( FD_UNLIKELY( block_in_flight_cnt( block )!=total_exec_busy_cnt ) ) {
     /* Ideally we'd simply assert that the two sides of the equation are
        equal.  But abandoned blocks throw a wrench into this.  We allow
@@ -1422,7 +1436,7 @@ lthash_release_lane_map( fd_sched_t * sched,
   for( ulong i=0UL; i<lane_map->entry_cnt; i++ ) {
     if( lane_map->entry_pool[ i ].spec_idx!=UINT_MAX ) lthash_spec_release( sched, lane_map->entry_pool[ i ].spec_idx );
   }
-  lthash_map_reset( lane_map->map );
+  if( lane_map->entry_cnt!=0U ) lthash_map_reset( lane_map->map );
   lane_map->entry_cnt = 0U;
   lane_map->bank_idx  = ULONG_MAX;
 }
@@ -2566,8 +2580,13 @@ fd_sched_fec_waits_for_lane( fd_sched_t * sched,
 }
 
 int
+fd_sched_has_in_flight_exec( fd_sched_t const * sched ) {
+  return exec_idle_mask( sched )!=fd_ulong_mask_lsb( (int)sched->exec_cnt );
+}
+
+int
 fd_sched_is_drained( fd_sched_t * sched ) {
-  int nothing_inflight = sched->exec_cnt==(ulong)fd_ulong_popcnt( sched->txn_exec_ready_bitset[ 0 ]&sched->sigverify_ready_bitset[ 0 ]&sched->poh_ready_bitset[ 0 ]&sched->footer_ready_bitset[ 0 ]&sched->lthash_ready_bitset[ 0 ] );
+  int nothing_inflight = !fd_sched_has_in_flight_exec( sched );
   int nothing_queued = sched->active_bank_idx==ULONG_MAX && sched->parse_bank_idx==ULONG_MAX;
   return nothing_inflight && nothing_queued;
 }
@@ -2577,8 +2596,7 @@ fd_sched_owes_poll( fd_sched_t * sched ) {
   if( FD_UNLIKELY( sched->lthash_draining_cnt || sched->parse_bank_idx!=ULONG_MAX ) ) return 1;
   if( FD_UNLIKELY( sched->active_bank_idx==ULONG_MAX ) ) return 0;
 
-  ulong exec_fully_ready_bitset = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] &
-                                  sched->lthash_ready_bitset[ 0 ] & sched->txn_exec_ready_bitset[ 0 ];
+  ulong exec_fully_ready_bitset = exec_idle_mask( sched );
   fd_sched_block_t const * block = block_pool_ele( sched, sched->active_bank_idx );
   return exec_fully_ready_bitset &&
          block->add_created_cnt>block->add_surfaced_cnt && fd_rdisp_has_next_ready( sched->rdisp, sched->active_bank_idx );
@@ -2592,7 +2610,7 @@ fd_sched_footer_dispatch( fd_sched_t * sched,
   FD_TEST( bank_idx==sched->active_bank_idx );
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   FD_TEST( block->block_end_signaled && !block->block_end_done );
-  ulong idle    = sched->txn_exec_ready_bitset[ 0 ]&sched->sigverify_ready_bitset[ 0 ]&sched->poh_ready_bitset[ 0 ]&sched->footer_ready_bitset[ 0 ]&sched->lthash_ready_bitset[ 0 ];
+  ulong idle    = exec_idle_mask( sched );
   ulong claimed = 0UL;
   for( ; idle && cnt; cnt--, idle=fd_ulong_pop_lsb( idle ) ) {
     int t = fd_ulong_find_lsb( idle );
@@ -2969,6 +2987,7 @@ chain_build( fd_sched_t *          sched,
   ulong class = sched->chain_class( sched->chain_ctx, sched->txn_pool+exec->txn_idx, block->slot );
   exec->chain_class = class;
   if( FD_LIKELY( class==FD_SCHED_CLASS_PLAIN ) ) return;
+  if( exec_unassigned_cnt( block )==1UL ) return; /* only this head */
   int trial = class!=FD_SCHED_CLASS_FAST;
 
   fd_rdisp_chain_t * scratch = sched->chain_scratch;
@@ -2978,9 +2997,8 @@ chain_build( fd_sched_t *          sched,
   while( exec->chain_cnt<max ) {
     /* Those in ready are fast and could have come earlier.  What is
        added now waited for the last member. */
-    for( uint i=0U; i<scratch->ready_cnt; i++ ) if( scratch->ready[ i ]==(uint)last ) { scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ]; break; }
-    uint old_cnt = scratch->ready_cnt;
-    if( FD_UNLIKELY( !fd_rdisp_chain_add( sched->rdisp, scratch, last ) ) ) break;
+    uint old_cnt = fd_rdisp_chain_pop( scratch, last );
+    if( FD_UNLIKELY( !fd_rdisp_chain_add_popped( sched->rdisp, scratch, last ) ) ) break;
 
     /* The first one in block order, so that a chain ends as late as
        possible, and a plain one only if there is no other. */
@@ -3019,10 +3037,11 @@ fd_sched_chain_next( fd_sched_t *            sched,
   if( FD_LIKELY( !look ) ) return 0;
   ulong bank_idx = sched->active_bank_idx;
   if( FD_UNLIKELY( bank_idx==ULONG_MAX ) ) return 0;
+  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
+  if( !exec_unassigned_cnt( block ) ) return 0;
   /* A tile that finishes should take the best of what is ready. */
   if( FD_UNLIKELY( fd_rdisp_has_next_ready_txn( sched->rdisp, bank_idx ) ) ) return 0;
 
-  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   for( ; look; look=fd_ulong_pop_lsb( look ) ) {
     int   t   = fd_ulong_find_lsb( look );
     ulong pos = sched->chain[ t ].cnt;
@@ -3034,14 +3053,13 @@ fd_sched_chain_next( fd_sched_t *            sched,
     fd_rdisp_chain_init( scratch );
     uint const * member = sched->chain[ t ].txn_idx;
     uint         last   = member[ pos-1UL ];
-    int          ok     = 1;
-    for( ulong i=sched->chain[ t ].done_cnt; i<pos-1UL && ok; i++ ) ok = fd_rdisp_chain_add( sched->rdisp, scratch, member[ i ] );
+    for( ulong i=sched->chain[ t ].done_cnt; i<pos-1UL; i++ ) {
+      if( FD_UNLIKELY( !fd_rdisp_chain_add( sched->rdisp, scratch, member[ i ] ) ) ) return -1;
+    }
     /* What is ready before the last member is added does not wait for it,
        and can start on another tile before it is done. */
-    for( uint i=0U; i<scratch->ready_cnt; i++ ) if( scratch->ready[ i ]==last ) { scratch->ready[ i ] = scratch->ready[ --scratch->ready_cnt ]; break; }
-    uint old_cnt = scratch->ready_cnt;
-    if( ok ) ok = fd_rdisp_chain_add( sched->rdisp, scratch, last );
-    if( FD_UNLIKELY( !ok ) ) return -1;
+    uint old_cnt = fd_rdisp_chain_pop( scratch, last );
+    if( FD_UNLIKELY( !fd_rdisp_chain_add_popped( sched->rdisp, scratch, last ) ) ) return -1;
 
     uint best = UINT_MAX; /* the first one in block order */
     for( uint i=old_cnt; i<scratch->ready_cnt; i++ ) {
@@ -3072,6 +3090,7 @@ fd_sched_chain_joined( fd_sched_t *                  sched,
     return;
   }
   fd_rdisp_chain_claim( sched->rdisp, next->txn_idx );
+  block_pool_ele( sched, next->bank_idx )->txn_exec_chain_extra_cnt++;
   sched->chain[ t ].txn_idx[ sched->chain[ t ].cnt++ ] = (uint)next->txn_idx;
   sched->txn_info_pool[ next->txn_idx ].tick_exec_disp = fd_tickcount();
   sched->txn_info_pool[ next->txn_idx ].exec_tile_idx  = next->exec_idx;
@@ -3094,7 +3113,7 @@ lookahead_dispatch( fd_sched_t *       sched,
   if( FD_UNLIKELY( !block_is_in_flight( active_block ) ) ) return 0;
 
   ulong idle_cnt        = (ulong)fd_ulong_popcnt( ready_bitset );
-  ulong exec_queued_cnt = active_block->txn_parsed_cnt - active_block->txn_exec_in_flight_cnt - active_block->txn_exec_done_cnt;
+  ulong exec_queued_cnt = exec_unassigned_cnt( active_block );
   ulong min_idle        = active_block->block_end_signaled ? 0UL
                         : exec_queued_cnt                  ? ( sched->exec_cnt>2UL ? 2UL : (ulong)lthash_idle_reserve( sched ) )
                         :                                    (ulong)lthash_idle_reserve( sched );
@@ -3171,7 +3190,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   FD_TEST( ref_q_empty( sched->ref_q ) );
 
   ulong exec_ready_bitset0 = sched->txn_exec_ready_bitset[ 0 ];
-  ulong exec_fully_ready_bitset = sched->sigverify_ready_bitset[ 0 ] & sched->poh_ready_bitset[ 0 ] & sched->footer_ready_bitset[ 0 ] & sched->lthash_ready_bitset[ 0 ] & exec_ready_bitset0;
+  ulong exec_fully_ready_bitset = exec_idle_mask( sched );
   if( FD_UNLIKELY( !exec_fully_ready_bitset ) ) {
     /* Early exit if no exec tiles available.  Also let's make some
        progress on a pending drain. */
@@ -3232,7 +3251,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
   int   lthash_reserve = lthash_idle_reserve( sched );
   ulong lthash_cap     = fd_ulong_if( block->txn_exec_in_flight_cnt>0U, FD_SCHED_LTHASH_BATCH_BUSY_MAX, FD_SCHED_LTHASH_BATCH_MAX );
 
-  ulong exec_queued_cnt = block->txn_parsed_cnt-block->txn_exec_in_flight_cnt-block->txn_exec_done_cnt;
+  ulong exec_queued_cnt = exec_unassigned_cnt( block );
   int   add_unsurfaced  = block->add_created_cnt>block->add_surfaced_cnt; /* Addition pseudo transactions are queued in rdisp along with real transactions. */
   int   add_held        = sched->lthash_add_batch->cnt>0UL;
   ulong txn_idx = 0UL;
@@ -3429,6 +3448,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
     sched->txn_info_pool[ out->txn_exec->txn_idx ].exec_tile_idx  = exec_tile_idx0;
 
     chain_build( sched, block, out->txn_exec );
+    block->txn_exec_chain_extra_cnt += (ushort)out->txn_exec->chain_cnt;
     sched->chain[ exec_tile_idx0 ].txn_idx[ 0 ] = (uint)txn_idx;
     sched->chain[ exec_tile_idx0 ].cnt          = (uint)( 1UL+out->txn_exec->chain_cnt );
     sched->chain[ exec_tile_idx0 ].done_cnt     = 0U;
@@ -3730,6 +3750,9 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
         block->txn_exec_in_flight_cnt--;
         sched->txn_exec_ready_bitset[ 0 ] = fd_ulong_set_bit( sched->txn_exec_ready_bitset[ 0 ], exec_tile_idx );
         sync_idle( sched );
+      } else {
+        FD_TEST( block->txn_exec_chain_extra_cnt );
+        block->txn_exec_chain_extra_cnt--;
       }
       sched->metrics->txn_exec_done_cnt++;
       txn_bitset_insert( sched->exec_done_set, txn_idx );
@@ -4392,7 +4415,7 @@ fd_sched_block_start_writes( fd_sched_t * sched, ulong bank_idx, fd_acct_addr_t 
   /* We expect this to run during BLOCK_START processing, before any
      real transaction of the block is dispatched. */
   FD_TEST( block->block_start_signaled && !block->block_start_done );
-  FD_TEST( !block->txn_exec_in_flight_cnt && !block->txn_exec_done_cnt );
+  FD_TEST( !block->txn_exec_in_flight_cnt && !block->txn_exec_chain_extra_cnt && !block->txn_exec_done_cnt );
   /* Exceeding the start-of-block writable account budget is a bug, not
      an invalid block. */
   if( FD_UNLIKELY( cnt>FD_SCHED_LTHASH_START_WRITES_MAX ) ) FD_LOG_CRIT(( "start-of-block processing wrote %lu accounts, over the budget of %lu, block %lu:%lu", cnt, FD_SCHED_LTHASH_START_WRITES_MAX, block->slot, bank_idx ));
@@ -4542,6 +4565,7 @@ add_block( fd_sched_t * sched,
 
   block->txn_parsed_cnt              = 0U;
   block->txn_exec_in_flight_cnt      = 0U;
+  block->txn_exec_chain_extra_cnt    = 0U;
   block->txn_exec_done_cnt           = 0U;
   block->txn_sigverify_in_flight_cnt = 0U;
   block->txn_sigverify_done_cnt      = 0U;
