@@ -1927,6 +1927,7 @@ main( int     argc,
   int          paths      = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
   int          lt_memo    = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
   int          lt_trees   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
+  int          lt_early   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-early",   NULL, 0        ); /* 1: idle tiles hash accounts before the end of their block */
   int          signers    = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
   int          cached     = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox    = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
@@ -2025,9 +2026,10 @@ main( int     argc,
   if( verify_mode ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.verify", 1 ) );
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
   if( !lt_trees ) FD_TEST( !fd_pod_remove( topo->props, "lthash_trees" ) );
+  if( lt_early ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.lthash_early", 1 ) );
   if( !signers ) FD_TEST( !fd_pod_remove( topo->props, "signer_cache" ) );
 #else
-  (void)lt_memo; (void)lt_trees; (void)signers;
+  (void)lt_memo; (void)lt_trees; (void)lt_early; (void)signers;
 #endif
   identity_write();
   initialize_accdb_fd            ( config );
@@ -2335,9 +2337,10 @@ main( int     argc,
                   tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAINED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_TXN_CHAIN_MISSED_OFF ) ));
   FD_LOG_NOTICE(( "parsing: %lu slices, %lu cut short because an execution tile had reported something",
                   tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_PARSE_SLICED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_PARSE_YIELDED_OFF ) ));
-  FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered",
+  FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered; %lu hashed early, %lu of them taken back",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF )>>20,
-                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ) ));
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ),
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_UNDONE_OFF ) ));
 #endif
   FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
                   (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));

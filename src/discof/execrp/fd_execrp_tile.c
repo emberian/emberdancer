@@ -64,6 +64,7 @@ struct fd_execrp_tile {
   fd_lthash_memo_t *       lthash_memo;  /* NULL if the topology has none */
   fd_lthash_tree_cache_t * lthash_trees; /* same */
   fd_lthash_adder_t        lthash_adder[1]; /* empty between tasks */
+  long                     fold_next;       /* do not look for accounts to hash early before this tick */
 
   /* Capture context for debugging runtime execution. */
   fd_capture_ctx_t *    capture_ctx;
@@ -112,6 +113,7 @@ struct fd_execrp_tile {
     ulong lthash_hashed_cnt;
     ulong lthash_hashed_bytes;
     ulong lthash_remembered_cnt;
+    ulong lthash_early_cnt;
 
     ulong sigverify_cnt;
     ulong poh_hash_cnt;
@@ -219,6 +221,8 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_HASHED,     ctx->metrics.lthash_hashed_cnt     );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_HASHED_BYTES,       ctx->metrics.lthash_hashed_bytes   );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_REMEMBERED, ctx->metrics.lthash_remembered_cnt );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY,      ctx->metrics.lthash_early_cnt      );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY_UNDONE, fd_wavestate_metrics( ctx->accdb )->fold_undone );
   FD_MCNT_SET( EXECRP, BANK_SWITCHED, runtime->metrics.bank_switch_cnt );
 
   fd_txncache_join_metrics_t const * txncache = fd_txncache_join_metrics( ctx->txncache );
@@ -582,7 +586,8 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
       fd_wavestate_dirty_t const * d   = &dl[ chg[ c ] ];
       fd_wavestate_rec_t const *   rec = fd_wavestate_rec( ws, d->rec );
       if( FD_UNLIKELY( !d->base_lamports ) ) continue;
-      if( FD_LIKELY( d->base_data_len<=LTHASH_SMALL_MAX && ( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
+      /* A baseline that has moved is not in the parent fork any more */
+      if( FD_LIKELY( ( d->base_data_len<=LTHASH_SMALL_MAX || d->folded ) && ( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
         uchar const * data = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL;
         fd_lthash_adder_push_solana_account( ctx->lthash_adder, sub_sum, rec->key, data, d->base_data_len, d->base_lamports, d->base_executable, d->base_owner );
         ctx->metrics.lthash_hashed_cnt++;
@@ -628,6 +633,43 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
   *sum = *add_sum;
 }
 
+/* An account that nobody has written for this long is hashed before the
+   end of the block, about 25 us.  A tile that finds none looks again
+   after FOLD_IDLE_TICKS, so as not to take the records' cache lines
+   from the tiles that write them all the time. */
+#define FOLD_QUIET_TICKS (100000L)
+#define FOLD_IDLE_TICKS  ( 40000L)
+
+/* lthash_fold_poll hashes a few accounts that the block has changed,
+   while it still executes, see fd_wavestate_fold_take.  A batch is at
+   most 16 small accounts or 32 KiB, which takes some 6 us.  Returns 1
+   if it did something. */
+
+static int
+lthash_fold_poll( fd_execrp_tile_t * ctx ) {
+  long now = fd_tickcount();
+  if( FD_LIKELY( now<ctx->fold_next ) ) return 0;
+  fd_wavestate_fold_t fold[ FD_WAVESTATE_FOLD_MAX ];
+  int                 sign = 0;
+  ulong               cnt  = fd_wavestate_fold_take( ctx->accdb, now, FOLD_QUIET_TICKS, fold, &sign );
+  if( FD_LIKELY( !cnt ) ) {
+    ctx->fold_next = now+FOLD_IDLE_TICKS;
+    return 0;
+  }
+  fd_lthash_value_t sum[ 1 ];
+  fd_lthash_zero( sum );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_wavestate_fold_t const * f = &fold[ i ];
+    fd_lthash_adder_push_solana_account( ctx->lthash_adder, sum, f->key, f->data, f->data_len, f->lamports, (uchar)!!f->executable, f->owner );
+    ctx->metrics.lthash_hashed_bytes += f->data_len;
+  }
+  fd_lthash_adder_flush( ctx->lthash_adder, sum );
+  fd_wavestate_fold_put( ctx->accdb, fold, cnt, sign, sum );
+  ctx->metrics.lthash_hashed_cnt += cnt;
+  ctx->metrics.lthash_early_cnt  += cnt;
+  return 1;
+}
+
 static inline void
 after_credit( fd_execrp_tile_t *  ctx,
               fd_stem_context_t * stem,
@@ -642,6 +684,7 @@ after_credit( fd_execrp_tile_t *  ctx,
   if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
   else if( FD_LIKELY( ctx->ws && fd_wavestate_work( ctx->accdb ) ) ) *charge_busy = 1;
   else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
+  else if( FD_LIKELY( ctx->ws && lthash_fold_poll( ctx ) ) ) *charge_busy = 1;
   fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
 }
 
@@ -888,6 +931,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong lthash_memo_obj_id = fd_pod_query_ulong( topo->props, "lthash_memo", ULONG_MAX );
   ctx->lthash_memo = NULL;
   FD_TEST( fd_lthash_adder_new( ctx->lthash_adder ) );
+  ctx->fold_next = 0L;
   if( FD_LIKELY( lthash_memo_obj_id!=ULONG_MAX ) ) FD_TEST( (ctx->lthash_memo = fd_lthash_memo_join( fd_topo_obj_laddr( topo, lthash_memo_obj_id ) )) );
 
   ulong lthash_trees_obj_id = fd_pod_query_ulong( topo->props, "lthash_trees", ULONG_MAX );

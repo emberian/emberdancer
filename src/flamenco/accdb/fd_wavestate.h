@@ -32,13 +32,26 @@
         its baseline cache line) is captured in ws->dirty[].  At block
         end, parallel tiles hash only records whose end-of-block state
         differs from their pre-block baseline and adopt each modified
-        record's final cache line into fd_accdb once. */
+        record's final cache line into fd_accdb once.
+
+     4. Early folding: tiles with nothing else to do hash dirty records
+        while the block still executes (fd_wavestate_fold_take).  Every
+        hash goes into the tile's own partial sum, and the entry's
+        baseline moves to the state that the sums now account for:
+
+          delta = [hash(state)-hash(baseline)] + sum of the tiles
+
+        holds after each step.  So the end of the block needs no notion
+        of what was hashed early.  A record that has not changed since
+        equals its baseline and is skipped, and one that was written
+        again is corrected by the ordinary delta. */
 
 #include "fd_accdb_base.h"
 #include "fd_accdb_shmem.h"
 #include "fd_accdb.h"
 #include "../fd_flamenco_base.h"
 #include "../../ballet/txn/fd_txn.h"
+#include "../../ballet/lthash/fd_lthash.h"
 
 #define FD_WAVESTATE_ALIGN (128UL)
 #define FD_WAVESTATE_MAGIC (0xf17eda2ce7a7e501UL)
@@ -190,9 +203,15 @@ struct __attribute__((aligned(64))) fd_wavestate_dirty {
   uint  base_line;       /* pinned pre-block cache line (owns 1 pin_cnt), or NOLINE */
   uchar base_executable;
   uchar settled;         /* 1 once base_line pin has been released */
-  uchar _pad[ 2 ];
+  uchar folded;          /* 1 once the baseline is not the parent fork's version any more, see fd_wavestate_fold_take */
+  uchar fold_cnt;        /* how often the current state was hashed early */
   ulong base_lamports;
   uchar base_owner[ 32 ];
+
+  /* When a tile first saw the record at its present version.  Only a
+     hint, written without the record's lock. */
+  uint  seen_ver;
+  uint  seen_tick;
 };
 typedef struct fd_wavestate_dirty fd_wavestate_dirty_t;
 
@@ -232,6 +251,7 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong dirty_off;
   ulong stamp_off;
   ulong schema_off;
+  ulong fold_off;
 
   /* Replay-tile controlled active fork/era/step and block horizon */
   ulong cur __attribute__((aligned(128))); /* fd_wavestate_cur_t */
@@ -261,13 +281,44 @@ struct __attribute__((aligned(128))) fd_wavestate {
     ulong val;
     ulong dirtied;
     ulong stored;
+    ulong folding; /* non-zero from a fd_wavestate_fold_take that found something to its put */
   } going[ FD_WAVESTATE_JOIN_MAX ];
+
+  /* Early folding: the fd_wavestate_cur_t it is open for, 0 if closed,
+     and where the next look at ws->dirty[] starts */
+  ulong fold_cur __attribute__((aligned(64)));
+  ulong fold_at  __attribute__((aligned(64)));
 
   /* Non-zero: commits flush immediately to fd_accdb (e.g. in-band blocks
      or post-settle end-of-block rewards/sysvars). */
   int write_through __attribute__((aligned(64)));
 };
 typedef struct fd_wavestate fd_wavestate_t;
+
+/* What one join has hashed early for the block step cur (a
+   fd_wavestate_cur_t).  Written by its join alone while that has
+   going[].folding set. */
+
+struct __attribute__((aligned(128))) fd_wavestate_fold_sum {
+  fd_lthash_value_t sum;
+  ulong             cur;
+};
+typedef struct fd_wavestate_fold_sum fd_wavestate_fold_sum_t;
+
+/* One account state to hash.  data stays valid until fold_put. */
+
+struct fd_wavestate_fold {
+  uchar const * key;
+  uchar const * data;
+  ulong         data_len;
+  ulong         lamports;
+  int           executable;
+  uint          line;        /* carries one pin of the caller's, or NOLINE */
+  uchar         owner[ 32 ];
+};
+typedef struct fd_wavestate_fold fd_wavestate_fold_t;
+
+#define FD_WAVESTATE_FOLD_MAX (16UL) /* the width of a batch of small hashes */
 
 struct fd_wavestate_metrics {
   ulong made;
@@ -296,6 +347,9 @@ struct fd_wavestate_metrics {
   ulong guard_hit;       /* schemas answered without reading the account */
   ulong guard_eval;      /* schemas evaluated */
   ulong guard_stamped;   /* and stamped */
+  ulong fold_sub;
+  ulong fold_add;
+  ulong fold_undone; /* of fold_sub, those that take back a fold_add */
 };
 typedef struct fd_wavestate_metrics fd_wavestate_metrics_t;
 
@@ -340,6 +394,11 @@ static inline fd_wavestate_stamp_t *
 fd_wavestate_stamp( fd_wavestate_t * ws,
                     uint             r ) {
   return (fd_wavestate_stamp_t *)( (ulong)ws + ws->stamp_off ) + r;
+}
+
+static inline fd_wavestate_fold_sum_t *
+fd_wavestate_fold_sum( fd_wavestate_t * ws ) {
+  return (fd_wavestate_fold_sum_t *)( (ulong)ws + ws->fold_off );
 }
 
 static inline uint *
@@ -595,6 +654,57 @@ void
 fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
                                 fd_accdb_fork_id_t           fork_id,
                                 fd_wavestate_dirty_t const * d );
+
+/* Hashing dirty records before the end of the block.
+
+   fd_wavestate_fold_open allows it for the active fork.  Only the tile
+   that calls fd_wavestate_follow may open and close.  To be opened only
+   for a block whose delta comes from ws->dirty[].
+
+   fd_wavestate_fold_take hands out up to FD_WAVESTATE_FOLD_MAX account
+   states and returns their number.  All of a call have one sign, in
+   *out_sign:
+
+     -1: baselines of records that have changed since.  These have to be
+         taken out of the block's hash whatever comes next.  The entry's
+         baseline is "no account" from here on.
+     +1: states of records that nobody has written for quiet ticks,
+         twice as long after every time that this turned out too early.
+         The state is the entry's baseline from here on.
+
+   A state is handed out to one caller.  If the return value is not zero
+   the caller has to pass the sum of the hashes to fd_wavestate_fold_put
+   before it calls anything else here, and soon: closing waits for it.
+   Records whose bytes are not in a pinned line (above
+   FD_WAVESTATE_STORE_MAX) are left to the end of the block.
+
+   fd_wavestate_fold_close ends it, waits for the callers of take that
+   have not put yet, and if delta is not NULL sets it to the sum of what
+   all joins have hashed for the active fork.  Returns 1 if any of them
+   has.  After this ws->dirty[] is at rest.  follow and settle
+   close as well, and drop the sums. */
+
+void
+fd_wavestate_fold_open( fd_accdb_t *       accdb,
+                        fd_accdb_fork_id_t fork_id );
+
+ulong
+fd_wavestate_fold_take( fd_accdb_t *        accdb,
+                        long                now,
+                        long                quiet,
+                        fd_wavestate_fold_t out[ static FD_WAVESTATE_FOLD_MAX ],
+                        int *               out_sign );
+
+void
+fd_wavestate_fold_put( fd_accdb_t *                accdb,
+                       fd_wavestate_fold_t const * fold,
+                       ulong                       cnt,
+                       int                         sign,
+                       fd_lthash_value_t const *   sum );
+
+int
+fd_wavestate_fold_close( fd_accdb_t *        accdb,
+                         fd_lthash_value_t * delta );
 
 /* fd_wavestate_line_data returns the data bytes of pinned line cidx
    (NULL when cidx==FD_WAVESTATE_REC_NOLINE). */

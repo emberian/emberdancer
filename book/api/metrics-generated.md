@@ -1438,6 +1438,8 @@
 | <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;hashed</span> | counter | Accounts of out-of-band lthash batches that were hashed |
 | <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;hashed_&#8203;bytes</span> | counter | Data bytes of the accounts of out-of-band lthash batches that were hashed |
 | <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;remembered</span> | counter | Accounts of out-of-band lthash batches whose hash was known from an earlier batch |
+| <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;early</span> | counter | Of the accounts hashed out of band, those that an idle tile hashed while their block still executed |
+| <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;early_&#8203;undone</span> | counter | Accounts hashed early and then written again, so that the early hash was taken back |
 | <span class="metrics-name">execrp_&#8203;bank_&#8203;switched</span> | counter | Cache invalidations due to transaction execution from a different block |
 | <span class="metrics-name">execrp_&#8203;early_&#8203;run_&#8203;completed</span><br/>{early_&#8203;run_&#8203;result="<span class="metrics-enum">kept</span>"} | counter | Runs of transactions before their turn, by what became of them (A result was kept for the turn) |
 | <span class="metrics-name">execrp_&#8203;early_&#8203;run_&#8203;completed</span><br/>{early_&#8203;run_&#8203;result="<span class="metrics-enum">late</span>"} | counter | Runs of transactions before their turn, by what became of them (The turn came before the run was over) |

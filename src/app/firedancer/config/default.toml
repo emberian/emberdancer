@@ -2558,3 +2558,10 @@ telemetry = true
         # Needs about 100 MiB of memory plus 32 MiB for each execution
         # tile.
         early_runs = "off"
+
+        # Idle execution tiles hash the accounts that a block has
+        # changed while it still executes, instead of all at its end.
+        # The bank hash is the same.  An account that is written again
+        # afterwards is hashed again, so this is more work in total for
+        # less of it at the end of the block.
+        early_account_hashes = false

@@ -891,6 +891,7 @@ replay_block_start( fd_replay_tile_t * ctx,
     fd_sched_block_start_writes( ctx->sched, bank_idx, fd_type_pun_const( ctx->lthash_rec->keys ), ctx->lthash_rec->cnt );
     bank->lthash_rec  = NULL;
     bank->lthash_mode = FD_BANK_LTHASH_MODE_OOB_SKIP;
+    if( FD_LIKELY( ctx->ws && ctx->lthash_early ) ) fd_wavestate_fold_open( ctx->accdb, bank->accdb_fork_id );
   }
 
   ulong max_tick_height;
@@ -3482,6 +3483,13 @@ try_replay( fd_replay_tile_t *  ctx,
       if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close_block_end( ctx->early, bank->idx );
       if( FD_LIKELY( ctx->ws && fd_wavestate_cur( ctx->ws ).fork==bank->accdb_fork_id.val ) ) {
         if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE && bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_SKIP ) ) {
+          /* What the tiles have hashed early.  The rest is the delta
+             from the baselines they have left in the dirty list. */
+          fd_lthash_value_t early_sum[ 1 ];
+          if( FD_LIKELY( fd_wavestate_fold_close( ctx->accdb, early_sum ) ) ) {
+            fd_lthash_add( fd_bank_lthash_locking_modify( bank ), early_sum );
+            fd_bank_lthash_end_locking_modify( bank );
+          }
           ulong dirty_cnt = fd_wavestate_dirty_cnt( ctx->ws );
           FD_TEST( dirty_cnt!=ULONG_MAX );
           if( FD_LIKELY( dirty_cnt ) ) {
@@ -5244,7 +5252,8 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );
   FD_TEST( fd_rng_secure( &ctx->runtime_stack_seed,   sizeof(ulong) )         );
 
-  ctx->ws       = NULL;
+  ctx->ws           = NULL;
+  ctx->lthash_early = fd_pod_query_int( topo->props, "emberdancer.lthash_early", 0 );
   ctx->ws_stage = NULL;
   ulong ws_obj_id = fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX );
   if( FD_LIKELY( ws_obj_id!=ULONG_MAX ) ) {

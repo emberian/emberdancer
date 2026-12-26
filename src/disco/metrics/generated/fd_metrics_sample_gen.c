@@ -3766,7 +3766,7 @@ static fd_metrics_sample_field_t const fields_ipecho[ 55 ] = {
   { FD_METRICS_GAUGE_IPECHO_PORT_CHECK_TCP_IN_FLIGHT_OFF, 31U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_execrp[ 360 ] = {
+static fd_metrics_sample_field_t const fields_execrp[ 362 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -3867,6 +3867,8 @@ static fd_metrics_sample_field_t const fields_execrp[ 360 ] = {
   { FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF, 74U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF, 75U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF, 76U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_OFF, 93U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_UNDONE_OFF, 94U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_BANK_SWITCHED_OFF, 64U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_EARLY_RUN_COMPLETED_OFF, 83U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
   { FD_METRICS_COUNTER_EXECRP_EARLY_RUN_COMPLETED_KEPT_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -5334,7 +5336,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "waker", 50U, fields_waker, 40UL, 536UL },
   { "mwaitx", 51U, fields_mwaitx, 44UL, 564UL },
   { "ipecho", 52U, fields_ipecho, 55UL, 674UL },
-  { "execrp", 53U, fields_execrp, 360UL, 3734UL },
+  { "execrp", 53U, fields_execrp, 362UL, 3758UL },
   { "votor", 54U, fields_votor, 353UL, 3671UL },
   { "gui", 55U, fields_gui, 410UL, 4528UL },
   { "event", 56U, fields_event, 54UL, 699UL },

@@ -2472,6 +2472,7 @@ ws_flush_all( fd_accdb_t *       accdb,
 static void
 ws_leave( fd_accdb_t * accdb ) {
   fd_wavestate_t *   ws  = accdb->ws;
+  fd_wavestate_fold_close( accdb, NULL );
   fd_wavestate_cur_t cur = fd_wavestate_cur( ws );
   fd_wavestate_cur_t old = cur;
   cur.era++;
@@ -4276,6 +4277,9 @@ ws_dirty_record( fd_accdb_t *         accdb,
   d->base_data_len   = rec->lamports ? rec->data_len : 0U;
   d->base_executable = rec->lamports ? (uchar)!!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ) : 0;
   d->settled         = 0;
+  d->folded          = 0;
+  d->fold_cnt        = 0;
+  d->seen_ver        = 0U;
   if( rec->lamports ) fd_memcpy( d->base_owner, rec->owner, 32UL );
   else                memset   ( d->base_owner, 0,          32UL );
   if( d->base_data_len && rec->line!=FD_WAVESTATE_REC_NOLINE && ws_pin_add( accdb, rec->line ) ) {
@@ -4309,6 +4313,9 @@ ws_dirty_record_from_acc( fd_accdb_t *         accdb,
   d->base_data_len   = a->prior_lamports ? (uint)a->prior_data_len : 0U;
   d->base_executable = a->prior_lamports ? (uchar)!!a->prior_executable : 0;
   d->settled         = 0;
+  d->folded          = 0;
+  d->fold_cnt        = 0;
+  d->seen_ver        = 0U;
   if( a->prior_lamports ) fd_memcpy( d->base_owner, a->prior_owner, 32UL );
   else                    memset   ( d->base_owner, 0,              32UL );
   if( d->base_data_len && d->base_data_len<=FD_WAVESTATE_STORE_MAX &&
@@ -6671,6 +6678,7 @@ fd_wavestate_follow( fd_accdb_t *       accdb,
                      fd_accdb_fork_id_t parent_id ) {
   fd_wavestate_t * ws = accdb->ws;
   if( FD_UNLIKELY( !ws ) ) return;
+  fd_wavestate_fold_close( accdb, NULL );
 
   fd_wavestate_cur_t old = fd_wavestate_cur( ws );
   if( FD_LIKELY( fork_id.val!=USHORT_MAX &&
@@ -7417,6 +7425,7 @@ fd_wavestate_settle( fd_accdb_t *       accdb,
   if( FD_UNLIKELY( !ws ) ) return;
   fd_wavestate_cur_t cur = fd_wavestate_cur( ws );
   if( FD_UNLIKELY( cur.fork!=fork_id.val ) ) return;
+  fd_wavestate_fold_close( accdb, NULL );
   FD_VOLATILE( ws->write_through ) = 1;
   ulong flushed = ws_flush_all( accdb, cur );
   accdb->ws_metrics->store_late += flushed;
@@ -7465,6 +7474,220 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
   }
   if( !ws_was_open ) ws_exit( accdb );
   if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
+}
+
+/* Entries looked at in one call of fd_wavestate_fold_take, and the most
+   data that it hands out (a tile hashes about 4 bytes per ns) */
+#define FOLD_LOOK_MAX (64UL)
+#define FOLD_DATA_MAX (32768UL)
+
+void
+fd_wavestate_fold_open( fd_accdb_t *       accdb,
+                        fd_accdb_fork_id_t fork_id ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return;
+  fd_wavestate_cur_t cur = fd_wavestate_cur( ws );
+  if( FD_UNLIKELY( cur.fork!=fork_id.val ) ) return;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( ws->fold_cur ) = cur.u;
+}
+
+/* fold_roll moves the baseline of entry k one step (see
+   fd_wavestate_fold_take) if that is still of the given sign, and
+   describes the state to hash in out.  Returns 0 if there is nothing to
+   do or somebody else has the record. */
+
+static int
+fold_roll( fd_accdb_t *          accdb,
+           ulong                 k,
+           int                   sign,
+           fd_wavestate_cur_t    cur,
+           ulong                 data_max,
+           fd_wavestate_fold_t * out ) {
+  fd_wavestate_t *       ws = accdb->ws;
+  fd_wavestate_dirty_t * d  = &fd_wavestate_dirty( ws )[ k ];
+  uint                   r  = FD_VOLATILE_CONST( d->rec );
+  if( FD_UNLIKELY( r>=ws->rec_max ) ) return 0;
+  fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
+  ulong v = FD_VOLATILE_CONST( rec->ver );
+  if( FD_UNLIKELY( v & FD_WAVESTATE_VER_LOCK ) ) return 0;
+  if( FD_UNLIKELY( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_LOCK )!=v ) ) return 0;
+  v |= FD_WAVESTATE_VER_LOCK;
+
+  /* An entry belongs to its record from the moment that the record
+     points back at it.  Before that somebody may be filling it in. */
+  int ok = 0;
+  if( FD_UNLIKELY( rec->era!=cur.era || rec->dirty_step!=cur.step || rec->dirty_idx!=(uint)k || d->rec!=r || d->settled ) ) goto done;
+
+  if( sign<0 ) {
+    if( FD_UNLIKELY( !d->base_lamports || d->base_data_len>data_max ) ) goto done;
+    if( FD_UNLIKELY( d->base_data_len && d->base_line==FD_WAVESTATE_REC_NOLINE ) ) goto done;
+    if( FD_UNLIKELY( fd_wavestate_dirty_entry_is_unchanged( accdb, d ) ) ) goto done;
+    out->lamports   = d->base_lamports;
+    out->data_len   = d->base_data_len;
+    out->executable = d->base_executable;
+    out->line       = d->base_line; /* and its pin */
+    fd_memcpy( out->owner, d->base_owner, 32UL );
+    if( FD_UNLIKELY( d->folded ) ) accdb->ws_metrics->fold_undone++;
+    d->base_lamports   = 0UL;
+    d->base_data_len   = 0U;
+    d->base_executable = 0;
+    d->base_line       = FD_WAVESTATE_REC_NOLINE;
+    memset( d->base_owner, 0, 32UL );
+  } else {
+    if( FD_UNLIKELY( d->base_lamports || !rec->lamports || rec->data_len>data_max ) ) goto done;
+    uint line = FD_WAVESTATE_REC_NOLINE;
+    if( FD_LIKELY( rec->data_len ) ) {
+      line = rec->line;
+      if( FD_UNLIKELY( line==FD_WAVESTATE_REC_NOLINE ) ) goto done;
+      if( FD_UNLIKELY( !ws_pin_add( accdb, line ) ) ) goto done;                                    /* the entry's */
+      if( FD_UNLIKELY( !ws_pin_add( accdb, line ) ) ) { ws_pin_sub( accdb, line ); goto done; } /* the caller's */
+    }
+    d->base_lamports   = rec->lamports;
+    d->base_data_len   = rec->data_len;
+    d->base_executable = (uchar)!!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE );
+    d->base_line       = line;
+    fd_memcpy( d->base_owner, rec->owner, 32UL );
+    d->fold_cnt        = (uchar)fd_uint_min( d->fold_cnt+1U, 255U );
+    out->lamports   = d->base_lamports;
+    out->data_len   = d->base_data_len;
+    out->executable = d->base_executable;
+    out->line       = line;
+    fd_memcpy( out->owner, d->base_owner, 32UL );
+  }
+  d->folded = 1;
+  out->key  = rec->key;
+  out->data = out->data_len ? (uchar const *)( line_at( accdb, out->line )+1UL ) : NULL;
+  ok = 1;
+
+done:
+  ws_unlock_keep_ver( rec, v );
+  return ok;
+}
+
+ulong
+fd_wavestate_fold_take( fd_accdb_t *        accdb,
+                        long                now,
+                        long                quiet,
+                        fd_wavestate_fold_t out[ static FD_WAVESTATE_FOLD_MAX ],
+                        int *               out_sign ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return 0UL;
+  fd_wavestate_cur_t cur = { .u = FD_VOLATILE_CONST( ws->fold_cur ) };
+  if( FD_LIKELY( !cur.u ) ) return 0UL;
+  ulong dirty_cnt = fd_ulong_min( FD_VOLATILE_CONST( ws->dirty_cnt ), FD_WAVESTATE_DIRTY_MAX );
+  if( FD_UNLIKELY( !dirty_cnt ) ) return 0UL;
+
+  ulong * folding = &ws->going[ accdb->join_idx ].folding;
+  FD_VOLATILE( *folding ) = 1UL;
+  FD_HW_MFENCE(); /* StoreLoad: folding before we see that it is still open */
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( ws->fold_cur )!=cur.u ) ) {
+    FD_VOLATILE( *folding ) = 0UL;
+    return 0UL;
+  }
+
+  /* Look without locks, and collect what each sign could take */
+  fd_wavestate_dirty_t * dl     = fd_wavestate_dirty( ws );
+  ulong                  look   = fd_ulong_min( dirty_cnt, FOLD_LOOK_MAX );
+  ulong                  at     = FD_ATOMIC_FETCH_AND_ADD( &ws->fold_at, look );
+  uint                   tick   = (uint)( (ulong)now>>10 );
+  uint                   sub[ FOLD_LOOK_MAX ]; ulong sub_cnt = 0UL;
+  uint                   add[ FOLD_LOOK_MAX ]; ulong add_cnt = 0UL;
+  for( ulong i=0UL; i<look; i++ ) {
+    ulong                  k = ( at+i )%dirty_cnt;
+    fd_wavestate_dirty_t * d = &dl[ k ];
+    uint                   r = FD_VOLATILE_CONST( d->rec );
+    if( FD_UNLIKELY( r>=ws->rec_max ) ) continue;
+    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
+    ulong ver = FD_VOLATILE_CONST( rec->ver );
+    if( FD_UNLIKELY( ver & FD_WAVESTATE_VER_LOCK ) ) continue;
+    ulong base_lamports = FD_VOLATILE_CONST( d->base_lamports );
+    if( base_lamports ) {
+      uint base_line = FD_VOLATILE_CONST( d->base_line );
+      if( FD_UNLIKELY( base_line==FD_WAVESTATE_REC_NOLINE && FD_VOLATILE_CONST( d->base_data_len ) ) ) continue; /* large */
+      if( FD_LIKELY( base_lamports==FD_VOLATILE_CONST( rec->lamports ) && base_line==FD_VOLATILE_CONST( rec->line ) ) ) continue;
+      sub[ sub_cnt++ ] = (uint)k;
+      continue;
+    }
+    if( FD_UNLIKELY( !FD_VOLATILE_CONST( rec->lamports ) ) ) continue;
+    uint low = (uint)( ver>>2 ) | 1U<<31;
+    if( FD_VOLATILE_CONST( d->seen_ver )!=low ) {
+      FD_VOLATILE( d->seen_tick ) = tick;
+      FD_VOLATILE( d->seen_ver  ) = low;
+      continue;
+    }
+    ulong wait = ( (ulong)quiet>>10 )<<fd_uint_min( FD_VOLATILE_CONST( d->fold_cnt ), 16U );
+    if( FD_LIKELY( (ulong)( tick-FD_VOLATILE_CONST( d->seen_tick ) )<wait ) ) continue;
+    add[ add_cnt++ ] = (uint)k;
+  }
+
+  ulong cnt  = 0UL;
+  ulong left = FOLD_DATA_MAX;
+  int   sign = 0;
+  for( ulong pass=0UL; pass<2UL && !cnt; pass++ ) {
+    uint const * todo     = pass ? add     : sub;
+    ulong        todo_cnt = pass ? add_cnt : sub_cnt;
+    sign = pass ? 1 : -1;
+    for( ulong i=0UL; i<todo_cnt && cnt<FD_WAVESTATE_FOLD_MAX; i++ ) {
+      if( FD_UNLIKELY( !fold_roll( accdb, todo[ i ], sign, cur, left, &out[ cnt ] ) ) ) continue;
+      left -= out[ cnt++ ].data_len;
+    }
+  }
+  if( FD_UNLIKELY( !cnt ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *folding ) = 0UL;
+    return 0UL;
+  }
+  if( sign<0 ) accdb->ws_metrics->fold_sub += cnt;
+  else         accdb->ws_metrics->fold_add += cnt;
+  *out_sign = sign;
+  return cnt;
+}
+
+void
+fd_wavestate_fold_put( fd_accdb_t *                accdb,
+                       fd_wavestate_fold_t const * fold,
+                       ulong                       cnt,
+                       int                         sign,
+                       fd_lthash_value_t const *   sum ) {
+  fd_wavestate_t *          ws  = accdb->ws;
+  fd_wavestate_fold_sum_t * own = &fd_wavestate_fold_sum( ws )[ accdb->join_idx ];
+
+  /* The fork cannot change before folding is 0 again */
+  ulong cur = FD_VOLATILE_CONST( ws->cur );
+  if( FD_UNLIKELY( own->cur!=cur ) ) {
+    fd_lthash_zero( &own->sum );
+    own->cur = cur;
+  }
+  if( sign<0 ) fd_lthash_sub( &own->sum, sum );
+  else         fd_lthash_add( &own->sum, sum );
+  for( ulong i=0UL; i<cnt; i++ ) ws_pin_sub( accdb, fold[ i ].line );
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( ws->going[ accdb->join_idx ].folding ) = 0UL;
+  if( FD_UNLIKELY( accdb->orphan_cnt && !accdb->hazard_cnt ) ) orphans_free( accdb );
+}
+
+int
+fd_wavestate_fold_close( fd_accdb_t *        accdb,
+                         fd_lthash_value_t * delta ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return 0;
+  ulong cur = FD_VOLATILE_CONST( ws->fold_cur );
+  if( FD_LIKELY( !cur ) ) return 0; /* nobody is folding */
+  FD_VOLATILE( ws->fold_cur ) = 0UL;
+  FD_HW_MFENCE(); /* StoreLoad: closed before we look who is folding */
+  fd_wavestate_fold_sum_t * all        = fd_wavestate_fold_sum( ws );
+  ulong                     joiner_cnt = fd_ulong_min( FD_VOLATILE_CONST( accdb->shmem->joiner_cnt ), FD_WAVESTATE_JOIN_MAX );
+  int                       any        = 0;
+  if( delta ) fd_lthash_zero( delta );
+  for( ulong j=0UL; j<joiner_cnt; j++ ) {
+    SPIN_UNTIL( !FD_VOLATILE_CONST( ws->going[ j ].folding ), "wavestate_fold:wait" );
+    FD_COMPILER_MFENCE();
+    if( FD_LIKELY( !delta || all[ j ].cur!=cur ) ) continue;
+    fd_lthash_add( delta, &all[ j ].sum );
+    any = 1;
+  }
+  return any;
 }
 
 uchar const *

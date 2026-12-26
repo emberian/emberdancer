@@ -4,20 +4,20 @@
     "description": "Metrics of one execrp tile instance, one row per sweep",
     "local": true,
     "fields": {
-        "sample_id":                     { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
-        "sample_reason":                 { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
-        "sample_slot":                   { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
-        "sample_snapct_state":           { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
-        "sample_caught_up":              { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
-        "sample_tile_cnt":               { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
-        "kind_id":                       { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
-        "pid":                           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
-        "tid":                           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
-        "last_cpu_index":                { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
-        "context_switch_involuntary":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
-        "context_switch_voluntary":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
-        "page_fault_major":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
-        "page_fault_minor":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
+        "sample_id":                       { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
+        "sample_reason":                   { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
+        "sample_slot":                     { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
+        "sample_snapct_state":             { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
+        "sample_caught_up":                { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
+        "sample_tile_cnt":                 { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
+        "kind_id":                         { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
+        "pid":                             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
+        "tid":                             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
+        "last_cpu_index":                  { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
+        "context_switch_involuntary":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
+        "context_switch_voluntary":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
+        "page_fault_major":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
+        "page_fault_minor":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
         "state": {
             "type": "LowCardinality(String)",
             "description": "Tile lifecycle state: 0=booting, 1=running, 2=shutdown",
@@ -27,9 +27,9 @@
                 "shutdown": { "description": "Shutdown" }
             }
         },
-        "heartbeat_time":                { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
-        "is_backpressured":              { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
-        "backpressure":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
+        "heartbeat_time":                  { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
+        "is_backpressured":                { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
+        "backpressure":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
         "regime_duration_nanos": {
             "type": "Tuple",
             "description": "Tile wall time, by regime; regimes are exhaustive and groups Busy, Idle, Backpressure and Housekeeping partition it",
@@ -82,10 +82,10 @@
                 "pending":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Pre-park recheck found work, did not park" }
             }
         },
-        "device_irq":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "tlb_shootdown":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "timer_irq":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "is_processing":                 { "type": "Bool",                                                           "description": "Whether the tile is processing a replay task" },
+        "device_irq":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "tlb_shootdown":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "timer_irq":                       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "is_processing":                   { "type": "Bool",                                                           "description": "Whether the tile is processing a replay task" },
         "txn_processed": {
             "type": "Tuple",
             "description": "Transactions loaded and executed, by result",
@@ -136,11 +136,11 @@
                 "v1":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Version 1 transaction format" }
             }
         },
-        "signature_checked":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Ed25519 signatures checked, including failures" },
-        "poh_hash_computed":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "PoH SHA-256 iterations computed" },
-        "instruction_executed":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Top-level instructions executed" },
-        "cpi_executed":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cross-program invocations executed" },
-        "account_lthash_skipped":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Committed writable accounts left byte-identical by their transaction, so their in-band lthash update was skipped" },
+        "signature_checked":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Ed25519 signatures checked, including failures" },
+        "poh_hash_computed":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "PoH SHA-256 iterations computed" },
+        "instruction_executed":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Top-level instructions executed" },
+        "cpi_executed":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cross-program invocations executed" },
+        "account_lthash_skipped":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Committed writable accounts left byte-identical by their transaction, so their in-band lthash update was skipped" },
         "txn_regime_duration_nanos": {
             "type": "Tuple",
             "description": "Time per transaction, by phase; a phase counts only once the next phase starts, so dropped, fees-only and no-op transactions lose their trailing phases",
@@ -168,17 +168,17 @@
                 "interpreter": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "VM interpreter execution" }
             }
         },
-        "cu_consumed":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compute units consumed by executed transactions" },
-        "progcache_looked_up":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache lookups; equals Hit + Miss + lookups of invalid program accounts" },
-        "progcache_miss":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache misses, each followed by an insert or a spill" },
-        "progcache_waited":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache lookups that waited on another tile's in-flight load of the same program" },
-        "progcache_insert_retried":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache inserts that found no free slot in their size class on the first try and retried after eviction" },
-        "progcache_inserted_bytes":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes inserted into the program cache" },
-        "progcache_spilled_bytes":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes loaded into program cache spill memory" },
-        "progcache_evicted_bytes":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes evicted from the program cache by insert eviction sweeps" },
-        "progcache_duration_nanos":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time in program cache lookups, including waits on peer loads and insert, eviction and ELF load on a miss; superset of ProgcacheLoadDurationNanos" },
-        "progcache_loaded":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program ELF loads and verifications for the program cache, including failed verifications and spill-backed loads" },
-        "progcache_load_duration_nanos": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent loading programs" },
+        "cu_consumed":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compute units consumed by executed transactions" },
+        "progcache_looked_up":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache lookups; equals Hit + Miss + lookups of invalid program accounts" },
+        "progcache_miss":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache misses, each followed by an insert or a spill" },
+        "progcache_waited":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache lookups that waited on another tile's in-flight load of the same program" },
+        "progcache_insert_retried":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program cache inserts that found no free slot in their size class on the first try and retried after eviction" },
+        "progcache_inserted_bytes":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes inserted into the program cache" },
+        "progcache_spilled_bytes":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes loaded into program cache spill memory" },
+        "progcache_evicted_bytes":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes evicted from the program cache by insert eviction sweeps" },
+        "progcache_duration_nanos":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time in program cache lookups, including waits on peer loads and insert, eviction and ELF load on a miss; superset of ProgcacheLoadDurationNanos" },
+        "progcache_loaded":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program ELF loads and verifications for the program cache, including failed verifications and spill-backed loads" },
+        "progcache_load_duration_nanos":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent loading programs" },
         "progcache_hit": {
             "type": "Tuple",
             "description": "Program cache hits, by size class",
@@ -341,18 +341,18 @@
                 "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "accdb_account_waited":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts that had to wait for another reader to finish loading them into the cache" },
-        "accdb_batch_acquired":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Batch acquire calls made by this tile" },
-        "accdb_cache_reserve_retried":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Spin retries while waiting to reserve cache lines for a transaction" },
-        "accdb_disk_read_bytes":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes read from the account database file" },
-        "accdb_disk_read":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Reads from the account database file" },
-        "accdb_disk_written_bytes":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes written to the account database file" },
-        "accdb_disk_written":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Writes to the account database file" },
-        "accdb_copied_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data bytes copied in memory between cache lines, staging buffers and callers; disk reads excluded" },
-        "bank_switched":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache invalidations due to transaction execution from a different block" },
-        "txncache_query_miss":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache queries by this tile that found a page not in memory" },
-        "txncache_insert_miss":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache inserts by this tile that found a page not in memory" },
-        "txncache_operation_stalled":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache queries and inserts by this tile that fell back to the exclusive lock, stalling every tile; pages they load are read while holding it" },
+        "accdb_account_waited":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts that had to wait for another reader to finish loading them into the cache" },
+        "accdb_batch_acquired":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Batch acquire calls made by this tile" },
+        "accdb_cache_reserve_retried":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Spin retries while waiting to reserve cache lines for a transaction" },
+        "accdb_disk_read_bytes":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes read from the account database file" },
+        "accdb_disk_read":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Reads from the account database file" },
+        "accdb_disk_written_bytes":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes written to the account database file" },
+        "accdb_disk_written":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Writes to the account database file" },
+        "accdb_copied_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data bytes copied in memory between cache lines, staging buffers and callers; disk reads excluded" },
+        "bank_switched":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache invalidations due to transaction execution from a different block" },
+        "txncache_query_miss":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache queries by this tile that found a page not in memory" },
+        "txncache_insert_miss":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache inserts by this tile that found a page not in memory" },
+        "txncache_operation_stalled":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache queries and inserts by this tile that fell back to the exclusive lock, stalling every tile; pages they load are read while holding it" },
         "txncache_query_duration_nanos": {
             "type": "Tuple",
             "description": "Duration of one transaction cache query",
@@ -477,12 +477,12 @@
                 "rewards":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Alpenglow footer vote rewards" }
             }
         },
-        "oob_lthash_account_hashed":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches that were hashed" },
-        "oob_lthash_hashed_bytes":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Data bytes of the accounts of out-of-band lthash batches that were hashed" },
-        "oob_lthash_account_remembered": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches whose hash was known from an earlier batch" },
-        "pda_remembered":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the tile's own table" },
-        "pda_shared":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the table all execution tiles share" },
-        "pda_derived":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses computed, and then remembered in both tables" },
+        "oob_lthash_account_hashed":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches that were hashed" },
+        "oob_lthash_hashed_bytes":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Data bytes of the accounts of out-of-band lthash batches that were hashed" },
+        "oob_lthash_account_remembered":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts of out-of-band lthash batches whose hash was known from an earlier batch" },
+        "pda_remembered":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the tile's own table" },
+        "pda_shared":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses found in the table all execution tiles share" },
+        "pda_derived":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Program derived addresses computed, and then remembered in both tables" },
         "accdb_cache_line_reused": {
             "type": "Tuple",
             "description": "Cache lines taken that had held a removed account version, by cache size class",
@@ -517,7 +517,7 @@
                 "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "accdb_cache_line_orphaned":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" },
+        "accdb_cache_line_orphaned":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Cache lines freed because a commit moved their account to another line" },
         "early_run_completed": {
             "type": "Tuple",
             "description": "Runs of transactions before their turn, by what became of them",
@@ -551,11 +551,11 @@
                 "taken_moved": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Committed from an early result, with the fee payer's balance moved" }
             }
         },
-        "early_run_repeated":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs that replaced a result found stale before its turn" },
-        "early_run_duration_nanos":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent running transactions before their turn" },
-        "early_check_duration_nanos":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent looking for transactions to run early and whether results still hold" },
-        "early_copied_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data copied for early runs" },
-        "early_retained_bytes":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data in the results of early runs" },
+        "early_run_repeated":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs that replaced a result found stale before its turn" },
+        "early_run_duration_nanos":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent running transactions before their turn" },
+        "early_check_duration_nanos":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time spent looking for transactions to run early and whether results still hold" },
+        "early_copied_bytes":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data copied for early runs" },
+        "early_retained_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account data in the results of early runs" },
         "early_result_retained": {
             "type": "Tuple",
             "description": "Results of early runs, by who saw the fee payer's balance",
@@ -570,7 +570,9 @@
                 "program":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Native code touched it" }
             }
         },
-        "early_payer_run_repeated":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs made twice because native code touched the fee payer's balance" },
-        "early_result_rechecked":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Results of early runs looked at again because something they read was changed" }
+        "early_payer_run_repeated":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs made twice because native code touched the fee payer's balance" },
+        "early_result_rechecked":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Results of early runs looked at again because something they read was changed" },
+        "oob_lthash_account_early":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" },
+        "oob_lthash_account_early_undone": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts hashed early and then written again, so that the early hash was taken back" }
     }
 }

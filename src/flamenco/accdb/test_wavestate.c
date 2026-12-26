@@ -3,6 +3,8 @@
 #include "fd_accdb.h"
 #include "fd_accdb_shmem.h"
 #include "fd_accdb_private.h"
+#include "../runtime/fd_hashes.h"
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../util/fd_util.h"
 
 #include <errno.h>
@@ -993,6 +995,266 @@ test_guard_stamps_race( void ) {
   FD_LOG_NOTICE(( "pass: test_guard_stamps_race (%lu asked, %lu answered by a stamp)", asked, hits ));
 }
 
+/* Hashing dirty accounts before the end of the block.  FOLD_KEY_CNT
+   accounts go through a block of random writes.  Its hash is made from
+   what was folded early and the delta of the dirty list at the end, and
+   has to be the difference of what the two forks hold. */
+
+#define FOLD_KEY_CNT (48UL)
+#define FOLD_SZ_MAX  (40000UL) /* above FD_WAVESTATE_STORE_MAX */
+
+/* fold_once is what an idle execrp tile does.  Returns the sign of what
+   was hashed, 0 if there was nothing. */
+
+static int
+fold_once( fd_accdb_t *        accdb,
+           fd_lthash_adder_t * adder,
+           long                quiet ) {
+  fd_wavestate_fold_t fold[ FD_WAVESTATE_FOLD_MAX ];
+  int   sign = 0;
+  ulong cnt  = fd_wavestate_fold_take( accdb, fd_tickcount(), quiet, fold, &sign );
+  if( !cnt ) return 0;
+  FD_TEST( cnt<=FD_WAVESTATE_FOLD_MAX && ( sign==1 || sign==-1 ) );
+  fd_lthash_value_t sum[ 1 ];
+  fd_lthash_zero( sum );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    FD_TEST( fold[ i ].lamports );
+    fd_lthash_adder_push_solana_account( adder, sum, fold[ i ].key, fold[ i ].data, fold[ i ].data_len, fold[ i ].lamports, (uchar)!!fold[ i ].executable, fold[ i ].owner );
+  }
+  fd_lthash_adder_flush( adder, sum );
+  fd_wavestate_fold_put( accdb, fold, cnt, sign, sum );
+  return sign;
+}
+
+static void
+fold_hash_db( fd_accdb_t *        accdb,
+              fd_accdb_fork_id_t  fork_id,
+              uchar const *       key,
+              fd_lthash_value_t * out ) {
+  static uchar buf[ FOLD_SZ_MAX ];
+  ulong lamports = 0UL, data_len = 0UL;
+  int   executable = 0;
+  uchar owner[ 32 ];
+  fd_lthash_zero( out );
+  if( fd_accdb_read_one_nocache( accdb, fork_id, key, &lamports, &executable, owner, buf, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_MISS || !lamports ) return;
+  fd_hashes_account_lthash_simple( key, owner, lamports, executable, buf, data_len, out );
+}
+
+/* fold_block_end closes and adds the delta of what is left.  *out_left
+   counts the entries that were not at their baseline. */
+
+static void
+fold_block_end( env_t *             e,
+                fd_accdb_fork_id_t  fork_id,
+                fd_accdb_fork_id_t  parent_id,
+                fd_lthash_value_t * delta,
+                ulong *             out_left ) {
+  fd_accdb_t *           db = e->joins[ 0 ];
+  fd_wavestate_dirty_t * dl = fd_wavestate_dirty( e->ws );
+  fd_lthash_value_t      h[ 1 ];
+  if( !fd_wavestate_fold_close( db, delta ) ) fd_lthash_zero( delta );
+  FD_TEST( !fd_wavestate_fold_close( db, h ) ); /* once */
+  ulong n = fd_wavestate_dirty_cnt( e->ws );
+  FD_TEST( n!=ULONG_MAX );
+  *out_left = 0UL;
+  for( ulong k=0UL; k<n; k++ ) {
+    fd_wavestate_dirty_t const * d   = &dl[ k ];
+    fd_wavestate_rec_t const *   rec = fd_wavestate_rec( e->ws, d->rec );
+    fd_wavestate_dirty_entry_flush( db, fork_id, d );
+    if( fd_wavestate_dirty_entry_is_unchanged( db, d ) ) continue;
+    (*out_left)++;
+    if( d->base_lamports ) {
+      if( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) {
+        fd_hashes_account_lthash_simple( rec->key, d->base_owner, d->base_lamports, d->base_executable, fd_wavestate_line_data( db, d->base_line ), d->base_data_len, h );
+      } else {
+        FD_TEST( !d->folded );
+        fold_hash_db( db, parent_id, rec->key, h );
+      }
+      fd_lthash_sub( delta, h );
+    }
+    fold_hash_db( db, fork_id, rec->key, h );
+    fd_lthash_add( delta, h );
+  }
+}
+
+static void
+fold_reference( env_t *             e,
+                fd_accdb_fork_id_t  fork_id,
+                fd_accdb_fork_id_t  parent_id,
+                fd_pubkey_t const * keys,
+                ulong               cnt,
+                fd_lthash_value_t * delta ) {
+  fd_lthash_value_t h[ 1 ];
+  fd_lthash_zero( delta );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fold_hash_db( e->joins[ 0 ], fork_id,   keys[ i ].uc, h ); fd_lthash_add( delta, h );
+    fold_hash_db( e->joins[ 0 ], parent_id, keys[ i ].uc, h ); fd_lthash_sub( delta, h );
+  }
+}
+
+static void
+test_fold_steps( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+  static fd_lthash_adder_t adder[ 1 ];
+  FD_TEST( fd_lthash_adder_new( adder ) );
+  fd_lthash_value_t delta[ 1 ], ref[ 1 ];
+  fd_pubkey_t keys[ 4 ];
+  uchar owner[ 32 ], d0[ 700 ], d1[ 700 ], d2[ 700 ];
+  make_key( owner, 1301UL );
+  for( ulong i=0UL; i<4UL; i++ ) make_key( keys[ i ].uc, 1310UL+i );
+  fill_pattern( d0, 700UL, 1UL ); fill_pattern( d1, 700UL, 2UL ); fill_pattern( d2, 700UL, 3UL );
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  for( ulong i=0UL; i<3UL; i++ ) write_acct_ab( db, f1, keys[ i ].uc, 100UL+i, owner, d0, i==1UL ? 700UL : 165UL, 0 );
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, f2, f1 );
+  for( ulong i=0UL; i<4UL; i++ ) fd_wavestate_fill( db, fd_wavestate_make( e.ws, keys[ i ].uc, m ) );
+
+  /* Closed until it is opened, and for the active fork only */
+  write_acct_ab( db, f2, keys[ 0 ].uc, 200UL, owner, d1, 165UL, 0 );
+  FD_TEST( !fold_once( db, adder, 0L ) );
+  fd_wavestate_fold_open( db, f1 );
+  FD_TEST( !fold_once( db, adder, 0L ) );
+  fd_wavestate_fold_open( db, f2 );
+
+  /* 0: changed, the baseline comes first, then the state once it was
+     seen twice */
+  FD_TEST( fold_once( db, adder, 0L )==-1 );
+  FD_TEST( !fold_once( db, adder, 0L ) );
+  FD_TEST( fold_once( db, adder, 0L )==1 );
+  FD_TEST( !fold_once( db, adder, 0L ) && !fold_once( db, adder, 0L ) );
+  FD_TEST( m->fold_sub==1UL && m->fold_add==1UL && !m->fold_undone );
+
+  /* Written again: the early hash is taken back */
+  write_acct_ab( db, f2, keys[ 0 ].uc, 201UL, owner, d2, 165UL, 0 );
+  FD_TEST( fold_once( db, adder, 0L )==-1 );
+  FD_TEST( m->fold_undone==1UL );
+
+  /* Not while it is still being written */
+  FD_TEST( !fold_once( db, adder, 1L<<40 ) && !fold_once( db, adder, 1L<<40 ) );
+
+  /* 1: above the size of a batched hash, folded, then written again.  Its
+     baseline is not the parent fork's any more. */
+  write_acct_ab( db, f2, keys[ 1 ].uc, 301UL, owner, d1, 700UL, 0 );
+  for( ulong i=0UL; i<8UL; i++ ) fold_once( db, adder, 0L );
+  write_acct_ab( db, f2, keys[ 1 ].uc, 302UL, owner, d2, 700UL, 0 );
+
+  /* 2: closed.  Only the baseline is hashed. */
+  write_acct_ab( db, f2, keys[ 2 ].uc, 0UL, owner, NULL, 0UL, 0 );
+  ulong left;
+  ulong add0 = m->fold_add;
+  fold_once( db, adder, 1L<<40 );
+  FD_TEST( m->fold_add==add0 );
+
+  /* 3: made in this block */
+  write_acct_ab( db, f2, keys[ 3 ].uc, 400UL, owner, NULL, 0UL, 0 );
+
+  fold_block_end( &e, f2, f1, delta, &left );
+  fold_reference( &e, f2, f1, keys, 4UL, ref );
+  FD_TEST( fd_lthash_eq( delta, ref ) && !fd_lthash_is_zero( ref ) );
+  FD_TEST( !fold_once( db, adder, 0L ) );
+  fd_wavestate_settle( db, f2 );
+
+  /* A block that is given up leaves nothing to the next */
+  fd_accdb_fork_id_t f3 = fd_accdb_attach_child( db, f2 );
+  fd_wavestate_follow( db, f3, f2 );
+  fd_wavestate_fold_open( db, f3 );
+  write_acct_ab( db, f3, keys[ 0 ].uc, 500UL, owner, d0, 165UL, 0 );
+  FD_TEST( fold_once( db, adder, 0L )==-1 );
+  fd_accdb_fork_id_t f4 = fd_accdb_attach_child( db, f2 );
+  fd_wavestate_follow( db, f4, f2 );
+  FD_TEST( !fold_once( db, adder, 0L ) );
+  fd_wavestate_fold_open( db, f4 );
+  write_acct_ab( db, f4, keys[ 1 ].uc, 501UL, owner, d0, 165UL, 0 );
+  for( ulong i=0UL; i<4UL; i++ ) fold_once( db, adder, 0L );
+  fold_block_end( &e, f4, f2, delta, &left );
+  FD_TEST( !left );
+  fold_reference( &e, f4, f2, keys, 4UL, ref );
+  FD_TEST( fd_lthash_eq( delta, ref ) );
+  fd_wavestate_settle( db, f4 );
+
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( FD_VOLATILE_CONST( e.ws->pin[ c ].val )<=4UL ); /* the records' own */
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_fold_steps" ));
+}
+
+typedef struct {
+  fd_accdb_t *      db;
+  int               stop;
+  fd_lthash_adder_t adder[ 1 ];
+} folder_t;
+
+static void *
+fold_thread( void * arg ) {
+  folder_t * f = arg;
+  while( !FD_VOLATILE_CONST( f->stop ) ) fold_once( f->db, f->adder, 2000L );
+  return NULL;
+}
+
+static void
+test_fold_concurrent( void ) {
+  env_t e;
+  env_init( &e, 4UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 77U, 0UL ) );
+  static ulong const sz[ 8 ] = { 0UL, 1UL, 165UL, 439UL, 440UL, 5000UL, 32768UL, FOLD_SZ_MAX };
+  static uchar buf[ FOLD_SZ_MAX ];
+  static folder_t f[ 3 ];
+  fd_pubkey_t keys[ FOLD_KEY_CNT ];
+  uchar owner[ 2 ][ 32 ];
+  make_key( owner[ 0 ], 1401UL ); make_key( owner[ 1 ], 1402UL );
+  for( ulong i=0UL; i<FOLD_KEY_CNT; i++ ) make_key( keys[ i ].uc, 1500UL+i );
+
+  pthread_t t[ 3 ];
+  for( ulong j=0UL; j<3UL; j++ ) {
+    f[ j ].db   = e.joins[ j+1UL ];
+    f[ j ].stop = 0;
+    FD_TEST( fd_lthash_adder_new( f[ j ].adder ) );
+    FD_TEST( !pthread_create( &t[ j ], NULL, fold_thread, &f[ j ] ) );
+  }
+
+  fd_accdb_fork_id_t parent = e.root;
+  ulong left_all = 0UL, dirty_all = 0UL;
+  for( ulong block=0UL; block<40UL; block++ ) {
+    fd_accdb_fork_id_t fork = fd_accdb_attach_child( db, parent );
+    fd_wavestate_follow( db, fork, parent );
+    if( block%5UL!=4UL ) fd_wavestate_fold_open( db, fork );
+    for( ulong w=0UL; w<400UL; w++ ) {
+      /* A few accounts get most of the writes */
+      ulong i   = fd_rng_uint_roll( rng, 4U ) ? fd_rng_ulong_roll( rng, 4UL ) : fd_rng_ulong_roll( rng, FOLD_KEY_CNT );
+      ulong len = sz[ ( i+( fd_rng_uint_roll( rng, 16U ) ? 0UL : 1UL ) )&7UL ];
+      ulong tag = fd_rng_ulong_roll( rng, 3UL ); /* the same state comes back */
+      ulong lam = fd_rng_uint_roll( rng, 10U ) ? 1000UL+tag : 0UL;
+      fill_pattern( buf, len, tag );
+      write_acct_ab( db, fork, keys[ i ].uc, lam, owner[ tag&1UL ], buf, lam ? len : 0UL, tag==2UL );
+      if( !fd_rng_uint_roll( rng, 8U ) ) { long until = fd_tickcount()+30000L; while( fd_tickcount()<until ) FD_SPIN_PAUSE(); }
+    }
+    fd_lthash_value_t delta[ 1 ], ref[ 1 ];
+    ulong left;
+    dirty_all += fd_wavestate_dirty_cnt( e.ws );
+    fold_block_end( &e, fork, parent, delta, &left );
+    left_all += left;
+    fold_reference( &e, fork, parent, keys, FOLD_KEY_CNT, ref );
+    FD_TEST( fd_lthash_eq( delta, ref ) );
+    fd_wavestate_settle( db, fork );
+    parent = fork;
+  }
+  ulong sub = 0UL, add = 0UL, undone = 0UL;
+  for( ulong j=0UL; j<3UL; j++ ) {
+    FD_VOLATILE( f[ j ].stop ) = 1;
+    FD_TEST( !pthread_join( t[ j ], NULL ) );
+    fd_wavestate_metrics_t const * m = fd_wavestate_metrics( e.joins[ j+1UL ] );
+    sub += m->fold_sub; add += m->fold_add; undone += m->fold_undone;
+  }
+  FD_TEST( sub && add && undone && left_all<dirty_all );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_fold_concurrent (%lu dirty, %lu left to the end, early %lu out %lu in, %lu taken back)", dirty_all, left_all, sub, add, undone ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -1002,6 +1264,8 @@ main( int argc, char ** argv ) {
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();
+  test_fold_steps();
+  test_fold_concurrent();
   test_dirty_chunks_and_read_meta_tier();
   test_cold_prefetch_and_hot_survival();
   test_guard_stamps();

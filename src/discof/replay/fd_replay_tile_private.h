@@ -252,6 +252,7 @@ struct fd_replay_tile {
 
   fd_accdb_t *    accdb;
   fd_wavestate_t * ws;
+  int              lthash_early; /* idle execrp tiles hash accounts while their block still executes */
   void *          ws_stage;
   fd_txncache_t * txncache;
   fd_store_t *    store;

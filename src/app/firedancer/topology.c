@@ -255,6 +255,7 @@ setup_topo_wavestate( fd_topo_t *         topo,
   FD_TEST( fd_pod_insertf_ulong( topo->props, block_max, "obj.%lu.block_max", obj->id ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, seed,      "obj.%lu.seed",      obj->id ) );
   FD_TEST( fd_pod_insert_ulong ( topo->props, "wavestate", obj->id ) );
+  if( config->development.emberdancer.early_account_hashes ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.lthash_early", 1 ) );
   fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   for( ulong i=0UL; i<execrp_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   return obj;
