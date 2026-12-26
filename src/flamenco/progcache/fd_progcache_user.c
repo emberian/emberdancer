@@ -2,6 +2,7 @@
 #include "fd_progcache_user.h"
 #include "fd_progcache_reclaim.h"
 #include "fd_progcache_clock.h"
+#include "../runtime/fd_bank.h"
 #include "../../util/racesan/fd_racesan_target.h"
 #include "../../disco/metrics/generated/fd_metrics_enums.h"
 
@@ -46,6 +47,7 @@ fd_progcache_join( fd_progcache_t *       cache,
   cache->metrics    = &fd_progcache_metrics_default;
   cache->scratch    = scratch;
   cache->scratch_sz = scratch_sz;
+  cache->env_slot   = ULONG_MAX;
 
   return cache;
 }
@@ -642,6 +644,32 @@ fd_progcache_unhold( fd_progcache_t * cache ) {
     fd_progcache_rec_close( cache, h->rec );
     h->rec = NULL;
   }
+  cache->env_slot = ULONG_MAX;
+}
+
+/* progcache_hold_fork gives back what is held of another fork. */
+
+static inline void
+progcache_hold_fork( fd_progcache_t *       cache,
+                     fd_progcache_fork_id_t fork_id ) {
+  if( FD_LIKELY( cache->held_fork==fork_id ) ) return;
+  fd_progcache_unhold( cache );
+  cache->held_fork = fork_id;
+}
+
+fd_prog_load_env_t *
+fd_progcache_load_env( fd_progcache_t *     cache,
+                       fd_prog_load_env_t * env,
+                       fd_bank_t const *    bank ) {
+  progcache_hold_fork( cache, bank->progcache_fork_id );
+  if( FD_UNLIKELY( cache->env_slot!=bank->f.slot ) ) {
+    fd_prog_load_env_from_bank( env, bank );
+    cache->env_slot         = bank->f.slot;
+    cache->env_feature_slot = env->feature_slot;
+    return env;
+  }
+  *env = (fd_prog_load_env_t){ .features = &bank->f.features, .feature_slot = cache->env_feature_slot };
+  return env;
 }
 
 fd_progcache_rec_t *
@@ -650,10 +678,7 @@ fd_progcache_use( fd_progcache_t *           cache,
                   fd_pubkey_t const *        prog_addr,
                   fd_prog_load_env_t const * env,
                   fd_acc_t const *           progdata_ro ) {
-  if( FD_UNLIKELY( cache->held_fork!=fork_id ) ) {
-    fd_progcache_unhold( cache );
-    cache->held_fork = fork_id;
-  }
+  progcache_hold_fork( cache, fork_id );
 
   fd_prog_info_t info[1];
   if( FD_UNLIKELY( !fd_prog_info( info, progdata_ro ) ) ) {

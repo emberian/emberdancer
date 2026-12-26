@@ -146,8 +146,9 @@ fd_instr_acc_is_signer_idx( fd_instr_info_t const * instr,
    account balances of all instruction accounts in the context,
    outputting the result in total_lamports_h and total_lamports_l.
 
-   Returns FD_EXECUTOR_INSTR_ERR_ARITHMETIC_OVERFLOW on arithmetic
-   overflow, otherwise FD_EXECUTOR_INSTR_SUCCESS */
+   Returns FD_EXECUTOR_INSTR_SUCCESS.  Agave's checked addition fails
+   where 128 bits overflow, which FD_TXN_INSTR_ACCT_MAX balances of 64
+   bits cannot. */
 
 int
 fd_instr_info_sum_account_lamports( fd_instr_info_t const * instr,

@@ -6619,8 +6619,11 @@ fd_vm_trjitt_exec_progcache( fd_vm_t *                       vm,
   return trjitt_dispatch_keyed( vm, rec, &rec->pair.prog, rec->deploy_slot, rec->feature_slot );
 }
 
-/* Code lines to fetch before a program is entered.  The blocks that most
-   calls run come first in its code. */
+/* Code lines to fetch before a program is entered.  They hold the
+   prologue and, once the program has been laid out by its recorded calls,
+   the blocks that most calls run.  Without a layout the blocks are in
+   program order, and only the first lines are sure to be of use.  What
+   the 16 lines gain has not been timed against none. */
 #define FD_TRJITT_PREFETCH_LINES (16UL)
 
 void

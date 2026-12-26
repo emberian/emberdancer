@@ -109,6 +109,11 @@ struct fd_progcache {
      the program: see fd_progcache_use. */
   fd_progcache_held_t    held[ FD_PROGCACHE_HELD_CNT ];
   fd_progcache_fork_id_t held_fork;
+
+  /* The feature slot of held_fork at slot env_slot (ULONG_MAX: not known),
+     see fd_progcache_load_env. */
+  ulong env_slot;
+  ulong env_feature_slot;
 };
 
 /* fd_progcache_spill_held returns 1 if cache holds the spill buffer
@@ -192,6 +197,19 @@ fd_progcache_pull( fd_progcache_t *           cache,
 void
 fd_progcache_rec_close( fd_progcache_t *     cache,
                         fd_progcache_rec_t * rec );
+
+/* fd_progcache_load_env is fd_prog_load_env_from_bank for a caller that
+   runs programs: it walks the bank's features once and remembers the
+   result for as long as this client stays on the bank's fork and slot.
+   Both count, for a run ahead of the next block has the fork of its
+   parent.  A block's features must be final before the first call for it,
+   as they are before its first transaction; a test that changes them
+   later calls fd_progcache_unhold. */
+
+fd_prog_load_env_t *
+fd_progcache_load_env( fd_progcache_t *     cache,
+                       fd_prog_load_env_t * env,
+                       fd_bank_t const *    bank );
 
 /* fd_progcache_use is fd_progcache_pull for a caller that runs programs.
    A record's lock is one word that all tiles that run the program take

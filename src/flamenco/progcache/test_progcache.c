@@ -534,6 +534,61 @@ FD_UNIT_TEST( feature_slot_key ) {
 #endif
 }
 
+/* load_env_once: a client walks the features of a block once.  It walks
+   them again on another fork, for another slot on the same fork (a run
+   ahead of the next block), and after it gave back what it held. */
+
+FD_UNIT_TEST( load_env_once ) {
+  test_env_t *     env   = test_env_create( wksp );
+  fd_progcache_t * cache = env->progcache;
+  fd_bank_t *      bank  = fd_wksp_alloc_laddr( wksp, FD_BANKS_ALIGN, sizeof(fd_bank_t), 1UL );
+  FD_TEST( bank );
+  fd_memset( bank, 0, sizeof(fd_bank_t) );
+  for( ulong i=0UL; i<FD_FEATURE_ID_CNT; i++ ) bank->f.features.f[ i ] = FD_FEATURE_DISABLED;
+  bank->f.features.f[ 0 ] = 200UL;
+
+  fd_progcache_fork_id_t fork_a = fd_progcache_attach_child( cache->join, fd_progcache_fork_id_initial() );
+  fd_progcache_fork_id_t fork_b = fd_progcache_attach_child( cache->join, fork_a );
+# define FEATURE_SLOT( fork, at ) (__extension__({                                                  \
+    fd_prog_load_env_t _env[1];                                                                     \
+    bank->progcache_fork_id = (fork);                                                               \
+    bank->f.slot            = (at);                                                                 \
+    FD_TEST( fd_progcache_load_env( cache, _env, bank )==_env && _env->features==&bank->f.features ); \
+    _env->feature_slot; }))
+
+  /* A client that has just joined knows nothing, not even of slot 0 on
+     the initial fork */
+  bank->f.features.f[ 1 ] = 0UL;
+  FD_TEST( FEATURE_SLOT( fd_progcache_fork_id_initial(), 0UL )==0UL );
+
+  FD_TEST( FEATURE_SLOT( fork_a, 300UL )==200UL );
+  bank->f.features.f[ 1 ] = 250UL;                      /* shows whether they are walked */
+  FD_TEST( FEATURE_SLOT( fork_a, 300UL )==200UL );
+  FD_TEST( FEATURE_SLOT( fork_a, 301UL )==250UL );      /* another slot */
+  bank->f.features.f[ 1 ] = 260UL;
+  FD_TEST( FEATURE_SLOT( fork_a, 301UL )==250UL );
+  FD_TEST( FEATURE_SLOT( fork_b, 301UL )==260UL );      /* another fork */
+  bank->f.features.f[ 1 ] = 270UL;
+  fd_progcache_unhold( cache );
+  FD_TEST( FEATURE_SLOT( fork_b, 301UL )==270UL );
+
+  /* What is held of the last fork goes with the first call for the next */
+  fd_pubkey_t    key = test_key( 1UL );
+  test_account_t acc;
+  test_account_init( &acc, &key, &fd_solana_bpf_loader_program_id, 1, valid_program_data, valid_program_data_sz );
+  fd_prog_load_env_t load_env = { .features = env->features, .feature_slot = 0UL };
+  fd_progcache_rec_t * rec = fd_progcache_use( cache, fork_b, &key, &load_env, acc.entry );
+  FD_TEST( rec );
+  fd_progcache_unuse( cache, rec );
+  FD_TEST( FEATURE_SLOT( fork_b, 301UL )==270UL && rec->lock.value==1 );
+  FD_TEST( FEATURE_SLOT( fork_a, 301UL )==270UL && rec->lock.value==0 );
+# undef FEATURE_SLOT
+
+  fd_wksp_free_laddr( bank );
+  fd_progcache_cancel_fork( cache->join, fork_a );
+  test_env_destroy( env );
+}
+
 /* eb_reload_bench measures the per-program reload cost (ELF parse + verify) of
    a feature_slot change, and checks that an unchanged key reuses the cached
    entry. */

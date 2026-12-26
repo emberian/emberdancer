@@ -2420,8 +2420,9 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
     }
   }
 
-  fd_prog_load_env_t load_env[1]; fd_prog_load_env_from_bank( load_env, ctx->bank );
-  fd_progcache_t * progcache = ctx->runtime->progcache;
+  fd_progcache_t *   progcache = ctx->runtime->progcache;
+  fd_prog_load_env_t load_env[1];
+  fd_progcache_load_env( progcache, load_env, ctx->bank );
   fd_progcache_rec_t * cache_entry =
       fd_progcache_use( progcache, ctx->bank->progcache_fork_id, program_id, load_env, progdata_ro );
   if( FD_UNLIKELY( !cache_entry ) ) {
