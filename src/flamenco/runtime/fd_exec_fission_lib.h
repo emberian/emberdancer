@@ -151,6 +151,11 @@ typedef struct {
   uchar         pad[ 7 ];
 } path_acct_t;
 
+/* A version of an account other than its lamports, and the words that
+   may have been written since: bit i%64 for the 8 bytes at 8*i of the
+   lamports and the data behind them.  Version 0: not known. */
+typedef struct { ulong version; ulong dirty; } path_stamp_t;
+
 typedef struct {
   sim_err_t err;
   uint      path;

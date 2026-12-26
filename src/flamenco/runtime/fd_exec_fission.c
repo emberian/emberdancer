@@ -17,6 +17,7 @@
 #include "sysvar/fd_sysvar_cache.h"
 #include "sysvar/fd_sysvar_rent.h"
 #include "../accdb/fd_accdb.h"
+#include "../accdb/fd_wavestate.h"
 #include "../vm/fd_vm_trjitt.h"
 #include "../../ballet/blake3/fd_blake3.h"
 #include "../../disco/pack/fd_pack_tip_prog_blacklist.h"
@@ -1854,6 +1855,7 @@ struct chain_acct {
   uchar            special; /* transactions that name it are not for a chain */
   uchar            tip;     /* what it gains goes to bank->f.tips */
   uchar            dirty;
+  path_stamp_t     stamp;   /* version 0 once the runtime has changed it */
 };
 typedef struct chain_acct chain_acct_t;
 
@@ -2514,6 +2516,41 @@ fission_chain_note_unchanged( fission_t * f,
 
 static uchar const chain_empty_data[ 1 ] = { 0 };
 
+/* The words of a path_stamp_t (bit i%64: bytes [8*i,8*i+8) of the
+   lamports and the data behind them) that n>0 bytes at off of the data
+   touch. */
+static inline ulong
+chain_stamp_words( ulong off,
+                   ulong n ) {
+  ulong lo = ( 8UL+off )>>3;
+  ulong hi = ( 8UL+off+n-1UL )>>3;
+  if( FD_UNLIKELY( hi-lo>=63UL ) ) return ULONG_MAX;
+  return fd_ulong_rotate_left( ( 2UL<<( hi-lo ) )-1UL, (int)( lo&63UL ) );
+}
+
+/* What version acc is of, for the guards of kept paths: WaveState's, which
+   outlives writes to other parts of the account, or else the cache line's.
+   Neither speaks for the lamports, so these are always taken as changed.
+   WaveState's names have bit 31 clear, the others have it set. */
+static path_stamp_t
+chain_stamp_of( fd_accdb_t *     accdb,
+                fd_acc_t const * acc ) {
+  ulong base, chunks;
+  if( FD_LIKELY( fd_wavestate_acc_base( accdb, acc, &base, &chunks ) ) ) {
+    path_stamp_t st = { .version = base, .dirty = 1UL };
+    ulong chunk_sz = 1UL<<fd_wavestate_chunk_shift( acc->data_len );
+    for( ulong m=chunks; m; m&=m-1UL ) {
+      ulong c = (ulong)fd_ulong_find_lsb( m );
+      st.dirty |= c==63UL ? ULONG_MAX : chain_stamp_words( c*chunk_sz, chunk_sz );
+    }
+    return st;
+  }
+  uint  line;
+  ulong seq;
+  if( FD_UNLIKELY( !acc->lamports || !fd_accdb_acc_version( accdb, acc, &line, &seq ) ) ) return (path_stamp_t){0};
+  return (path_stamp_t){ .version = ( (ulong)line<<32 ) | ( 1UL<<31 ) | ( ( seq>>1 ) & 0x7FFFFFFFUL ), .dirty = 1UL };
+}
+
 /* Read-only accdb cache-line hold scoped to the path guard check of one
    transaction (at most one active fd_accdb_acquire batch of up to
    FD_ACCDB_MAX_TX_ACCOUNT_LOCKS accounts), so a miss never allocates in
@@ -2589,7 +2626,10 @@ chain_path_write( void *       _u,
     if( FD_UNLIKELY( !chain_acct_own( u->k, r ) ) ) { u->oom = 1; return; }
     u->acct[ idx ].data = (uchar *)r->a.data;
   }
-  if( sz ) memcpy( (uchar *)r->a.data+off, bytes, sz );
+  if( sz ) {
+    memcpy( (uchar *)r->a.data+off, bytes, sz );
+    r->stamp.dirty |= chain_stamp_words( off, sz );
+  }
 }
 
 /* Borrows read-only accdb views for the accounts that transaction t names
@@ -2634,6 +2674,7 @@ chain_load( fission_t *        f,
     r->tip      = (uchar)!!fd_pack_tip_is_tip_account( fd_type_pun_const( &r->key ) );
     r->dirty    = 0;
     r->room     = 0UL;
+    r->stamp    = (path_stamp_t){0};
     memset( &r->a, 0, sizeof(sim_acct_t) );
     memset( r->owner, 0, 32UL );
     r->a.data         = chain_empty_data;
@@ -2661,6 +2702,7 @@ chain_load( fission_t *        f,
       continue;
     }
     image[ i ].known = fd_accdb_acc_version( accdb, &hold->acc[ i ], &image[ i ].line, &image[ i ].seq );
+    r->stamp         = chain_stamp_of( accdb, &hold->acc[ i ] );
     if( hold->acc[ i ].lamports ) memcpy( r->owner, hold->acc[ i ].owner, 32UL );
     r->a.pubkey     = r->key.uc;
     r->a.owner      = r->owner;
@@ -2762,6 +2804,7 @@ chain_take_over( fission_t *           f,
     r->a.executable = (uchar)( lam && p->executable );
     r->lam   = lam;
     r->dirty = 1;
+    r->stamp = (path_stamp_t){0};
   }
   return 1;
 }
@@ -3116,13 +3159,16 @@ chain_txn( fission_t *        f,
     nonce = chain_nonce_advance( f, k, out, t, nonce_old );
     if( FD_UNLIKELY( !nonce ) ) { chain_hold_release( hold ); c->checking = 0; return CHAIN_TXN_STOP; }
     for( ulong j=0UL; j<cnt; j++ ) if( rec[ j ]==nonce ) acct[ j ].data = (uchar *)nonce->a.data;
+    nonce->stamp = (path_stamp_t){0};
     s->host_rules |= SIM_HOST_NONCE;
   }
   if( FD_LIKELY( pays ) ) {
     payer->lam = payer->a.lamports-fee;
     if( FD_LIKELY( f->lib.path_run_write ) ) {
+      path_stamp_t stamps[ SIM_MAX_TX_ACCOUNTS ];
+      for( ulong j=0UL; j<cnt; j++ ) stamps[ j ] = rec[ j ]->stamp;
       chain_write_ctx_t wctx = { .k = k, .rec = rec, .acct = acct, .oom = 0 };
-      held = f->lib.path_run_write( c->paths, s, acct, NULL, &c->clock, c->memo, chain_path_write, &wctx, o );
+      held = f->lib.path_run_write( c->paths, s, acct, stamps, &c->clock, c->memo, chain_path_write, &wctx, o );
       if( FD_UNLIKELY( wctx.oom ) ) { chain_hold_release( hold ); c->checking = 0; return CHAIN_TXN_BAD; }
     } else {
       for( ulong j=0UL; j<cnt; j++ ) {

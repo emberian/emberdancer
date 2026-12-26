@@ -315,6 +315,7 @@ test_block( fd_svm_mini_t * mini,
  * ============================================================================ */
 
 #define RING_CNT    (64UL)
+#define BOOK_TAG    (0x600DB00CUL)
 #define BOOK_SZ     (32UL+32UL*RING_CNT)
 #define CHAIN_BLK   (192UL)
 #define CHAIN_SLOTS (18UL)
@@ -322,7 +323,8 @@ test_block( fd_svm_mini_t * mini,
 
 /* Quote( 0, price, size ), Take( 1, amount, limit ) and Move( 2, i, j ) on
    [ book, own ].
-   The book is a ring of quotes: a cursor at 8, volume at 16, entries of
+   The book is a ring of quotes: BOOK_TAG at 0, which every instruction
+   asks for and none writes, a cursor at 8, volume at 16, entries of
    { price, size, slot of the clock, previous price } from 32 on.  A quote
    overwrites the entry at the cursor and moves it on; a take pays the
    last price and fails with ERR_SLIP above the limit.  Both count in the
@@ -343,6 +345,11 @@ build_book_elf( ulong * out_sz,
   masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 7, 0, 0, own_hdr+88U );
   masm_emit( &a, FD_SBPF_OP_MOV64_REG, 8, 1, 0, 0 );
   masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 8, 0, 0, ix+8U );
+  masm_emit( &a, FD_SBPF_OP_LDXDW, 2, 6, 0, 0 );
+  uint tag = masm_emit( &a, FD_SBPF_OP_JEQ_IMM, 2, 0, 0, (uint)BOOK_TAG );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+  masm_patch_jmp( &a, tag, (uint)a.insn_cnt );
   masm_emit( &a, FD_SBPF_OP_MOV64_REG, 1, 10, 0, 0 );
   masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 1, 0, 0, (uint)-40 );
   masm_emit_sol_get_clock( &a );
@@ -578,8 +585,10 @@ test_chains( fd_svm_mini_t * mini,
   put_acct( accdb, fk, bank, &w->vote, &fd_solana_vote_program_id, 50000000UL, 0, zero, 200UL );
   for( ulong i=0UL; i<2UL; i++ ) {
     memset( w->book[ i ].uc, 0x43+(int)i, 32UL );
+    FD_STORE( ulong, zero,   BOOK_TAG );
     FD_STORE( ulong, zero+8, 60UL*i ); /* the second one is about to wrap around */
     put_acct( accdb, fk, bank, &w->book[ i ], &w->prog, 50000000UL, 0, zero, BOOK_SZ );
+    FD_STORE( ulong, zero,   0UL );
     FD_STORE( ulong, zero+8, 0UL );
     make_kp( &w->maker[ i ], "maker", (uint)i, sha );
     fd_sha256_hash( w->maker[ i ].pub.uc, 32UL, w->maker_own[ i ].uc );
