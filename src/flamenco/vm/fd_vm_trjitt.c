@@ -6417,8 +6417,12 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
                     __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
                   }
                 } else {
+                  /* A program that this one calls may be sampled too */
+                  uint const outer_nonquiet = tls ? tls->saw_nonquiet : 0U;
                   if( tls ) tls->saw_nonquiet = 0U;
                   int err = trjitt_exec_native_prog( v, prog, NULL, tls );
+                  uint const nonquiet = tls ? tls->saw_nonquiet : 0U;
+                  if( tls ) tls->saw_nonquiet = nonquiet | outer_nonquiet;
                   if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != e_gen ) {
                     /* Entry evicted/recycled mid-call: free job slot without touching recycled e->spec_*! */
                     __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
@@ -6426,7 +6430,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
                     /* Only calls that succeed are sampled, also because the library
                        leaves out system calls of a prefix that the host would refuse:
                        it does not know how regions are aligned. */
-                    smp->quiet = !(tls && tls->saw_nonquiet);
+                    smp->quiet = !nonquiet;
                     if( cap_idx == 0 ) {
                       __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
                     } else {
@@ -6840,8 +6844,12 @@ trjitt_exec_shared( fd_vm_t *                  v,
                 __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
               }
             } else {
+              /* A program that this one calls may be sampled too */
+              uint const outer_nonquiet = tls->saw_nonquiet;
               tls->saw_nonquiet = 0U;
               err = trjitt_exec_native_prog( v, NULL, fn, tls );
+              uint const nonquiet = tls->saw_nonquiet;
+              tls->saw_nonquiet = nonquiet | outer_nonquiet;
               if( __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE ) != e_gen ) {
                 /* Entry evicted/recycled mid-call: free job slot without corrupting recycled heat[idx]! */
                 __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
@@ -6849,7 +6857,7 @@ trjitt_exec_shared( fd_vm_t *                  v,
                 /* Only calls that succeed are sampled, also because the library
                    leaves out system calls of a prefix that the host would refuse:
                    it does not know how regions are aligned. */
-                smp->quiet = !tls->saw_nonquiet;
+                smp->quiet = !nonquiet;
                 if( cap_idx == 0 ) {
                   __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
                 } else {
