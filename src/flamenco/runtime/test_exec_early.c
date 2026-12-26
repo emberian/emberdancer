@@ -2015,6 +2015,49 @@ test_blocks( void ) {
   FD_TEST( !block_query( early, 7UL ) );
 }
 
+/* Reuse the same block across sparse and dense tag sets.  Guess
+   rejection keeps the parsed writers, block reuse keeps nothing. */
+static void
+test_block_reuse( void ) {
+  fd_exec_early_t * early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_hash_t bh = {0};
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_pubkey_t hot = key_of( 1UL );
+  typedef struct { early_out_t out; fd_pubkey_t key; early_store_t st; } result_t;
+  result_t r = {0};
+  r.out.key_off   = offsetof( result_t, key );
+  r.out.store_off = offsetof( result_t, st );
+  r.out.store_cnt = 1U;
+  r.st.how        = STORE_DATA_ALL;
+  ulong const sizes[] = { 32UL, 512UL, TAG_CNT };
+  for( ulong n=0UL; n<3UL; n++ ) {
+    fd_exec_early_publish( early, 7UL, 0UL, &g_txn[ 0 ], 1 );
+    early_block_t * b = block_query( early, 7UL );
+    FD_TEST( b && b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]==1UL );
+    for( ulong i=0UL; i<sizes[ n ]; i++ ) {
+      /* Invert the odd multiplier of pubkey_hash64 to visit each row. */
+      ulong row = (173UL*i) % TAG_CNT;
+      r.key.ul[ 0 ] = (row<<52)*0xf1de83e19937733dUL;
+      FD_TEST( tag_idx_of( &r.key )==row );
+      tags_enter( b, i+TAG_SPAN, &r.key, 1UL, 0U );
+      ov_publish( b, 0UL, i, &r.out, 0 );
+      FD_TEST( b->tag[ row ][ (i%TAG_SPAN)/64UL ] && b->ov[ ov_idx_of( &r.key ) ][ 0 ].seq );
+    }
+    if( n==1UL ) {
+      block_reset_guesses( b );
+      FD_TEST( b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]==1UL );
+      FD_TEST( !b->tag[ 173 ][ 0 ] && !b->ov[ 0 ][ 0 ].seq );
+    }
+    fd_exec_early_close( early, 7UL );
+    FD_TEST( block_new( early, 7UL )==b );
+    for( ulong i=0UL; i<TAG_CNT; i++ ) for( ulong j=0UL; j<TAG_WORD; j++ )
+      FD_TEST( !b->tag[ i ][ j ] && !b->wr_tag[ i ][ j ] );
+    for( ulong i=0UL; i<OV_DIR_CNT; i++ ) for( ulong j=0UL; j<OV_SLOTS_PER; j++ )
+      FD_TEST( !b->ov[ i ][ j ].seq );
+    fd_exec_early_close( early, 7UL );
+  }
+}
+
 /* Wavefront overlay chaining verified in both ON and VERIFY modes */
 static void
 test_overlay_chain( int mode ) {
@@ -2107,6 +2150,25 @@ test_wprob_gating( void ) {
   gw0 = H->metrics.gated_waits;
   FD_TEST( find_new( H, early, b )==u+1UL );
   FD_TEST( H->metrics.gated_waits==gw0+1UL && H->metrics.pull_ahead==ahead );
+
+  fd_exec_early_close( early, bank->idx );
+
+  /* A full window of ties, all gated except its last member.  One
+     urgent writer is taking its turn and the others have results,
+     so all 64 bits of the candidate mask are in use. */
+  ulong last = u+FD_EXEC_EARLY_WINDOW-1UL;
+  for( ulong j=0UL; j<=last; j++ )
+    fd_exec_early_publish( early, bank->idx, j, &g_txn[ j==last ? 2UL : 1UL ], 1 );
+  b = block_query( early, bank->idx );
+  for( ulong j=0UL; j<u; j++ ) b->ent[ j ].state = ENT_DONE_AT( 0UL, j );
+  b->ent[ 1 ].state = ENT_TURN;
+  for( ulong j=u; j<=last; j++ ) {
+    b->hint[ j ].prog = 0U;
+    b->hint[ j ].cu   = (uint)( (j-u)*PULL_PER_TURN ); /* equal negative scores */
+  }
+  gw0 = H->metrics.gated_waits;
+  FD_TEST( find_new( H, early, b )==last );
+  FD_TEST( H->metrics.gated_waits-gw0==FD_EXEC_EARLY_WINDOW-1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
 }
@@ -2336,6 +2398,7 @@ main( int     argc,
   test_stop();
   test_differs();
   test_blocks();
+  test_block_reuse();
   test_overlay_chain( FD_EXEC_EARLY_ON     );
   test_overlay_chain( FD_EXEC_EARLY_VERIFY );
   test_wprob_gating();

@@ -188,6 +188,9 @@ struct __attribute__((aligned(128))) early_block {
   ulong          suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
   early_ent_t    ent    [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
   early_hint_t   hint   [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
+  uchar          tag_used[ TAG_CNT ] __attribute__((aligned(128)));
+  uchar          wr_used [ TAG_CNT ];
+  uchar          ov_used [ OV_DIR_CNT ];
   ulong          tag    [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
   ulong          wr_tag [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128))); /* static writable-lock writers */
   early_ov_ref_t ov     [ OV_DIR_CNT ][ OV_SLOTS_PER ] __attribute__((aligned(128)));
@@ -540,6 +543,10 @@ fd_exec_early_new( void * mem,
     early->block[ i ].bank_idx = ULONG_MAX;
     early->block[ i ].txn_cnt  = 0U;
     early->block[ i ].turns    = 0U;
+    /* The first use must clear every row, even on nonzero memory. */
+    memset( early->block[ i ].tag_used, 1, TAG_CNT );
+    memset( early->block[ i ].wr_used,  1, TAG_CNT );
+    memset( early->block[ i ].ov_used,  1, OV_DIR_CNT );
   }
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     early_tile_shm_t * t = tile_shm( early, i );
@@ -599,6 +606,43 @@ block_query( fd_exec_early_t * early,
   return NULL;
 }
 
+/* Readers and overlay publishers can mark the same row.  A byte
+   per row lets all of them store 1 without a locked read-modify-write.
+   Only replay clears rows, after the tiles have left the block or
+   guess.  No generation to wrap. */
+static inline void
+mark_row( uchar * used ) {
+  if( !__atomic_load_n( used, __ATOMIC_RELAXED ) ) __atomic_store_n( used, (uchar)1, __ATOMIC_RELAXED );
+}
+
+FD_STATIC_ASSERT( !(TAG_CNT%8UL) && !(OV_DIR_CNT%8UL), row_groups );
+
+static inline void
+clear_rows( void *  rows,
+            ulong   stride,
+            uchar * used,
+            ulong   cnt ) {
+  for( ulong i=0UL; i<cnt; i+=8UL ) {
+    ulong bits = FD_LOAD( ulong, used+i );
+    if( FD_UNLIKELY( bits==0x0101010101010101UL ) ) {
+      memset( (uchar *)rows+i*stride, 0, 8UL*stride );
+      continue;
+    }
+    for( ; bits; bits &= bits-1UL ) {
+      ulong j = i+(ulong)fd_ulong_find_lsb( bits )/8UL;
+      memset( (uchar *)rows+j*stride, 0, stride );
+    }
+  }
+  memset( used, 0, cnt );
+}
+
+static inline void
+clear_guesses( early_block_t * b ) {
+  memset( b->suspect, 0, sizeof(b->suspect) );
+  clear_rows( b->tag, sizeof(b->tag[ 0 ]), b->tag_used, TAG_CNT );
+  clear_rows( b->ov,  sizeof(b->ov [ 0 ]), b->ov_used,  OV_DIR_CNT );
+}
+
 static early_block_t *
 block_new( fd_exec_early_t * early,
            ulong             bank_idx ) {
@@ -614,10 +658,8 @@ block_new( fd_exec_early_t * early,
   b->prog_written       = 0U;
   b->guess_seq          = 0UL;
   b->guess_verified_seq = 0UL;
-  memset( b->suspect, 0, sizeof(b->suspect) );
-  memset( b->tag,     0, sizeof(b->tag)     );
-  memset( b->wr_tag,  0, sizeof(b->wr_tag)  );
-  memset( b->ov,      0, sizeof(b->ov)      );
+  clear_guesses( b );
+  clear_rows( b->wr_tag, sizeof(b->wr_tag[ 0 ]), b->wr_used, TAG_CNT );
   FD_VOLATILE( b->bank_idx ) = bank_idx;
   return b;
 }
@@ -708,7 +750,9 @@ fd_exec_early_publish_memo( fd_exec_early_t *  early,
       FD_VOLATILE( b->prog_written ) = 1U;
     }
     if( a && fd_txn_is_writable( desc, a ) ) {
-      set_insert( b->wr_tag[ tag_idx_of( &accts[ a ] ) ], index_in_slot );
+      ulong row = tag_idx_of( &accts[ a ] );
+      b->wr_used[ row ] = 1;
+      set_insert( b->wr_tag[ row ], index_in_slot );
     }
   }
 
@@ -819,9 +863,7 @@ block_reset_guesses( early_block_t * b ) {
   b->low                = 0U;
   b->commit_low         = 0U;
   b->guess_verified_seq = 0UL;
-  memset( b->suspect, 0, sizeof(b->suspect) );
-  memset( b->tag,     0, sizeof(b->tag)     );
-  memset( b->ov,      0, sizeof(b->ov)      );
+  clear_guesses( b ); /* static writers still belong to this block */
 }
 
 void
@@ -1490,6 +1532,7 @@ ov_publish( early_block_t *     b,
       ulong seq = FD_VOLATILE_CONST( dir[ pick ].seq );
       if( !( seq&1UL ) && FD_ATOMIC_CAS( &dir[ pick ].seq, seq, seq+1UL )==seq ) {
         FD_COMPILER_MFENCE();
+        mark_row( &b->ov_used[ ov_idx_of( key ) ] );
         dir[ pick ].res_id   = res_id;
         dir[ pick ].key_hash = kh;
         dir[ pick ].bank_seq = r->bank_seq;
@@ -2484,7 +2527,11 @@ tags_enter( early_block_t *     b,
             fd_pubkey_t const * key,
             ulong               cnt,
             uint                turns ) {
-  for( ulong i=0UL; i<cnt; i++ ) set_insert( tag_of( b, &key[ i ] ), idx );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong row = tag_idx_of( &key[ i ] );
+    mark_row( &b->tag_used[ row ] );
+    set_insert( b->tag[ row ], idx );
+  }
   FD_HW_MFENCE();  /* StoreLoad */
   if( FD_UNLIKELY( FD_VOLATILE_CONST( b->turns )!=turns ) ) set_insert( b->suspect, idx );
 }
@@ -2665,6 +2712,7 @@ should_wait_for( fd_exec_early_t const * early,
    among equals the nearest is first. */
 #define PULL_SAME_PROG (400000L) /* compute units that the warm code is worth */
 #define PULL_PER_TURN  (4000L)   /* and that one turn nearer is */
+FD_STATIC_ASSERT( FD_EXEC_EARLY_WINDOW<=64UL, pull_mask );
 
 static inline long
 pull_score( early_hint_t const * hint,
@@ -2701,14 +2749,18 @@ find_new( fd_exec_early_tile_t * tile,
   ulong i    = first;
   while( i<cnt && left ) {
     ulong cand [ FD_EXEC_EARLY_WINDOW ];
-    long  score[ FD_EXEC_EARLY_WINDOW ];
+    long  rank [ 2UL*FD_EXEC_EARLY_WINDOW ];
     ulong cand_cnt = 0UL;
     for( ; i<cnt && cand_cnt<left; i++ ) {
       ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
       if( st==ENT_NONE ) {
         if( FD_LIKELY( i>=first+FD_EXEC_EARLY_URGENT ) ) {
-          cand [ cand_cnt ] = i;
-          score[ cand_cnt ] = pull_score( &b->hint[ i ], tile->last_prog, i-first );
+          /* The low six bits break ties in favor of the earlier
+             candidate and identify it even after others drop out.
+             cu is a uint and distance is bounded by TAG_SPAN. */
+          long score = pull_score( &b->hint[ i ], tile->last_prog, i-first );
+          cand[ cand_cnt ] = i;
+          rank[ FD_EXEC_EARLY_WINDOW+cand_cnt ] = score*64L + (long)( 63UL-cand_cnt );
           cand_cnt++;
           continue;
         }
@@ -2724,22 +2776,30 @@ find_new( fd_exec_early_tile_t * tile,
     }
     /* Those that have to wait do not count, so the window goes on behind
        them if nothing in it can be run */
-    while( cand_cnt ) {
-      ulong best = 0UL;
-      for( ulong k=1UL; k<cand_cnt; k++ ) if( score[ k ]>score[ best ] ) best = k;
+    if( !cand_cnt ) continue;
+
+    /* Tournament with leaves [n,2n), root 1.  A refusal only changes
+       the winners on one path.  Keep original positions for pull_ahead. */
+    long * tree = rank + ( FD_EXEC_EARLY_WINDOW-cand_cnt );
+    for( ulong k=cand_cnt-1UL; k; k-- ) tree[ k ] = fd_long_max( tree[ 2UL*k ], tree[ 2UL*k+1UL ] );
+    ulong live = fd_ulong_mask_lsb( (int)cand_cnt );
+    while( live ) {
+      ulong best = 63UL-((ulong)tree[ 1 ] & 63UL);
       ulong at = cand[ best ];
       if( FD_UNLIKELY( should_wait_for( early, b, at, cfirst ) ) ) {
         tile->metrics.gated_waits++;
       } else if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ at ].state, ENT_NONE, run )==ENT_NONE ) ) {
-        tile->metrics.pull_ahead += (ulong)( best!=0UL );
+        tile->metrics.pull_ahead += (ulong)( best!=(ulong)fd_ulong_find_lsb( live ) );
         return at;
       } else {
         ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ at ].state ) );
         left -= (ulong)( left && ( st==ENT_NONE || st==ENT_RUN ) );
       }
-      /* Only a rejected candidate needs removing.  Preserve tie order. */
-      cand_cnt--;
-      for( ulong k=best; k<cand_cnt; k++ ) { cand[ k ] = cand[ k+1UL ]; score[ k ] = score[ k+1UL ]; }
+      live &= ~( 1UL<<best );
+      if( !live ) break;
+      ulong leaf = cand_cnt+best;
+      tree[ leaf ] = LONG_MIN;
+      for( ulong k=leaf/2UL; k; k/=2UL ) tree[ k ] = fd_long_max( tree[ 2UL*k ], tree[ 2UL*k+1UL ] );
     }
   }
   return ULONG_MAX;
