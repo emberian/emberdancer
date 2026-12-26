@@ -131,6 +131,57 @@ test_vm_validate( ulong                 sbpf_version,
   return fd_vm_validate( vm );
 }
 
+/* Interprets text and returns how many blocks were noted, in run. */
+static uint
+blocks_noted( fd_exec_instr_ctx_t * instr_ctx,
+              ulong const *         text,
+              ulong                 text_cnt,
+              fd_vm_jitcode_run_t * run ) {
+  fd_sha256_t _sha[1];
+  fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t _vm[1];
+  fd_vm_t * vm = fd_vm_join( fd_vm_new( _vm ) );
+  FD_TEST( vm && fd_vm_init(
+      vm, instr_ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT,
+      (uchar *)text, 8UL*text_cnt, text, text_cnt, 0UL, 8UL*text_cnt,
+      0UL, NULL, TEST_VM_DEFAULT_SBPF_VERSION, NULL, sha, NULL, 0UL, NULL, 0,
+      0, (ulong[ FD_VM_REG_CNT ]){ 0 } ) );
+  FD_TEST( !fd_vm_validate( vm ) );
+  FD_TEST( fd_vm_exec_blocks_interp( vm, run )==FD_VM_SUCCESS );
+  return run->cnt;
+}
+
+/* The block behind a jump is noted whether the jump is taken or not, each
+   once, in the order of first entry, and up to FD_VM_JITCODE_RUN_BLOCK_MAX
+   of them. */
+static void
+test_blocks_noted( fd_exec_instr_ctx_t * instr_ctx ) {
+  static fd_vm_jitcode_run_t run[1];
+  ulong const few[] = {
+    fd_vm_instr( FD_SBPF_OP_JNE_IMM,   0, 0,  2, 0 ), /* 0: not taken: 1 */
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1, 0,  0, 1 ),
+    fd_vm_instr( FD_SBPF_OP_JNE_IMM,   1, 0, -2, 3 ), /* 2: taken twice: 1, then not: 3 */
+    fd_vm_instr( FD_SBPF_OP_JEQ_IMM,   0, 0,  1, 0 ), /* 3: taken: 5 */
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0 ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0 ),
+  };
+  ulong   cnt  = FD_VM_JITCODE_RUN_BLOCK_MAX+100UL;
+  ulong * many = malloc( ( cnt+1UL )*sizeof(ulong) );
+  FD_TEST( many );
+  for( ulong i=0UL; i<cnt; i++ ) many[ i ] = fd_vm_instr( (i&1UL) ? FD_SBPF_OP_JNE_IMM : FD_SBPF_OP_JEQ_IMM, 0, 0, 0, 0 );
+  many[ cnt ] = fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+
+  for( ulong round=0UL; round<3UL; round++ ) { /* nothing of one run is left in the next */
+    FD_TEST( blocks_noted( instr_ctx, few, 6UL, run )==4U );
+    FD_TEST( run->start[ 0 ]==0U && run->start[ 1 ]==1U && run->start[ 2 ]==3U && run->start[ 3 ]==5U );
+    FD_TEST( blocks_noted( instr_ctx, many+cnt-5000UL, 5001UL, run )==5001U );
+    FD_TEST( blocks_noted( instr_ctx, many, cnt+1UL, run )==FD_VM_JITCODE_RUN_BLOCK_MAX );
+    for( uint i=0U; i<run->cnt; i++ ) FD_TEST( run->start[ i ]==i );
+  }
+  for( ulong i=0UL; i<70000UL; i++ ) FD_TEST( blocks_noted( instr_ctx, few, 6UL, run )==4U ); /* the run number wraps around */
+  free( many );
+}
+
 static void
 test_stack_configuration( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_sha256_t _sha[1];
@@ -2585,6 +2636,7 @@ main( int     argc,
   }
 
   test_sol_multi3( instr_ctx );
+  test_blocks_noted( instr_ctx );
   test_stack_configuration( instr_ctx );
   test_lazy_stack_zeroing( instr_ctx );
   test_lazy_heap_zeroing( instr_ctx );

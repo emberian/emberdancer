@@ -29,7 +29,7 @@ FD_STATIC_ASSERT( offsetof(fd_vm_jitcode_entry_t, key)<=64UL,             one_li
 
 #define WANT_MASK ((1U<<FD_VM_JITCODE_WANT_BITS)-1U)
 
-FD_STATIC_ASSERT( FD_VM_JITCODE_RUN_POOL_SZ>=1024UL*sizeof(fd_vm_jitcode_run_t),        pool );
+FD_STATIC_ASSERT( FD_VM_JITCODE_RUN_POOL_SZ>=256UL*sizeof(fd_vm_jitcode_run_t),         pool );
 FD_STATIC_ASSERT( !( FD_VM_JITCODE_RUN_POOL_SZ & ( FD_VM_JITCODE_RUN_POOL_SZ-1UL ) ),   pool );
 
 static inline uint

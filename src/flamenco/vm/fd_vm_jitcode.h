@@ -75,12 +75,17 @@
 
 /* Compute units per instruction of a program (FD_VM_JITCODE_COST) that
    make a compile worth its time.  Measured over an hour of mainnet: an
-   interpreted unit takes 4 ns more than a native one, code laid out by
-   what runs saves 0.27 ns per unit over code that is not, and compiling
-   takes 5 us per instruction.  FIRST_CU is far below the point where a
-   compile takes less time than it saves, because executors hold up the
-   replay and compilers do not. */
-#define FD_VM_JITCODE_FIRST_CU    (10UL)
+   interpreted unit takes 4.3 ns more than a native one, and code laid
+   out by what runs saves 0.27 ns per unit over code that is not, a 16th
+   of that.  Compiling takes 1 us per instruction, laid out or not (565
+   mainnet programs, 3.3 GHz).  Both limits are far below the point where
+   a compile takes less time than it saves, because executors hold up the
+   replay and compilers do not.  They come from a simulation of
+   425,708 recorded calls.  Below 3 units more programs are compiled
+   before enough of their calls were noted for a layout, for little less
+   interpreting.  From 100 to 5,000 units a lower LAYOUT_CU loses to
+   the interpreted samples what it gains. */
+#define FD_VM_JITCODE_FIRST_CU    (3UL)
 #define FD_VM_JITCODE_LAYOUT_CU   (500UL)
 #define FD_VM_JITCODE_FIRST_GAIN  (16UL)  /* of a first compile, per unit, over that of a layout */
 #define FD_VM_JITCODE_COST( text_cnt ) ((ulong)(text_cnt)+100UL)
@@ -93,7 +98,11 @@
 #define FD_VM_JITCODE_LAYOUT_RUNS     (32U) /* calls sampled for a second compile  */
 #define FD_VM_JITCODE_SAMPLE_DEFAULT  (16U)
 
-#define FD_VM_JITCODE_RUN_BLOCK_MAX (2032UL)
+/* Blocks beyond the first RUN_BLOCK_MAX of a call are not noted and stay
+   in the tail of the layout.  A call of a large program enters 2 to 7
+   thousand, one of a decision tree model compiled to sBPF (GcKJeQNP..)
+   14 to 40 thousand.  A record in the pool is as long as its call. */
+#define FD_VM_JITCODE_RUN_BLOCK_MAX (32752UL)
 #define FD_VM_JITCODE_RUN_POOL_SZ   (1UL<<25)
 
 /* Online hot-venue specialization (Stage 1 SlotSpecFast + Stage 2 KindSynth). */

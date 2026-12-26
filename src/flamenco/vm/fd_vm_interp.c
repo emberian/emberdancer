@@ -28,25 +28,34 @@ fd_vm_exec_notrace_interp( fd_vm_t * vm ) {
   return err;
 }
 
-/* Slots of the blocks a run has entered, by hash.  Half full at most. */
-#define BLOCK_SEEN_CNT (4096UL)
+/* Slots of the blocks a run has entered, by hash.  Half full at most.
+   The upper half of an entry is the number of the run that wrote it, so
+   that a run starts with an empty table without clearing it; the lower
+   half is the index in run->start, plus one.  Neighbouring blocks share
+   a cache line: a short run touches little of the table. */
+#define BLOCK_SEEN_LG_CNT (16)
+#define BLOCK_SEEN_CNT    (1UL<<BLOCK_SEEN_LG_CNT)
 FD_STATIC_ASSERT( BLOCK_SEEN_CNT>=2UL*FD_VM_JITCODE_RUN_BLOCK_MAX, block_seen );
-static FD_TL ushort block_seen[ BLOCK_SEEN_CNT ]; /* index in run->start, plus one */
+FD_STATIC_ASSERT( FD_VM_JITCODE_RUN_BLOCK_MAX<=USHORT_MAX,         block_seen );
+static FD_TL uint block_seen[ BLOCK_SEEN_CNT ];
+static FD_TL uint block_seen_run; /* in [1,USHORT_MAX] during a run */
 
 static inline ulong
-fd_vm_block_slot( ulong pc ) { return ( pc*0x9e3779b97f4a7c15UL )>>52; }
+fd_vm_block_slot( ulong pc ) {
+  return ( ( ( ( pc>>4 )*0x9e3779b97f4a7c15UL )>>( 68-BLOCK_SEEN_LG_CNT ) )<<4 ) | ( pc&15UL );
+}
 
 static inline void
 fd_vm_block_enter( fd_vm_jitcode_run_t * run,
                    ulong                 pc ) {
   ulong h = fd_vm_block_slot( pc );
-  while( block_seen[ h ] ) {
-    if( FD_LIKELY( run->start[ block_seen[ h ]-1UL ]==(uint)pc ) ) return;
+  while( ( block_seen[ h ]>>16 )==block_seen_run ) {
+    if( FD_LIKELY( run->start[ ( block_seen[ h ]&USHORT_MAX )-1UL ]==(uint)pc ) ) return;
     h = ( h+1UL )&( BLOCK_SEEN_CNT-1UL );
   }
   if( FD_UNLIKELY( run->cnt>=FD_VM_JITCODE_RUN_BLOCK_MAX ) ) return;
   run->start[ run->cnt++ ] = (uint)pc;
-  block_seen[ h ] = (ushort)run->cnt;
+  block_seen[ h ] = ( block_seen_run<<16 ) | run->cnt;
 }
 
 int
@@ -60,7 +69,11 @@ fd_vm_exec_blocks_interp( fd_vm_t *             vm,
   ulong const * FD_RESTRICT text = vm->text;
 
   int err = FD_VM_SUCCESS;
-  fd_memset( block_seen, 0, sizeof(block_seen) );
+  if( FD_UNLIKELY( block_seen_run>=USHORT_MAX ) ) {
+    fd_memset( block_seen, 0, sizeof(block_seen) );
+    block_seen_run = 0U;
+  }
+  block_seen_run++;
   run->cnt = 0U;
 
 # include "fd_vm_interp_core.c"
