@@ -779,13 +779,9 @@ rec_text_off( fd_progcache_rec_t const * rec ) {
 /* Copies the program of req's record if the record still holds the
    native word of the request.  Returns 0 if it does not. */
 static int
-snapshot_ex( fd_vm_jitcode_svc_t *        svc,
-             fd_vm_jitcode_need_t const * req,
-             fd_vm_jitcode_prog_t *       prog,
-             uchar const **               out_rodata,
-             ulong *                      out_rodata_sz ) {
-  if( out_rodata    ) *out_rodata    = NULL;
-  if( out_rodata_sz ) *out_rodata_sz = 0UL;
+snapshot( fd_vm_jitcode_svc_t *        svc,
+          fd_vm_jitcode_need_t const * req,
+          fd_vm_jitcode_prog_t *       prog ) {
   fd_progcache_join_t const * pc = svc->progcache;
   if( FD_UNLIKELY( (ulong)req->rec_idx>=pc->rec.max ) ) return 0;
   fd_progcache_rec_t * rec = pc->rec.ele + req->rec_idx;
@@ -803,7 +799,7 @@ snapshot_ex( fd_vm_jitcode_svc_t *        svc,
     fd_sbpf_calldests_t const * calldests = rec->sbpf_version<3 ? fd_progcache_rec_calldests( rec, pc->data_base ) : NULL;
     ulong text_sz   = 8UL*(ulong)rec->text_cnt;
     ulong pairs_max = rec->sbpf_version<3 ? 1UL + ( calldests ? fd_sbpf_calldests_cnt( calldests ) : 0UL ) : 0UL;
-    ulong ro_sz     = out_rodata ? (ulong)rec->rodata_sz : 0UL;
+    ulong ro_sz     = (ulong)rec->rodata_sz;
     ulong ro_off    = fd_ulong_align_up( text_sz+8UL*pairs_max, 16UL );
     uchar * buf = buf_reserve( &svc->buf, &svc->buf_sz, ro_off+ro_sz );
     if( FD_LIKELY( buf ) ) {
@@ -825,15 +821,13 @@ snapshot_ex( fd_vm_jitcode_svc_t *        svc,
           }
         }
       }
-      if( out_rodata ) {
-        if( ro_sz ) memcpy( buf+ro_off, rec_ro, ro_sz );
-        *out_rodata    = buf+ro_off;
-        *out_rodata_sz = ro_sz;
-      }
+      if( ro_sz ) memcpy( buf+ro_off, rec_ro, ro_sz );
       *prog = (fd_vm_jitcode_prog_t){
         .text           = buf,
         .text_sz        = text_sz,
         .text_off       = rec_text_off( rec ),
+        .rodata         = buf+ro_off,
+        .rodata_sz      = ro_sz,
         .entry_pc       = rec->entry_pc,
         .sbpf_version   = rec->sbpf_version,
         .syscall_set    = req->syscall_set,
@@ -847,24 +841,20 @@ snapshot_ex( fd_vm_jitcode_svc_t *        svc,
   return ok;
 }
 
-static int
-snapshot( fd_vm_jitcode_svc_t *        svc,
-          fd_vm_jitcode_need_t const * req,
-          fd_vm_jitcode_prog_t *       prog ) {
-  return snapshot_ex( svc, req, prog, NULL, NULL );
-}
-
 /* The key covers every input of the compiler, so equal keys mean
-   interchangeable code. */
+   interchangeable code.  That includes the read-only data: code of the
+   whole program does not depend on it, but a specialization, which is
+   published in the same entry, has what it loads from there worked in. */
 static void
 prog_key( fd_vm_jitcode_prog_t const * prog,
           uchar                        key[ static 32 ] ) {
-  ulong meta[ 6 ] = { prog->text_sz, prog->text_off, prog->entry_pc, prog->sbpf_version, prog->syscall_set, prog->func_pairs_cnt };
+  ulong meta[ 7 ] = { prog->text_sz, prog->text_off, prog->entry_pc, prog->sbpf_version, prog->syscall_set, prog->func_pairs_cnt, prog->rodata_sz };
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_init( fd_sha256_join( fd_sha256_new( _sha ) ) );
   fd_sha256_append( sha, meta, sizeof(meta) );
   fd_sha256_append( sha, prog->text, prog->text_sz );
   if( prog->func_pairs_cnt ) fd_sha256_append( sha, prog->func_pairs, 8UL*prog->func_pairs_cnt );
+  if( prog->rodata_sz      ) fd_sha256_append( sha, prog->rodata, prog->rodata_sz );
   fd_sha256_fini( sha, key );
 }
 
@@ -1331,11 +1321,9 @@ serve_spec( fd_vm_jitcode_svc_t * svc,
     .syscall_set = job->syscall_set,
   }};
   fd_vm_jitcode_prog_t prog[ 1 ];
-  uchar const *        rodata    = NULL;
-  ulong                rodata_sz = 0UL;
-  fd_vm_jitspec_t *    spec      = NULL;
-  if( FD_LIKELY( snapshot_ex( svc, req, prog, &rodata, &rodata_sz ) ) ) {
-    spec = svc->compiler->specialize( svc->compiler->ctx, prog, rodata, rodata_sz, policy_tier( code ), job );
+  fd_vm_jitspec_t *    spec = NULL;
+  if( FD_LIKELY( snapshot( svc, req, prog ) ) ) {
+    spec = svc->compiler->specialize( svc->compiler->ctx, prog, prog->rodata, prog->rodata_sz, policy_tier( code ), job );
   }
 
   fd_rwlock_write( &code->lock );
@@ -1502,7 +1490,7 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
 
 /* On-disk store ******************************************************/
 
-#define STORE_MAGIC     (0x3230454443544a46UL) /* "FJTCDE02" */
+#define STORE_MAGIC     (0x3330454443544a46UL) /* "FJTCDE03" */
 #define STORE_REC_MAGIC (0x31304345524a4645UL)
 
 struct store_hdr {

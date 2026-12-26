@@ -705,6 +705,8 @@ struct fd_vm_jitcode_prog {
   uint          syscall_set;
   uint const *  func_pairs;      /* (key, pc) of every call target, sbpf_version<3 */
   ulong         func_pairs_cnt;
+  uchar const * rodata;          /* what specializations may work in: see prog_key */
+  ulong         rodata_sz;
   uint const *  order;           /* starts of the blocks to place first, a hint */
   ulong         order_cnt;
 };

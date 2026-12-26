@@ -299,6 +299,33 @@ test_life_of_a_program( void ) {
   env_delete( env );
 }
 
+/* Specializations are published in a program's entry, and have what they
+   load from its read-only data worked in.  So programs share an entry
+   only if that is the same too. */
+static void
+test_other_rodata( void ) {
+  env_t env[1];
+  env_new( env, 64UL, FD_VM_JITCODE_POLICY_TIERED, NULL );
+  fd_progcache_rec_t * rec[ 4 ];
+  for( ulong i=0UL; i<4UL; i++ ) {
+    rec[ i ] = rec_load( i, 7UL );
+    uchar * val = g_data+rec[ i ]->data_gaddr;
+    memset( val+8UL*TEXT_CNT, 0x33, 24UL );
+    rec[ i ]->rodata_sz = (uint)( 8UL*TEXT_CNT+16UL );
+    if( i==1UL ) val[ 8UL*TEXT_CNT+15UL ] ^= 1; /* the last byte of it */
+    if( i==2UL ) val[ 8UL*TEXT_CNT+16UL ] ^= 1; /* behind it */
+    if( i==3UL ) rec[ i ]->rodata_sz--;
+    FD_TEST( !lookup_check( env->exec, rec[ i ], 7UL, PAY ) );
+    serve_all( env->svc );
+    FD_TEST( lookup_check( env->exec, rec[ i ], 7UL, 1UL )==FD_VM_JITCODE_TIER_QUICK );
+  }
+  FD_TEST( rec[ 0 ]->native==rec[ 2 ]->native && env->svc->code->stats.shared_hits==1UL );
+  FD_TEST( rec[ 0 ]->native!=rec[ 1 ]->native && rec[ 0 ]->native!=rec[ 3 ]->native && rec[ 1 ]->native!=rec[ 3 ]->native );
+  FD_TEST( env->svc->code->stats.entry_cnt==3UL );
+  for( ulong i=0UL; i<4UL; i++ ) rec_unload( rec[ i ] );
+  env_delete( env );
+}
+
 /* The program that has run most units per instruction is next, whoever
    asked first. */
 static void
@@ -1152,6 +1179,7 @@ main( int     argc,
   FD_TEST( !fd_vm_jitcode_footprint( 0UL ) );
   test_spec_admission();
   test_life_of_a_program();
+  test_other_rodata();
   test_recycled_record();
   test_order();
   test_places_full();

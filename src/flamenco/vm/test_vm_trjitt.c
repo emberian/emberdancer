@@ -12,6 +12,7 @@
 #include "../runtime/fd_runtime.h"
 #include "../runtime/fd_executor_err.h"
 #include "../runtime/fd_exec_payer.h"
+#include "../runtime/tests/fd_jit_harness.h"
 #include "../runtime/info/fd_instr_info.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../ballet/sbpf/fd_sbpf_opcodes.h"
@@ -3186,6 +3187,110 @@ test_prefix_unaligned_seeds( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_prefix_unaligned_seeds (%lu runs, %lu refused, %lu specialized)", runs, refused, st1.spec_fast_hits - st0.spec_fast_hits ));
 }
 
+/* 14. Programs with the same text and other read-only data, in the shared
+       code region: an upgrade that changes a constant, under one address.
+       What a specialization has worked in from the one must not be used
+       for the other. */
+
+#define ORO_RO_SZ (64UL)
+
+static void
+test_specialize_other_rodata( fd_exec_instr_ctx_t * instr_ctx ) {
+  char const * lib = fd_ed_env_cstr( "EMBERDANCER_TRJITT_LIB" );
+  if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() || !lib ) return;
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  fd_progcache_t *             saved_pc    = instr_ctx->runtime->progcache;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  fd_vm_trjitt_set_verify_specialize( 0 );
+
+  ulong text[ 64 ];
+  ulong n = 0UL;
+# define PI( op, d, s, o, i ) text[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+  PI( FD_SBPF_OP_MOV64_REG, 6, 2, 0, 0 );
+  PI( FD_SBPF_OP_MOV64_REG, 9, 1, 0, 0 );
+  PI( FD_SBPF_OP_ADD64_IMM, 9, 0, 0, 96UL+VENUE_USER_DSZ+MAX_PERMITTED_DATA_INCREASE+96UL ); /* the account's data */
+  PI( FD_SBPF_OP_MOV64_IMM, 3, 0, 0, 0 );
+  PI( FD_SBPF_OP_LDXDW,     4, 3, 8, 0 );                                                    /* the constant */
+  for( ulong i=0UL; i<20UL; i++ ) PI( FD_SBPF_OP_ADD64_IMM, 4, 0, 0, i );
+  PI( FD_SBPF_OP_LDXDW,     5, 6, 8, 0 );                                                    /* the amount */
+  PI( FD_SBPF_OP_ADD64_REG, 4, 5, 0, 0 );
+  PI( FD_SBPF_OP_STXDW,     9, 4, 8, 0 );
+  PI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+  PI( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+# undef PI
+
+  /* Records 0 and 1 are the versions, 2 is the first one again */
+# define ORO_SLOT_SZ (4096UL)
+  uchar * data = aligned_alloc( 4096UL, 4UL*ORO_SLOT_SZ );
+  static fd_progcache_t pc[ 1 ];
+  memset( pc, 0, sizeof(fd_progcache_t) );
+  pc->join->rec.ele   = aligned_alloc( alignof(fd_progcache_rec_t), 3UL*sizeof(fd_progcache_rec_t) );
+  pc->join->rec.max   = 3UL;
+  pc->join->data_base = (void *)data;
+  FD_TEST( data && pc->join->rec.ele );
+  memset( data, 0, 4UL*ORO_SLOT_SZ );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    fd_progcache_rec_t * rec = &pc->join->rec.ele[ i ];
+    make_rec( rec, 0x0DA7AUL, 0x0DA7BUL, 1000UL+i );
+    rec->text_cnt      = (uint)n;
+    rec->text_sz       = (uint)( 8UL*n );
+    rec->text_off      = (uint)ORO_RO_SZ;
+    rec->rodata_sz     = (uint)ORO_RO_SZ;
+    rec->calldests_off = UINT_MAX;
+    rec->sbpf_version  = 3;
+    rec->exists        = 1;
+    rec->data_gaddr    = ( i+1UL )*ORO_SLOT_SZ;
+    atomic_store_explicit( &rec->lock.value, (ushort)1, memory_order_release );
+    uchar * val = data+rec->data_gaddr;
+    memset( val, 0x11, ORO_RO_SZ );
+    FD_STORE( ulong, val+8UL, i==1UL ? 2000000UL : 1000000UL );
+    memcpy( val+ORO_RO_SZ, text, 8UL*n );
+  }
+  fd_jit_harness_t * jit = fd_jit_harness_new( lib, pc->join, FD_VM_JITCODE_POLICY_TIERED, 16UL<<20, 1U, NULL, NULL );
+  FD_TEST( jit );
+  instr_ctx->runtime->progcache = pc;
+
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join( fd_vm_new( _vm ) );
+  ulong wrong[ 3 ] = {0}, special[ 3 ] = {0};
+  for( ulong i=0UL; i<3UL; i++ ) {
+    fd_progcache_rec_t const * rec = &pc->join->rec.ele[ i ];
+    uchar const *              val = data+rec->data_gaddr;
+    fd_vm_trjitt_stats_t s0, s1;
+    fd_vm_trjitt_get_stats( &s0 );
+    for( ulong c=0UL; c<3000UL; c++ ) {
+      venue_fixture_t fx;
+      ulong amount = 1UL+c*7UL;
+      venue_fixture_setup( &fx, instr_ctx, 100UL+c, 10000UL+c, VENUE_DISC_POOL, 7UL, 9UL, VENUE_DISC_INSTR, amount, 0UL, 0, 0U, 0UL );
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL, val, ORO_RO_SZ, (ulong const *)( val+ORO_RO_SZ ), n, ORO_RO_SZ, 8UL*n,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      FD_TEST( fd_vm_exec_cached( vm, rec )==FD_VM_SUCCESS && !vm->reg[ 0 ] && vm->cu==50000UL-n );
+      ulong want = FD_LOAD( ulong, val+8UL )+190UL+amount;
+      ulong got  = FD_LOAD( ulong, fx.pool_own+8UL );
+      if( FD_UNLIKELY( got!=want ) ) {
+        if( !wrong[ i ]++ ) FD_LOG_WARNING(( "record %lu call %lu: stored %lu, expected %lu", i, c, got, want ));
+      }
+      if( c%16UL==15UL && c<1024UL ) { fd_vm_trjitt_flush(); fd_jit_harness_wait_idle( jit ); }
+    }
+    fd_vm_trjitt_get_stats( &s1 );
+    special[ i ] = s1.spec_kind_hits-s0.spec_kind_hits + s1.spec_fast_hits-s0.spec_fast_hits;
+  }
+  fd_vm_jitcode_stats_t const * js = &fd_jit_harness_code( jit )->stats;
+  FD_LOG_NOTICE(( "other read-only data: %lu, %lu and %lu calls specialized, %lu, %lu and %lu wrong; %lu entries, %lu shared",
+                  special[ 0 ], special[ 1 ], special[ 2 ], wrong[ 0 ], wrong[ 1 ], wrong[ 2 ], js->entry_cnt, js->shared_hits ));
+  FD_TEST( !fd_vm_trjitt_attach( NULL, NULL ) );
+  fd_jit_harness_delete( jit );
+  instr_ctx->instr              = saved_instr;
+  instr_ctx->runtime->progcache = saved_pc;
+  free( pc->join->rec.ele );
+  free( data );
+  FD_TEST( special[ 0 ] && special[ 2 ] && js->shared_hits ); /* the first and the last share all of it */
+  FD_TEST( !wrong[ 0 ] && !wrong[ 1 ] && !wrong[ 2 ] );
+  FD_LOG_NOTICE(( "PASS: test_specialize_other_rodata" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3230,6 +3335,7 @@ main( int     argc,
   test_prefix_unaligned_seeds( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
+  test_specialize_other_rodata( instr_ctx );
 
   free( txn_out );
   free( bank );
