@@ -3096,6 +3096,96 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
   instr_ctx->instr = saved_instr;
 }
 
+/* 12. A skipped prefix must not leave out a system call that the
+       runtime refuses.  The region behind the data of an account starts
+       in the padding: on the host at its guest address modulo 16, which
+       with 29 bytes of data is no multiple of 8.  An array of seeds at
+       its first byte is refused, on every call. */
+
+static void
+test_prefix_unaligned_seeds( fd_exec_instr_ctx_t * instr_ctx ) {
+  if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() ) return;
+
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  ulong const pool_len = 29UL;
+  ulong const tail_off = 96UL + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE + 8UL + 88UL + pool_len + MAX_PERMITTED_DATA_INCREASE;
+
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  fd_vm_t     _ref[ 1 ]; fd_vm_t     * ref = fd_vm_join    ( fd_vm_new    ( _ref ) );
+  FD_TEST( sha && vm && ref );
+
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+  ulong differ = 0UL, refused = 0UL, runs = 0UL;
+  for( ulong seed = 1UL; seed <= 6UL; seed++ ) for( ulong into = 0UL; into < 8UL; into += 3UL ) { /* at 3 the array is aligned */
+    ulong text[ 64 ];
+    ulong n = 0UL;
+#   define PI( op, d, s, o, i ) text[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+    PI( FD_SBPF_OP_MOV64_REG, 6, 1,    0, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 7, 1,    0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 7, 0,    0, (uint)( tail_off + into ) );
+    PI( FD_SBPF_OP_MOV64_IMM, 3, 0,    0, (uint)seed );
+    PI( FD_SBPF_OP_STXDW,    10, 3,  -64, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 8, 10,   0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 8, 0,    0, (uint)-64 );
+    PI( FD_SBPF_OP_STXDW,     7, 8,    0, 0 );   /* seeds[0] = { r10-64, 4 } */
+    PI( FD_SBPF_OP_MOV64_IMM, 4, 0,    0, 4 );
+    PI( FD_SBPF_OP_STXDW,     7, 4,    8, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 1, 7,    0, 0 );
+    PI( FD_SBPF_OP_MOV64_IMM, 2, 0,    0, 1 );
+    PI( FD_SBPF_OP_MOV64_REG, 3, 10,   0, 0 );   /* program id: zeros on the stack */
+    PI( FD_SBPF_OP_ADD64_IMM, 3, 0,    0, (uint)-128 );
+    PI( FD_SBPF_OP_MOV64_REG, 4, 10,   0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 4, 0,    0, (uint)-32 );
+    PI( FD_SBPF_OP_MOV64_IMM, 5, 0,    0, 0 );
+    PI( FD_SBPF_OP_CALL_IMM,  0, 0,    0, 0x9377323cU ); /* sol_create_program_address */
+    PI( FD_SBPF_OP_MOV64_REG, 9, 0,    0, 0 );
+    for( ulong i = 0UL; i < 8UL; i++ ) PI( FD_SBPF_OP_ADD64_IMM, 8, 0, 0, 1 );
+    PI( FD_SBPF_OP_LDXDW,     5, 6,   80, 0 );   /* lamports of the user: the first value that varies */
+    PI( FD_SBPF_OP_STXDW,    10, 5, -200, 0 );
+    PI( FD_SBPF_OP_MOV64_REG, 0, 9,    0, 0 );
+    PI( FD_SBPF_OP_EXIT,      0, 0,    0, 0 );
+#   undef PI
+
+    fd_progcache_rec_t rec;
+    make_rec( &rec, 0xA11C000UL + 16UL * seed + into, 0xBEEF02UL + 16UL * seed + into, 900UL + 16UL * seed + into );
+    for( ulong c = 0UL; c < 90UL; c++ ) {
+      venue_fixture_t fx, fx_ref;
+      venue_fixture_setup( &fx,     instr_ctx, 100UL + c, 10000UL + c * 9UL, VENUE_DISC_POOL, 7UL + c, 9UL + c, VENUE_DISC_INSTR, 40UL + c, 0UL, 0, 0U, pool_len );
+      venue_fixture_setup( &fx_ref, instr_ctx, 100UL + c, 10000UL + c * 9UL, VENUE_DISC_POOL, 7UL + c, 9UL + c, VENUE_DISC_INSTR, 40UL + c, 0UL, 0, 0U, pool_len );
+      FD_TEST( fx.regions[ 4 ].vaddr_offset == tail_off && !( ( fx.regions[ 4 ].haddr ^ tail_off ) & 7UL ) && ( tail_off & 7UL ) == 5UL );
+
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL, (uchar const *)text, n * 8UL, text, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      int e1 = fd_vm_exec_cached( vm, &rec );
+      ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+      instr_ctx->instr = &fx_ref.instr;
+      FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL, (uchar const *)text, n * 8UL, text, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+      int e2 = fd_vm_exec_notrace_interp( ref );
+      if( into == 3UL ) FD_TEST( e2 == FD_VM_SUCCESS );
+      else              FD_TEST( e2 != FD_VM_SUCCESS );
+      runs++;
+      refused += (ulong)( e2 != FD_VM_SUCCESS );
+      if( FD_UNLIKELY( e1 != e2 || vm->cu != ref->cu || ( !e2 && vm->reg[ 0 ] != ref->reg[ 0 ] ) ) ) {
+        if( !differ ) FD_LOG_WARNING(( "seed %lu, %lu bytes in, call %lu: error %d with %lu units left, the interpreter %d with %lu",
+                                       seed, into, c, e1, vm->cu, e2, ref->cu ));
+        differ++;
+      }
+      if( c == 1UL || c == 65UL || c == 69UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    }
+  }
+  fd_vm_trjitt_get_stats( &st1 );
+  instr_ctx->instr = saved_instr;
+  if( FD_UNLIKELY( differ ) ) FD_LOG_ERR(( "%lu of %lu runs end differently from the interpreter", differ, runs ));
+  FD_TEST( st1.spec_compiles > st0.spec_compiles && st1.spec_fast_hits > st0.spec_fast_hits );
+  FD_LOG_NOTICE(( "PASS: test_prefix_unaligned_seeds (%lu runs, %lu refused, %lu specialized)", runs, refused, st1.spec_fast_hits - st0.spec_fast_hits ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3137,6 +3227,7 @@ main( int     argc,
   test_mega_elf_lazy_autotier_multithread();
   test_online_venue_specialize( instr_ctx );
   test_specialize_handover( instr_ctx );
+  test_prefix_unaligned_seeds( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 
