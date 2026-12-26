@@ -79,6 +79,7 @@ export FD_LOG_PATH="$LOG_PATH/solfuzz.log"
   "$WORK_DIR/stable/txn/fixtures" \
   "$WORK_DIR/stable/elf_loader/fixtures" \
   "$WORK_DIR/stable/instr/fixtures" \
+  contrib/test/agave-edges/instr/fixtures \
   "$WORK_DIR/stable/shred/fixtures" \
   "$WORK_DIR/stable/cost/fixtures" \
   "$WORK_DIR/stable/vm_serialization/fixtures" \
