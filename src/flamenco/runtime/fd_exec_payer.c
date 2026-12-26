@@ -62,6 +62,7 @@ fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
   payer->most       = 0UL;
   payer->extra_cnt  = 0UL;
   payer->track_cnt  = 0UL;
+  payer->track_alias = 0U;
   payer->data_room_cnt = 0UL;
   payer->vm_cnt     = 0UL;
   fd_exec_payer_tls = payer;
@@ -114,7 +115,8 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
     uint dr = meta->region_idx + 1U;
     if( FD_LIKELY( dr<vm->input_mem_regions_cnt &&
                    vm->input_mem_regions[ dr ].acc_region_meta_idx==i ) ) {
-      ulong ti = fd_exec_payer_track_idx( p, meta->acc );
+      ulong idx = vm->instr_ctx->instr->accounts[ i ].index_in_transaction;
+      ulong ti  = fd_exec_payer_track_idx_hint( p, meta->acc, idx );
       if( ti!=ULONG_MAX && !( data_mask[ ti>>6 ] & ( 1UL<<( ti&63UL ) ) ) ) {
         data_mask[ ti>>6 ] |= 1UL<<( ti&63UL );
         uint dpos = p->vm[ k ].data_cnt++;

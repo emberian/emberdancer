@@ -1,5 +1,6 @@
 #include "fd_system_program.h"
 #include "../fd_borrowed_account.h"
+#include "../fd_exec_payer.h"
 #include "../fd_system_ids.h"
 #include "../sysvar/fd_sysvar_rent.h"
 #include "../sysvar/fd_sysvar_recent_hashes.h"
@@ -879,6 +880,7 @@ fd_check_transaction_age( fd_bank_t *         bank,
   }
 
   fd_nonce_state_versions_t state[1];
+  fd_exec_payer_data_read_all( nonce_entry );
   if( FD_UNLIKELY( fd_nonce_state_versions_decode( state, nonce_entry->data, nonce_entry->data_len ) ) ) {
     return FD_RUNTIME_TXN_ERR_BLOCKHASH_FAIL_ADVANCE_NONCE_INSTR;
   }

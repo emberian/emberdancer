@@ -48,12 +48,12 @@ fd_vm_block_slot( ulong pc ) {
 static inline void
 fd_vm_block_enter( fd_vm_jitcode_run_t * run,
                    ulong                 pc ) {
+  if( FD_UNLIKELY( run->cnt>=FD_VM_JITCODE_RUN_BLOCK_MAX ) ) return;
   ulong h = fd_vm_block_slot( pc );
   while( ( block_seen[ h ]>>16 )==block_seen_run ) {
     if( FD_LIKELY( run->start[ ( block_seen[ h ]&USHORT_MAX )-1UL ]==(uint)pc ) ) return;
     h = ( h+1UL )&( BLOCK_SEEN_CNT-1UL );
   }
-  if( FD_UNLIKELY( run->cnt>=FD_VM_JITCODE_RUN_BLOCK_MAX ) ) return;
   run->start[ run->cnt++ ] = (uint)pc;
   block_seen[ h ] = ( block_seen_run<<16 ) | run->cnt;
 }

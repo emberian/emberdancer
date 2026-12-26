@@ -41,6 +41,9 @@ $(call run-unit-test,test_bpf_loader_serialization)
 $(call make-unit-test,test_bpf_loader_program,test_bpf_loader_program,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_bpf_loader_program)
 
+$(call make-unit-test,test_system_program,test_system_program,fd_flamenco_test fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_system_program)
+
 $(call make-unit-test,test_vote_program,test_vote_program,fd_flamenco_test fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_vote_program)
 

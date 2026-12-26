@@ -241,6 +241,12 @@ typedef struct TrjittFastMemPatch {
   uint64_t src_or_const_off;
 } TrjittFastMemPatch;
 
+static inline int
+trjitt_patch_needs_stage( uchar kind,
+                          uint  dst_tag ) {
+  return kind==2U && dst_tag!=0xFFFFFFFDU && dst_tag!=0xFFFFFFFEU;
+}
+
 typedef struct TrjittKindExport {
   uint8_t const * code_ptr;
   uint64_t        code_len;
@@ -2596,6 +2602,32 @@ trjitt_ptr_below_la48( void const * ptr,
   return (end >= addr) && (end <= FD_TRJITT_LA48_LIMIT);
 }
 
+/* Account metadata is indexed by instruction position, tracking by
+   transaction position.  Standalone VMs can have a different layout. */
+static inline ulong
+trjitt_region_track_idx( fd_vm_t const * v,
+                         ulong           m ) {
+  fd_instr_info_t const * instr = v->instr_ctx ? v->instr_ctx->instr : NULL;
+  ulong ti = FD_LIKELY( instr && m<instr->acct_cnt ) ? instr->accounts[ m ].index_in_transaction : ULONG_MAX;
+  return fd_exec_payer_track_idx_hint( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, ti );
+}
+
+static inline void
+trjitt_region_read( fd_vm_t const * v,
+                    ulong           m,
+                    ulong           off,
+                    ulong           sz ) {
+  ulong ti = trjitt_region_track_idx( v, m );
+  if( FD_LIKELY( ti!=ULONG_MAX && sz ) ) fd_exec_payer_track_range( fd_exec_payer_tls, ti, off, sz );
+}
+
+static inline void
+trjitt_region_read_all( fd_vm_t const * v,
+                        ulong           m ) {
+  ulong ti = trjitt_region_track_idx( v, m );
+  if( FD_LIKELY( ti!=ULONG_MAX ) ) fd_exec_payer_track_opaque( fd_exec_payer_tls, ti );
+}
+
 static inline TrjittExtRegion
 trjitt_make_ext_region( fd_vm_t const *              v,
                         fd_vm_input_region_t const * r,
@@ -2622,8 +2654,8 @@ trjitt_make_ext_region( fd_vm_t const *              v,
      armed so a store before full open also traps cleanly. */
   uint64_t reg_len = (uint64_t)r->region_sz;
   if( FD_UNLIKELY( lazy_read && r->region_sz > 0U && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) ) {
-    fd_acc_t const * acc  = v->acc_region_metas[ r->acc_region_meta_idx ].acc;
-    uint const       llen = fd_exec_payer_data_lazy_len( fd_exec_payer_tls, acc, r->region_sz );
+    ulong ti   = trjitt_region_track_idx( v, r->acc_region_meta_idx );
+    uint  llen = fd_exec_payer_data_lazy_len_idx( fd_exec_payer_tls, ti, r->region_sz );
     if( llen < r->region_sz ) {
       if( flags & TRJITT_EXT_REGION_WRITABLE ) {
         if( !( flags & TRJITT_EXT_REGION_COW ) ) (*inout_cow_cnt)++;
@@ -2674,8 +2706,10 @@ trjitt_open_chunks( fd_vm_trjitt_inv_t const * inv,
                     uint *                     shift ) {
   if( FD_LIKELY( !FD_TRJITT_SPLIT || !(inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ) ) ) return 0;
   fd_vm_t const * v = inv->vm;
-  fd_exec_read_track_t const * t = fd_exec_payer_track_find( fd_exec_payer_tls, v->acc_region_metas[ v->input_mem_regions[ j ].acc_region_meta_idx ].acc );
-  if( FD_UNLIKELY( !t || !fd_exec_payer_data_chunked( t ) ) ) return 0;
+  ulong ti = trjitt_region_track_idx( v, v->input_mem_regions[ j ].acc_region_meta_idx );
+  if( FD_UNLIKELY( ti==ULONG_MAX ) ) return 0;
+  fd_exec_read_track_t const * t = &fd_exec_payer_tls->track[ ti ];
+  if( FD_UNLIKELY( !fd_exec_payer_data_chunked( t ) ) ) return 0;
   *open  = t->open_chunks;
   *shift = (uint)t->chunk_shift;
   return 1;
@@ -3010,7 +3044,7 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
       if( FD_UNLIKELY( !k ) ) {
         /* No room: open all of it, and give up on tracking it */
         if( inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) {
-          fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ v->input_mem_regions[ j ].acc_region_meta_idx ].acc );
+          trjitt_region_read_all( v, v->input_mem_regions[ j ].acc_region_meta_idx );
         }
         if( acc ) fd_accdb_acc_own( acc );
         trjitt_remake_region( inv, j );
@@ -3084,18 +3118,13 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   trjitt_publish_regions( inv );
 }
 
-/* O(1) single-region refresh after a COW or account-growth fault on input region j! */
+/* Update the canonical descriptor and flat mirror.  Publish the split
+   view once after the last change, before returning to native code. */
 static inline void
-trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
-                           uint                 j ) {
-  fd_vm_t const * v = inv->vm;
-  if( FD_UNLIKELY( j >= v->input_mem_regions_cnt ) ) {
-    trjitt_refresh_all_regions( inv );
-    return;
-  }
+trjitt_update_region( fd_vm_trjitt_inv_t * inv,
+                      uint                 j ) {
   trjitt_remake_region( inv, j );
-  if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
-  if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
+  if( !inv->has_split && trjitt_in_pieces( inv, j ) ) inv->has_split = 1U;
 
   if( FD_UNLIKELY( j == 0U && !inv->region0_in_ext ) ) {
     TrjittExtRegion const * r0 = &inv->regions[ 0 ];
@@ -3104,6 +3133,17 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
     inv->ctx.input_len  = r0->len;
     inv->ctx.input_wlen = (r0->flags & TRJITT_EXT_REGION_WRITABLE) ? r0->len : 0UL;
   }
+}
+
+static inline void
+trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
+                           uint                 j ) {
+  if( FD_UNLIKELY( j>=inv->vm->input_mem_regions_cnt ) ) {
+    trjitt_refresh_all_regions( inv );
+    return;
+  }
+  trjitt_update_region( inv, j );
+  if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
 }
 
 /* ============================================================================
@@ -3229,7 +3269,7 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
       fd_vm_t const * v = inv->vm;
       ulong           m = v->input_mem_regions[ r->region_index ].acc_region_meta_idx;
       if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-        fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, rel, sz );
+        trjitt_region_read( v, m, rel, sz );
       }
     }
     if( store && FD_UNLIKELY( (r->flags & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) != TRJITT_EXT_REGION_WRITABLE ) ) {
@@ -3518,9 +3558,8 @@ trjitt_open_load_at( fd_vm_trjitt_inv_t * inv,
   fd_vm_t const * v = inv->vm;
   ulong           m = v->input_mem_regions[ j ].acc_region_meta_idx;
   if( FD_UNLIKELY( !v->acc_region_metas || m == ULONG_MAX ) ) return;
-  fd_acc_t const * acc = v->acc_region_metas[ m ].acc;
-  if( FD_TRJITT_SPLIT ) fd_exec_payer_data_lazy_load( fd_exec_payer_tls, acc, off, sz );
-  else                  fd_exec_payer_data_lazy_open( fd_exec_payer_tls, acc );
+  if( FD_TRJITT_SPLIT ) fd_exec_payer_data_lazy_load_idx( fd_exec_payer_tls, trjitt_region_track_idx( v, m ), off, sz );
+  else                  trjitt_region_read_all( v, m );
 }
 
 /* Makes the sz bytes at off of input region j ones that native code can
@@ -3547,7 +3586,7 @@ trjitt_open_store_at( fd_vm_trjitt_inv_t * inv,
       ulong chunk = 1UL << acc->_dirty_shift;
       ulong lo    = fd_ulong_align_dn( off, chunk );
       ulong hi    = fd_ulong_min( fd_ulong_align_up( off + sz, chunk ), len );
-      fd_exec_payer_data_lazy_load( fd_exec_payer_tls, acc, lo, hi - lo );
+      fd_exec_payer_data_lazy_load_idx( fd_exec_payer_tls, trjitt_region_track_idx( v, m ), lo, hi - lo );
       if( trjitt_open_chunks( inv, j, &open, &shift ) ) {
         /* The next chunk is only in the way of this store if it is open */
         if( end > hi && !( open & fd_wavestate_chunk_range_mask( hi, 1UL, shift ) ) ) end = hi;
@@ -3555,7 +3594,7 @@ trjitt_open_store_at( fd_vm_trjitt_inv_t * inv,
         return;
       }
     } else if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-      fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+      trjitt_region_read_all( v, m );
     }
   }
   if( FD_LIKELY( !acc ) ) return;
@@ -3685,8 +3724,22 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       trjitt_mark_regions_unchanged( c );
       return 0;
     }
-    if( FD_UNLIKELY( changed > FD_VM_REGION_CHANGED_MAX ) ) trjitt_refresh_all_regions( inv );
-    else for( uint k = 0U; k < changed; k++ ) trjitt_refresh_one_region( inv, v->region_changed[ k ] );
+    if( FD_UNLIKELY( changed>FD_VM_REGION_CHANGED_MAX ) ) {
+      trjitt_refresh_all_regions( inv );
+      return 0;
+    }
+    for( uint k=0U; k<changed; k++ ) {
+      uint j = v->region_changed[ k ];
+      if( FD_UNLIKELY( j>=v->input_mem_regions_cnt ) ) {
+        trjitt_refresh_all_regions( inv );
+        return 0;
+      }
+      /* A move and resize can report the same region twice. */
+      uint i = 0U;
+      while( i<k && v->region_changed[ i ]!=j ) i++;
+      if( i==k ) trjitt_update_region( inv, j );
+    }
+    if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
     return 0;
   }
 
@@ -3948,7 +4001,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
     for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
       ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
       if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
-        fd_exec_payer_data_read_all( v->acc_region_metas[ m ].acc );
+        trjitt_region_read_all( v, m );
       }
     }
   }
@@ -4271,11 +4324,10 @@ trjitt_compute_shape_key( fd_vm_t const * v ) {
   return h ? h : 1UL;
 }
 
-static int
-trjitt_capture_jitspec_sample( fd_vm_t const *          v,
-                               fd_vm_jitspec_sample_t * out ) {
-  /* Never capture learning samples during a speculative payer-tracked early run */
-  if( FD_UNLIKELY( fd_exec_payer_tls != NULL ) ) return 0;
+/* Check before claiming either sample.  An oversized invocation must
+   leave the way available for a later, smaller one. */
+static inline int
+trjitt_can_sample( fd_vm_t const * v ) {
   uint const rcnt = v->input_mem_regions_cnt;
   if( FD_UNLIKELY( !rcnt || rcnt > FD_VM_JITSPEC_REGION_MAX ) ) return 0;
 
@@ -4287,6 +4339,13 @@ trjitt_capture_jitspec_sample( fd_vm_t const *          v,
     if( FD_UNLIKELY( total_bytes > FD_VM_JITSPEC_SAMPLE_BYTES ) ) return 0;
   }
 
+  return 1;
+}
+
+static int
+trjitt_capture_jitspec_sample( fd_vm_t const *          v,
+                               fd_vm_jitspec_sample_t * out ) {
+  uint const rcnt = v->input_mem_regions_cnt;
   memset( out, 0, offsetof(fd_vm_jitspec_sample_t, data) );
   out->region_cnt   = rcnt;
   out->cu_entry     = v->cu;
@@ -4826,7 +4885,13 @@ trjitt_build_jitspec( fd_vm_jitcode_prog_t const * prog,
             g_trjitt.fn_fast_prefix_export_patches(
                 fp, hdr.base_regs, &reg_patches, &n_reg_patches,
                 &mem_patches, &n_mem_patches, &const_pool, &const_pool_len ) == 0 ) {
-          hdr.has_fast_prefix = 1U;
+          ulong stage_bytes = 0UL;
+          for( uint i=0U; i<n_mem_patches; i++ ) {
+            TrjittFastMemPatch const * mp = &mem_patches[ i ];
+            if( trjitt_patch_needs_stage( mp->kind, mp->dst_tag ) ) stage_bytes += mp->len;
+          }
+          hdr.has_fast_prefix = (uint)(stage_bytes<=UINT_MAX);
+          hdr.stage_bytes     = (uint)stage_bytes;
           hdr.skipped_steps   = fp_info.skipped_steps;
           hdr.resume_pc       = fp_info.resume_pc;
           hdr.cu_cost         = fp_info.cu_cost;
@@ -5097,7 +5162,7 @@ trjitt_jitspec_guard_matches( fd_vm_t const *         v,
       if( sa->check_data_disc ) {
         if( FD_UNLIKELY( !acc->data || acc->data_len < 8UL ) ) return 0;
         if( FD_UNLIKELY( fd_exec_payer_tls != NULL ) ) {
-          fd_exec_payer_data_read_range( fd_exec_payer_tls, acc, 0UL, 8UL );
+          trjitt_region_read( v, i, 0UL, 8UL );
         }
         if( FD_UNLIKELY( FD_LOAD( ulong, acc->data ) != sa->expected_data_disc ) ) return 0;
       }
@@ -5130,7 +5195,7 @@ trjitt_jitspec_src_ptr( fd_vm_trjitt_inv_t const * inv,
   if( FD_UNLIKELY( inv->regions[ idx ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
     ulong m = r->acc_region_meta_idx;
     if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-      fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, src_off, len );
+      trjitt_region_read( v, m, src_off, len );
     }
   }
   return (uchar const *)r->haddr + src_off;
@@ -5164,7 +5229,7 @@ trjitt_jitspec_kind_facts_hold( fd_vm_jitspec_t const *    spec,
         if( FD_UNLIKELY( inv->regions[ r ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
           ulong m = reg->acc_region_meta_idx;
           if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-            fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, off, f_len );
+            trjitt_region_read( v, m, off, f_len );
           }
         }
         host = (uchar const *)reg->haddr + off;
@@ -5338,7 +5403,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
     for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
       ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
       if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
-        fd_exec_payer_data_read_all( v->acc_region_metas[ m ].acc );
+        trjitt_region_read_all( v, m );
       }
     }
   }
@@ -5504,36 +5569,27 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
       regs[ rps[ i ].reg ] = (regs[ rps[ i ].reg ] & ~(0xFFUL << sh)) | ((uint64_t)(*sp) << sh);
     }
 
-    uchar   inline_stage[ 256 ];
-    uchar * heap_stage = NULL;
-    uchar * stage      = inline_stage;
-    ulong   need_stage = 0UL;
-    for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
-      if( mps[ i ].kind == 2U && mps[ i ].dst_tag != 0xFFFFFFFDU && mps[ i ].dst_tag != 0xFFFFFFFEU ) {
-        need_stage += (ulong)mps[ i ].len;
-      }
-    }
-    if( patch_ok && need_stage > sizeof(inline_stage) ) {
-      heap_stage = (uchar *)malloc( (size_t)need_stage );
-      if( FD_UNLIKELY( !heap_stage ) ) patch_ok = 0;
-      else                             stage = heap_stage;
+    uchar   inline_stage[ 4096 ];
+    uchar * stage = inline_stage;
+    if( patch_ok && spec->stage_bytes>sizeof(inline_stage) ) {
+      stage = malloc( spec->stage_bytes );
+      if( FD_UNLIKELY( !stage ) ) patch_ok = 0;
     }
 
+    /* Validate destinations and save input-to-input copies from the
+       initial memory image before applying any patch. */
     ulong soff = 0UL;
     for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
       fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
-      if( mp->kind == 2U && mp->dst_tag != 0xFFFFFFFDU && mp->dst_tag != 0xFFFFFFFEU ) {
+      if( FD_UNLIKELY( mp->kind!=1U && mp->kind!=2U ) ) { patch_ok = 0; break; }
+      if( trjitt_patch_needs_stage( mp->kind, mp->dst_tag ) ) {
+        if( FD_UNLIKELY( mp->len>spec->stage_bytes-soff ) ) { patch_ok = 0; break; }
         uchar const * sp = trjitt_jitspec_src_ptr( &inv, mp->src_tag, mp->src_or_const_off, mp->len );
         if( FD_UNLIKELY( !sp ) ) { patch_ok = 0; break; }
         if( mp->len ) memcpy( stage + soff, sp, mp->len );
         soff += (ulong)mp->len;
       }
-    }
-
-    /* Validate all destinations before mutating any state */
-    for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
-      fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
-      if( mp->kind == 1U && mp->src_or_const_off + (ulong)mp->len > (ulong)spec->const_pool_len ) {
+      if( mp->kind == 1U && (mp->src_or_const_off>spec->const_pool_len || mp->len>spec->const_pool_len-mp->src_or_const_off) ) {
         patch_ok = 0;
         break;
       }
@@ -5554,6 +5610,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
     if( FD_LIKELY( patch_ok ) ) {
       ulong max_stack_patch = 0UL;
       ulong max_heap_patch  = 0UL;
+      int   input_changed   = 0;
       soff = 0UL;
       for( uint i = 0U; i < spec->n_mem_patches; i++ ) {
         fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
@@ -5578,10 +5635,13 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
           ulong vaddr_rel = v->input_mem_regions[ j ].vaddr_offset + mp->dst_off;
           (void)fd_vm_find_input_mem_region( v, vaddr_rel, mp->len, 1U, 0UL );
           trjitt_open_store_at( &inv, j, mp->dst_off, (ulong)mp->len );
-          trjitt_refresh_one_region( &inv, j );
+          trjitt_update_region( &inv, j );
+          input_changed = 1;
           if( src_bytes ) memcpy( (uchar *)v->input_mem_regions[ j ].haddr + mp->dst_off, src_bytes, mp->len );
         }
       }
+
+      if( FD_UNLIKELY( input_changed && inv.has_split ) ) trjitt_publish_regions( &inv );
 
       if( max_stack_patch ) {
         ulong req = fd_ulong_min( stack_sz, fd_ulong_align_up( max_stack_patch, 64UL ) );
@@ -5611,7 +5671,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
       memcpy( &run_fn, &resume_entry, sizeof(run_fn) );
       TRJITT_COUNT( tls, stat_spec_fast_hits );
     }
-    free( heap_stage );
+    if( FD_UNLIKELY( stage!=inline_stage ) ) free( stage );
   }
 
   uint const answer_mem_ok = !inv.lazy_read || !!(has_lazy_read & FD_TRJITT_LAZY_READ_ANSWER_MEM);
@@ -6152,7 +6212,8 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
     if( FD_LIKELY( prog != NULL ) ) {
       int const spec_on = __atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) &&
                           g_trjitt.num_workers > 0U &&
-                          !g_trjitt.sealed &&
+                          !g_trjitt.sealed && g_trjitt.frame_sz &&
+                          !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( v->sbpf_version ) &&
                           e->text_sz >= 16UL * 8UL && e->text_sz <= 250000UL * 8UL &&
                           trjitt_has_online_spec_lib();
       if( spec_on && __atomic_load_n( &e->spec_armed, __ATOMIC_ACQUIRE ) == 1U ) {
@@ -6187,6 +6248,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
               uint st = __atomic_load_n( &e->spec_states[ w ], __ATOMIC_ACQUIRE );
               if( st != FD_VM_JITSPEC_WAY_FREE && e->spec_keys[ w ] == skey ) {
                 matched_way = 1;
+                if( (st==FD_VM_JITSPEC_WAY_WANT_S1 || st==FD_VM_JITSPEC_WAY_WANT_S0) && !trjitt_can_sample( v ) ) break;
                 if( st == FD_VM_JITSPEC_WAY_WANT_S1 ) {
                   if( __atomic_compare_exchange_n( &e->spec_states[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
                     cap_way = w; cap_idx = 1;
@@ -6207,7 +6269,7 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
               }
               if( first_free == UINT_MAX && st == FD_VM_JITSPEC_WAY_FREE ) first_free = w;
             }
-            if( !matched_way && first_free != UINT_MAX ) {
+            if( !matched_way && first_free != UINT_MAX && trjitt_can_sample( v ) ) {
               int avail = 0;
               for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
                 uint qst = __atomic_load_n( &g_trjitt.priv_spec_job[ q ].state, __ATOMIC_RELAXED );
@@ -6605,6 +6667,7 @@ trjitt_exec_shared( fd_vm_t *                  v,
           uint st = __atomic_load_n( &h->spec_state[ w ], __ATOMIC_ACQUIRE );
           if( st != FD_VM_JITSPEC_WAY_FREE && __atomic_load_n( &h->spec_key[ w ], __ATOMIC_RELAXED ) == skey ) {
             way_known = 1;
+            if( (st==FD_VM_JITSPEC_WAY_WANT_S1 || st==FD_VM_JITSPEC_WAY_WANT_S0) && !trjitt_can_sample( v ) ) break;
             if( st == FD_VM_JITSPEC_WAY_WANT_S1 ) {
               if( __atomic_compare_exchange_n( &h->spec_state[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
                 cap_way = w; cap_idx = 1;
@@ -6624,7 +6687,7 @@ trjitt_exec_shared( fd_vm_t *                  v,
           }
           if( first_free == UINT_MAX && st == FD_VM_JITSPEC_WAY_FREE ) first_free = w;
         }
-        if( !way_known && first_free != UINT_MAX ) {
+        if( !way_known && first_free != UINT_MAX && trjitt_can_sample( v ) ) {
           int avail = 0;
           for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
             uint qst = __atomic_load_n( &jc->ctl->spec_job[ q ].state, __ATOMIC_RELAXED );

@@ -319,9 +319,10 @@ get_allocated_accounts_data_size( fd_transaction_cost_t const * txn_cost ) {
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/cost_tracker.rs#L236-L302 */
 static inline int
-would_fit( fd_cost_tracker_t const *     cost_tracker,
+would_fit( fd_cost_tracker_t *           cost_tracker,
            fd_txn_out_t *                txn_out,
-           fd_transaction_cost_t const * tx_cost ) {
+           fd_transaction_cost_t const * tx_cost,
+           account_cost_t **             found_cost ) {
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/cost_tracker.rs#L238-L241 */
   uint cost = transaction_cost_sum( tx_cost );
@@ -347,15 +348,18 @@ would_fit( fd_cost_tracker_t const *     cost_tracker,
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/cost_tracker.rs#L263-L290 */
 
-  account_cost_map_t const * map = fd_type_pun_const(((cost_tracker_outer_t const *)cost_tracker)+1UL);
-  account_cost_t const * pool = fd_type_pun_const( (void*)((ulong)cost_tracker + ((cost_tracker_outer_t const *)cost_tracker)->pool_offset) );
+  cost_tracker_outer_t * outer = fd_type_pun( cost_tracker );
+  account_cost_map_t const * map = fd_type_pun_const( outer+1UL );
+  account_cost_t * pool = fd_type_pun( (uchar *)outer+outer->pool_offset );
 
   for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
     if( FD_UNLIKELY( !txn_out->accounts.is_writable[ i ] ) ) continue;
 
     fd_pubkey_t const * writable_acc = &txn_out->accounts.keys[i];
 
-    account_cost_t const * chained_cost = account_cost_map_ele_query_const( map, writable_acc, NULL, pool );
+    ulong idx = account_cost_map_idx_query_const( map, writable_acc, ULONG_MAX, pool );
+    account_cost_t * chained_cost = idx==ULONG_MAX ? NULL : pool+idx;
+    found_cost[ i ] = chained_cost;
     if( FD_UNLIKELY( chained_cost && fd_ulong_sat_add( chained_cost->cost, cost )>cost_tracker->account_cost_limit ) ) {
       return FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_MAX_LIMIT;
     }
@@ -368,17 +372,32 @@ would_fit( fd_cost_tracker_t const *     cost_tracker,
 static inline void
 add_transaction_execution_cost( fd_cost_tracker_t * _cost_tracker,
                                 fd_txn_out_t *      txn_out,
-                                uint                adjustment ) {
+                                uint                adjustment,
+                                account_cost_t **   found_cost ) {
   cost_tracker_outer_t * cost_tracker = fd_type_pun( _cost_tracker );
   account_cost_map_t * map = fd_type_pun( cost_tracker+1UL );
   account_cost_t * pool = fd_type_pun( (void*)((ulong)cost_tracker+cost_tracker->pool_offset) );
+  FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<UCHAR_MAX, inserted_index );
+  uchar inserted[ 256 ] = {0};
 
   for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
     if( FD_UNLIKELY( !txn_out->accounts.is_writable[ i ] ) ) continue;
 
     fd_pubkey_t const * writable_acc = &txn_out->accounts.keys[i];
 
-    account_cost_t * account_cost = account_cost_map_ele_query( map, writable_acc, NULL, pool );
+    account_cost_t * account_cost = found_cost[ i ];
+    if( FD_UNLIKELY( !account_cost ) ) {
+      /* Sanitized keys are unique.  Preserve duplicate charging for
+         synthetic inputs without querying the slot map a second time.
+         Each occupied byte names the first transaction index plus one. */
+      uint slot = writable_acc->uc[ 0 ];
+      while( FD_UNLIKELY( inserted[ slot ] ) ) {
+        account_cost_t * prev = found_cost[ inserted[ slot ]-1U ];
+        if( fd_pubkey_eq( &prev->account, writable_acc ) ) { account_cost = prev; break; }
+        slot = (slot+1U) & 255U;
+      }
+      if( FD_LIKELY( !account_cost ) ) inserted[ slot ] = (uchar)( i+1UL );
+    }
     if( FD_UNLIKELY( !account_cost ) ) {
       if( FD_UNLIKELY( cost_tracker->accounts_used>=FD_RUNTIME_MAX_TXN_ACC_WRITES_PER_SLOT ) ) {
         FD_LOG_CRIT(( "block writes more than %lu distinct accounts (block_cost_limit %lu); only block cost limits up to %lu are supported",
@@ -390,6 +409,7 @@ add_transaction_execution_cost( fd_cost_tracker_t * _cost_tracker,
 
       account_cost->account = *writable_acc;
       account_cost->cost    = adjustment;
+      found_cost[ i ]       = account_cost;
 
       account_cost_map_ele_insert( map, account_cost, pool );
     } else {
@@ -432,10 +452,12 @@ fd_cost_tracker_try_add_cost( fd_cost_tracker_t * cost_tracker,
                               fd_txn_out_t *      txn_out ) {
 
   cost_tracker_outer_t * cost_tracker_outer = fd_type_pun( cost_tracker );
+  /* Pool addresses remain stable across both passes under the write lock. */
+  account_cost_t * found_cost[ MAX_TX_ACCOUNT_LOCKS ] = {0};
   fd_rwlock_write( &cost_tracker_outer->lock );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/cost-model/src/cost_tracker.rs#L230 */
-  int err = would_fit( cost_tracker, txn_out, &txn_out->details.txn_cost );
+  int err = would_fit( cost_tracker, txn_out, &txn_out->details.txn_cost, found_cost );
   if( FD_UNLIKELY( err!=FD_COST_TRACKER_SUCCESS ) ) {
     fd_rwlock_unwrite( &cost_tracker_outer->lock );
     return err;
@@ -449,7 +471,7 @@ fd_cost_tracker_try_add_cost( fd_cost_tracker_t * cost_tracker,
 
   /* Note: We purposely omit signature counts updates since they're not relevant to cost calculations right now. */
   cost_tracker->allocated_accounts_data_size += get_allocated_accounts_data_size( &txn_out->details.txn_cost );
-  add_transaction_execution_cost( cost_tracker, txn_out, transaction_cost_sum( &txn_out->details.txn_cost ) );
+  add_transaction_execution_cost( cost_tracker, txn_out, transaction_cost_sum( &txn_out->details.txn_cost ), found_cost );
 
   fd_rwlock_unwrite( &cost_tracker_outer->lock );
   return FD_COST_TRACKER_SUCCESS;

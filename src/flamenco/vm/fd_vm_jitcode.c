@@ -19,11 +19,12 @@
 #include <cpuid.h>
 #endif
 
-#define FD_VM_JITCODE_MAGIC     (0xf17eda2ce7717c0dUL)
-#define FD_VM_JITCODE_CTL_MAGIC (0xf17eda2ce7717c71UL)
+#define FD_VM_JITCODE_MAGIC     (0xf17eda2ce7717c0eUL)
+#define FD_VM_JITCODE_CTL_MAGIC (0xf17eda2ce7717c72UL)
 
 #define IDX_MASK ((1U<<FD_VM_JITCODE_IDX_BITS)-1U)
 
+FD_STATIC_ASSERT( FD_VM_JITCODE_ENTRY_MAX<=USHRT_MAX, directory_index );
 FD_STATIC_ASSERT( FD_VM_JITCODE_ENTRY_MAX==(1UL<<FD_VM_JITCODE_IDX_BITS), native_word );
 FD_STATIC_ASSERT( offsetof(fd_vm_jitcode_entry_t, key)<=64UL,             one_line     );
 
@@ -69,6 +70,8 @@ fd_vm_jitcode_new( void * mem,
   }
   fd_vm_jitcode_t * code = mem;
   memset( code, 0, sizeof(fd_vm_jitcode_t) );
+  code->free_cnt = FD_VM_JITCODE_ENTRY_MAX;
+  for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) code->free_idx[ i ] = (ushort)( FD_VM_JITCODE_ENTRY_MAX-1UL-i );
   code->policy     = policy;
   code->region_sz  = footprint;
   code->page_cnt   = code_sz/FD_VM_JITCODE_PAGE_SZ;
@@ -117,11 +120,34 @@ fd_vm_jitcode_exec_join( fd_vm_jitcode_exec_t *  exec,
   *exec = (fd_vm_jitcode_exec_t){
     .code       = code,
     .ctl        = ctl,
-    .seq        = &ctl->reader[ slot ].seq,
+    .reader     = &ctl->reader[ slot ],
     .depth      = 0UL,
     .reuse_seen = __atomic_load_n( &code->reuse_seq, __ATOMIC_ACQUIRE )
   };
   return exec;
+}
+
+fd_vm_jitcode_counts_t
+fd_vm_jitcode_counts( fd_vm_jitcode_ctl_t const * ctl ) {
+  fd_vm_jitcode_counts_t sum = {0};
+  uint cnt = __atomic_load_n( &ctl->reader_cnt, __ATOMIC_RELAXED );
+  for( uint i=0U; i<cnt; i++ ) {
+    fd_vm_jitcode_counts_t const * c = &ctl->reader[ i ].counts;
+    sum.interp_calls  += __atomic_load_n( &c->interp_calls,  __ATOMIC_RELAXED );
+    sum.interp_cu     += __atomic_load_n( &c->interp_cu,     __ATOMIC_RELAXED );
+    sum.sampled_calls += __atomic_load_n( &c->sampled_calls, __ATOMIC_RELAXED );
+    sum.sampled_cu    += __atomic_load_n( &c->sampled_cu,    __ATOMIC_RELAXED );
+  }
+  return sum;
+}
+
+/* Only the owning executor writes these.  Metrics can read concurrently. */
+static inline void
+count_call( ulong * calls,
+            ulong * units,
+            ulong   cu ) {
+  __atomic_store_n( calls, __atomic_load_n( calls, __ATOMIC_RELAXED )+1UL, __ATOMIC_RELAXED );
+  __atomic_store_n( units, __atomic_load_n( units, __ATOMIC_RELAXED )+cu,  __ATOMIC_RELAXED );
 }
 
 /* Tells compilers that there may be more to do. */
@@ -292,7 +318,9 @@ spec_eligible_prog( fd_vm_jitcode_t const *       code,
                     fd_vm_jitcode_ctl_t const *   ctl,
                     fd_vm_jitcode_entry_t const * e ) {
   return code->policy==FD_VM_JITCODE_POLICY_TIERED &&
+         __atomic_load_n( &ctl->spec_capable, __ATOMIC_RELAXED ) &&
          !__atomic_load_n( &ctl->spec_disabled, __ATOMIC_RELAXED ) &&
+         !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( e->sbpf_version ) &&
          e->text_cnt>=16U && e->text_cnt<=250000U;
 }
 
@@ -417,8 +445,7 @@ fd_vm_jitcode_interpreted( fd_vm_jitcode_exec_t *     exec,
                            ulong                      want,
                            ulong                      cu ) {
   fd_vm_jitcode_ctl_t * ctl = exec->ctl;
-  __atomic_fetch_add( &ctl->interp_calls, 1UL, __ATOMIC_RELAXED );
-  __atomic_fetch_add( &ctl->interp_cu,    cu,  __ATOMIC_RELAXED );
+  count_call( &exec->reader->counts.interp_calls, &exec->reader->counts.interp_cu, cu );
   if( FD_UNLIKELY( want==ULONG_MAX ) ) return;
   /* If the program was answered meanwhile, the place may be another's.
      Units that slip through between these two lines only move that one
@@ -475,8 +502,7 @@ fd_vm_jitcode_sampled( fd_vm_jitcode_exec_t *     exec,
   fd_vm_jitcode_ctl_t *  ctl  = exec->ctl;
   fd_vm_jitcode_heat_t * h    = &ctl->heat[ idx ];
   fd_vm_jitcode_need_t * need = &h->need;
-  __atomic_fetch_add( &ctl->sampled_calls, 1UL, __ATOMIC_RELAXED );
-  __atomic_fetch_add( &ctl->sampled_cu,    cu,  __ATOMIC_RELAXED );
+  count_call( &exec->reader->counts.sampled_calls, &exec->reader->counts.sampled_cu, cu );
   uint native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
   if( FD_UNLIKELY( !run->cnt || ( native & IDX_MASK )!=(uint)idx ) ) return;
   run_put( ctl, need, native, cu, run );
@@ -588,6 +614,44 @@ free_entry_pages( fd_vm_jitcode_t *       code,
       }
     }
   }
+  if( FD_LIKELY( e->gen<FD_VM_JITCODE_GEN_MAX ) ) code->free_idx[ code->free_cnt++ ] = (ushort)( e-code->entry );
+}
+
+/* Directory keys are already digests.  Probe until a match or the
+   first empty slot.  At most half the table is occupied. */
+#define DIR_MASK (2UL*FD_VM_JITCODE_ENTRY_MAX-1UL)
+
+static inline ulong
+dir_slot( fd_vm_jitcode_t const * code,
+          uchar const             key[ static 32 ] ) {
+  ulong slot = FD_LOAD( ulong, key ) & DIR_MASK;
+  while( code->key_idx[ slot ] && memcmp( code->entry[ code->key_idx[ slot ]-1U ].key, key, 32UL ) )
+    slot = (slot+1UL) & DIR_MASK;
+  return slot;
+}
+
+static inline fd_vm_jitcode_entry_t *
+dir_query( fd_vm_jitcode_t * code,
+           uchar const       key[ static 32 ] ) {
+  ushort idx1 = code->key_idx[ dir_slot( code, key ) ];
+  return idx1 ? &code->entry[ idx1-1U ] : NULL;
+}
+
+/* Close the gap after eviction.  Move a key only when its probe path
+   crosses the hole, including paths wrapping around the table. */
+static void
+dir_remove( fd_vm_jitcode_t * code,
+            uchar const       key[ static 32 ] ) {
+  ulong hole = dir_slot( code, key );
+  for( ulong i=(hole+1UL)&DIR_MASK; code->key_idx[ i ]; i=(i+1UL)&DIR_MASK ) {
+    ushort idx1 = code->key_idx[ i ];
+    ulong  home = FD_LOAD( ulong, code->entry[ idx1-1U ].key ) & DIR_MASK;
+    if( ((hole-home)&DIR_MASK)<((i-home)&DIR_MASK) ) {
+      code->key_idx[ hole ] = idx1;
+      hole = i;
+    }
+  }
+  code->key_idx[ hole ] = 0U;
 }
 
 /* Makes the next cold entry unreachable.  The caller quiesces before it
@@ -603,6 +667,7 @@ evict_one( fd_vm_jitcode_t *     code,
     __atomic_store_n( &e->gen, e->gen+1U, __ATOMIC_SEQ_CST );
     __atomic_store_n( &e->code_off, 0UL, __ATOMIC_SEQ_CST );
     __atomic_store_n( &e->spec_off, 0UL, __ATOMIC_SEQ_CST );
+    dir_remove( code, e->key );
     e->live = 0U;
     code->stats.evictions++;
     code->stats.entry_cnt--;
@@ -671,6 +736,7 @@ fd_vm_jitcode_svc_init( fd_vm_jitcode_svc_t *            svc,
     FD_LOG_WARNING(( "jitcode regions are not initialized" ));
     return NULL;
   }
+  if( compiler->specialize && compiler->frame_sz ) __atomic_store_n( &ctl->spec_capable, 1U, __ATOMIC_RELEASE );
   code->frame_base    = compiler->frame_base;
   code->has_lazy_read = compiler->has_lazy_read;
   __atomic_store_n( &code->frame_sz, compiler->frame_sz, __ATOMIC_RELEASE );
@@ -813,18 +879,6 @@ answer( fd_vm_jitcode_svc_t *       svc,
   }
 }
 
-/* Live entry for key, or NULL.  Caller holds the lock. */
-static fd_vm_jitcode_entry_t *
-dir_query( fd_vm_jitcode_t * code,
-           uchar const       key[ static 32 ] ) {
-  ulong k0 = FD_LOAD( ulong, key );
-  for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) {
-    fd_vm_jitcode_entry_t * e = &code->entry[ i ];
-    if( FD_UNLIKELY( FD_LOAD( ulong, e->key )==k0 && e->live && !memcmp( e->key, key, 32UL ) ) ) return e;
-  }
-  return NULL;
-}
-
 /* What is known of a layout, in one word as it is in the store: the
    number of calls behind it and the units of the largest of them, in
    steps of LAID_STEP rounded up, 0 if they were not recorded. */
@@ -875,12 +929,7 @@ dir_insert( fd_vm_jitcode_t *            code,
   ulong off = code_place( code, ctl, src, sz, &page0, &page_cnt );
   if( FD_UNLIKELY( !off ) ) return NULL;
 
-  fd_vm_jitcode_entry_t * e = NULL;
-  for(;;) {
-    for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) {
-      if( !code->entry[ i ].live && code->entry[ i ].gen<FD_VM_JITCODE_GEN_MAX ) { e = &code->entry[ i ]; break; }
-    }
-    if( FD_LIKELY( e ) ) break;
+  while( FD_UNLIKELY( !code->free_cnt ) ) {
     fd_vm_jitcode_entry_t * victim = evict_one( code, ctl );
     if( FD_UNLIKELY( !victim ) ) { /* every generation of every entry is used up */
       pages_mark( code, page0, page_cnt, 0 );
@@ -890,7 +939,8 @@ dir_insert( fd_vm_jitcode_t *            code,
     free_entry_pages( code, ctl, victim );
   }
 
-  ulong idx = (ulong)( e-code->entry );
+  ulong idx = code->free_idx[ --code->free_cnt ];
+  fd_vm_jitcode_entry_t * e = &code->entry[ idx ];
   /* Evicted while it waited for a second compile or left an orphaned half-filled spec_job */
   if( FD_UNLIKELY( need_cas( &ctl->heat[ idx ].need, FD_VM_JITCODE_NEED_WAITING, FD_VM_JITCODE_NEED_TAKEN ) ) ) __atomic_fetch_sub( &ctl->layout_cnt, 1U, __ATOMIC_RELAXED );
   for( uint w=0U; w<FD_VM_JITSPEC_WAYS; w++ ) {
@@ -920,6 +970,7 @@ dir_insert( fd_vm_jitcode_t *            code,
   e->spec_bytes   = 0UL;
   e->tier         = tier;
   e->live         = 1U;
+  code->key_idx[ dir_slot( code, key ) ] = (ushort)(idx+1UL);
   __atomic_store_n( &e->spec_off, 0UL, __ATOMIC_RELEASE );
   __atomic_store_n( &e->code_off, off, __ATOMIC_RELEASE );
   code->stats.entry_cnt++;
@@ -1482,6 +1533,7 @@ struct store_idx {
   uint  tier;
   uint  code_sz;
   uint  laid;
+  uint  live; /* newest record for this key and tier */
   ulong off; /* of the store_rec */
 };
 
@@ -1493,6 +1545,7 @@ struct fd_vm_jitcode_store {
   struct store_idx * idx;
   ulong              idx_cnt;
   ulong              idx_max;
+  ulong *            latest; /* 2*idx_max slots */
 };
 
 static int
@@ -1532,34 +1585,67 @@ store_rec_hash( struct store_rec const * rec,
   fd_sha256_fini( sha, hash );
 }
 
-static int
-store_idx_add( fd_vm_jitcode_store_t *  store,
-               struct store_rec const * rec,
-               ulong                    off ) {
-  if( FD_UNLIKELY( store->idx_cnt==store->idx_max ) ) {
-    ulong              nmax = store->idx_max ? 2UL*store->idx_max : 1024UL;
-    struct store_idx * nidx = realloc( store->idx, nmax*sizeof(struct store_idx) );
-    if( FD_UNLIKELY( !nidx ) ) return 0;
-    store->idx     = nidx;
-    store->idx_max = nmax;
+/* Index the newest record of each (key,tier).  The offsets in latest
+   are one-based so reallocating idx does not invalidate them. */
+static inline ulong
+store_slot( fd_vm_jitcode_store_t const * store,
+            uchar const                   key[ static 32 ],
+            uint                          tier ) {
+  ulong mask = 2UL*store->idx_max-1UL;
+  ulong slot = (FD_LOAD( ulong, key ) ^ fd_ulong_hash( tier )) & mask;
+  while( store->latest[ slot ] ) {
+    struct store_idx const * r = &store->idx[ store->latest[ slot ]-1UL ];
+    if( r->tier==tier && !memcmp( r->key, key, 32UL ) ) break;
+    slot = (slot+1UL) & mask;
   }
-  struct store_idx * i = &store->idx[ store->idx_cnt++ ];
-  memcpy( i->key, rec->key, 32UL );
-  i->tier    = rec->tier;
-  i->code_sz = rec->code_sz;
-  i->laid    = rec->laid;
-  i->off     = off;
-  return 1;
+  return slot;
 }
 
 static struct store_idx const *
 store_query( fd_vm_jitcode_store_t const * store,
              uchar const                   key[ static 32 ],
              uint                          tier ) {
-  for( ulong i=store->idx_cnt; i--; ) { /* the newest one counts */
-    if( FD_UNLIKELY( store->idx[ i ].tier==tier && !memcmp( store->idx[ i ].key, key, 32UL ) ) ) return &store->idx[ i ];
+  if( !store->idx_cnt ) return NULL;
+  ulong idx1 = store->latest[ store_slot( store, key, tier ) ];
+  return idx1 ? &store->idx[ idx1-1UL ] : NULL;
+}
+
+static void
+store_reindex( fd_vm_jitcode_store_t * store ) {
+  memset( store->latest, 0, 2UL*store->idx_max*sizeof(ulong) );
+  for( ulong i=0UL; i<store->idx_cnt; i++ ) {
+    struct store_idx const * r = &store->idx[ i ];
+    if( r->live ) store->latest[ store_slot( store, r->key, r->tier ) ] = i+1UL;
   }
-  return NULL;
+}
+
+static int
+store_idx_add( fd_vm_jitcode_store_t *  store,
+               struct store_rec const * rec,
+               ulong                    off ) {
+  if( FD_UNLIKELY( store->idx_cnt==store->idx_max ) ) {
+    ulong   nmax   = store->idx_max ? 2UL*store->idx_max : 1024UL;
+    ulong * latest = malloc( 2UL*nmax*sizeof(ulong) );
+    if( FD_UNLIKELY( !latest ) ) return 0;
+    struct store_idx * nidx = realloc( store->idx, nmax*sizeof(struct store_idx) );
+    if( FD_UNLIKELY( !nidx ) ) { free( latest ); return 0; }
+    free( store->latest );
+    store->latest  = latest;
+    store->idx     = nidx;
+    store->idx_max = nmax;
+    store_reindex( store );
+  }
+  ulong slot = store_slot( store, rec->key, rec->tier );
+  if( store->latest[ slot ] ) store->idx[ store->latest[ slot ]-1UL ].live = 0U;
+  struct store_idx * i = &store->idx[ store->idx_cnt++ ];
+  memcpy( i->key, rec->key, 32UL );
+  i->tier    = rec->tier;
+  i->code_sz = rec->code_sz;
+  i->laid    = rec->laid;
+  i->off     = off;
+  i->live    = 1U;
+  store->latest[ slot ] = store->idx_cnt;
+  return 1;
 }
 
 /* Reads the good profile records among the file's file_sz bytes, which
@@ -1606,7 +1692,7 @@ store_compact( fd_vm_jitcode_store_t * store,
   ulong live_sz = sizeof(struct store_hdr), live = 0UL;
   for( ulong i=0UL; i<store->idx_cnt; i++ ) {
     struct store_idx const * r = &store->idx[ i ];
-    if( store_query( store, r->key, r->tier )!=r ) continue;
+    if( !r->live ) continue;
     live_sz += sizeof(struct store_rec)+(ulong)r->code_sz;
     live++;
   }
@@ -1621,14 +1707,15 @@ store_compact( fd_vm_jitcode_store_t * store,
   }
   ulong const        buf_sz = 1UL<<20;
   uchar *            buf    = malloc( buf_sz );
-  struct store_idx * idx    = malloc( live*sizeof(struct store_idx)+1UL );
+  ulong              cap    = fd_ulong_pow2_up( live );
+  struct store_idx * idx    = malloc( cap*sizeof(struct store_idx) );
   int                fd     = open( tmp, O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW, 0600 );
   int                ok     = buf && idx && fd>=0 && !flock( fd, LOCK_EX|LOCK_NB ) && pread_all( store->fd, buf, sizeof(struct store_hdr), 0UL ) &&
                               pwrite_all( fd, buf, sizeof(struct store_hdr), 0UL );
   ulong off = sizeof(struct store_hdr), cnt = 0UL;
   for( ulong i=0UL; ok && i<store->idx_cnt; i++ ) {
     struct store_idx const * r = &store->idx[ i ];
-    if( store_query( store, r->key, r->tier )!=r ) continue;
+    if( !r->live ) continue;
     ulong tot = sizeof(struct store_rec)+(ulong)r->code_sz;
     for( ulong at=0UL; ok && at<tot; at+=buf_sz ) {
       ulong n = fd_ulong_min( buf_sz, tot-at );
@@ -1653,7 +1740,8 @@ store_compact( fd_vm_jitcode_store_t * store,
   store->sz      = off;
   store->idx     = idx;
   store->idx_cnt = cnt;
-  store->idx_max = cnt;
+  store->idx_max = cap;
+  store_reindex( store );
 }
 
 fd_vm_jitcode_store_t *
@@ -1723,7 +1811,11 @@ fd_vm_jitcode_store_open( char const * path,
     struct store_rec rec[1];
     if( FD_UNLIKELY( !pread_all( fd, rec, sizeof(struct store_rec), off ) || rec->magic!=STORE_REC_MAGIC || !rec->code_sz ||
                      (ulong)rec->code_sz>file_sz-off-sizeof(struct store_rec) ) ) break;
-    if( FD_UNLIKELY( !store_idx_add( store, rec, off ) ) ) break;
+    if( FD_UNLIKELY( !store_idx_add( store, rec, off ) ) ) {
+      FD_LOG_WARNING(( "out of memory indexing %s", path ));
+      fd_vm_jitcode_store_close( store );
+      return NULL;
+    }
     off += sizeof(struct store_rec)+(ulong)rec->code_sz;
   }
   if( FD_UNLIKELY( off!=file_sz ) ) {
@@ -1746,6 +1838,7 @@ void
 fd_vm_jitcode_store_close( fd_vm_jitcode_store_t * store ) {
   if( FD_UNLIKELY( close( store->fd ) ) ) FD_LOG_WARNING(( "close failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   free( store->idx );
+  free( store->latest );
   free( store );
 }
 
@@ -1787,6 +1880,14 @@ store_get( fd_vm_jitcode_svc_t * svc,
   return 1;
 }
 
+/* Reserve a quarter of the region for programs seen since startup.
+   Check under the directory lock both before reading and at publication. */
+static inline int
+preload_fits( fd_vm_jitcode_t const * code,
+              ulong                   page_cnt ) {
+  return code->page_used+page_cnt<=code->page_cnt-code->page_cnt/4UL && code->stats.entry_cnt<FD_VM_JITCODE_ENTRY_MAX/2UL;
+}
+
 ulong
 fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
   fd_vm_jitcode_t *       code  = svc->code;
@@ -1796,19 +1897,21 @@ fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
   ulong cnt = 0UL;
   for( ulong k=0UL; k<store->idx_cnt; k++ ) {
     struct store_idx const * i = &store->idx[ k ];
-    if( i->tier!=policy_tier( code ) || store_query( store, i->key, i->tier )!=i ) continue;
+    if( !i->live || i->tier!=policy_tier( code ) ) continue;
+    ulong sz       = i->code_sz;
+    ulong page_cnt = fd_ulong_align_up( sz, FD_VM_JITCODE_PAGE_SZ )/FD_VM_JITCODE_PAGE_SZ;
+    fd_rwlock_read( &code->lock );
+    int fits = preload_fits( code, page_cnt );
+    fd_rwlock_unread( &code->lock );
+    if( !fits ) continue;
     struct store_rec const * rec = store_read( svc, i );
     if( FD_UNLIKELY( !rec ) ) continue;
     fd_vm_jitcode_prog_t prog[1] = {{ .text_sz=8UL*(ulong)rec->text_cnt, .text_off=rec->text_off, .entry_pc=rec->entry_pc,
                                       .sbpf_version=rec->sbpf_version,   .syscall_set=rec->syscall_set }};
     uchar const * src      = (uchar const *)( rec+1 );
-    ulong         sz       = i->code_sz;
-    ulong         page_cnt = fd_ulong_align_up( sz, FD_VM_JITCODE_PAGE_SZ )/FD_VM_JITCODE_PAGE_SZ;
 
     fd_rwlock_write( &code->lock );
-    /* Programs seen since the start come first: a quarter of the region
-       stays free for them, and nothing is evicted. */
-    if( code->page_used+page_cnt<=code->page_cnt-code->page_cnt/4UL && code->stats.entry_cnt<FD_VM_JITCODE_ENTRY_MAX/2UL ) {
+    if( preload_fits( code, page_cnt ) ) {
       fd_vm_jitcode_entry_t * e = dir_query( code, i->key );
       if( !e ) {
         e = dir_insert( code, svc->ctl, prog, i->key, i->tier, i->laid, src, sz );
@@ -1872,5 +1975,9 @@ store_put( fd_vm_jitcode_svc_t *        svc,
     store_refuse( svc, "cannot be written" );
     return;
   }
-  if( FD_LIKELY( store_idx_add( store, rec, store->sz ) ) ) store->sz += sizeof(struct store_rec)+code_sz;
+  if( FD_UNLIKELY( !store_idx_add( store, rec, store->sz ) ) ) {
+    store->max_sz = 0UL;
+    store_refuse( svc, "cannot grow its index" );
+  }
+  store->sz += sizeof(struct store_rec)+code_sz;
 }

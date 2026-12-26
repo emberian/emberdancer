@@ -1598,9 +1598,11 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
      lazy_opened==0, lazy_open_len==40, read_hi==40, and [64..72) unpoisoned;
      subsequent load at [64..72) traps and cancels the room. */
   fd_exec_payer_t p[ 1 ];
-  fd_acc_t * accs[ 1 ] = { &acc };
+  fd_acc_t * accs[ 2 ] = { &acc, &acc };
+  /* An aliased transaction must still report reads on the first track. */
+  instr->accounts[ 0 ].index_in_transaction = 1U;
   fd_exec_payer_begin_mask( p, 0U );
-  fd_exec_payer_track_init( p, 1UL, accs );
+  fd_exec_payer_track_init( p, 2UL, accs );
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
                        (uchar const *)prog_prefix, sizeof(prog_prefix), prog_prefix, 7UL, 0UL, sizeof(prog_prefix),
                        0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
@@ -1611,7 +1613,7 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( p->track[ 0 ].data_read_touched==1U );
   FD_TEST( p->track[ 0 ].lazy_opened==0U );
   FD_TEST( p->track[ 0 ].lazy_steps==2U );
-  FD_TEST( p->track[ 0 ].lazy_open_len==40U );
+  FD_TEST( p->track[ 0 ].lazy_open_len==40U && !p->track[ 1 ].read_chunks );
   FD_TEST( p->track[ 0 ].read_lo==0UL && p->track[ 0 ].read_hi==40UL );
   FD_TEST( fd_exec_payer_data_is_lazy( p, &acc )==1 );
   FD_TEST( fd_exec_payer_data_lazy_len( p, &acc, 165U )==40U );
@@ -1633,6 +1635,7 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
   fd_exec_payer_end();
 
+  instr->accounts[ 0 ].index_in_transaction = 0U;
   /* Subtest 2: full forward 8x LDXDW over mint [0..32) + owner [32..64) leaves
      amount [64..72) unpoisoned; 9th step at [64..72) promotes to opaque & cancels room. */
   fd_exec_payer_begin_mask( p, 0U );
@@ -2861,6 +2864,7 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
 
     fd_vm_trjitt_stats_t s0, s1;
     fd_vm_trjitt_get_stats( &s0 );
+    int oversized_checked = 0;
     for( ulong c = 0UL; c < 120UL; c++ ) {
       venue_fixture_t fx, fx_ref;
       ulong mode = (c == 118UL) ? 7UL : 0UL;
@@ -2872,7 +2876,23 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
                            (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
                            0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      /* Offer a sample over the byte limit as soon as learning starts.
+         All ways should still be free for the normal calls that follow. */
+      ulong idx = srec->native & (FD_VM_JITCODE_ENTRY_MAX-1UL);
+      int oversized = !oversized_checked && (srec->native & FD_VM_JITCODE_NATIVE_TAG)==FD_VM_JITCODE_NATIVE_READY &&
+                      ctl->heat[ idx ].spec_armed==1U;
+      if( oversized ) {
+        static uchar tail[ FD_VM_JITSPEC_SAMPLE_BYTES ];
+        memcpy( tail, (void const *)fx.regions[4].haddr, fx.regions[4].region_sz );
+        fx.regions[4].haddr = (ulong)tail;
+        fx.regions[4].region_sz = (uint)sizeof(tail);
+        fx.regions[4].address_space_reserved = sizeof(tail);
+      }
       FD_TEST( fd_vm_trjitt_exec_progcache( vm, srec ) == FD_VM_SUCCESS );
+      if( oversized ) {
+        for( uint w=0U; w<FD_VM_JITSPEC_WAYS; w++ ) FD_TEST( ctl->heat[ idx ].spec_state[ w ]==FD_VM_JITSPEC_WAY_FREE );
+        oversized_checked = 1;
+      }
       fd_vm_trjitt_flush();
       while( fd_vm_jitcode_svc_poll( svc ) ) {}
 
@@ -2886,6 +2906,7 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
     }
     fd_vm_trjitt_get_stats( &s1 );
+    FD_TEST( oversized_checked );
     FD_TEST( jc->stats.spec_compiles >= 1UL && jc->stats.spec_fast_prefix >= 1UL && jc->stats.spec_kinds >= 1UL );
     FD_TEST( s1.spec_kind_hits      > s0.spec_kind_hits );
     FD_TEST( s1.spec_kind_handovers > s0.spec_kind_handovers );

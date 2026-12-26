@@ -134,7 +134,8 @@ struct fd_exec_payer {
   uint             show_mask;  /* bit 0 = payer, bit (1+e) = extra[e] */
   uint             fault_mask; /* out: bitmask of slots that faulted in native code */
   uchar            ws_chunks_ok; /* 1 iff WaveState exact chunk tracking backs this run */
-  uchar            pad_ws_[ 7 ];
+  uchar            track_alias;  /* duplicate pointers use the first matching track */
+  uchar            pad_ws_[ 6 ];
   ulong            start; /* out: the balance before the fee */
   ulong            least; /* out: the result stands for balances from least to most */
   ulong            most;
@@ -317,6 +318,16 @@ fd_exec_payer_track_idx( fd_exec_payer_t const * p,
   return (ulong)p->track_map[ fd_exec_payer_track_slot( p, acc ) ]-1UL;
 }
 
+/* For an instruction account, the transaction index normally identifies
+   the track directly.  Preserve first-match semantics for aliased inputs. */
+static inline ulong
+fd_exec_payer_track_idx_hint( fd_exec_payer_t const * p,
+                              fd_acc_t const *        acc,
+                              ulong                   ti ) {
+  if( FD_LIKELY( p && acc && ti<p->track_cnt && !p->track_alias && p->track[ ti ].acc==acc ) ) return ti;
+  return fd_exec_payer_track_idx( p, acc );
+}
+
 static inline void
 fd_exec_payer_track_init( fd_exec_payer_t *  p,
                           ulong              cnt,
@@ -324,6 +335,7 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
   if( FD_LIKELY( !p ) ) return;
   ulong n = cnt<FD_EXEC_PAYER_TRACK_MAX ? cnt : FD_EXEC_PAYER_TRACK_MAX;
   p->track_cnt     = n;
+  p->track_alias   = 0U;
   p->data_room_cnt = 0UL;
   if( FD_UNLIKELY( !n ) ) return;
   memset( p->track_map, 0, sizeof(p->track_map) );
@@ -346,7 +358,8 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
     p->track[ i ].read_hi           = 0UL;
     if( FD_LIKELY( a ) ) {
       ulong slot = fd_exec_payer_track_slot( p, a );
-      if( !p->track_map[ slot ] ) p->track_map[ slot ] = (uchar)( i+1UL );
+      if( FD_LIKELY( !p->track_map[ slot ] ) ) p->track_map[ slot ] = (uchar)( i+1UL );
+      else                                     p->track_alias = 1U;
     }
   }
 }
@@ -444,10 +457,9 @@ fd_exec_payer_data_chunked( fd_exec_read_track_t const * t ) {
    once opened (or untracked), else what is open from the start on. */
 
 static inline uint
-fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
-                             fd_acc_t const *        acc,
-                             uint                    full_len ) {
-  ulong ti = fd_exec_payer_track_idx( p, acc );
+fd_exec_payer_data_lazy_len_idx( fd_exec_payer_t const * p,
+                                 ulong                   ti,
+                                 uint                    full_len ) {
   if( FD_UNLIKELY( ti==ULONG_MAX ) ) return full_len;
   fd_exec_read_track_t const * t = &p->track[ ti ];
   if( fd_exec_payer_data_chunked( t ) ) {
@@ -456,6 +468,13 @@ fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
     return shut ? (uint)fd_ulong_min( (ulong)fd_ulong_find_lsb( shut )<<shift, (ulong)full_len ) : full_len;
   }
   return t->lazy_opened ? full_len : fd_uint_min( (uint)t->lazy_open_len, full_len );
+}
+
+static inline uint
+fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
+                             fd_acc_t const *        acc,
+                             uint                    full_len ) {
+  return fd_exec_payer_data_lazy_len_idx( p, fd_exec_payer_track_idx( p, acc ), full_len );
 }
 
 /* fd_exec_payer_data_lazy_step advances the progressive LAZY_READ prefix
@@ -501,11 +520,10 @@ fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
    what fd_exec_payer_data_lazy_step does if chunks are too small. */
 
 static inline void
-fd_exec_payer_data_lazy_load( fd_exec_payer_t * p,
-                              fd_acc_t const *  acc,
-                              ulong             off,
-                              ulong             sz ) {
-  ulong ti = fd_exec_payer_track_idx( p, acc );
+fd_exec_payer_data_lazy_load_idx( fd_exec_payer_t * p,
+                                  ulong             ti,
+                                  ulong             off,
+                                  ulong             sz ) {
   if( FD_UNLIKELY( ti==ULONG_MAX ) ) return;
   fd_exec_read_track_t * t = &p->track[ ti ];
   if( FD_UNLIKELY( t->lazy_opened ) ) return;
@@ -520,6 +538,14 @@ fd_exec_payer_data_lazy_load( fd_exec_payer_t * p,
   ulong lo = (ulong)fd_ulong_find_lsb( mask )<<shift;
   ulong hi = mask>>63 ? ULONG_MAX : ( (ulong)fd_ulong_find_msb( mask )+1UL )<<shift;
   fd_exec_payer_track_range( p, ti, lo, hi-lo );
+}
+
+static inline void
+fd_exec_payer_data_lazy_load( fd_exec_payer_t * p,
+                              fd_acc_t const *  acc,
+                              ulong             off,
+                              ulong             sz ) {
+  fd_exec_payer_data_lazy_load_idx( p, fd_exec_payer_track_idx( p, acc ), off, sz );
 }
 
 /* fd_exec_payer_data_room returns the room of the u64 at byte offset off

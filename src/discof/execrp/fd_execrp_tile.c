@@ -52,6 +52,7 @@ typedef struct link_ctx {
 
 struct fd_execrp_tile {
   ulong tile_idx;
+  ulong jit_flush_iter;
 
   fd_startup_gate_t startup_gate[1];
 
@@ -697,8 +698,9 @@ after_credit( fd_execrp_tile_t *  ctx,
               int *               opt_poll_in,
               int *               charge_busy ) {
   (void)opt_poll_in;
-  fd_vm_trjitt_flush();
-  if( FD_UNLIKELY( ctx->bank && FD_VOLATILE_CONST( ctx->bank->state )!=FD_BANK_STATE_REPLAYABLE ) ) {
+  int release_bank = ctx->bank && FD_VOLATILE_CONST( ctx->bank->state )!=FD_BANK_STATE_REPLAYABLE;
+  if( FD_UNLIKELY( !(++ctx->jit_flush_iter & 255UL) || release_bank ) ) fd_vm_trjitt_flush();
+  if( FD_UNLIKELY( release_bank ) ) {
     fd_progcache_unhold( ctx->progcache );
     ctx->bank = NULL;
   }
@@ -942,6 +944,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->txn_in.resolved_alt     = NULL;
   ctx->txn_in.memo             = (fd_txn_memo_ref_t){0};
   ctx->tile_idx = tile->kind_id;
+  ctx->jit_flush_iter = 0UL;
 
   ulong banks_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "banks" );
   FD_TEST( banks_obj_id!=ULONG_MAX );

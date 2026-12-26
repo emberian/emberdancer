@@ -236,6 +236,23 @@ serve_all( fd_vm_jitcode_svc_t * svc ) {
 }
 
 static void
+test_spec_admission( void ) {
+  env_t env[1]; env_new( env, 16UL, FD_VM_JITCODE_POLICY_TIERED, NULL );
+  fd_vm_jitcode_ctl_t * ctl = env->svc->ctl;
+  FD_TEST( !ctl->spec_capable );
+  for( uint v=0U; v<=3U; v++ ) {
+    fd_vm_jitcode_entry_t * e = &env->svc->code->entry[ v ];
+    e->text_cnt     = (uint)TEXT_CNT;
+    e->sbpf_version = v;
+    ctl->spec_capable = (uint)( v!=0U );
+    fd_vm_jitcode_ran( env->exec, v, FD_VM_JITSPEC_HEAT_CU );
+    /* No compiler support at v0, manual stack frames at v1 and v2. */
+    FD_TEST( ctl->heat[ v ].spec_armed==(v==3U ? 1U : 2U) );
+  }
+  env_delete( env );
+}
+
+static void
 test_life_of_a_program( void ) {
   env_t env[1]; env_new( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, NULL );
   fd_vm_jitcode_stats_t const * st = &env->svc->code->stats;
@@ -247,7 +264,13 @@ test_life_of_a_program( void ) {
   FD_TEST( !serve_all( env->svc ) && env->svc->ctl->want_cnt==1U && !fd_vm_jitcode_svc_poll( env->svc ) );
   FD_TEST( !lookup_check( env->exec, a, 100UL, 1UL ) );
   FD_TEST( serve_all( env->svc )==1UL && st->quick_compiles==1UL && !env->svc->ctl->want_cnt );
-  FD_TEST( env->svc->ctl->interp_calls==PAY && env->svc->ctl->interp_cu==PAY );
+  fd_vm_jitcode_counts_t counts = fd_vm_jitcode_counts( env->svc->ctl );
+  FD_TEST( counts.interp_calls==PAY && counts.interp_cu==PAY );
+  fd_vm_jitcode_exec_t second[1];
+  FD_TEST( fd_vm_jitcode_exec_join( second, env->code, env->ctl ) );
+  fd_vm_jitcode_interpreted( second, a, ULONG_MAX, 9UL );
+  counts = fd_vm_jitcode_counts( env->svc->ctl );
+  FD_TEST( counts.interp_calls==PAY+1UL && counts.interp_cu==PAY+9UL );
 
   /* Once, whatever it runs from then on: this compiler lays nothing out */
   FD_TEST( lookup_check( env->exec, a, 100UL, 100UL*PAY_AGAIN )==FD_VM_JITCODE_TIER_QUICK );
@@ -444,6 +467,33 @@ race_compiler( void * _svc ) {
   return NULL;
 }
 
+/* Check both sides of the directory after insertions and evictions. */
+static void
+check_directory( fd_vm_jitcode_t const * code ) {
+  ulong const mask = 2UL*FD_VM_JITCODE_ENTRY_MAX-1UL;
+  uchar seen[ FD_VM_JITCODE_ENTRY_MAX ] = {0};
+  ulong live = 0UL;
+  for( ulong i=0UL; i<=mask; i++ ) {
+    if( !code->key_idx[ i ] ) continue;
+    ulong idx = (ulong)code->key_idx[ i ]-1UL;
+    FD_TEST( idx<FD_VM_JITCODE_ENTRY_MAX && !seen[ idx ] && code->entry[ idx ].live );
+    seen[ idx ] = 1U;
+    live++;
+    uchar const * key = code->entry[ idx ].key;
+    for( ulong j=FD_LOAD( ulong, key )&mask; j!=i; j=(j+1UL)&mask ) {
+      FD_TEST( code->key_idx[ j ] && memcmp( code->entry[ code->key_idx[ j ]-1U ].key, key, 32UL ) );
+    }
+  }
+  FD_TEST( live==code->stats.entry_cnt );
+  for( ulong i=0UL; i<code->free_cnt; i++ ) {
+    ulong idx = code->free_idx[ i ];
+    FD_TEST( idx<FD_VM_JITCODE_ENTRY_MAX && !seen[ idx ] && !code->entry[ idx ].live );
+    seen[ idx ] = 1U;
+  }
+  for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ )
+    FD_TEST( seen[ i ] || code->entry[ i ].gen==FD_VM_JITCODE_GEN_MAX );
+}
+
 static void
 test_race( long dur_ns ) {
   g_race_on = 1;
@@ -477,6 +527,8 @@ test_race( long dur_ns ) {
   /* It only says something if all of this happened */
   FD_TEST( g_race_native>10000UL && st->layouts && st->laid_first && st->evictions>100UL && st->stale_requests && relaid );
 
+  check_directory( svc2->code );
+
   /* Every page is accounted for */
   ulong pages = 0UL, bytes = 0UL, cnt = 0UL;
   for( ulong i=0UL; i<FD_VM_JITCODE_ENTRY_MAX; i++ ) {
@@ -508,6 +560,36 @@ store_run( char const * path,
   env_delete( env );
   fd_vm_jitcode_store_close( store );
   return compiles;
+}
+
+/* Cross the initial 1024-record capacity on append and on restart.
+   A small code region forces evictions and lookups beyond preload. */
+static void
+test_store_growth( void ) {
+  char dir[] = "/tmp/test_vm_jitcode.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  char path[ 64 ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/store", dir ) );
+  uchar id[ 32 ] = { 1 };
+  ulong const cnt = 1025UL;
+  for( ulong pass=0UL; pass<2UL; pass++ ) {
+    fd_vm_jitcode_store_t * store = fd_vm_jitcode_store_open( path, id, 1UL<<25 );
+    FD_TEST( store && fd_vm_jitcode_store_cnt( store )==pass*cnt );
+    env_t env[1]; env_new( env, 1024UL, FD_VM_JITCODE_POLICY_QUICK, store );
+    if( pass ) FD_TEST( fd_vm_jitcode_svc_preload( env->svc ) );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_progcache_rec_t * a = rec_load( 0UL, i+1UL );
+      FD_TEST( !lookup_check( env->exec, a, i+1UL, PAY ) );
+      FD_TEST( serve_all( env->svc )==1UL-pass );
+      FD_TEST( lookup_check( env->exec, a, i+1UL, 1UL )==FD_VM_JITCODE_TIER_QUICK );
+      rec_unload( a );
+    }
+    FD_TEST( env->svc->code->stats.evictions && fd_vm_jitcode_store_cnt( store )==cnt );
+    check_directory( env->svc->code );
+    env_delete( env );
+    fd_vm_jitcode_store_close( store );
+  }
+  FD_TEST( !unlink( path ) && !rmdir( dir ) );
 }
 
 static void
@@ -715,7 +797,8 @@ test_layout( void ) {
   FD_TEST( g_order_cnt==3UL && g_order[ 2 ]==6U && st->layouts==1UL && st->laid_first==2UL ); /* the oldest sampled one is added last */
   FD_TEST( !call_noted( env, rec, 4UL*often*runs, light, 1U ) && g_compile_cnt==c0+3UL );
   FD_TEST( lookup_check( env->exec, rec, 79UL, 1UL )==FD_VM_JITCODE_TIER_QUICK );
-  FD_TEST( env->svc->ctl->sampled_calls==runs && !env->svc->ctl->layout_cnt );
+  fd_vm_jitcode_counts_t counts = fd_vm_jitcode_counts( env->svc->ctl );
+  FD_TEST( counts.sampled_calls==runs && counts.sampled_cu==runs && !env->svc->ctl->layout_cnt );
   rec_unload( rec );
 
   /* The record goes away while the second compile waits: another record
@@ -1044,11 +1127,13 @@ main( int     argc,
   for( ulong i=0UL; i<PROG_MAX; i++ ) atomic_store_explicit( &g_pc->rec.ele[ i ].lock.value, FD_RWLOCK_WRITE_LOCK, memory_order_relaxed );
 
   FD_TEST( !fd_vm_jitcode_footprint( 0UL ) );
+  test_spec_admission();
   test_life_of_a_program();
   test_recycled_record();
   test_order();
   test_places_full();
   test_store();
+  test_store_growth();
   test_store_full();
   test_preload();
   test_layout();

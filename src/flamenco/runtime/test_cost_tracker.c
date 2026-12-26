@@ -206,6 +206,17 @@ test_cost_tracker_multiple_accounts( fd_cost_tracker_t * ct ) {
   err = fd_cost_tracker_try_add_cost( ct, &txn_out );
   FD_TEST( err == FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_MAX_LIMIT );
   FD_TEST( ct->block_cost == 600UL );
+
+  /* Both occurrences of a previously unseen key must charge one entry. */
+  fd_cost_tracker_init( ct, &FD_SLOT_PARAMS_400MS );
+  ct->account_cost_limit = 1000UL;
+  txn_out.accounts.keys[1] = txn_out.accounts.keys[0];
+  txn_out.accounts.is_writable[1] = 1U;
+  FD_TEST( fd_cost_tracker_try_add_cost( ct, &txn_out )==FD_COST_TRACKER_SUCCESS );
+  txn_out.accounts.cnt = 1UL;
+  txn_out.details.txn_cost.transaction.programs_execution_cost = 1U;
+  FD_TEST( fd_cost_tracker_try_add_cost( ct, &txn_out )==FD_COST_TRACKER_ERROR_WOULD_EXCEED_ACCOUNT_MAX_LIMIT );
+  FD_TEST( ct->block_cost==500UL );
 }
 
 int main( int argc, char ** argv ) {

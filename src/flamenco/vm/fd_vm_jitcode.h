@@ -254,7 +254,7 @@ struct __attribute__((aligned(64))) fd_vm_jitspec {
   uint                 const_pool_len;
   uint                 const_pool_off;
   uint                 skipped_log_off;
-  uint                 _pad_f;
+  uint                 stage_bytes; /* copy sources saved before input writes */
   ulong                resume_code_off;
   ulong                resume_code_sz;
 
@@ -395,6 +395,11 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode {
   uint  has_lazy_read; /* 1 iff compiler supports TRJITT_EXT_REGION_LAZY_READ load retry */
   fd_vm_jitcode_stats_t stats;
   fd_vm_jitcode_entry_t entry[ FD_VM_JITCODE_ENTRY_MAX ];
+
+  /* Compiler-only, protected by lock.  Readers keep stable entry indices. */
+  ushort key_idx[ 2UL*FD_VM_JITCODE_ENTRY_MAX ]; /* index+1, 0 empty */
+  ushort free_idx[ FD_VM_JITCODE_ENTRY_MAX ];
+  ulong  free_cnt;
 };
 typedef struct fd_vm_jitcode fd_vm_jitcode_t;
 
@@ -460,8 +465,16 @@ struct __attribute__((aligned(64))) fd_vm_jitcode_heat {
 };
 typedef struct fd_vm_jitcode_heat fd_vm_jitcode_heat_t;
 
+typedef struct {
+  ulong interp_calls;
+  ulong interp_cu;
+  ulong sampled_calls;
+  ulong sampled_cu;
+} fd_vm_jitcode_counts_t;
+
 struct __attribute__((aligned(128))) fd_vm_jitcode_reader {
-  ulong seq;          /* odd while inside a bracket */
+  ulong                  seq;    /* odd while inside a bracket */
+  fd_vm_jitcode_counts_t counts; /* one writer per reader slot */
 };
 typedef struct fd_vm_jitcode_reader fd_vm_jitcode_reader_t;
 
@@ -471,6 +484,7 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   uint                   learn;     /* compilers lay code out: note blocks */
   uint                   sample;    /* interpret one call in so many for a second compile, 0: note no blocks at
                                        all.  Set it after fd_vm_jitcode_ctl_new and before compilers join. */
+  uint                   spec_capable;  /* a compiler can serve specialization jobs */
   uint                   spec_disabled; /* 1: disable online hot-venue specialization (--baseline) */
   uint                   req_id  __attribute__((aligned(128)));
   uint                   want_cnt;  /* places taken */
@@ -479,10 +493,6 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   uint                   spec_pending; /* hot-venue jobs ready for compiler specialization */
   ulong                  need_seq;  /* bumped when a compiler may find more to do than before */
   ulong                  drop_cnt;
-  ulong                  interp_calls;  /* without native code */
-  ulong                  interp_cu;
-  ulong                  sampled_calls; /* interpreted although there was code */
-  ulong                  sampled_cu;
   fd_vm_jitcode_reader_t reader[ FD_VM_JITCODE_READER_MAX ];
   fd_vm_jitcode_want_t   want[ FD_VM_JITCODE_WANT_MAX ];
   fd_vm_jitcode_heat_t   heat[ FD_VM_JITCODE_ENTRY_MAX ];
@@ -507,7 +517,7 @@ typedef struct fd_vm_jitcode_ran_slot fd_vm_jitcode_ran_slot_t;
 struct fd_vm_jitcode_exec {
   fd_vm_jitcode_t const *  code;   /* the read-execute mapping */
   fd_vm_jitcode_ctl_t *    ctl;
-  ulong *                  seq;    /* this thread's reader epoch */
+  fd_vm_jitcode_reader_t * reader;
   ulong                    depth;
   ulong                    reuse_seen;
   ulong                    ran_dirty;
@@ -527,6 +537,10 @@ void *            fd_vm_jitcode_ctl_new      ( void * mem );
 
 /* Executor side ******************************************************/
 
+/* Sum interpreted and sampled calls across all registered readers. */
+fd_vm_jitcode_counts_t
+fd_vm_jitcode_counts( fd_vm_jitcode_ctl_t const * ctl );
+
 /* fd_vm_jitcode_exec_join gives the calling thread a reader slot.
    Returns NULL if the regions are not valid or all slots are taken. */
 fd_vm_jitcode_exec_t *
@@ -538,12 +552,12 @@ static inline void
 fd_vm_jitcode_enter( fd_vm_jitcode_exec_t * exec ) {
   /* Ordered before every later load, so a compiler that made code
      unreachable either is seen to have done so or sees this bracket. */
-  if( !exec->depth++ ) __atomic_store_n( exec->seq, *exec->seq+1UL, __ATOMIC_SEQ_CST );
+  if( !exec->depth++ ) __atomic_store_n( &exec->reader->seq, exec->reader->seq+1UL, __ATOMIC_SEQ_CST );
 }
 
 static inline void
 fd_vm_jitcode_leave( fd_vm_jitcode_exec_t * exec ) {
-  if( !--exec->depth ) __atomic_store_n( exec->seq, *exec->seq+1UL, __ATOMIC_RELEASE );
+  if( !--exec->depth ) __atomic_store_n( &exec->reader->seq, exec->reader->seq+1UL, __ATOMIC_RELEASE );
 }
 
 /* fd_vm_jitcode_lookup returns the native entry point of rec's program,

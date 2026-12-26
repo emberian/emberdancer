@@ -65,10 +65,11 @@ metrics_write( fd_jit_tile_ctx_t * ctx ) {
   FD_MCNT_SET( JIT, SECOND_COMPILED, s->layouts        );
   FD_MCNT_SET( JIT, NOTED_CALL_DROPPED, s->runs_lost      );
   FD_MCNT_SET( JIT, REQUEST_DROPPED,             __atomic_load_n( &ctl->drop_cnt,      __ATOMIC_RELAXED ) );
-  FD_MCNT_SET( JIT, CALL_INTERPRETED,         __atomic_load_n( &ctl->interp_calls,  __ATOMIC_RELAXED ) );
-  FD_MCNT_SET( JIT, COMPUTE_UNIT_INTERPRETED, __atomic_load_n( &ctl->interp_cu,     __ATOMIC_RELAXED ) );
-  FD_MCNT_SET( JIT, CALL_SAMPLED,             __atomic_load_n( &ctl->sampled_calls, __ATOMIC_RELAXED ) );
-  FD_MCNT_SET( JIT, COMPUTE_UNIT_SAMPLED,     __atomic_load_n( &ctl->sampled_cu,    __ATOMIC_RELAXED ) );
+  fd_vm_jitcode_counts_t counts = fd_vm_jitcode_counts( ctl );
+  FD_MCNT_SET( JIT, CALL_INTERPRETED,         counts.interp_calls );
+  FD_MCNT_SET( JIT, COMPUTE_UNIT_INTERPRETED, counts.interp_cu );
+  FD_MCNT_SET( JIT, CALL_SAMPLED,             counts.sampled_calls );
+  FD_MCNT_SET( JIT, COMPUTE_UNIT_SAMPLED,     counts.sampled_cu );
   FD_MGAUGE_SET( JIT, PROGRAM_PENDING,     __atomic_load_n( &ctl->want_cnt, __ATOMIC_RELAXED ) );
   FD_MGAUGE_SET( JIT, PROGRAM_USED,        s->entry_cnt );
   FD_MGAUGE_SET( JIT, PROGRAM_CAPACITY,    FD_VM_JITCODE_ENTRY_MAX );
