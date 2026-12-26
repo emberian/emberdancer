@@ -1,9 +1,11 @@
 /* Whole transactions that give an account's memory back and take it
    again, and durable nonces of transactions that do not succeed.  What
-   is committed is read back from the database. */
+   is committed is read back from the database, and the bank's LtHash has
+   to have moved by just that. */
 
 #include "fd_svm_mini.h"
 #include "fd_svm_elfgen.h"
+#include "../fd_hashes.h"
 #include "../fd_system_ids.h"
 #include "../program/fd_system_program.h"
 #include "../../../ballet/sbpf/fd_sbpf_instr.h"
@@ -191,9 +193,31 @@ advance( void ) {
   fd_txn_builder_instr_close( g_b );
 }
 
+/* The sum of the hashes of all accounts that a transaction here could
+   write, as they are in the database */
+static void
+hash_accounts( fd_lthash_value_t * sum ) {
+  fd_pubkey_t const * const all[ 7 ] = { &payer, &acct, &sink, &nonce, &closer, &sizer, &nobody };
+  fd_lthash_zero( sum );
+  for( ulong i=0UL; i<7UL; i++ ) {
+    fd_acc_t acc = fd_accdb_read_one( g_mini->runtime->accdb, g_bank->accdb_fork_id, all[ i ]->uc );
+    fd_lthash_value_t h[ 1 ];
+    fd_hashes_account_lthash_simple( all[ i ]->uc, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, h );
+    fd_lthash_add( sum, h );
+    fd_accdb_unread_one( g_mini->runtime->accdb, &acc );
+  }
+}
+
 /* Executes and commits it.  Returns txn_err. */
 static int
 run( void ) {
+  FD_TEST( g_bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND );
+  fd_lthash_value_t want[ 1 ], sum[ 1 ];
+  *want = *fd_bank_lthash_locking_query( g_bank );
+  fd_bank_lthash_end_locking_query( g_bank );
+  hash_accounts( sum );
+  fd_lthash_sub( want, sum );
+
   static fd_txn_p_t txn[ 1 ];
   memset( txn, 0, sizeof(txn) );
   FD_TEST( fd_txn_build_p( g_b, txn ) );
@@ -204,6 +228,11 @@ run( void ) {
   int err = g_out.err.txn_err;
   if( g_out.err.is_committable ) fd_runtime_commit_txn( g_mini->runtime, g_bank, &in, &g_out );
   else                           fd_runtime_cancel_txn( g_mini->runtime, g_bank, &in, &g_out );
+
+  hash_accounts( sum );
+  fd_lthash_add( want, sum );
+  FD_TEST( fd_lthash_eq( want, fd_bank_lthash_locking_query( g_bank ) ) );
+  fd_bank_lthash_end_locking_query( g_bank );
   return err;
 }
 
@@ -362,6 +391,69 @@ test_nonce( void ) {
   FD_LOG_NOTICE(( "pass: test_nonce" ));
 }
 
+/* An account may be of any size before it is made a nonce.  The state is
+   at its start and the rest stays what it is, also if the transaction
+   fails, and also if the nonce pays the fee. */
+
+static void
+advance_of( fd_pubkey_t const * key ) {
+  uchar data[ 4 ];
+  FD_STORE( uint, data, FD_SYSTEM_PROGRAM_INSTR_ADVANCE_NONCE_ACCOUNT );
+  FD_TEST( fd_txn_builder_instr_open( g_b, &fd_solana_system_program_id, data, 4UL ) );
+  account( key, FD_TXN_ACCT_CAT_WRITABLE );
+  account( &fd_sysvar_recent_block_hashes_id, 0U );
+  account( &payer, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER );
+  fd_txn_builder_instr_close( g_b );
+}
+
+static void
+test_nonce_size( void ) {
+  static uchar big[ 300000 ];
+  fd_hash_t old_hash = {{ 7 }}, durable;
+  nonce_of( &durable, &old_hash );
+  ulong const fee    = FD_RUNTIME_FEE_STRUCTURE_LAMPORTS_PER_SIGNATURE;
+  ulong const len[ 5 ] = { 80UL, 81UL, 5000UL, 40000UL, sizeof(big) };
+
+  for( int pays=0; pays<2; pays++ ) for( ulong l=0UL; l<( pays ? 1UL : 5UL ); l++ ) for( int kind=0; kind<3; kind++ ) {
+    reset( &closer, &durable );
+    fd_pubkey_t const * key = pays ? &payer : &nonce;
+    fd_nonce_state_versions_t state = { .version=FD_NONCE_VERSION_CURRENT, .kind=FD_NONCE_STATE_INITIALIZED,
+                                        .authority=payer, .durable_nonce=durable, .lamports_per_signature=5000UL };
+    memset( big, 0xee, sizeof(big) );
+    ulong written;
+    FD_TEST( !fd_nonce_state_versions_encode( &state, big, len[ l ], &written ) && written==80UL );
+    fd_acc_t acc = fd_accdb_write_one( g_mini->runtime->accdb, g_bank->accdb_fork_id, key->uc );
+    memcpy( acc.data, big, len[ l ] );
+    memcpy( acc.owner, &fd_solana_system_program_id, 32UL );
+    acc.data_len = len[ l ];
+    acc.lamports = FUNDS;
+    acc.commit   = 1;
+    fd_accdb_unwrite_one( g_mini->runtime->accdb, &acc );
+
+    fd_hash_t next;
+    nonce_of( &next, &g_blockhash );
+    begin( &durable );
+    advance_of( key );
+    if( kind==1 ) transfer( 2UL*FUNDS );
+    if( kind==2 ) call( &nobody );
+    int err = run();
+    FD_TEST( !!err==!!kind && g_out.err.is_committable && g_out.err.is_fees_only==( kind==2 ) );
+
+    ulong paid = fee*( kind==2 ? 2UL : 1UL );
+    state.durable_nonce = next;
+    FD_TEST( !fd_nonce_state_versions_encode( &state, big, len[ l ], &written ) );
+    acc = fd_accdb_read_one( g_mini->runtime->accdb, g_bank->accdb_fork_id, key->uc );
+    FD_TEST( acc.data_len==len[ l ] && acc.lamports==( pays ? FUNDS-paid : FUNDS ) );
+    FD_TEST( !memcmp( acc.owner, &fd_solana_system_program_id, 32UL ) );
+    /* All but the fee rate, which is that of the last blockhash */
+    FD_TEST( !memcmp( acc.data, big, 72UL ) && !memcmp( acc.data+80, big+80, len[ l ]-80UL ) );
+    fd_accdb_unread_one( g_mini->runtime->accdb, &acc );
+    FD_TEST( lamports_of( &payer )==FUNDS-paid );
+    expect( &acct, &closer, RENT, LEN, LEN );
+  }
+  FD_LOG_NOTICE(( "pass: test_nonce_size" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -371,6 +463,7 @@ main( int     argc,
   test_reuse();
   test_transfer();
   test_nonce();
+  test_nonce_size();
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( g_mini );
   return 0;
