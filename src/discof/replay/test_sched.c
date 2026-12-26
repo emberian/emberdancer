@@ -1,3 +1,6 @@
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <unistd.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -5,6 +8,7 @@
 #include "../../util/fd_util.h"
 #include "fd_execrp.h"
 #include "fd_sched.h"
+#include "../../flamenco/accdb/fd_accdb_shmem.h"
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../flamenco/alpenglow/fd_block_marker_serde.h"
 #include "../../flamenco/runtime/fd_runtime_const.h"
@@ -6368,6 +6372,102 @@ run_cross_block_cert_lookahead_case( int mode ) {
   delete_sched( sched );
 }
 
+/* Three colliding tables.  Touch A after B so C must evict B.  A
+   failed index on a warm hit must not poison the table.  Advancing
+   the effective slot exposes the newly appended second address, and
+   ends C, which was deactivated in the slot before.  How long a
+   resolution holds must be known on a hit as on a fill. */
+static void
+test_alut_cache( void ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+  ulong depth = fd_ulong_max( FD_SCHED_MIN_DEPTH, 2048UL ); /* new_sched */
+  fd_txn_memo_t * memo = fd_wksp_alloc_laddr( test_wksp, alignof(fd_txn_memo_t), depth*sizeof(fd_txn_memo_t), TEST_WKSP_TAG );
+  FD_TEST( memo );
+  memset( memo, 0, depth*sizeof(fd_txn_memo_t) );
+  fd_sched_set_txn_memo( sched, memo, depth );
+
+  int fd = memfd_create( "sched_alut", 0 );
+  FD_TEST( fd>=0 );
+  ulong cache_sz = 64UL<<20;
+  ulong sz = fd_accdb_shmem_footprint( 1024UL, 8UL, 128UL, 8UL, cache_sz, 1UL, 1UL, 0UL );
+  void * shared = fd_wksp_alloc_laddr( test_wksp, fd_accdb_shmem_align(), sz, TEST_WKSP_TAG );
+  void * local  = fd_wksp_alloc_laddr( test_wksp, fd_accdb_align(), fd_accdb_footprint( 8UL, 1 ), TEST_WKSP_TAG );
+  FD_TEST( shared && local );
+  fd_accdb_shmem_t * sh = fd_accdb_shmem_join( fd_accdb_shmem_new( shared, 1024UL, 8UL, 128UL, 8UL, 16UL<<20, cache_sz, 1UL, 0, 42UL, 1UL, 0UL ) );
+  FD_TEST( sh );
+  fd_accdb_t * db = fd_accdb_join( fd_accdb_new( local, sh, fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( db );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( db, (fd_accdb_fork_id_t){ .val=USHORT_MAX } );
+
+  fd_acc_t hashes = fd_accdb_write_one( db, root, fd_sysvar_slot_hashes_id.uc );
+  hashes.lamports = 1UL;
+  hashes.data_len = sizeof(ulong);
+  FD_STORE( ulong, hashes.data, 0UL );
+  hashes.commit = 1;
+  fd_accdb_unwrite_one( db, &hashes );
+
+  fd_alut_meta_t meta = { .discriminant=FD_ALUT_STATE_DISC_LOOKUP_TABLE, .deactivation_slot=ULONG_MAX,
+                          .last_extended_slot=TEST_ROOT_SLOT, .last_extended_slot_start_index=1U };
+  fd_pubkey_t key[ 3 ];
+  for( ulong i=0UL; i<3UL; i++ ) {
+    memset( key[ i ].uc, (int)(0x44UL+i), 32UL ); /* xor of the four words is zero */
+    fd_acc_t a = fd_accdb_write_one( db, root, key[ i ].uc );
+    a.lamports = 1UL;
+    memcpy( a.owner, fd_solana_address_lookup_table_program_id.key, 32UL );
+    a.data_len = FD_LOOKUP_TABLE_META_SIZE+64UL;
+    meta.deactivation_slot = i==2UL ? TEST_ROOT_SLOT : ULONG_MAX;
+    FD_TEST( !fd_alut_state_encode( &meta, a.data, FD_LOOKUP_TABLE_META_SIZE ) );
+    memset( a.data+FD_LOOKUP_TABLE_META_SIZE,      (int)(0x81UL+i), 32UL );
+    memset( a.data+FD_LOOKUP_TABLE_META_SIZE+32UL, (int)(0x91UL+i), 32UL );
+    a.commit = 1;
+    fd_accdb_unwrite_one( db, &a );
+  }
+
+  ulong slot = TEST_ROOT_SLOT+2UL;
+  FD_TEST( try_ingest_lthash_header( sched, 2UL, 1UL, slot, TEST_ROOT_SLOT ) );
+  ulong before = fd_accdb_metrics( db )->acquire_calls;
+  /* One digit per transaction: the table, the index, whether the root
+     has moved on, whether it resolves, table loads up to here. */
+  static struct { uchar table, index, later, ok, loads; } const step[] = {
+    { 0, 0, 0, 1, 1 }, { 1, 0, 0, 1, 2 }, { 0, 0, 0, 1, 2 }, { 2, 0, 0, 1, 3 }, { 0, 0, 0, 1, 3 },
+    { 1, 0, 0, 1, 4 }, { 1, 1, 0, 0, 4 }, { 1, 0, 0, 1, 4 }, { 1, 1, 1, 1, 5 }, { 0, 1, 1, 1, 6 },
+    { 2, 0, 1, 0, 7 }, { 2, 0, 1, 0, 7 } };
+  for( ulong i=0UL; i<sizeof(step)/sizeof(step[0]); i++ ) {
+    uchar txn[ FD_TXN_MTU ], encoded[ 2048 ];
+    fd_pubkey_t payer = { .ul={ i+1UL } };
+    ulong txn_sz = build_lthash_v0_txn( txn, &payer, 1UL, (uchar)i );
+    memcpy( txn+txn_sz-35UL, key[ step[ i ].table ].uc, 32UL );
+    txn[ txn_sz-2UL ] = step[ i ].index;
+    uchar const * payload = txn;
+    ulong data_sz = encode_lthash_batch( encoded, &payload, &txn_sz, 1UL );
+    fd_store_fec_t store[ 1 ] = {0};
+    store->data_sz       = (uint)data_sz;
+    store->shred_sz[ 0 ] = (ushort)data_sz;
+    fd_sched_fec_t fec = { .bank_idx=2UL, .parent_bank_idx=1UL, .slot=slot, .parent_slot=TEST_ROOT_SLOT,
+                           .fec=store, .data=encoded, .shred_cnt=1U, .is_last_in_batch=1U,
+                           .alut_ctx={{ .accdb=db, .fork_id=root, .els=TEST_ROOT_SLOT+step[ i ].later }} };
+    FD_TEST( test_fec_ingest( sched, &fec ) );
+
+    /* The slot hashes are loaded once per root */
+    FD_TEST( fd_accdb_metrics( db )->acquire_calls-before==1UL+step[ i ].later+step[ i ].loads );
+    fd_txn_memo_t const * m = NULL;
+    for( ulong j=0UL; j<depth; j++ ) if( memo[ j ].seq==i+1UL ) m = memo+j;
+    FD_TEST( m && m->alt_cnt==step[ i ].ok );
+    if( step[ i ].ok ) {
+      FD_TEST( m->alt_slot_max==TEST_ROOT_SLOT+step[ i ].later+FD_ALUT_SLOT_WINDOW );
+      FD_TEST( ((uchar const *)m->alt[ 0 ])[ 0 ]==0x81U+step[ i ].table+16U*step[ i ].index );
+    }
+  }
+  FD_TEST( strstr( fd_sched_get_state_cstr( sched ), "alut_success_cnt 9, alut_serializing_cnt 3," ) );
+
+  delete_sched( sched );
+  fd_wksp_free_laddr( local );
+  fd_wksp_free_laddr( shared );
+  fd_wksp_free_laddr( memo );
+  FD_TEST( !close( fd ) );
+}
+
 static void
 run_cases( void ) {
   run_ag_structure_cases();
@@ -6469,6 +6569,7 @@ main( int     argc,
   FD_TEST( fd_alut_slot_max( table, ULONG_MAX )==4991UL+FD_ALUT_SLOT_WINDOW );
 
   test_sched_footprint();
+  test_alut_cache();
   test_idle_reuse();
   run_cases();
   run_parse_dies_case( 0 );

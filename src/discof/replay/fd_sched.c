@@ -639,14 +639,19 @@ FD_STATIC_ASSERT( alignof(fd_sched_lthash_batch_t)==alignof(ulong), lthash_batch
 #include "../../util/tmpl/fd_deque_dynamic.c"
 
 #define FD_SCHED_ALUT_CACHE_CNT (128UL)
-FD_STATIC_ASSERT( !( FD_SCHED_ALUT_CACHE_CNT & ( FD_SCHED_ALUT_CACHE_CNT-1UL ) ), alut_cache_pow2 );
+FD_STATIC_ASSERT( FD_SCHED_ALUT_CACHE_CNT>=2UL && !( FD_SCHED_ALUT_CACHE_CNT & ( FD_SCHED_ALUT_CACHE_CNT-1UL ) ), alut_cache_pow2 );
 
+/* Two ways per set.  Only the first entry stores the replacement bit.
+   A generation fixes the root, effective slot and SlotHashes, so cache
+   the validated active prefix and expiry, including lookup failures. */
 struct fd_sched_alut_cache_ent {
-  ulong       gen;
-  fd_pubkey_t key;
-  uint        data_len;
-  uchar       status; /* 0 = valid, 1 = not found, 2 = invalid owner, 3 = invalid data */
-  uchar       data[ FD_LOOKUP_TABLE_SZ_MAX ];
+  ulong          gen;
+  fd_pubkey_t    key;
+  ulong          slot_max;
+  int            err;
+  ushort         active_cnt;
+  uchar          mru;
+  fd_acct_addr_t addrs[ FD_LOOKUP_TABLE_MAX_ADDRESSES ] __attribute__((aligned(64)));
 };
 typedef struct fd_sched_alut_cache_ent fd_sched_alut_cache_ent_t;
 
@@ -754,7 +759,7 @@ struct fd_sched {
   fd_txn_memo_t * txn_memo;     /* see fd_sched_set_txn_memo */
   ulong           txn_memo_seq; /* of the last use of any of them */
 
-  /* Rooted SlotHashes + direct-mapped ALT cache: alut_ctx always queries
+  /* Rooted SlotHashes + two-way ALT cache: alut_ctx always queries
      the immutable published_root fork, so caching across transactions of
      the same rooted slot avoids per-txn 20 KiB SlotHashes copies and
      repeated accdb reads/fences on the replay scheduling thread. */
@@ -5044,6 +5049,34 @@ get_acct( fd_txn_t const * txn, fd_acct_addr_t const * imms, fd_acct_addr_t cons
   return alts+(idx-txn->acct_addr_cnt);
 }
 
+static int
+sched_alut_fill( fd_sched_alut_cache_ent_t * ent,
+                 fd_sched_alut_ctx_t const * ctx,
+                 fd_slot_hashes_t const *    hashes ) {
+  uchar owner[ 32 ];
+  ulong data_len;
+  if( FD_UNLIKELY( !fd_accdb_read_one_meta( ctx->accdb, ctx->fork_id, ent->key.uc, owner, &data_len ) ) ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+  if( FD_UNLIKELY( !fd_memeq( owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
+  if( FD_UNLIKELY( data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+
+  fd_acc_t acc = fd_accdb_read_one( ctx->accdb, ctx->fork_id, ent->key.uc );
+  int err;
+  if( FD_UNLIKELY( !acc.lamports ) ) err = FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
+  else if( FD_UNLIKELY( !fd_memeq( acc.owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) err = FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
+  else if( FD_UNLIKELY( acc.data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) err = FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+  else {
+    ulong active_cnt;
+    err = fd_alut_validate( acc.data, acc.data_len, ctx->els, hashes, &active_cnt );
+    if( FD_LIKELY( !err ) ) {
+      ent->active_cnt = (ushort)active_cnt;
+      ent->slot_max   = fd_alut_slot_max( acc.data, ctx->els );
+      fd_memcpy( ent->addrs, acc.data+FD_LOOKUP_TABLE_META_SIZE, active_cnt*sizeof(fd_acct_addr_t) );
+    }
+  }
+  fd_accdb_unread_one( ctx->accdb, &acc );
+  return err;
+}
+
 /* Resolves the lookup tables of a transaction as of the root.  On
    success, slot_max is the last slot for which that holds. */
 static int
@@ -5067,45 +5100,26 @@ sched_load_aluts( fd_sched_t *                sched,
     fd_pubkey_t addr_lut_acc = FD_LOAD( fd_pubkey_t, payload+addr_lut->addr_off );
 
     ulong idx = ( ( addr_lut_acc.ul[ 0 ] ^ addr_lut_acc.ul[ 1 ] ^ addr_lut_acc.ul[ 2 ] ^ addr_lut_acc.ul[ 3 ] )*0x9E3779B97F4A7C15UL )>>57;
-    fd_sched_alut_cache_ent_t * ent = &sched->alut_cache[ idx & ( FD_SCHED_ALUT_CACHE_CNT-1UL ) ];
+    fd_sched_alut_cache_ent_t * set = &sched->alut_cache[ idx & ( FD_SCHED_ALUT_CACHE_CNT-2UL ) ];
+    fd_sched_alut_cache_ent_t * ent = set;
     if( FD_UNLIKELY( ent->gen!=gen || !fd_pubkey_eq( &ent->key, &addr_lut_acc ) ) ) {
-      uchar owner[ 32 ];
-      ulong data_len = 0UL;
-      ent->key      = addr_lut_acc;
-      ent->gen      = gen;
-      ent->data_len = 0U;
-      if( FD_UNLIKELY( !fd_accdb_read_one_meta( alut_ctx->accdb, alut_ctx->fork_id, addr_lut_acc.uc, owner, &data_len ) ) ) {
-        ent->status = 1U;
-      } else if( FD_UNLIKELY( !fd_memeq( owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
-        ent->status = 2U;
-      } else if( FD_UNLIKELY( data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) {
-        ent->status = 3U;
-      } else {
-        fd_acc_t acc = fd_accdb_read_one( alut_ctx->accdb, alut_ctx->fork_id, addr_lut_acc.uc );
-        if( FD_UNLIKELY( !acc.lamports ) ) {
-          ent->status = 1U;
-        } else if( FD_UNLIKELY( !fd_memeq( acc.owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
-          ent->status = 2U;
-        } else if( FD_UNLIKELY( acc.data_len>FD_LOOKUP_TABLE_SZ_MAX ) ) {
-          ent->status = 3U;
-        } else {
-          ent->status   = 0U;
-          ent->data_len = (uint)acc.data_len;
-          if( FD_LIKELY( acc.data_len ) ) fd_memcpy( ent->data, acc.data, acc.data_len );
-        }
-        fd_accdb_unread_one( alut_ctx->accdb, &acc );
+      ent = set+1;
+      if( FD_UNLIKELY( ent->gen!=gen || !fd_pubkey_eq( &ent->key, &addr_lut_acc ) ) ) {
+        /* Fill unused ways first.  Both ways live implies that mru
+           has been set in this generation. */
+        if( set[ 0 ].gen!=gen )      ent = set;
+        else if( set[ 1 ].gen==gen ) ent = set+(set->mru^1U);
+        ent->key = addr_lut_acc;
+        ent->gen = gen;
+        ent->err = sched_alut_fill( ent, alut_ctx, hashes );
       }
     }
+    set->mru = (uchar)(ent!=set);
+    if( FD_UNLIKELY( ent->err ) ) return ent->err;
 
-    if( FD_UNLIKELY( ent->status ) ) {
-      if( ent->status==1U ) return FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND;
-      if( ent->status==2U ) return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
-      return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
-    }
-
-    int err = fd_alut_interp_next( interp, &addr_lut_acc, fd_solana_address_lookup_table_program_id.key, ent->data, ent->data_len );
+    int err = fd_alut_interp_extract( interp, ent->addrs, ent->active_cnt );
     if( FD_UNLIKELY( err ) ) return err;
-    *slot_max = fd_ulong_min( *slot_max, fd_alut_slot_max( ent->data, alut_ctx->els ) );
+    *slot_max = fd_ulong_min( *slot_max, ent->slot_max );
   }
 
   return FD_RUNTIME_EXECUTE_SUCCESS;

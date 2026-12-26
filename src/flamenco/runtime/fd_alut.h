@@ -301,38 +301,15 @@ fd_alut_interp_done( fd_alut_interp_t const * interp ) {
   return interp->alut_idx >= interp->txn->addr_table_lookup_cnt;
 }
 
-/* fd_alut_interp_next resolves a subset of a txn's indirect account
-   references.  Resolves all addresses that are specified in the ALUT
-   at index alut_idx.  Returns one of:
-   - FD_RUNTIME_EXECUTE_SUCCESS
-   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER
-   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA
-   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_INDEX
-   - FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND */
-
+/* Validate the table data and return the active prefix length.  For
+   a fixed account version, slot and SlotHashes view the result is
+   independent of the transaction's indices. */
 FD_FN_UNUSED static int
-fd_alut_interp_next( fd_alut_interp_t * interp,
-                     void const *       alut_addr,
-                     void const *       alut_owner,
-                     uchar const *      alut_data,
-                     ulong              alut_data_sz ) {
-  if( FD_UNLIKELY( fd_alut_interp_done( interp ) ) ) FD_LOG_CRIT(( "invariant violation" ));
-  fd_acct_addr_t alut_addr_expected =
-      FD_LOAD( fd_acct_addr_t, interp->txn_payload+fd_txn_get_address_tables_const( interp->txn )[ interp->alut_idx ].addr_off );
-  if( FD_UNLIKELY( !fd_memeq( alut_addr, &alut_addr_expected, sizeof(fd_acct_addr_t) ) ) ) {
-    FD_BASE58_ENCODE_32_BYTES( alut_addr,            alut_addr_b58          );
-    FD_BASE58_ENCODE_32_BYTES( alut_addr_expected.b, alut_addr_expected_b58 );
-    FD_LOG_CRIT(( "expected address lookup table account %s but got %s",
-                  alut_addr_expected_b58, alut_addr_b58 ));
-  }
-  fd_txn_acct_addr_lut_t const * addr_lut =
-      &fd_txn_get_address_tables_const( interp->txn )[ interp->alut_idx ];
-
-  /* https://github.com/anza-xyz/agave/blob/v4.5.0/accounts-db/src/accounts.rs#L124-L167 */
-  if( FD_UNLIKELY( !fd_memeq( alut_owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
-    return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
-  }
-
+fd_alut_validate( uchar const *            alut_data,
+                  ulong                    alut_data_sz,
+                  ulong                    slot,
+                  fd_slot_hashes_t const * hashes,
+                  ulong *                  active_cnt ) {
   /* https://github.com/anza-xyz/solana-sdk/blob/address-lookup-table-interface%40v4.0.0/address-lookup-table-interface/src/state.rs#L255-L259 */
   if( FD_UNLIKELY( alut_data_sz < FD_LOOKUP_TABLE_META_SIZE ) ) {
     return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
@@ -357,15 +334,14 @@ fd_alut_interp_next( fd_alut_interp_t * interp,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/accounts-db/src/accounts.rs#L129-L162 */
-  fd_acct_addr_t const * lookup_addrs     = fd_type_pun_const( alut_data+FD_LOOKUP_TABLE_META_SIZE );
-  ulong                  lookup_addrs_cnt = (alut_data_sz - FD_LOOKUP_TABLE_META_SIZE) >> 5UL; // = (dlen - 56) / 32
+  ulong lookup_addrs_cnt = (alut_data_sz - FD_LOOKUP_TABLE_META_SIZE) >> 5UL; // = (dlen - 56) / 32
 
   /* https://github.com/anza-xyz/solana-sdk/blob/address-lookup-table-interface%40v4.0.0/address-lookup-table-interface/src/state.rs#L218 */
   ulong active_addresses_len;
   int err = fd_alut_active_addresses_len(
       &meta,
-      interp->slot,
-      interp->hashes,
+      slot,
+      hashes,
       lookup_addrs_cnt,
       &active_addresses_len
   );
@@ -376,6 +352,17 @@ fd_alut_interp_next( fd_alut_interp_t * interp,
     return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
   }
 
+  *active_cnt = active_addresses_len;
+  return FD_RUNTIME_EXECUTE_SUCCESS;
+}
+
+/* Resolve the next lookup against a validated prefix.  Check every
+   index, including for transactions sharing a cached table. */
+FD_FN_UNUSED static int
+fd_alut_interp_extract( fd_alut_interp_t *     interp,
+                        fd_acct_addr_t const * lookup_addrs,
+                        ulong                  active_addresses_len ) {
+  fd_txn_acct_addr_lut_t const * addr_lut = &fd_txn_get_address_tables_const( interp->txn )[ interp->alut_idx ];
   /* https://github.com/anza-xyz/solana-sdk/blob/address-lookup-table-interface%40v4.0.0/address-lookup-table-interface/src/state.rs#L212-L226 */
   uchar const * writable_lut_idxs = interp->txn_payload + addr_lut->writable_off;
   for( ulong j=0UL; j<addr_lut->writable_cnt; j++ ) {
@@ -398,6 +385,42 @@ fd_alut_interp_next( fd_alut_interp_t * interp,
 
   interp->alut_idx++;
   return FD_RUNTIME_EXECUTE_SUCCESS;
+}
+
+/* fd_alut_interp_next resolves a subset of a txn's indirect account
+   references.  Resolves all addresses that are specified in the ALUT
+   at index alut_idx.  Returns one of:
+   - FD_RUNTIME_EXECUTE_SUCCESS
+   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER
+   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA
+   - FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_INDEX
+   - FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND */
+
+FD_FN_UNUSED static int
+fd_alut_interp_next( fd_alut_interp_t * interp,
+                     void const *       alut_addr,
+                     void const *       alut_owner,
+                     uchar const *      alut_data,
+                     ulong              alut_data_sz ) {
+  if( FD_UNLIKELY( fd_alut_interp_done( interp ) ) ) FD_LOG_CRIT(( "invariant violation" ));
+  fd_acct_addr_t alut_addr_expected =
+      FD_LOAD( fd_acct_addr_t, interp->txn_payload+fd_txn_get_address_tables_const( interp->txn )[ interp->alut_idx ].addr_off );
+  if( FD_UNLIKELY( !fd_memeq( alut_addr, &alut_addr_expected, sizeof(fd_acct_addr_t) ) ) ) {
+    FD_BASE58_ENCODE_32_BYTES( alut_addr,            alut_addr_b58          );
+    FD_BASE58_ENCODE_32_BYTES( alut_addr_expected.b, alut_addr_expected_b58 );
+    FD_LOG_CRIT(( "expected address lookup table account %s but got %s",
+                  alut_addr_expected_b58, alut_addr_b58 ));
+  }
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/accounts-db/src/accounts.rs#L124-L167 */
+  if( FD_UNLIKELY( !fd_memeq( alut_owner, fd_solana_address_lookup_table_program_id.key, sizeof(fd_pubkey_t) ) ) ) {
+    return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER;
+  }
+
+  ulong active_cnt;
+  int err = fd_alut_validate( alut_data, alut_data_sz, interp->slot, interp->hashes, &active_cnt );
+  if( FD_UNLIKELY( err ) ) return err;
+  return fd_alut_interp_extract( interp, fd_type_pun_const( alut_data+FD_LOOKUP_TABLE_META_SIZE ), active_cnt );
 }
 
 FD_PROTOTYPES_END
