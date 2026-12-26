@@ -50,6 +50,7 @@
 #define FD_WAVESTATE_REC_EXECUTABLE ((uchar)1)
 #define FD_WAVESTATE_REC_DIRTY      ((uchar)2) /* fd_accdb index does not have this version yet */
 #define FD_WAVESTATE_REC_PD_WRITE   ((uchar)4) /* sticky within block step; see fd_acc_t.pd_write */
+#define FD_WAVESTATE_REC_STAMPED    ((uchar)8) /* the record's fd_wavestate_stamp_t line counts */
 
 /* Accounts below this size commit to WaveState and flush once at block
    end (or on demand); larger writable accounts commit directly to
@@ -113,6 +114,65 @@ typedef struct fd_wavestate_rec fd_wavestate_rec_t;
 FD_STATIC_ASSERT( sizeof(fd_wavestate_rec_t)==128UL, wavestate_rec_layout );
 FD_STATIC_ASSERT( offsetof(fd_wavestate_rec_t, key)==64UL, wavestate_rec_split );
 
+/* What a guard of an account asks.  A schema is a list of guards that
+   all have to hold.  Tiles name schemas by their index in a table that
+   holds the guards themselves, so two schemas never share a name, which
+   a hash of them could not promise.  The balance is not among the
+   sources: a commit that only changes the balance dirties no chunk. */
+
+#define FD_WAVESTATE_GUARD_OWNER ((uchar)0) /* off, sz: bytes of the owner */
+#define FD_WAVESTATE_GUARD_EXEC  ((uchar)1) /* 0 or 1, as a ulong */
+#define FD_WAVESTATE_GUARD_LEN   ((uchar)2) /* data_len, as a ulong */
+#define FD_WAVESTATE_GUARD_DATA  ((uchar)3) /* off, sz: bytes of the data, which have to exist */
+
+#define FD_WAVESTATE_GUARD_EQ    ((uchar)0)
+#define FD_WAVESTATE_GUARD_NE    ((uchar)1)
+#define FD_WAVESTATE_GUARD_LE    ((uchar)2) /* what is there <= val, sz<=8 */
+#define FD_WAVESTATE_GUARD_GE    ((uchar)3) /* what is there >= val, sz<=8 */
+
+struct fd_wavestate_guard {
+  uchar  src;       /* FD_WAVESTATE_GUARD_{OWNER,EXEC,LEN,DATA} */
+  uchar  test;      /* FD_WAVESTATE_GUARD_{EQ,NE,LE,GE} */
+  ushort sz;        /* bytes compared, in [1,32]; 8 for EXEC and LEN */
+  uint   off;
+  uchar  val[ 32 ]; /* little-endian; zero from sz on */
+};
+typedef struct fd_wavestate_guard fd_wavestate_guard_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_guard_t)==40UL, wavestate_guard_layout );
+
+#define FD_WAVESTATE_GUARD_MAX  (25UL)
+#define FD_WAVESTATE_SCHEMA_MAX (4096UL) /* power of 2 */
+
+struct __attribute__((aligned(64))) fd_wavestate_schema {
+  uint                 state; /* 0 free, 1 being written, 2 there for good */
+  uint                 cnt;
+  fd_wavestate_guard_t guard[ FD_WAVESTATE_GUARD_MAX ];
+};
+typedef struct fd_wavestate_schema fd_wavestate_schema_t;
+
+/* One cache line per record, valid iff the record is REC_STAMPED: which
+   schemas held on it, at which version, which data chunks their guards
+   read, and which were written since.  Written under rec->ver LOCK and
+   read inside the rec->ver seqlock.  A stamp makes no new version, so a
+   way's schema is taken away before its other words change.  See Rec in trjitt's
+   Trjitt/Decompile/VersionGuardMemo.lean for why a hit means that the
+   guards hold for the account as it is now. */
+
+#define FD_WAVESTATE_STAMP_WAYS (2UL)
+
+struct __attribute__((aligned(64))) fd_wavestate_stamp {
+  struct {
+    ulong schema; /* 0 if none */
+    ulong ver;
+    ulong guard_chunks;
+    ulong dirty_since;
+  } way[ FD_WAVESTATE_STAMP_WAYS ];
+};
+typedef struct fd_wavestate_stamp fd_wavestate_stamp_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_stamp_t)==64UL, wavestate_stamp_layout );
+
 /* Interned record IDs for a transaction in scheduler slot txn_idx. */
 
 struct fd_wavestate_txn {
@@ -170,6 +230,8 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong txn_off;
   ulong block_off;
   ulong dirty_off;
+  ulong stamp_off;
+  ulong schema_off;
 
   /* Replay-tile controlled active fork/era/step and block horizon */
   ulong cur __attribute__((aligned(128))); /* fd_wavestate_cur_t */
@@ -231,6 +293,9 @@ struct fd_wavestate_metrics {
   ulong store_late;
   ulong delta_skipped;
   ulong delta_hashed;
+  ulong guard_hit;       /* schemas answered without reading the account */
+  ulong guard_eval;      /* schemas evaluated */
+  ulong guard_stamped;   /* and stamped */
 };
 typedef struct fd_wavestate_metrics fd_wavestate_metrics_t;
 
@@ -269,6 +334,12 @@ fd_wavestate_txn( fd_wavestate_t * ws,
 static inline fd_wavestate_dirty_t *
 fd_wavestate_dirty( fd_wavestate_t * ws ) {
   return (fd_wavestate_dirty_t *)( (ulong)ws + ws->dirty_off );
+}
+
+static inline fd_wavestate_stamp_t *
+fd_wavestate_stamp( fd_wavestate_t * ws,
+                    uint             r ) {
+  return (fd_wavestate_stamp_t *)( (ulong)ws + ws->stamp_off ) + r;
 }
 
 static inline uint *
@@ -344,6 +415,41 @@ fd_wavestate_unlink( fd_wavestate_t * ws,
                      uint             r,
                      ulong            ver );
 
+/* fd_wavestate_schema_intern returns the name of the schema with these
+   guards, the same for every tile and for the life of ws.  Returns 0,
+   which no stamp ever answers to, if the table is full or a guard is
+   malformed.  Costs a hash of the guards: call it once per schema. */
+
+ulong
+fd_wavestate_schema_intern( fd_wavestate_t *             ws,
+                            fd_wavestate_guard_t const * guard,
+                            ulong                        cnt );
+
+/* fd_wavestate_schema_query returns the guards of a name from
+   fd_wavestate_schema_intern, or NULL. */
+
+fd_wavestate_schema_t const *
+fd_wavestate_schema_query( fd_wavestate_t const * ws,
+                           ulong                  schema );
+
+/* fd_wavestate_schema_eval evaluates every guard on the given account.
+   Returns 1 if all hold. */
+
+int
+fd_wavestate_schema_eval( fd_wavestate_schema_t const * s,
+                          uchar const *                 owner,
+                          int                           executable,
+                          uchar const *                 data,
+                          ulong                         data_len );
+
+/* fd_wavestate_schema_chunks returns the data chunks (as in
+   rec->dirty_chunks) that the guards read in an account of data_len
+   bytes. */
+
+ulong
+fd_wavestate_schema_chunks( fd_wavestate_schema_t const * s,
+                            ulong                         data_len );
+
 /* Operations requiring an fd_accdb_t join (implemented in fd_accdb.c). */
 
 void
@@ -378,6 +484,36 @@ int
 fd_wavestate_check( fd_accdb_t *     accdb,
                     uint             r,
                     fd_acc_t const * acc );
+
+/* fd_wavestate_guards_hold tells whether the guards of schema hold for
+   acc, which was read through WaveState under the version name `name`
+   (fd_wavestate_stage_batch's out_names).  If they held before and
+   neither the account's owner, flags or length nor a chunk that they
+   read was written since, the answer comes from the record's stamp and
+   acc->data is not touched.  Otherwise they are evaluated on acc, and
+   stamped if they hold.  Any acc is fine: one that is not in WaveState,
+   or has moved on from `name`, is just evaluated.  acc must not have
+   been written to.  *opt_hit is 1 if the stamp answered. */
+
+int
+fd_wavestate_guards_hold( fd_accdb_t *     accdb,
+                          fd_acc_t const * acc,
+                          ulong            name,
+                          ulong            schema,
+                          int *            opt_hit );
+
+/* fd_wavestate_acc_base gives the owner of a memo of its own what it has
+   to know of acc, which was read through WaveState and is still held:
+   *out_base names an earlier version of the account, and *out_dirty has
+   the data chunks written since.  Owner, flags and length are those of
+   that version; the balance may be another.  Returns 0 if acc is not the
+   record's current version, or somebody else is at the record. */
+
+int
+fd_wavestate_acc_base( fd_accdb_t *     accdb,
+                       fd_acc_t const * acc,
+                       ulong *          out_base,
+                       ulong *          out_dirty );
 
 void
 fd_wavestate_set_stage( fd_accdb_t * accdb,

@@ -9,7 +9,7 @@
    key and next intact until after the head count changes. */
 
 struct ws_layout {
-  ulong rec, chain, use, queued, ring, txn, block, dirty, footprint, chain_cnt;
+  ulong rec, chain, use, queued, ring, txn, block, dirty, stamp, schema, footprint, chain_cnt;
 };
 typedef struct ws_layout ws_layout_t;
 
@@ -23,14 +23,16 @@ ws_layout( ws_layout_t * out,
   out->chain_cnt = rec_max;
   ulong l = fd_ulong_align_up( sizeof(fd_wavestate_t), FD_WAVESTATE_ALIGN );
 # define PUT( name, cnt, type ) do { out->name = l; l = fd_ulong_align_up( l+(cnt)*sizeof(type), FD_WAVESTATE_ALIGN ); } while(0)
-  PUT( rec,    rec_max,                fd_wavestate_rec_t   );
-  PUT( chain,  out->chain_cnt,         ulong                );
-  PUT( use,    rec_max,                uint                 );
-  PUT( queued, rec_max,                uint                 );
-  PUT( ring,   rec_max,                uint                 );
-  PUT( txn,    txn_max,                fd_wavestate_txn_t   );
-  PUT( block,  block_max,              uint                 );
-  PUT( dirty,  FD_WAVESTATE_DIRTY_MAX, fd_wavestate_dirty_t );
+  PUT( rec,    rec_max,                 fd_wavestate_rec_t    );
+  PUT( chain,  out->chain_cnt,          ulong                 );
+  PUT( use,    rec_max,                 uint                  );
+  PUT( queued, rec_max,                 uint                  );
+  PUT( ring,   rec_max,                 uint                  );
+  PUT( txn,    txn_max,                 fd_wavestate_txn_t    );
+  PUT( block,  block_max,               uint                  );
+  PUT( dirty,  FD_WAVESTATE_DIRTY_MAX,  fd_wavestate_dirty_t  );
+  PUT( stamp,  rec_max,                 fd_wavestate_stamp_t  );
+  PUT( schema, FD_WAVESTATE_SCHEMA_MAX, fd_wavestate_schema_t );
 # undef PUT
   out->footprint = l;
   return 1;
@@ -80,6 +82,8 @@ fd_wavestate_new( void * shmem,
   ws->txn_off    = l->txn;
   ws->block_off  = l->block;
   ws->dirty_off  = l->dirty;
+  ws->stamp_off  = l->stamp;
+  ws->schema_off = l->schema;
   ws->cur        = ( (fd_wavestate_cur_t){ .step = 0U, .era = 1U, .fork = USHORT_MAX } ).u;
   ws->free       = (ulong)FD_WAVESTATE_REC_NULL;
 
@@ -387,6 +391,101 @@ fd_wavestate_asked( fd_wavestate_t * ws ) {
     if( FD_LIKELY( FD_ATOMIC_CAS( &ws->ring_cons, cons, cons+1UL )==cons ) ) return r;
     FD_SPIN_PAUSE();
   }
+}
+
+/* ---- guard schemas ---- */
+
+static int
+ws_guard_valid( fd_wavestate_guard_t const * g ) {
+  if( FD_UNLIKELY( g->src>FD_WAVESTATE_GUARD_DATA || g->test>FD_WAVESTATE_GUARD_GE || !g->sz || g->sz>32U ) ) return 0;
+  if( FD_UNLIKELY( g->test>=FD_WAVESTATE_GUARD_LE && g->sz>8U ) ) return 0;
+  if( g->src==FD_WAVESTATE_GUARD_EXEC || g->src==FD_WAVESTATE_GUARD_LEN ) { if( FD_UNLIKELY( g->off || g->sz!=8U ) ) return 0; }
+  if( g->src==FD_WAVESTATE_GUARD_OWNER && FD_UNLIKELY( (ulong)g->off+g->sz>32UL ) ) return 0;
+  for( ulong i=g->sz; i<32UL; i++ ) if( FD_UNLIKELY( g->val[ i ] ) ) return 0;
+  return 1;
+}
+
+ulong
+fd_wavestate_schema_intern( fd_wavestate_t *             ws,
+                            fd_wavestate_guard_t const * guard,
+                            ulong                        cnt ) {
+  if( FD_UNLIKELY( cnt>FD_WAVESTATE_GUARD_MAX ) ) return 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) if( FD_UNLIKELY( !ws_guard_valid( &guard[ i ] ) ) ) return 0UL;
+
+  fd_wavestate_schema_t * tab = (fd_wavestate_schema_t *)( (ulong)ws + ws->schema_off );
+  ulong                   sz  = cnt*sizeof(fd_wavestate_guard_t);
+  ulong                   h   = fd_hash( ws->seed, guard, sz );
+  for( ulong probe=0UL; probe<FD_WAVESTATE_SCHEMA_MAX; probe++ ) {
+    ulong                   idx = ( h+probe ) & ( FD_WAVESTATE_SCHEMA_MAX-1UL );
+    fd_wavestate_schema_t * s   = &tab[ idx ];
+    uint state = FD_VOLATILE_CONST( s->state );
+    if( !state && FD_ATOMIC_CAS( &s->state, 0U, 1U )==0U ) {
+      s->cnt = (uint)cnt;
+      if( cnt ) fd_memcpy( s->guard, guard, sz );
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( s->state ) = 2U;
+      return idx+1UL;
+    }
+    while( FD_VOLATILE_CONST( s->state )!=2U ) FD_SPIN_PAUSE();
+    FD_COMPILER_MFENCE();
+    if( s->cnt==cnt && ( !cnt || !memcmp( s->guard, guard, sz ) ) ) return idx+1UL;
+  }
+  return 0UL;
+}
+
+fd_wavestate_schema_t const *
+fd_wavestate_schema_query( fd_wavestate_t const * ws,
+                           ulong                  schema ) {
+  if( FD_UNLIKELY( !schema || schema>FD_WAVESTATE_SCHEMA_MAX ) ) return NULL;
+  fd_wavestate_schema_t const * s = (fd_wavestate_schema_t const *)( (ulong)ws + ws->schema_off ) + ( schema-1UL );
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( s->state )!=2U ) ) return NULL;
+  FD_COMPILER_MFENCE();
+  return s;
+}
+
+int
+fd_wavestate_schema_eval( fd_wavestate_schema_t const * s,
+                          uchar const *                 owner,
+                          int                           executable,
+                          uchar const *                 data,
+                          ulong                         data_len ) {
+  for( ulong i=0UL; i<s->cnt; i++ ) {
+    fd_wavestate_guard_t const * g = &s->guard[ i ];
+    ulong         word;
+    uchar const * at;
+    switch( g->src ) {
+    case FD_WAVESTATE_GUARD_OWNER: at = owner+g->off;                                        break;
+    case FD_WAVESTATE_GUARD_EXEC:  word = (ulong)!!executable; at = (uchar const *)&word;    break;
+    case FD_WAVESTATE_GUARD_LEN:   word = data_len;            at = (uchar const *)&word;    break;
+    default:
+      if( (ulong)g->off+g->sz>data_len ) return 0;
+      at = data+g->off;
+      break;
+    }
+    int ok;
+    if( g->test<=FD_WAVESTATE_GUARD_NE ) {
+      ok = !memcmp( at, g->val, g->sz ) ^ ( g->test==FD_WAVESTATE_GUARD_NE );
+    } else {
+      ulong x = 0UL;
+      memcpy( &x, at, g->sz );
+      ulong v = FD_LOAD( ulong, g->val );
+      ok = g->test==FD_WAVESTATE_GUARD_LE ? x<=v : x>=v;
+    }
+    if( !ok ) return 0;
+  }
+  return 1;
+}
+
+ulong
+fd_wavestate_schema_chunks( fd_wavestate_schema_t const * s,
+                            ulong                         data_len ) {
+  uint  shift = fd_wavestate_chunk_shift( data_len );
+  ulong mask  = 0UL;
+  for( ulong i=0UL; i<s->cnt; i++ ) {
+    fd_wavestate_guard_t const * g = &s->guard[ i ];
+    if( g->src==FD_WAVESTATE_GUARD_DATA ) mask |= fd_wavestate_chunk_range_mask( g->off, g->sz, shift );
+  }
+  return mask;
 }
 
 ulong

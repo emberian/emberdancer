@@ -732,6 +732,267 @@ test_cold_prefetch_and_hot_survival( void ) {
   FD_LOG_NOTICE(( "pass: test_cold_prefetch_and_hot_survival" ));
 }
 
+/* ---- guards that hold at a stamped version ---- */
+
+#define POOL_SZ (128UL)
+
+static fd_wavestate_guard_t
+guard_bytes( uchar src, uint off, uchar const * val, ulong sz ) {
+  fd_wavestate_guard_t g = { .src = src, .test = FD_WAVESTATE_GUARD_EQ, .sz = (ushort)sz, .off = off };
+  fd_memcpy( g.val, val, sz );
+  return g;
+}
+
+static fd_wavestate_guard_t
+guard_word( uchar src, uchar test, uint off, ulong val ) {
+  fd_wavestate_guard_t g = { .src = src, .test = test, .sz = 8U, .off = off };
+  FD_STORE( ulong, g.val, val );
+  return g;
+}
+
+/* Asks schema of key.  blind: with an account that has no data, owner or
+   length, which only a stamp can answer for. */
+static int
+guards_ask( fd_accdb_t *       db,
+            fd_accdb_fork_id_t fork,
+            uchar const *      key,
+            ulong              schema,
+            int                blind,
+            int *              hit ) {
+  fd_pubkey_t pk; memcpy( pk.uc, key, 32UL );
+  ulong    name = 0UL;
+  uchar    own  = 0;
+  fd_acc_t acc[ 1 ];
+  FD_TEST( fd_wavestate_stage_batch( db, fork, 1UL, &pk, NULL, &name, &own, acc, NULL, 0UL )==1UL );
+  if( blind ) {
+    acc->data     = NULL;
+    acc->data_len = 0UL;
+    memset( acc->owner, 0xEE, 32UL );
+  }
+  int ok = fd_wavestate_guards_hold( db, acc, name, schema, hit );
+  fd_wavestate_unstage( db );
+  return ok;
+}
+
+static void
+test_guard_stamps( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+
+  /* A pool: discriminator and mint in chunk 0, two reserves in chunk 1 */
+  uchar k[ 32 ], owner[ 32 ], other[ 32 ], d[ 2UL*POOL_SZ ];
+  make_key( k,     2000UL );
+  make_key( owner, 2001UL );
+  make_key( other, 2002UL );
+  fill_pattern( d, 2UL*POOL_SZ, 9UL );
+
+  fd_wavestate_guard_t head[ 5 ] = {
+    guard_bytes( FD_WAVESTATE_GUARD_OWNER, 0U, owner, 32UL ),
+    guard_word ( FD_WAVESTATE_GUARD_EXEC,  FD_WAVESTATE_GUARD_EQ, 0U, 0UL ),
+    guard_word ( FD_WAVESTATE_GUARD_LEN,   FD_WAVESTATE_GUARD_GE, 0U, POOL_SZ ),
+    guard_bytes( FD_WAVESTATE_GUARD_DATA,  0U, d,     8UL  ),
+    guard_bytes( FD_WAVESTATE_GUARD_DATA,  8U, d+8UL, 32UL ),
+  };
+  fd_wavestate_guard_t reserve[ 1 ] = { guard_word( FD_WAVESTATE_GUARD_DATA, FD_WAVESTATE_GUARD_GE, 64U, 1UL ) };
+  ulong S = fd_wavestate_schema_intern( e.ws, head,    5UL );
+  ulong T = fd_wavestate_schema_intern( e.ws, reserve, 1UL );
+  FD_TEST( S && T && S!=T );
+  FD_TEST( fd_wavestate_schema_intern( e.ws, head, 5UL )==S );
+  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, S ), POOL_SZ )==1UL );
+  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, T ), POOL_SZ )==2UL );
+  fd_wavestate_guard_t bad = head[ 0 ]; bad.off = 1U;
+  FD_TEST( !fd_wavestate_schema_intern( e.ws, &bad, 1UL ) );
+  bad = reserve[ 0 ]; bad.sz = 9U;
+  FD_TEST( !fd_wavestate_schema_intern( e.ws, &bad, 1UL ) );
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, f1, e.root );
+  write_acct_ab( db, f1, k, 500UL, owner, d, POOL_SZ, 0 );
+
+  /* The first question is evaluated, the next is answered blind */
+  int hit;
+  FD_TEST( !guards_ask( db, f1, k, S, 1, &hit ) && !hit );
+  FD_TEST(  guards_ask( db, f1, k, S, 0, &hit ) && !hit );
+  ulong eval0 = m->guard_eval;
+  for( ulong i=0UL; i<10UL; i++ ) FD_TEST( guards_ask( db, f1, k, S, 1, &hit ) && hit );
+  FD_TEST( m->guard_eval==eval0 );
+
+  /* A hundred swaps write the reserves, the balance changes with them, and
+     a block goes by.  The header's guards are answered blind each time. */
+  fd_accdb_fork_id_t f = f1;
+  for( ulong i=0UL; i<100UL; i++ ) {
+    if( i==50UL ) {
+      fd_wavestate_settle( db, f1 );
+      f = fd_accdb_attach_child( db, f1 );
+      fd_wavestate_follow( db, f, f1 );
+    }
+    FD_STORE( ulong, d+64UL, 1000UL+i );
+    FD_STORE( ulong, d+72UL, 9000UL-i );
+    write_acct_ab( db, f, k, 500UL+i, owner, d, POOL_SZ, 0 );
+    FD_TEST( guards_ask( db, f, k, S, 1, &hit ) && hit );
+  }
+  FD_TEST( m->guard_eval==eval0 );
+
+  /* A guard that reads a reserve has to be evaluated after each swap, and
+     the two stamps do not disturb each other. */
+  FD_TEST( guards_ask( db, f, k, T, 0, &hit ) && !hit );
+  FD_TEST( guards_ask( db, f, k, T, 1, &hit ) &&  hit );
+  FD_STORE( ulong, d+64UL, 0UL );
+  write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );
+  FD_TEST( !guards_ask( db, f, k, T, 0, &hit ) && !hit );
+  FD_TEST(  guards_ask( db, f, k, S, 1, &hit ) &&  hit );
+
+  /* Chunk 0 */
+  d[ 9 ] ^= 1U;
+  write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );
+  FD_TEST( !guards_ask( db, f, k, S, 0, &hit ) && !hit );
+  d[ 9 ] ^= 1U;
+  write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );
+  FD_TEST( guards_ask( db, f, k, S, 0, &hit ) && !hit );
+  FD_TEST( guards_ask( db, f, k, S, 1, &hit ) &&  hit );
+
+  /* Owner, flags, length, and an account that was closed and is back */
+# define ENDS( stmt, still ) do {                                    \
+    FD_TEST( guards_ask( db, f, k, S, 1, &hit ) && hit );             \
+    stmt;                                                             \
+    FD_TEST( !guards_ask( db, f, k, S, 1, &hit ) && !hit );           \
+    FD_TEST( guards_ask( db, f, k, S, 0, &hit )==(still) && !hit );   \
+    write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );           \
+    FD_TEST( guards_ask( db, f, k, S, 0, &hit ) );                    \
+  } while(0)
+  ENDS( write_acct_ab( db, f, k, 500UL, other, d, POOL_SZ,     0 ), 0 );
+  ENDS( write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ,     1 ), 0 );
+  ENDS( write_acct_ab( db, f, k, 500UL, owner, d, 2UL*POOL_SZ, 0 ), 1 );
+  ENDS( write_acct_ab( db, f, k, 500UL, owner, d, 64UL,        0 ), 0 );
+  ENDS( do {
+    write_acct_ab( db, f, k, 0UL,   owner, d, 0UL,     0 );
+    write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );
+  } while(0), 1 );
+# undef ENDS
+
+  /* A schema nobody has */
+  FD_TEST( !guards_ask( db, f, k, 0UL,                     0, &hit ) && !hit );
+  FD_TEST( !guards_ask( db, f, k, FD_WAVESTATE_SCHEMA_MAX, 0, &hit ) && !hit );
+
+  /* The base for a memo elsewhere: one name, and what was written since */
+  uchar const *    pks[ 1 ] = { k };
+  int              wr [ 1 ] = { 0 };
+  fd_accdb_found_t fnd[ 1 ];
+  fd_acc_t         acc[ 1 ];
+  ulong            base[ 4 ], dirty[ 4 ];
+# define BASE( i ) do {                                                                       \
+    fd_accdb_find( db, f, 1UL, pks, fnd );                                                     \
+    fd_accdb_acquire_ab( db, f, 1UL, pks, wr, fnd, acc, 0UL, NULL, NULL, NULL );               \
+    FD_TEST( fd_wavestate_acc_base( db, acc, &base[ i ], &dirty[ i ] )==1 );                   \
+    fd_accdb_release_ab( db, 1UL, acc, 0UL, NULL );                                            \
+  } while(0)
+  BASE( 0 );
+  FD_STORE( ulong, d+64UL, 77UL );
+  write_acct_ab( db, f, k, 501UL, owner, d, POOL_SZ, 0 );
+  BASE( 1 );
+  FD_TEST( base[ 1 ]==base[ 0 ] && dirty[ 0 ]==0UL && dirty[ 1 ]==2UL );
+  for( ulong i=0UL; i<2000UL; i++ ) write_acct_ab( db, f, k, 502UL+i, owner, d, POOL_SZ, 0 );
+  BASE( 2 );
+  FD_TEST( base[ 2 ]!=base[ 0 ] && dirty[ 2 ]==0UL );
+  write_acct_ab( db, f, k, 502UL, other, d, POOL_SZ, 0 );
+  BASE( 3 );
+  FD_TEST( base[ 3 ]!=base[ 2 ] && dirty[ 3 ]==0UL );
+# undef BASE
+
+  /* Another fork, where the account is what it was a block ago */
+  fd_wavestate_settle( db, f );
+  write_acct_ab( db, f, k, 500UL, owner, d, POOL_SZ, 0 );
+  FD_TEST( guards_ask( db, f, k, S, 0, &hit ) );
+  d[ 0 ] ^= 1U;
+  fd_accdb_fork_id_t g = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, g, e.root );
+  write_acct_ab( db, g, k, 500UL, owner, d, POOL_SZ, 0 );
+  FD_TEST( !guards_ask( db, g, k, S, 0, &hit ) && !hit );
+  fd_wavestate_settle( db, g );
+
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_guard_stamps" ));
+}
+
+/* Three schemas take turns on two ways while one tile changes what they
+   ask about.  Whatever the stamp says has to be what the bytes say. */
+
+typedef struct {
+  fd_accdb_t *       db;
+  fd_accdb_fork_id_t f;
+  uchar              k[ 32 ];
+  uchar              owner[ 32 ];
+  ulong              schema[ 3 ];
+  int                stop;
+  ulong              asked, hits;
+} guard_race_t;
+
+static void *
+guard_race_reader( void * _r ) {
+  guard_race_t * r = _r;
+  fd_pubkey_t pk; memcpy( pk.uc, r->k, 32UL );
+  ulong asked = 0UL, hits = 0UL;
+  for( ulong i=0UL; !FD_VOLATILE_CONST( r->stop ); i++ ) {
+    ulong    name = 0UL;
+    uchar    own  = 0;
+    fd_acc_t acc[ 1 ];
+    if( !fd_wavestate_stage_batch( r->db, r->f, 1UL, &pk, NULL, &name, &own, acc, NULL, 0UL ) ) continue;
+    ulong w   = i % 3UL;
+    int   hit = 0;
+    int   ok  = fd_wavestate_guards_hold( r->db, acc, name, r->schema[ w ], &hit );
+    FD_TEST( ok==( acc->data[ 64UL*w ]==0 ) );
+    fd_wavestate_unstage( r->db );
+    asked++; hits += (ulong)hit;
+  }
+  FD_ATOMIC_FETCH_AND_ADD( &r->asked, asked );
+  FD_ATOMIC_FETCH_AND_ADD( &r->hits,  hits  );
+  return NULL;
+}
+
+static void
+test_guard_stamps_race( void ) {
+  env_t e;
+  env_init( &e, 4UL );
+  guard_race_t r[ 3 ];
+  memset( r, 0, sizeof(r) );
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( e.joins[ 0 ], e.root );
+  fd_wavestate_follow( e.joins[ 0 ], f1, e.root );
+  uchar k[ 32 ], owner[ 32 ], d[ 256 ] = {0};
+  make_key( k,     2100UL );
+  make_key( owner, 2101UL );
+  write_acct_ab( e.joins[ 0 ], f1, k, 1UL, owner, d, 256UL, 0 );
+  pthread_t t[ 3 ];
+  uchar const zero[ 1 ] = {0};
+  for( ulong i=0UL; i<3UL; i++ ) {
+    r[ i ].db = e.joins[ i+1UL ];
+    r[ i ].f  = f1;
+    memcpy( r[ i ].k, k, 32UL );
+    for( ulong w=0UL; w<3UL; w++ ) {
+      fd_wavestate_guard_t g = guard_bytes( FD_WAVESTATE_GUARD_DATA, (uint)( 64UL*w ), zero, 1UL );
+      r[ i ].schema[ w ] = fd_wavestate_schema_intern( e.ws, &g, 1UL );
+      FD_TEST( r[ i ].schema[ w ] );
+    }
+  }
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( !pthread_create( &t[ i ], NULL, guard_race_reader, &r[ i ] ) );
+  long until = fd_log_wallclock() + (long)2e9;
+  for( ulong i=0UL; fd_log_wallclock()<until; i++ ) {
+    ulong x = fd_ulong_hash( i );
+    ulong c = x & 3UL; /* chunk 3 is nobody's */
+    d[ 64UL*c ] = (uchar)( ( x>>8 ) & 1UL );
+    write_acct_ab( e.joins[ 0 ], f1, k, 1UL+( x>>32 ), owner, d, 256UL, 0 );
+    for( ulong s=( x>>16 )&255UL; s; s-- ) FD_SPIN_PAUSE();
+  }
+  ulong asked = 0UL, hits = 0UL;
+  for( ulong i=0UL; i<3UL; i++ ) FD_VOLATILE( r[ i ].stop ) = 1;
+  for( ulong i=0UL; i<3UL; i++ ) { FD_TEST( !pthread_join( t[ i ], NULL ) ); asked += r[ i ].asked; hits += r[ i ].hits; }
+  FD_TEST( hits && hits<asked );
+  fd_wavestate_settle( e.joins[ 0 ], f1 );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_guard_stamps_race (%lu asked, %lu answered by a stamp)", asked, hits ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -743,6 +1004,8 @@ main( int argc, char ** argv ) {
   test_concurrent_stress();
   test_dirty_chunks_and_read_meta_tier();
   test_cold_prefetch_and_hot_survival();
+  test_guard_stamps();
+  test_guard_stamps_race();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;

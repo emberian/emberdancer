@@ -2,6 +2,7 @@
 #include "fd_accdb.h"
 #include "fd_accdb_shmem.h"
 #include "fd_accdb_private.h"
+#include "../runtime/trjitt_early.h"
 #include "fd_wavestate.h"
 #include "../../util/fd_hash32.h"
 #include <fcntl.h>
@@ -262,6 +263,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   fd_wavestate_metrics_t ws_metrics[ 1 ];
   int                    ws_open;     /* 0: closed, 1: active cur.fork, 2: parent of cur.fork */
   fd_wavestate_cur_t     ws_cur;
+  ulong                  ws_base_schema; /* of fd_wavestate_acc_base, 0 until asked for */
   uchar *                ws_stage;    /* FD_WAVESTATE_STAGE_SZ private staging space, or NULL */
   int                    ws_verify;
   int                    find_open;
@@ -486,6 +488,7 @@ fd_accdb_new( void *              ljoin,
   accdb->ws        = NULL;
   accdb->ws_open   = 0;
   accdb->ws_stage  = NULL;
+  accdb->ws_base_schema = 0UL;
   accdb->ws_verify = 0;
   accdb->find_open = 0;
   accdb->ws_expect = NULL;
@@ -932,6 +935,7 @@ fd_accdb_join_readonly( void *             ljoin,
   accdb->ws        = NULL;
   accdb->ws_open   = 0;
   accdb->ws_stage  = NULL;
+  accdb->ws_base_schema = 0UL;
   accdb->ws_verify = 0;
   accdb->find_open = 0;
   accdb->ws_expect = NULL;
@@ -4353,6 +4357,33 @@ ws_dirty_chunks_of( fd_accdb_t *               accdb,
   return mask;
 }
 
+/* ws_stamp_commit carries the stamp of record r over the commit of a,
+   which writes the chunks commit_dirty.  Called under rec->ver LOCK,
+   before rec takes a's owner, flags and length.  Returns REC_STAMPED if
+   the stamp still counts, else 0.  A record that has no stamp costs a
+   test of rec->flags. */
+
+static inline uchar
+ws_stamp_commit( fd_wavestate_t *           ws,
+                 uint                       r,
+                 fd_wavestate_rec_t const * rec,
+                 int                        same_era,
+                 fd_acc_t const *           a,
+                 ulong                      commit_dirty ) {
+  if( FD_LIKELY( !( rec->flags & FD_WAVESTATE_REC_STAMPED ) ) ) return 0;
+  uchar const zero[ 32 ] = {0};
+  uchar const * owner      = a->lamports ? a->owner : zero;
+  ulong         data_len   = a->lamports ? a->data_len : 0UL;
+  int           executable = a->lamports && a->executable;
+  uchar const * had_owner  = rec->lamports ? rec->owner : zero;
+  ulong         had_len    = rec->lamports ? (ulong)rec->data_len : 0UL;
+  int           had_exec   = rec->lamports && !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE );
+  if( FD_UNLIKELY( !same_era || had_len!=data_len || had_exec!=executable || memcmp( had_owner, owner, 32UL ) ) ) return 0;
+  fd_wavestate_stamp_t * st = fd_wavestate_stamp( ws, r );
+  for( ulong w=0UL; w<FD_WAVESTATE_STAMP_WAYS; w++ ) st->way[ w ].dirty_since |= commit_dirty;
+  return FD_WAVESTATE_REC_STAMPED;
+}
+
 /* ws_hold coordinates a direct fd_accdb commit (a->_rec==REC_NULL) with
    WaveState on the active fork.  Interns key if needed and acquires
    rec->ver LOCK (setting VER_REDO if a concurrent fill holds LOCK and
@@ -4410,11 +4441,12 @@ ws_commit( fd_accdb_t *     accdb,
                 | ( a->pd_write ? FD_WAVESTATE_REC_PD_WRITE : 0 );
   int   was_same_step = ( rec->era==cur.era && rec->step==cur.step );
   ulong commit_dirty  = ws_dirty_chunks_of( accdb, a, rec, 0 );
+  uchar stamped = ws_stamp_commit( ws, r, rec, rec->era==cur.era, a, commit_dirty );
   rec->lamports = a->lamports;
   rec->data_len = a->lamports ? (uint)a->data_len : 0U;
   if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
   else              memset   ( rec->owner, 0,        32UL );
-  rec->flags    = ( a->lamports && a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit;
+  rec->flags    = ( a->lamports && a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit | stamped;
   rec->step     = cur.step;
   rec->era      = cur.era;
   rec->kind     = ws_kind( a->lamports, a->owner, a->data, a->data_len );
@@ -4682,6 +4714,7 @@ ws_write( fd_accdb_t * accdb,
 
   int   was_same_step = ( rec->step==cur.step );
   ulong commit_dirty  = ws_dirty_chunks_of( accdb, a, rec, same_bytes );
+  uchar stamped = ws_stamp_commit( ws, r, rec, 1, a, commit_dirty );
 
   /* Fall back to immediate db_put when write-through is enabled,
      data_len exceeds FD_WAVESTATE_STORE_MAX, or pinning failed. */
@@ -4692,7 +4725,7 @@ ws_write( fd_accdb_t * accdb,
     rec->data_len = (uint)a->data_len;
     if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
     else              memset   ( rec->owner, 0,        32UL );
-    rec->flags    = ( a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit;
+    rec->flags    = ( a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | pd_bit | stamped;
     rec->step     = cur.step;
     rec->kind     = new_kind;
     rec->pd       = new_pd;
@@ -4709,7 +4742,7 @@ ws_write( fd_accdb_t * accdb,
   rec->data_len = (uint)a->data_len;
   if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
   else              memset   ( rec->owner, 0,        32UL );
-  rec->flags    = ( a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | FD_WAVESTATE_REC_DIRTY | pd_bit;
+  rec->flags    = ( a->executable ? FD_WAVESTATE_REC_EXECUTABLE : 0 ) | FD_WAVESTATE_REC_DIRTY | pd_bit | stamped;
   rec->step     = cur.step;
   rec->kind     = new_kind;
   rec->pd       = new_pd;
@@ -6603,6 +6636,7 @@ fd_wavestate_attach( fd_accdb_t *     accdb,
                      fd_wavestate_t * ws ) {
   FD_TEST( accdb->join_idx<FD_WAVESTATE_JOIN_MAX );
   accdb->ws = ws;
+  accdb->ws_base_schema = 0UL;
   if( !ws ) {
     memset( accdb->ws_pin_max, 0, sizeof(accdb->ws_pin_max) );
     return;
@@ -7016,6 +7050,161 @@ fd_wavestate_read( fd_accdb_t *         accdb,
     return 1;
   }
   return 0;
+}
+
+/* ws_way_hit asks one way of a stamp about schema at version v.  A
+   stamper replaces a way without a new version, so rec->ver does not
+   tell that it was at work.  It takes the way's schema away first and
+   writes the new one last: if schema is there before and after the other
+   words were read, these are its own.  (They may be of a stamp made in
+   between, which was made at v.) */
+
+static inline int
+ws_way_hit( fd_wavestate_stamp_t const * st,
+            ulong                        way,
+            ulong                        schema,
+            ulong                        v,
+            ulong *                      out_ver,
+            ulong *                      out_dirty ) {
+  ulong stamped = FD_VOLATILE_CONST( st->way[ way ].schema );
+  FD_COMPILER_MFENCE();
+  ulong ver     = FD_VOLATILE_CONST( st->way[ way ].ver );
+  ulong chunks  = FD_VOLATILE_CONST( st->way[ way ].guard_chunks );
+  ulong dirty   = FD_VOLATILE_CONST( st->way[ way ].dirty_since );
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( st->way[ way ].schema )!=stamped ) ) return 0;
+  *out_ver   = ver;
+  *out_dirty = dirty;
+  /* Owner, flags and length were compared by every commit since the
+     stamp: one that changed them ended it. */
+  return trjitt_early_guard_memo_ok( stamped, schema, ver, v, chunks, dirty, 1U );
+}
+
+/* ws_stamp_find looks for a stamp of schema that counts at version v of
+   record r.  Caller has read v without LOCK, and checks afterwards that
+   it is still there. */
+
+static inline int
+ws_stamp_find( fd_wavestate_t *           ws,
+               uint                       r,
+               fd_wavestate_rec_t const * rec,
+               ulong                      schema,
+               ulong                      v,
+               ulong *                    out_ver,
+               ulong *                    out_dirty ) {
+  if( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_STAMPED ) ) return 0;
+  FD_COMPILER_MFENCE();
+  fd_wavestate_stamp_t const * st = fd_wavestate_stamp( ws, r );
+  for( ulong w=0UL; w<FD_WAVESTATE_STAMP_WAYS; w++ ) if( ws_way_hit( st, w, schema, v, out_ver, out_dirty ) ) return 1;
+  return 0;
+}
+
+/* ws_stamp_put stamps record r, on whose version v the guards of schema
+   hold.  Returns 0 if somebody else is at the record or it has moved on. */
+
+static int
+ws_stamp_put( fd_wavestate_t *     ws,
+              uint                 r,
+              fd_wavestate_rec_t * rec,
+              ulong                schema,
+              ulong                v,
+              ulong                guard_chunks ) {
+  if( FD_UNLIKELY( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_LOCK )!=v ) ) return 0;
+  fd_wavestate_stamp_t * st = fd_wavestate_stamp( ws, r );
+  if( !( rec->flags & FD_WAVESTATE_REC_STAMPED ) ) memset( st, 0, sizeof(fd_wavestate_stamp_t) );
+  ulong at = schema & ( FD_WAVESTATE_STAMP_WAYS-1UL );
+  for( ulong w=0UL; w<FD_WAVESTATE_STAMP_WAYS; w++ ) if( !st->way[ w ].schema        ) at = w;
+  for( ulong w=0UL; w<FD_WAVESTATE_STAMP_WAYS; w++ ) if( st->way[ w ].schema==schema ) at = w;
+  FD_VOLATILE( st->way[ at ].schema ) = 0UL;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( st->way[ at ].ver          ) = v;
+  FD_VOLATILE( st->way[ at ].guard_chunks ) = guard_chunks;
+  FD_VOLATILE( st->way[ at ].dirty_since  ) = 0UL;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( st->way[ at ].schema ) = schema;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( rec->flags ) = (uchar)( rec->flags | FD_WAVESTATE_REC_STAMPED );
+  ws_unlock_keep_ver( rec, v );
+  return 1;
+}
+
+int
+fd_wavestate_guards_hold( fd_accdb_t *     accdb,
+                          fd_acc_t const * acc,
+                          ulong            name,
+                          ulong            schema,
+                          int *            opt_hit ) {
+  if( opt_hit ) *opt_hit = 0;
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return 0;
+  uint                 r    = acc->_rec;
+  fd_wavestate_rec_t * rec  = NULL;
+  ulong                v    = 0UL;
+  int                  live = 0; /* v is the version of rec that acc was read from */
+  if( FD_LIKELY( r!=FD_WAVESTATE_REC_NULL ) ) {
+    rec = fd_wavestate_rec( ws, r );
+    v   = FD_VOLATILE_CONST( rec->ver );
+    if( FD_LIKELY( !( v & FD_WAVESTATE_VER_LOCK ) && fd_wavestate_name_of( r, v )==name ) ) {
+      FD_COMPILER_MFENCE();
+      ulong ver, dirty;
+      live    = rec->era==fd_wavestate_cur( ws ).era;
+      int hit = ws_stamp_find( ws, r, rec, schema, v, &ver, &dirty );
+      FD_COMPILER_MFENCE();
+      if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) live = 0;
+      if( FD_LIKELY( live && hit ) ) {
+        accdb->ws_metrics->guard_hit++;
+        if( opt_hit ) *opt_hit = 1;
+        return 1;
+      }
+    }
+  }
+
+  fd_wavestate_schema_t const * s = fd_wavestate_schema_query( ws, schema );
+  if( FD_UNLIKELY( !s ) ) return 0;
+  accdb->ws_metrics->guard_eval++;
+  if( !fd_wavestate_schema_eval( s, acc->owner, acc->executable, acc->data, acc->data_len ) ) return 0;
+  if( FD_LIKELY( live ) ) accdb->ws_metrics->guard_stamped += (ulong)ws_stamp_put( ws, r, rec, schema, v, fd_wavestate_schema_chunks( s, acc->data_len ) );
+  return 1;
+}
+
+/* After this many versions a base from which something was written is
+   given up for a new one. */
+#define WS_BASE_VERSIONS (1024UL)
+
+int
+fd_wavestate_acc_base( fd_accdb_t *     accdb,
+                       fd_acc_t const * acc,
+                       ulong *          out_base,
+                       ulong *          out_dirty ) {
+  fd_wavestate_t * ws = accdb->ws;
+  uint             r  = acc->_rec;
+  if( FD_UNLIKELY( !ws || r==FD_WAVESTATE_REC_NULL || !acc->lamports ) ) return 0;
+  ulong schema = accdb->ws_base_schema;
+  if( FD_UNLIKELY( !schema ) ) {
+    schema = accdb->ws_base_schema = fd_wavestate_schema_intern( ws, NULL, 0UL );
+    if( FD_UNLIKELY( !schema ) ) return 0;
+  }
+  fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
+  ulong v = FD_VOLATILE_CONST( rec->ver );
+  if( FD_UNLIKELY( v & FD_WAVESTATE_VER_LOCK ) ) return 0;
+  FD_COMPILER_MFENCE();
+  /* A version's line is never written to nor used again while it is held,
+     so the line and what is not in it tell whether acc is this version. */
+  int same = rec->era==fd_wavestate_cur( ws ).era && rec->lamports==acc->lamports && (ulong)rec->data_len==acc->data_len &&
+             !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE )==!!acc->executable && !memcmp( rec->owner, acc->owner, 32UL ) &&
+             ( !acc->data_len || ( rec->line!=FD_WAVESTATE_REC_NOLINE && acc->data==(uchar const *)( line_at( accdb, rec->line )+1UL ) ) );
+  ulong ver = 0UL, dirty = 0UL;
+  int   hit = ws_stamp_find( ws, r, rec, schema, v, &ver, &dirty );
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( !same || FD_VOLATILE_CONST( rec->ver )!=v ) ) return 0;
+  if( FD_UNLIKELY( !hit || ( dirty && v-ver>=WS_BASE_VERSIONS*FD_WAVESTATE_VER_ONE ) ) ) {
+    if( FD_UNLIKELY( !ws_stamp_put( ws, r, rec, schema, v, 0UL ) ) ) return 0;
+    ver   = v;
+    dirty = 0UL;
+  }
+  *out_base  = fd_wavestate_name_of( r, ver );
+  *out_dirty = dirty;
+  return 1;
 }
 
 int

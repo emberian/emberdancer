@@ -17,6 +17,9 @@
  *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit
  *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.
  *
+ * Guards of an account that held once (`trjitt_early_guard_memo_ok`, `Run.hit_sound` in VersionGuardMemo.lean): they hold until one of the
+ * chunks that they read is written, or owner, flags or length change.
+ *
  * `all_take` / `first_take`, `all_take_ov` / `first_take_ov`, and `accountTier_take_sound` in
  * Trjitt/Decompile/EarlyKernelSound.lean prove exact equivalence against Trjitt/Decompile/EarlyRun.lean.
  * No allocation, no lock, no state. tests/early_kernel.c holds it against the definitions of EarlyRun.lean. */
@@ -242,6 +245,13 @@ static inline uint8_t trjitt_early_account_tier(uint64_t seen_ver, uint64_t ver,
             }
         }
     }
+}
+
+/* Do the guards of schema `want_schema` still hold for an account on which those of `stamped_schema` held at `stamped_ver`? A committed
+ * account (`cur_ver` != UINT64_MAX - 1) of that version, or of any other if its owner, flags and length are the same (`same_owner_len`) and
+ * none of the chunks that the guards read (`guard_chunks`) is in `dirty_chunks_since`. No byte of the account is read. Schema 0: no guards. */
+static inline uint8_t trjitt_early_guard_memo_ok(uint64_t stamped_schema, uint64_t want_schema, uint64_t stamped_ver, uint64_t cur_ver, uint64_t guard_chunks, uint64_t dirty_chunks_since, uint8_t same_owner_len) {
+    return (uint8_t)((((want_schema != 0ULL) && (stamped_schema == want_schema)) && (cur_ver != 18446744073709551614ULL)) && ((stamped_ver == cur_ver) || ((same_owner_len != 0U) && ((guard_chunks & dirty_chunks_since) == 0ULL))));
 }
 
 #endif
