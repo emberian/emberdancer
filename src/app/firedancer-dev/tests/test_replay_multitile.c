@@ -2340,7 +2340,7 @@ main( int     argc,
   FD_LOG_NOTICE(( "lthash batches: %lu accounts hashed, %lu MiB, %lu remembered; %lu hashed early, %lu of them taken back",
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_HASHED_BYTES_OFF )>>20,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ),
-                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_UNDONE_OFF ) ));
+                  tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_UNDONE_OFF ) ));
 #endif
   FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
                   (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));

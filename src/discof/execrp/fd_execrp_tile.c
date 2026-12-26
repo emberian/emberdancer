@@ -221,7 +221,7 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_HASHED,     ctx->metrics.lthash_hashed_cnt     );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_HASHED_BYTES,       ctx->metrics.lthash_hashed_bytes   );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_REMEMBERED, ctx->metrics.lthash_remembered_cnt );
-  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY,      ctx->metrics.lthash_early_cnt      );
+  FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY_HASHED,      ctx->metrics.lthash_early_cnt      );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY_UNDONE, fd_wavestate_metrics( ctx->accdb )->fold_undone );
   FD_MCNT_SET( EXECRP, BANK_SWITCHED, runtime->metrics.bank_switch_cnt );
 

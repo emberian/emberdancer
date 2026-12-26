@@ -1975,7 +1975,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="OobLthashAccountHashed" summary="Accounts of out-of-band lthash batches that were hashed" />
     <counter name="OobLthashHashedBytes" summary="Data bytes of the accounts of out-of-band lthash batches that were hashed" />
     <counter name="OobLthashAccountRemembered" summary="Accounts of out-of-band lthash batches whose hash was known from an earlier batch" />
-    <counter name="OobLthashAccountEarly" summary="Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" />
+    <counter name="OobLthashAccountEarlyHashed" summary="Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" />
     <counter name="OobLthashAccountEarlyUndone" summary="Accounts hashed early and then written again, so that the early hash was taken back" />
     <counter name="BankSwitched" summary="Cache invalidations due to transaction execution from a different block" />
 

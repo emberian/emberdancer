@@ -572,7 +572,7 @@
         },
         "early_payer_run_repeated":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs made twice because native code touched the fee payer's balance" },
         "early_result_rechecked":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Results of early runs looked at again because something they read was changed" },
-        "oob_lthash_account_early":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" },
+        "oob_lthash_account_early_hashed": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" },
         "oob_lthash_account_early_undone": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts hashed early and then written again, so that the early hash was taken back" }
     }
 }
