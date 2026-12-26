@@ -17,8 +17,9 @@ static inline FD_FN_UNUSED FD_FN_PURE ulong
 fd_hash_generic( ulong        seed,
                  void const * buf,
                  ulong        sz ) {
-  uchar const * p    = ((uchar const *)buf);
-  uchar const * stop = p + sz;
+  uchar const   empty = 0;
+  uchar const * p     = sz ? ((uchar const *)buf) : &empty;
+  uchar const * stop  = p + sz;
 
   ulong h;
 
@@ -48,13 +49,13 @@ fd_hash_generic( ulong        seed,
 
   h += ((ulong)sz);
 
-  while( (p+8)<=stop ) { /* Last 1 to 3 complete ulong's */
+  while( (ulong)(stop-p)>=8UL ) { /* Last 1 to 3 complete ulong's */
     ulong w = FD_LOAD( ulong, p );
     w *= C2; w = ROTATE_LEFT( w, 31 ); w *= C1; h ^= w; h = ROTATE_LEFT( h, 27 )*C1 + C4;
     p += 8;
   }
 
-  if( (p+4)<=stop ) { /* Last complete uint */
+  if( (ulong)(stop-p)>=4UL ) { /* Last complete uint */
     ulong w = ((ulong)FD_LOAD( uint, p ));
     w *= C1; h ^= w; h = ROTATE_LEFT( h, 23 )*C2 + C3;
     p += 4;
@@ -81,8 +82,9 @@ static inline FD_FN_UNUSED FD_FN_PURE ulong
 fd_hash_avx512dq( ulong        seed,
                   void const * buf,
                   ulong        sz ) {
-  uchar const * p    = ((uchar const *)buf);
-  uchar const * stop = p + sz;
+  uchar const   empty = 0;
+  uchar const * p     = sz ? ((uchar const *)buf) : &empty;
+  uchar const * stop  = p + sz;
   ulong h;
 
   if( sz<32 ) h = seed + C5;
@@ -120,13 +122,13 @@ fd_hash_avx512dq( ulong        seed,
 
   h += sz;
 
-  while( (p+8)<=stop ) { /* Last 1 to 3 complete ulong's */
+  while( (ulong)(stop-p)>=8UL ) { /* Last 1 to 3 complete ulong's */
     ulong w = FD_LOAD( ulong, p );
     w *= C2; w = ROTATE_LEFT( w, 31 ); w *= C1; h ^= w; h = ROTATE_LEFT( h, 27 )*C1 + C4;
     p += 8;
   }
 
-  if( (p+4)<=stop ) { /* Last complete uint */
+  if( (ulong)(stop-p)>=4UL ) { /* Last complete uint */
     ulong w = ((ulong)FD_LOAD( uint, p ));
     w *= C1; h ^= w; h = ROTATE_LEFT( h, 23 )*C2 + C3;
     p += 4;
@@ -165,8 +167,10 @@ fd_hash_memcpy( ulong                    seed,
                 void *       FD_RESTRICT dst,
                 void const * FD_RESTRICT src,
                 ulong                    sz ) {
-  uchar       * FD_RESTRICT q    = ((uchar       *)dst);
-  uchar const * FD_RESTRICT p    = ((uchar const *)src);
+  uchar                      q_empty = 0;
+  uchar const                p_empty = 0;
+  uchar       * FD_RESTRICT q    = sz ? ((uchar       *)dst) : &q_empty;
+  uchar const * FD_RESTRICT p    = sz ? ((uchar const *)src) : &p_empty;
   uchar const * FD_RESTRICT stop = p + sz;
 
   ulong h;
@@ -206,7 +210,7 @@ fd_hash_memcpy( ulong                    seed,
 
   h += ((ulong)sz);
 
-  while( (p+8)<=stop ) { /* Last 1 to 3 complete ulong's */
+  while( (ulong)(stop-p)>=8UL ) { /* Last 1 to 3 complete ulong's */
     ulong p0 = FD_LOAD( ulong, p );
     ulong w  = p0*C2; w = ROTATE_LEFT( w, 31 ); w *= C1; h ^= w; h = ROTATE_LEFT( h, 27 )*C1 + C4;
     FD_STORE( ulong, q, p0 );
@@ -214,7 +218,7 @@ fd_hash_memcpy( ulong                    seed,
     q += 8;
   }
 
-  if( (p+4)<=stop ) { /* Last complete uint */
+  if( (ulong)(stop-p)>=4UL ) { /* Last complete uint */
     uint p0 = FD_LOAD( uint, p );
     ulong w = ((ulong)p0)*C1; h ^= w; h = ROTATE_LEFT( h, 23 )*C2 + C3;
     FD_STORE( uint, q, p0 );

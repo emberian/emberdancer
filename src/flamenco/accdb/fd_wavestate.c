@@ -416,7 +416,8 @@ fd_wavestate_schema_intern( fd_wavestate_t *             ws,
 
   fd_wavestate_schema_t * tab = (fd_wavestate_schema_t *)( (ulong)ws + ws->schema_off );
   ulong                   sz  = cnt*sizeof(fd_wavestate_guard_t);
-  ulong                   h   = fd_hash( ws->seed, guard, sz );
+  uchar const             empty = 0;
+  ulong                   h   = fd_hash( ws->seed, sz ? (void const *)guard : (void const *)&empty, sz );
   for( ulong probe=0UL; probe<FD_WAVESTATE_SCHEMA_MAX; probe++ ) {
     ulong                   idx = ( h+probe ) & ( FD_WAVESTATE_SCHEMA_MAX-1UL );
     fd_wavestate_schema_t * s   = &tab[ idx ];
