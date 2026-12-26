@@ -1003,9 +1003,22 @@ fission_program_of( fission_t *             f,
   } else if( fd_pubkey_eq( owner, &fd_solana_bpf_loader_upgradeable_program_id ) ) {
     fd_bpf_state_t st[ 1 ];
     if( fd_bpf_loader_program_get_state2( r->data, r->data_len, st ) || st->discriminant!=FD_BPF_STATE_PROGRAM ) return 1;
+    /* A program that this block has upgraded, extended or closed is not
+       executable for the rest of the slot: the runtime fails every call
+       of it (fd_bpf_loader_program_execute).  The parent's version still
+       has the code that kept paths were recorded from, so transactions
+       that name the program are left to the runtime.  Without a parent
+       the version read below is the block's own, and its slot says it. */
+    fd_pubkey_t const * pd_key   = &st->inner.program.programdata_address;
+    int                 pd_write = 0;
+    ulong               own_len, own_lamports;
+    if( FD_LIKELY( bank->parent_accdb_fork_id.val!=bank->accdb_fork_id.val ) ) {
+      fd_accdb_probe_pd_this_fork( accdb, bank->accdb_fork_id, pd_key->uc, &pd_write, &own_len, &own_lamports );
+    }
+    if( FD_UNLIKELY( pd_write ) ) return 0;
     /* As of the parent, like the runtime.  Not visible yet if it was
        deployed in this slot. */
-    *pd    = fd_accdb_read_one( accdb, bank->parent_accdb_fork_id, st->inner.program.programdata_address.uc );
+    *pd    = fd_accdb_read_one( accdb, bank->parent_accdb_fork_id, pd_key->uc );
     has_pd = 1;
     image.known = fd_accdb_acc_version( accdb, pd, &image.line, &image.seq );
     if( FD_LIKELY( pd->lamports && pd->data_len>=PROGRAMDATA_METADATA_SIZE && !fd_bpf_loader_program_get_state2( pd->data, pd->data_len, st ) &&

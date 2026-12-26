@@ -560,6 +560,51 @@ set_clock( fd_bank_t *  bank,
   fd_sysvar_account_update( bank, accdb, NULL, &fd_sysvar_clock_id, clock, sizeof(fd_sol_sysvar_clock_t) );
 }
 
+/* Executes w->txns as the block of slot on parent, once in order and
+   once by the pool, and holds the pool's block against the other: every
+   result, the account hash, and every count and sum in the bank.  The
+   results are in ref_sums and sums.  Returns the pool's block. */
+static ulong
+chain_block( fd_svm_mini_t *       mini,
+             fd_exec_wave_pool_t * pool,
+             market_t const *      w,
+             ulong                 parent,
+             ulong                 slot,
+             ulong                 seed,
+             ulong                 r ) {
+  fd_accdb_t * accdb = mini->runtime->accdb;
+  outcome_t    ref[ 1 ], got[ 1 ];
+  ulong        idx  = fd_svm_mini_attach_child( mini, parent, slot );
+  fd_bank_t *  bank = fd_svm_mini_bank( mini, idx );
+  set_clock( bank, accdb, r );
+  run_sequential_reference( mini->runtime, bank, w->txns, CHAIN_BLK, ref_sums );
+  read_outcome( ref, bank );
+  fd_svm_mini_cancel_fork( mini, idx );
+
+  idx  = fd_svm_mini_attach_child( mini, parent, slot );
+  bank = fd_svm_mini_bank( mini, idx );
+  set_clock( bank, accdb, r );
+  fd_exec_wave_stats_t st[ 1 ];
+  if( FD_UNLIKELY( !fd_exec_wave_execute_block( pool, bank, w->txns, CHAIN_BLK, sums, st ) ) ) {
+    for( ulong t=0UL; t<CHAIN_BLK; t++ ) if( !sums[ t ].committable ) FD_LOG_WARNING(( "transaction %lu: res %d, sequentially %d (committable %d)", t, sums[ t ].res, ref_sums[ t ].res, ref_sums[ t ].committable ));
+    FD_LOG_ERR(( "seed %lu block %lu cannot be committed", seed, r ));
+  }
+  read_outcome( got, bank );
+  FD_TEST( !st->used_block_engine ); /* the block as a whole is not for an engine */
+  for( ulong t=0UL; t<CHAIN_BLK; t++ ) {
+    fd_exec_wave_tx_summary_t const * a = &ref_sums[ t ];
+    fd_exec_wave_tx_summary_t const * b = &sums    [ t ];
+    if( FD_UNLIKELY( a->res!=b->res || a->exec_err!=b->exec_err || a->custom_err!=b->custom_err || a->cu_used!=b->cu_used || !a->committable || !b->committable ) ) {
+      FD_LOG_ERR(( "seed %lu block %lu transaction %lu: res %d exec_err %d custom %u cu %lu committable %d, sequentially %d %d %u %lu %d", seed, r, t,
+                   b->res, b->exec_err, b->custom_err, b->cu_used, b->committable, a->res, a->exec_err, a->custom_err, a->cu_used, a->committable ));
+    }
+  }
+  for( ulong i=0UL; i<9UL; i++ ) if( FD_UNLIKELY( ref->n[ i ]!=got->n[ i ] ) ) FD_LOG_ERR(( "seed %lu block %lu: bank count %lu is %lu, sequentially %lu", seed, r, i, got->n[ i ], ref->n[ i ] ));
+  FD_TEST( ref->block_cost==got->block_cost );
+  FD_TEST( !memcmp( &ref->lthash, &got->lthash, sizeof(fd_lthash_value_t) ) );
+  return idx;
+}
+
 static void
 test_chains( fd_svm_mini_t * mini,
              fd_sha512_t *   sha,
@@ -639,38 +684,10 @@ test_chains( fd_svm_mini_t * mini,
     if( r>=upgrade_at ) slot += 100UL;
     market_block( w, rng, &bh, both_pct, sha );
 
-    outcome_t ref[ 1 ], got[ 1 ];
-    ulong     idx = fd_svm_mini_attach_child( mini, parent, slot );
-    bank = fd_svm_mini_bank( mini, idx );
-    set_clock( bank, accdb, r );
-    run_sequential_reference( mini->runtime, bank, w->txns, CHAIN_BLK, ref_sums );
-    read_outcome( ref, bank );
-    fd_svm_mini_cancel_fork( mini, idx );
-
     fd_exec_fission_stats_t s0[ 1 ], s1[ 1 ];
     fd_exec_fission_get_stats( s0 );
-    idx  = fd_svm_mini_attach_child( mini, parent, slot );
-    bank = fd_svm_mini_bank( mini, idx );
-    set_clock( bank, accdb, r );
-    fd_exec_wave_stats_t st[ 1 ];
-    if( FD_UNLIKELY( !fd_exec_wave_execute_block( pool, bank, w->txns, CHAIN_BLK, sums, st ) ) ) {
-      for( ulong t=0UL; t<CHAIN_BLK; t++ ) if( !sums[ t ].committable ) FD_LOG_WARNING(( "transaction %lu: res %d, sequentially %d (committable %d)", t, sums[ t ].res, ref_sums[ t ].res, ref_sums[ t ].committable ));
-      FD_LOG_ERR(( "seed %lu block %lu cannot be committed", seed, r ));
-    }
-    read_outcome( got, bank );
+    ulong idx = chain_block( mini, pool, w, parent, slot, seed, r );
     fd_exec_fission_get_stats( s1 );
-    FD_TEST( !st->used_block_engine ); /* the block as a whole is not for an engine */
-    for( ulong t=0UL; t<CHAIN_BLK; t++ ) {
-      fd_exec_wave_tx_summary_t const * a = &ref_sums[ t ];
-      fd_exec_wave_tx_summary_t const * b = &sums    [ t ];
-      if( FD_UNLIKELY( a->res!=b->res || a->exec_err!=b->exec_err || a->custom_err!=b->custom_err || a->cu_used!=b->cu_used || !a->committable || !b->committable ) ) {
-        FD_LOG_ERR(( "seed %lu block %lu transaction %lu: res %d exec_err %d custom %u cu %lu committable %d, sequentially %d %d %u %lu %d", seed, r, t,
-                     b->res, b->exec_err, b->custom_err, b->cu_used, b->committable, a->res, a->exec_err, a->custom_err, a->cu_used, a->committable ));
-      }
-    }
-    for( ulong i=0UL; i<9UL; i++ ) if( FD_UNLIKELY( ref->n[ i ]!=got->n[ i ] ) ) FD_LOG_ERR(( "seed %lu block %lu: bank count %lu is %lu, sequentially %lu", seed, r, i, got->n[ i ], ref->n[ i ] ));
-    FD_TEST( ref->block_cost==got->block_cost );
-    FD_TEST( !memcmp( &ref->lthash, &got->lthash, sizeof(fd_lthash_value_t) ) );
     /* The library's engine lets a move past the end of the book pass, the
        runtime does not: such a path is refused when it is recorded */
     refused += s1->contradicted-s0->contradicted;
@@ -689,6 +706,144 @@ test_chains( fd_svm_mini_t * mini,
   FD_TEST( held>6UL*full );
   FD_TEST( held_after );
   FD_TEST( full_late*20UL<held ); /* paths outlast the blocks they were recorded in */
+  fd_exec_fission_set_mode( FD_EXEC_FISSION_OFF );
+  fd_exec_fission_set_tuning( 1, 1 );
+  fd_exec_wave_pool_destroy( pool );
+  free( frames );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+#define CLOSE_WARM (6UL) /* blocks before the program is closed */
+
+/* A program that a block has upgraded, extended or closed is not
+   executable for the rest of that block: every later call of it fails.
+   The parent's version of its code, which is where a program is loaded
+   from, is still there, and so are the paths that were recorded from it.
+   Here the makers' quotes are on kept paths when a block begins by
+   closing their program.  Its chains have to leave the block to the
+   runtime, and so do those of the block after it. */
+static void
+test_chain_program_closed( fd_svm_mini_t * mini,
+                           fd_sha512_t *   sha,
+                           ulong           seed,
+                           uint            workers,
+                           int             mode ) {
+  static market_t w[ 1 ];
+  memset( w, 0, offsetof( market_t, txns ) );
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 9UL ) );
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->slots_per_epoch    = 4096UL;
+  params->root_slot          = 2000UL+seed;
+  params->mock_validator_cnt = 2UL;
+  ulong              parent = fd_svm_mini_reset( mini, params );
+  fd_bank_t *        bank   = fd_svm_mini_bank( mini, parent );
+  fd_accdb_fork_id_t fk     = fd_svm_mini_fork_id( mini, parent );
+  fd_accdb_t *       accdb  = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &bank->f.features );
+  bank->f.features.enable_tx_v1 = 0UL;
+  fd_hash_t bh = bank->f.poh;
+
+  /* The program, and who may close it */
+  test_kp_t   auth[ 1 ]; make_kp( auth, "closes", (uint)seed, sha );
+  put_acct( accdb, fk, bank, &auth->pub, &fd_solana_system_program_id, 1000000000UL, 0, NULL, 0UL );
+  ulong   elf_sz;
+  uchar * elf = build_book_elf( &elf_sz, 0U );
+  memset( w->prog.uc, 0x41, 32UL );
+  deploy_v3_prog( accdb, fk, bank, &w->prog, elf, elf_sz, 1UL );
+  fd_pubkey_t   pd_key;
+  uchar const * pd_seed    = w->prog.uc;
+  ulong         pd_seed_sz = 32UL;
+  uchar         bump       = 0U;
+  uint          cerr       = 0U;
+  FD_TEST( !fd_pubkey_find_program_address( &fd_solana_bpf_loader_upgradeable_program_id, 1UL, &pd_seed, &pd_seed_sz, &pd_key, &bump, &cerr ) );
+  uchar * pd = calloc( 1UL, 45UL+elf_sz );
+  FD_TEST( pd );
+  FD_STORE( uint,  pd,   3U  ); /* ProgramData, */
+  FD_STORE( ulong, pd+4, 1UL ); /* deployed in slot 1, */
+  pd[ 12 ] = 1U;                /* with an authority */
+  memcpy( pd+13, auth->pub.uc, 32UL );
+  memcpy( pd+45, elf, elf_sz );
+  put_acct( accdb, fk, bank, &pd_key, &fd_solana_bpf_loader_upgradeable_program_id, 5000000000UL, 0, pd, 45UL+elf_sz );
+  free( pd );
+  free( elf );
+
+  uchar zero[ BOOK_SZ ] = {0};
+  memset( w->vote.uc, 0x42, 32UL );
+  put_acct( accdb, fk, bank, &w->vote, &fd_solana_vote_program_id, 50000000UL, 0, zero, 200UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    memset( w->book[ i ].uc, 0x43+(int)i, 32UL );
+    FD_STORE( ulong, zero, BOOK_TAG );
+    put_acct( accdb, fk, bank, &w->book[ i ], &w->prog, 50000000UL, 0, zero, BOOK_SZ );
+    FD_STORE( ulong, zero, 0UL );
+    make_kp( &w->maker[ i ], "maker", (uint)i, sha );
+    fd_sha256_hash( w->maker[ i ].pub.uc, 32UL, w->maker_own[ i ].uc );
+    put_acct( accdb, fk, bank, &w->maker[ i ].pub, &fd_solana_system_program_id, 5000000000UL, 0, NULL, 0UL );
+    put_acct( accdb, fk, bank, &w->maker_own[ i ], &w->prog, 5000000UL, 0, zero, USER_SZ );
+  }
+  ulong const user_cnt = ( CLOSE_WARM+2UL )*CHAIN_BLK;
+  FD_TEST( user_cnt<=CHAIN_ONE_OFF_CNT );
+  for( ulong u=0UL; u<user_cnt; u++ ) {
+    fd_sha256_hash( &(ulong[2]){ seed, u }, 16UL, w->user[ u ].priv );
+    fd_ed25519_public_from_private( w->user[ u ].pub.uc, w->user[ u ].priv, sha );
+    fd_sha256_hash( w->user[ u ].pub.uc, 32UL, w->user_own[ u ].uc );
+    put_acct( accdb, fk, bank, &w->user[ u ].pub, &fd_solana_system_program_id, 1000000000UL, 0, NULL, 0UL );
+    put_acct( accdb, fk, bank, &w->user_own[ u ], &w->prog, 5000000UL, 0, zero, USER_SZ );
+  }
+
+  void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+  FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames,
+      mini->runtime->accdb, mini->runtime, workers );
+  FD_TEST( pool );
+  fd_exec_fission_set_mode( mode );
+  fd_exec_fission_set_tuning( 0, 1 );
+
+  ulong held_warm = 0UL, held_last = 0UL, refused = 0UL, unsupported = 0UL;
+  for( ulong r=0UL; r<CLOSE_WARM+2UL; r++ ) {
+    market_block( w, rng, &bh, 0UL, sha );
+    if( r==CLOSE_WARM ) {
+      /* Close( programdata, recipient, authority, program ) */
+      fd_pubkey_t keys[ 4 ] = { auth->pub, pd_key, w->prog, fd_solana_bpf_loader_upgradeable_program_id };
+      uint        close     = 5U;
+      test_ix_t   ix[ 1 ]   = { { .prog_idx=3, .acct_cnt=4, .acct_idxs={ 1, 0, 0, 2 }, .data=(uchar const *)&close, .data_sz=4 } };
+      build_signed_legacy_txn_multi( &w->txns[ 0 ], auth, 1U, 4U, keys, &bh, ix, 1U, sha );
+    }
+
+    fd_exec_fission_stats_t s0[ 1 ], s1[ 1 ];
+    fd_exec_fission_get_stats( s0 );
+    ulong idx = chain_block( mini, pool, w, parent, params->root_slot+1UL+r, seed, r );
+    fd_exec_fission_get_stats( s1 );
+    ulong h = s1->chain_held-s0->chain_held;
+    refused += s1->contradicted-s0->contradicted;
+    if( r<CLOSE_WARM       ) held_warm += h;
+    if( r==CLOSE_WARM-1UL  ) held_last  = h;
+    if( r>=CLOSE_WARM ) {
+      /* What the runtime made of the block: the program is closed, and
+         from there on nothing can call it */
+      if( r==CLOSE_WARM ) FD_TEST( !ref_sums[ 0 ].res );
+      ulong ok = 0UL, gone = 0UL;
+      for( ulong t=( r==CLOSE_WARM ); t<CHAIN_BLK; t++ ) {
+        fd_txn_t const *    txn  = TXN( &w->txns[ t ] );
+        fd_pubkey_t const * keys = (fd_pubkey_t const *)( w->txns[ t ].payload+txn->acct_addr_off );
+        int calls = 0;
+        for( ulong i=0UL; i<txn->instr_cnt; i++ ) calls |= fd_pubkey_eq( &keys[ txn->instr[ i ].program_id ], &w->prog );
+        if( !calls ) continue;
+        ok   += (ulong)!ref_sums[ t ].res;
+        gone += (ulong)( ref_sums[ t ].exec_err==FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID );
+      }
+      FD_TEST( !ok && gone>CHAIN_BLK/2UL );
+      unsupported += gone;
+      FD_TEST( !h ); /* and nothing was on a kept path */
+    }
+    fd_svm_mini_freeze( mini, idx );
+    fd_svm_mini_advance_root( mini, idx );
+    parent = idx;
+  }
+  FD_LOG_NOTICE(( "closed program, seed %lu, %u workers: %lu transactions on kept paths before, %lu of them in the last block; then %lu calls that the runtime refused, none on a kept path; %lu paths refused",
+                  seed, workers, held_warm, held_last, unsupported, refused ));
+  FD_TEST( held_last>CHAIN_BLK/8UL ); /* the chains were on kept paths when the program went */
   fd_exec_fission_set_mode( FD_EXEC_FISSION_OFF );
   fd_exec_fission_set_tuning( 1, 1 );
   fd_exec_wave_pool_destroy( pool );
@@ -756,6 +911,10 @@ main( int     argc,
     return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
   fd_exec_fission_set_tuning( 1, 1 );
+
+  test_chain_program_closed( mini, sha, 1UL, 1U, FD_EXEC_FISSION_ON     );
+  test_chain_program_closed( mini, sha, 2UL, 4U, FD_EXEC_FISSION_ON     );
+  test_chain_program_closed( mini, sha, 3UL, 4U, FD_EXEC_FISSION_VERIFY );
 
   ulong seed = 0UL;
   for( ulong r=0UL; r<2UL; r++ ) for( uint workers=1U; workers<=4U; workers+=3U ) {
