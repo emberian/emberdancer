@@ -45,7 +45,11 @@ Parameters:
 - vm: handle to the vm
 - cpi_instr: instruction to execute laid out in the CPI ABI format (Rust or C)
 - cpi_acc_metas: list of account metas, again in the CPI ABI format
+- meta_keys: translated pubkeys of the account metas
+- meta_callers: for each, the caller's account that it probably is,
+  USHORT_MAX if unknown
 - program_id: translated program pubkey
+- program_caller: likewise for program_id
 - out_instr: output instruction
 - caller_map: output mapping from transaction indices to caller indices
 - out_instr_acct_keys: pubkeys for missing transaction accounts only
@@ -59,7 +63,10 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
                                           ushort                            caller_map[ MAX_TX_ACCOUNT_LOCKS ],
                                           VM_SYSCALL_CPI_INSTR_T const *    cpi_instr,
                                           VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_metas,
+                                          fd_pubkey_t const * const *       meta_keys,
+                                          ushort const *                    meta_callers,
                                           fd_pubkey_t const *               program_id,
+                                          ushort                            program_caller,
                                           uchar const *                     cpi_instr_data,
                                           fd_instr_info_t *                 out_instr,
                                           fd_pubkey_t                       out_instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ] ) {
@@ -72,11 +79,10 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
 
   fd_txn_out_t const * txn_out = vm->instr_ctx->txn_out;
   fd_cpi_key_index_t txn_index;
-  int indexed = out_instr->acct_cnt>=8U && txn_out->accounts.cnt>=8U;
-  if( indexed ) fd_cpi_txn_key_index( &txn_index, txn_out->accounts.keys, txn_out->accounts.cnt );
+  int use_index = out_instr->acct_cnt>=8U && txn_out->accounts.cnt>=8U;
+  int indexed   = 0;
 
-  ulong program_id_idx = indexed ? fd_cpi_txn_key_find( &txn_index, txn_out->accounts.keys, program_id )
-                                 : fd_runtime_find_index_of_account( txn_out, program_id );
+  ulong program_id_idx = fd_vm_cpi_txn_idx( vm, program_id, program_caller, use_index, &indexed, &txn_index );
   if( FD_LIKELY( program_id_idx!=ULONG_MAX ) ) out_instr->program_id = (uchar)program_id_idx;
 
   uchar acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
@@ -84,12 +90,11 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
 
   for( ushort i=0; i<VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instr ); i++ ) {
     VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_meta = &cpi_acct_metas[i];
-    fd_pubkey_t const * pubkey = fd_type_pun_const( VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, cpi_acct_meta ) );
+    fd_pubkey_t const * pubkey = meta_keys[i];
 
     /* fd_vm_prepare_instruction checks privileges and reports missing keys
        after all metas have been translated. */
-    ulong idx_in_txn = indexed ? fd_cpi_txn_key_find( &txn_index, txn_out->accounts.keys, pubkey )
-                               : fd_runtime_find_index_of_account( txn_out, pubkey );
+    ulong idx_in_txn = fd_vm_cpi_txn_idx( vm, pubkey, meta_callers[i], use_index, &indexed, &txn_index );
     if( FD_UNLIKELY( idx_in_txn==ULONG_MAX ) ) out_instr_acct_keys[i] = *pubkey;
 
     fd_instr_info_setup_instr_account( out_instr,
@@ -317,16 +322,20 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
          up to date before the call and writes it back after; the
          program sees neither value through this translation, so an
          access tracker is told it is the runtime's. */
-      void * lamports_haddr;
-      fd_vm_mvcc_tls_runtime_access = 1;
-      int lamports_err = VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC( vm, account_infos + j, &lamports_haddr );
-      fd_vm_mvcc_tls_runtime_access = 0;
-      if( FD_UNLIKELY( lamports_err ) ) return lamports_err;
+      void * lamports_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta, lamports_vaddr, sizeof(ulong) );
+      if( FD_UNLIKELY( !lamports_haddr || !fd_ulong_is_aligned( (ulong)lamports_haddr, alignof(ulong) ) ) ) {
+        fd_vm_mvcc_tls_runtime_access = 1;
+        int lamports_err = VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC( vm, account_infos + j, &lamports_haddr );
+        fd_vm_mvcc_tls_runtime_access = 0;
+        if( FD_UNLIKELY( lamports_err ) ) return lamports_err;
+      }
       caller_account->lamports = lamports_haddr;
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L410-L414
        */
-      caller_account->owner = FD_VM_MEM_HADDR_ST( vm, (account_infos + j)->owner_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+      void * owner_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta, (account_infos + j)->owner_addr, sizeof(fd_pubkey_t) );
+      if( FD_UNLIKELY( !owner_haddr ) ) owner_haddr = FD_VM_MEM_HADDR_ST( vm, (account_infos + j)->owner_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+      caller_account->owner = owner_haddr;
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L416-L428
        */
@@ -520,7 +529,9 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   /* This needs to be here for the C ABI
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L793
    */
-  fd_pubkey_t const * program_id = (fd_pubkey_t *)VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, cpi_instruction );
+  fd_vm_cpi_key_dir_fill( vm );
+  ushort program_caller = USHORT_MAX;
+  fd_pubkey_t const * program_id = fd_type_pun_const( VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, cpi_instruction, program_caller ) );
 
   /* Translate CPI account metas
      Rust ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L650-L655
@@ -568,6 +579,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
 
   /* Rust ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L680-L697
      C    ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L838-L862 */
+  fd_pubkey_t const * meta_keys   [ FD_TXN_INSTR_ACCT_MAX ];
+  ushort              meta_callers[ FD_TXN_INSTR_ACCT_MAX ];
   for( ulong i=0UL; i<VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instruction ); i++ ) {
     VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_meta = &cpi_account_metas[i];
     if( FD_UNLIKELY( cpi_acct_meta->is_signer > 1U || cpi_acct_meta->is_writable > 1U ) ) {
@@ -577,7 +590,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
     /* Rust ABI: no-op
        C    ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L852-L856
      */
-    (void)VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, cpi_acct_meta );
+    meta_callers[i] = USHORT_MAX;
+    meta_keys   [i] = fd_type_pun_const( VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, cpi_acct_meta, meta_callers[i] ) );
   }
 
   /* Derive PDA signers
@@ -637,7 +651,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   fd_instr_info_t * instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length++ ];
 
   ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
-  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, caller_map, cpi_instruction, cpi_account_metas, program_id, data, instruction_to_execute, cpi_instr_acct_keys );
+  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, caller_map, cpi_instruction, cpi_account_metas, meta_keys, meta_callers, program_id, program_caller, data, instruction_to_execute, cpi_instr_acct_keys );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
@@ -686,7 +700,9 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
     /* Translate each pubkey address specified in account_infos.
        Failed translation should lead to an access violation and
        implies that obviously bad account_info has been supplied. */
-    fd_pubkey_t const * k = FD_VM_MEM_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) );
+    ushort caller_idx = USHORT_MAX;
+    fd_pubkey_t const * k = FD_VM_CPI_KEY_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, caller_idx );
+    (void)caller_idx;
     acct_info_keys[ acct_idx ] = k;
     acct_info_w0[ acct_idx ] = FD_LOAD( ulong, k->uc );
   }

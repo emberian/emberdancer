@@ -241,6 +241,16 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
   /* fd_vm_new zero-initializes up to this point only */
 
+  /* Which account of the instruction has its serialized public key at an
+     address, for the CPI syscalls.  key_dir[ (vm_key_addr>>13)&255 ] is
+     an index into acc_region_metas.  Accounts that can grow are more
+     than 8 KiB apart, so within 2 MiB of input no two share an entry.
+     Only a guess: check that the address belongs to the account.
+     Filled in by the first CPI. */
+# define FD_VM_KEY_DIR_CNT (256UL)
+  uint  key_dir_cnt; /* accounts it was filled in for, 0 if it was not */
+  uchar key_dir[ FD_VM_KEY_DIR_CNT ];
+
   /* shadow stack, indexed [0,frame_cnt), if frame_cnt>0, 0/frame_cnt-1 is
      bottom/top.  Lazily initialized. */
   fd_vm_shadow_t shadow[ FD_VM_STACK_FRAME_MAX ] __attribute__((aligned(16)));
@@ -266,7 +276,7 @@ FD_PROTOTYPES_BEGIN
    integer power of 2.  FOOTPRINT is a multiple of align.
    These are provided to facilitate compile time declarations. */
 #define FD_VM_ALIGN     FD_VM_HOST_REGION_ALIGN
-#define FD_VM_FOOTPRINT (527888UL)
+#define FD_VM_FOOTPRINT (528160UL)
 
 /* fd_vm_{align,footprint} give the needed alignment and footprint
    of a memory region suitable to hold an fd_vm_t.

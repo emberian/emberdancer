@@ -473,9 +473,9 @@ fd_vm_footprint( void ) {
 
 /* FD_VM_CONTROL_FOOTPRINT is the fixed size head region */
 
-#define FD_VM_CONTROL_FOOTPRINT (offsetof( fd_vm_t, shadow ))
+#define FD_VM_CONTROL_FOOTPRINT (offsetof( fd_vm_t, key_dir_cnt ))
 
-FD_STATIC_ASSERT( offsetof( fd_vm_t, stack )==FD_VM_CONTROL_FOOTPRINT+sizeof(((fd_vm_t *)NULL)->shadow), fd_vm_layout );
+FD_STATIC_ASSERT( offsetof( fd_vm_t, stack )==offsetof( fd_vm_t, shadow )+sizeof(((fd_vm_t *)NULL)->shadow), fd_vm_layout );
 FD_STATIC_ASSERT( offsetof( fd_vm_t, heap )==offsetof( fd_vm_t, stack )+FD_VM_STACK_MAX, fd_vm_layout );
 FD_STATIC_ASSERT( sizeof  ( fd_vm_t       )==offsetof( fd_vm_t, heap )+FD_VM_HEAP_MAX, fd_vm_layout );
 FD_STATIC_ASSERT( sizeof  ( fd_vm_t       )==FD_VM_FOOTPRINT,                          fd_vm_layout );
@@ -642,6 +642,7 @@ fd_vm_init(
   vm->input_mem_regions_cnt                  = mem_regions_cnt;
   vm->acc_region_metas                       = acc_region_metas;
   vm->is_deprecated                          = is_deprecated;
+  vm->key_dir_cnt                            = 0U;
   /* https://github.com/anza-xyz/sbpf/blob/v0.27.0/src/interpreter.rs#L176-L188 */
   vm->stack_frame_sz                         = FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( sbpf_version ) ? 0UL : FD_VM_STACK_FRAME_SZ;
 

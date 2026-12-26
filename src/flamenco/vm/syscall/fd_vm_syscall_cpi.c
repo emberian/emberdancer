@@ -250,6 +250,82 @@ fd_vm_syscall_cpi_check_instruction( ulong           acct_cnt,
   return FD_VM_SUCCESS;
 }
 
+/* fd_vm_cpi_header_haddr returns the host address of the sz>0 bytes at
+   vaddr if they lie in the region that holds the serialized key, owner
+   and lamports of meta's account, else 0.  Such a region has no account
+   data, so there is nothing to note about a load or a store.  0 does not
+   mean that the address is bad: only fd_vm_mem_haddr can tell, and it
+   also does the reporting if accesses are tracked. */
+static inline ulong
+fd_vm_cpi_header_haddr( fd_vm_t const *                 vm,
+                        fd_vm_acc_region_meta_t const * meta,
+                        ulong                           vaddr,
+                        ulong                           sz ) {
+  if( FD_UNLIKELY( meta->region_idx>=vm->input_mem_regions_cnt || fd_vm_mvcc_tls_access_hook ) ) return 0UL;
+  fd_vm_input_region_t const * region = &vm->input_mem_regions[ meta->region_idx ];
+  ulong off = vaddr - FD_VM_MEM_MAP_INPUT_REGION_START - region->vaddr_offset; /* huge if vaddr is below */
+  ulong len = (ulong)region->region_sz;
+  if( FD_UNLIKELY( region->acc_region_meta_idx!=ULONG_MAX || !region->is_writable || sz>len || off>len-sz ) ) return 0UL;
+  return region->haddr + off;
+}
+
+/* fd_vm_cpi_key_dir_fill prepares fd_vm_cpi_key_haddr */
+static inline void
+fd_vm_cpi_key_dir_fill( fd_vm_t * vm ) {
+  ulong cnt = vm->instr_ctx->instr->acct_cnt;
+  if( FD_LIKELY( vm->key_dir_cnt==cnt ) || FD_UNLIKELY( !vm->acc_region_metas ) ) return;
+  for( ulong k=0UL; k<cnt; k++ ) vm->key_dir[ ( vm->acc_region_metas[ k ].vm_key_addr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ] = (uchar)k;
+  vm->key_dir_cnt = (uint)cnt;
+}
+
+/* fd_vm_cpi_key_haddr returns the host address of the public key at
+   vaddr if it lies in what was serialized ahead of the data of the
+   account that key_dir names, else 0.  Sets *caller_idx to that account:
+   most likely vaddr is its key, but it may be something else there, and
+   the program can have changed it. */
+static inline ulong
+fd_vm_cpi_key_haddr( fd_vm_t const * vm,
+                     ulong           vaddr,
+                     ushort *        caller_idx ) {
+  ulong k = (ulong)vm->key_dir[ ( vaddr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ];
+  if( FD_UNLIKELY( k>=(ulong)vm->key_dir_cnt ) ) return 0UL;
+  ulong haddr = fd_vm_cpi_header_haddr( vm, &vm->acc_region_metas[ k ], vaddr, sizeof(fd_pubkey_t) );
+  if( FD_LIKELY( haddr ) ) *caller_idx = (ushort)k;
+  return haddr;
+}
+
+/* FD_VM_CPI_KEY_HADDR_LD is FD_VM_MEM_HADDR_LD of a public key.  Sets
+   caller_idx as above if it can, and leaves it alone if not. */
+#define FD_VM_CPI_KEY_HADDR_LD( vm, vaddr, caller_idx ) (__extension__({                            \
+    ulong        _key_vaddr = (vaddr);                                                              \
+    void const * _key       = (void const *)fd_vm_cpi_key_haddr( (vm), _key_vaddr, &(caller_idx) ); \
+    if( FD_UNLIKELY( !_key ) ) _key = FD_VM_MEM_HADDR_LD( (vm), _key_vaddr, alignof(uchar), sizeof(fd_pubkey_t) ); \
+    (fd_pubkey_t const *)_key;                                                                      \
+  }))
+
+/* fd_vm_cpi_txn_idx returns the index in the transaction of key, or
+   ULONG_MAX.  If caller_idx is not USHORT_MAX, key is probably that of
+   this account of the caller.  Fills in index when it first needs it. */
+static inline ulong
+fd_vm_cpi_txn_idx( fd_vm_t const *      vm,
+                   fd_pubkey_t const *  key,
+                   ushort               caller_idx,
+                   int                  use_index,
+                   int *                indexed,
+                   fd_cpi_key_index_t * index ) {
+  fd_txn_out_t const * txn_out = vm->instr_ctx->txn_out;
+  if( FD_LIKELY( caller_idx!=USHORT_MAX ) ) {
+    ulong idx = (ulong)vm->instr_ctx->instr->accounts[ caller_idx ].index_in_transaction;
+    if( FD_LIKELY( idx<txn_out->accounts.cnt && fd_pubkey_eq( key, &txn_out->accounts.keys[ idx ] ) ) ) return idx;
+  }
+  if( !use_index ) return fd_runtime_find_index_of_account( txn_out, key );
+  if( !*indexed ) {
+    fd_cpi_txn_key_index( index, txn_out->accounts.keys, txn_out->accounts.cnt );
+    *indexed = 1;
+  }
+  return fd_cpi_txn_key_find( index, txn_out->accounts.keys, key );
+}
+
 /* fd_vm_cpi_remap_moved_accounts updates the caller's regions of
    accounts whose data moved during the CPI (see fd_accdb_acc_own). */
 static void
@@ -399,14 +475,14 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #define VM_SYSCALL_CPI_INSTR_DATA_LEN( instr )  instr->data_len
 #define VM_SYSCALL_CPI_INSTR_ACCS_ADDR( instr ) instr->accounts_addr
 #define VM_SYSCALL_CPI_INSTR_ACCS_LEN( instr )  instr->accounts_len
-#define VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, instr ) \
-  FD_VM_MEM_HADDR_LD( vm, instr->program_id_addr, alignof(uchar), sizeof(fd_pubkey_t)  )
+#define VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, instr, caller_idx ) \
+  FD_VM_CPI_KEY_HADDR_LD( vm, instr->program_id_addr, caller_idx )
 
 /* VM_SYSCALL_CPI_ACC_META_T accessors */
 #define VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( acc_meta ) acc_meta->is_writable
 #define VM_SYSCALL_CPI_ACC_META_IS_SIGNER( acc_meta ) acc_meta->is_signer
-#define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta ) \
-  FD_VM_MEM_HADDR_LD( vm, acc_meta->pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) )
+#define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta, caller_idx ) \
+  FD_VM_CPI_KEY_HADDR_LD( vm, acc_meta->pubkey_addr, caller_idx )
 
 /* VM_SYSCALL_CPI_ACC_INFO_T accessors */
 #define VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_VADDR( vm, acc_info, decl ) \
@@ -466,12 +542,12 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #define VM_SYSCALL_CPI_INSTR_DATA_LEN( instr )  instr->data.len
 #define VM_SYSCALL_CPI_INSTR_ACCS_ADDR( instr ) instr->accounts.addr
 #define VM_SYSCALL_CPI_INSTR_ACCS_LEN( instr )  instr->accounts.len
-#define VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, instr ) instr->pubkey
+#define VM_SYSCALL_CPI_INSTR_PROGRAM_ID( vm, instr, caller_idx ) instr->pubkey
 
 /* VM_SYSCALL_CPI_ACC_META_T accessors */
 #define VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( acc_meta ) acc_meta->is_writable
 #define VM_SYSCALL_CPI_ACC_META_IS_SIGNER( acc_meta ) acc_meta->is_signer
-#define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta ) acc_meta->pubkey
+#define VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, acc_meta, caller_idx ) acc_meta->pubkey
 
 /* VM_SYSCALL_CPI_ACC_INFO_T accessors */
 

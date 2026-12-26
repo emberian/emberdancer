@@ -2543,6 +2543,227 @@ test_cpi_caller_input_bounds_after_shrink( fd_svm_mini_t * mini ) {
   }
 }
 
+/* -------------------------------------------------------------------------- *
+ * ===== Addresses known from serialization =====                             *
+ *                                                                            *
+ * The syscalls take the host address of an account's key, owner and lamports *
+ * from where the account was serialized, if the program passes that address.  *
+ * With an access hook they translate every address.  Both have to do the     *
+ * same, whatever the addresses are.                                          *
+ * -------------------------------------------------------------------------- */
+
+#define KNOWN_HDR_SZ (96UL) /* 8 bytes that belong to what is before, then the account */
+
+static uchar                known_hdr [ MAX_CFG_ACCTS+1UL ][ KNOWN_HDR_SZ ] __attribute__((aligned(16)));
+static fd_vm_input_region_t known_regs[ 2UL*MAX_CFG_ACCTS+1UL ];
+static ulong                known_base[ MAX_CFG_ACCTS ]; /* what canonical offset i*ACCT_SERIALIZED_SZ is moved to */
+
+/* Early runs learn from the hook that a program looked at a balance, so
+   it has to be told of each address, and of those that are known too */
+static ulong known_hook_cnt;
+
+static void
+known_hook( ulong haddr, ulong sz, uchar write ) {
+  (void)sz; (void)write;
+  known_hook_cnt += (ulong)( haddr-(ulong)known_hdr<sizeof(known_hdr) );
+}
+
+/* Lays the input region out like fd_bpf_loader_serialization.c and makes
+   everything on the heap that points to the canonical layout point to it. */
+static void
+known_layout( fd_vm_t *              vm,
+              cpi_test_cfg_t const * cfg ) {
+  ulong voff = 0UL;
+  uint  r    = 0U;
+  memset( known_hdr, 0, sizeof(known_hdr) );
+  for( ulong i=0UL; i<cfg->n_outer; i++ ) {
+    fd_vm_acc_region_meta_t * meta = &vm->acc_region_metas[ 1UL+i ];
+    ulong first = 0UL;
+    while( cfg->outer[ first ].acct_idx!=cfg->outer[ i ].acct_idx ) first++;
+    if( first<i ) {
+      *meta           = vm->acc_region_metas[ 1UL+first ];
+      known_base[ i ] = known_base[ first ];
+      continue;
+    }
+    fd_acc_t * acc = meta->acc;
+    known_base[ i ] = voff;
+    memcpy( known_hdr[ i ]+8UL, input_buf+i*ACCT_SERIALIZED_SZ+8UL, 80UL );
+    known_regs[ r ] = (fd_vm_input_region_t){
+      .vaddr_offset = voff, .haddr = (ulong)known_hdr[ i ], .region_sz = (uint)KNOWN_HDR_SZ,
+      .address_space_reserved = KNOWN_HDR_SZ, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+    known_regs[ r+1U ] = (fd_vm_input_region_t){
+      .vaddr_offset = voff+KNOWN_HDR_SZ, .haddr = (ulong)acc->data, .region_sz = (uint)acc->data_len,
+      .address_space_reserved = acc->data_len+MAX_PERMITTED_DATA_INCREASE, .is_writable = cfg->outer[ i ].is_writable, .acc_region_meta_idx = 1UL+i };
+    ulong va = FD_VM_MEM_MAP_INPUT_REGION_START+voff;
+    meta->region_idx       = r;
+    meta->vm_key_addr      = va+ 8UL;
+    meta->vm_owner_addr    = va+40UL;
+    meta->vm_lamports_addr = va+72UL;
+    meta->vm_data_addr     = va+88UL;
+    r    += 2U;
+    voff += KNOWN_HDR_SZ+acc->data_len+MAX_PERMITTED_DATA_INCREASE;
+  }
+  /* The instruction data, which no test passes the address of */
+  known_regs[ r ] = (fd_vm_input_region_t){
+    .vaddr_offset = voff, .haddr = (ulong)known_hdr[ MAX_CFG_ACCTS ], .region_sz = (uint)KNOWN_HDR_SZ,
+    .address_space_reserved = KNOWN_HDR_SZ, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+  vm->input_mem_regions     = known_regs;
+  vm->input_mem_regions_cnt = r+1U;
+  vm->input_cur_idx         = r;
+  vm->input_prev_idx        = r;
+  vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;
+  vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
+
+  for( ulong h=0UL; h<4096UL; h+=8UL ) {
+    ulong * w   = (ulong *)( vm->heap+h );
+    ulong   off = *w-FD_VM_MEM_MAP_INPUT_REGION_START;
+    if( off<cfg->n_outer*ACCT_SERIALIZED_SZ ) *w = FD_VM_MEM_MAP_INPUT_REGION_START+known_base[ off/ACCT_SERIALIZED_SZ ]+off%ACCT_SERIALIZED_SZ;
+  }
+}
+
+/* What a call left behind */
+typedef struct {
+  int                  ret;
+  int                  exec_err;
+  uint                 exec_err_idx;
+  uint                 changed_cnt;
+  ulong                cu;
+  ulong                segv[ 3 ];
+  long                 resize_delta;
+  uchar                heap[ 4096 ];
+  uchar                hdr [ sizeof(known_hdr)  ];
+  fd_vm_input_region_t regs[ 2UL*MAX_CFG_ACCTS+1UL ];
+  uchar                touched[ MAX_CFG_ACCTS+1UL ];
+  struct { ulong lamports; ulong data_len; uchar owner[ 32 ]; uchar data[ 64 ]; } acct[ MAX_CFG_ACCTS ];
+} known_result_t;
+
+/* What to break before the call */
+typedef struct { uint what; ulong at; ulong with; } known_fault_t;
+
+static void
+known_run( fd_svm_mini_t *       mini,
+           cpi_test_cfg_t *      cfg,
+           int                   rust_abi,
+           known_fault_t const * fault,
+           ulong                 fault_cnt,
+           int                   hooked,
+           known_result_t *      out ) {
+  env_build( mini, cfg );
+  fd_vm_t * vm = mini->vm;
+  memset( vm->heap, 0, 4096UL );
+  ulong instr_va, infos_va, n_infos;
+  if( rust_abi ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+  else           c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+  known_layout( vm, cfg );
+
+  for( ulong f=0UL; f<fault_cnt; f++ ) {
+    /* The words on the heap that point into the input region */
+    ulong * ptr[ 512 ]; ulong ptr_cnt = 0UL;
+    for( ulong h=0UL; h<4096UL; h+=8UL ) if( *(ulong *)( vm->heap+h )>>32==FD_VM_INPUT_REGION ) ptr[ ptr_cnt++ ] = (ulong *)( vm->heap+h );
+    FD_TEST( ptr_cnt );
+    ulong * w = ptr[ fault[ f ].at%ptr_cnt ];
+    ulong   a = fault[ f ].with%cfg->n_outer;
+    ulong   b = fault[ f ].at  %cfg->n_outer;
+    switch( fault[ f ].what ) {
+    case 0U: *w += 8UL;                                                                         break;
+    case 1U: *w += 1UL;                                                                         break;
+    case 2U: *w  = *ptr[ fault[ f ].with%ptr_cnt ];                                             break;
+    case 3U: *w += 1UL<<32;                                                                     break;
+    case 4U: *w  = FD_VM_MEM_MAP_INPUT_REGION_START+known_base[ a ]+KNOWN_HDR_SZ-31UL;           break; /* over the end */
+    case 5U: *w  = FD_VM_MEM_MAP_INPUT_REGION_START+known_base[ a ]+KNOWN_HDR_SZ;                break; /* account data */
+    case 6U: *w += FD_VM_KEY_DIR_CNT<<13;                                                        break; /* same entry of key_dir */
+    case 7U: *w  = 0UL;                                                                         break;
+    case 8U: memcpy( known_hdr[ b ]+8UL, cfg->accts[ cfg->outer[ a ].acct_idx ].pubkey, 32UL ); break; /* another key */
+    case 9U: known_hdr[ b ][ 8UL+( fault[ f ].with&31UL ) ] ^= 0x40;                            break; /* no key       */
+    case 10U: FD_STORE( ulong, known_hdr[ b ]+72UL, LAMPORTS+fault[ f ].with%3UL );             break;
+    case 11U: known_hdr[ b ][ 40UL+( fault[ f ].with&31UL ) ] ^= 0x01;                          break;
+    default: break;
+    }
+  }
+
+  fd_vm_mvcc_tls_access_hook = hooked ? known_hook : NULL;
+  memset( out, 0, sizeof(known_result_t) );
+  out->ret = ( rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c )( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
+  fd_vm_mvcc_tls_access_hook = NULL;
+
+  fd_txn_out_t const * txn_out = vm->instr_ctx->txn_out;
+  out->exec_err     = txn_out->err.exec_err;
+  out->exec_err_idx = txn_out->err.exec_err_idx;
+  out->changed_cnt  = vm->region_changed_cnt;
+  out->cu           = vm->cu;
+  out->segv[ 0 ]    = vm->segv_vaddr;
+  out->segv[ 1 ]    = vm->segv_access_len;
+  out->segv[ 2 ]    = (ulong)vm->segv_access_type;
+  out->resize_delta = txn_out->details.accounts_resize_delta;
+  memcpy( out->heap, vm->heap,   sizeof(out->heap) );
+  memcpy( out->hdr,  known_hdr,  sizeof(out->hdr)  );
+  memcpy( out->regs, known_regs, vm->input_mem_regions_cnt*sizeof(fd_vm_input_region_t) );
+  for( ulong i=0UL; i<=cfg->n_accts; i++ ) out->touched[ i ] = txn_out->accounts.touched[ i ];
+  for( ulong i=0UL; i<cfg->n_accts; i++ ) {
+    fd_acc_t const * acc = g_acct_entries[ i ];
+    out->acct[ i ].lamports = acc->lamports;
+    out->acct[ i ].data_len = acc->data_len;
+    memcpy( out->acct[ i ].owner, acc->owner, 32UL );
+    memcpy( out->acct[ i ].data,  acc->data,  fd_ulong_min( acc->data_len, 64UL ) );
+  }
+}
+
+static void
+test_cpi_known_addresses( fd_svm_mini_t * mini ) {
+  static fd_pubkey_t const * const keys[ MAX_CFG_ACCTS-1UL ] = { &acct1_pubkey, &acct2_pubkey, &acct3_pubkey, &acct4_pubkey, &acct5_pubkey, &acct6_pubkey, &acct7_pubkey };
+  static known_result_t want[1], got[1];
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2026U, 0UL ) );
+  ulong ok_cnt = 0UL, err_cnt = 0UL;
+
+  for( ulong iter=0UL; iter<600UL; iter++ ) {
+    cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
+    cfg->is_deprecated = 0;
+    cfg->n_accts       = 1UL+fd_rng_ulong_roll( rng, MAX_CFG_ACCTS-1UL );
+    for( ulong i=0UL; i<cfg->n_accts; i++ ) {
+      cfg->accts[ i ] = (acct_spec_t){ .pubkey = keys[ i ], .owner = &callee_program_pubkey, .lamports = LAMPORTS, .dlen = 8UL*fd_rng_ulong_roll( rng, 5UL ), .data_fill = (uchar)i };
+    }
+    int dup = cfg->n_accts<MAX_CFG_ACCTS-1UL && !fd_rng_uint_roll( rng, 4U );
+    cfg->n_outer = cfg->n_infos = cfg->n_accts+(ulong)dup;
+    for( ulong i=0UL; i<cfg->n_outer; i++ ) {
+      uchar acct = (uchar)( i<cfg->n_accts ? i : fd_rng_ulong_roll( rng, cfg->n_accts ) );
+      uchar w    = i<cfg->n_accts ? (uchar)( !i || fd_rng_uint_roll( rng, 2U ) ) : cfg->outer[ acct ].is_writable;
+      cfg->outer            [ i ] = (outer_acct_spec_t){ .acct_idx = acct, .is_writable = w&1U };
+      cfg->infos            [ i ] = (info_spec_t){ .acct_idx = acct };
+      cfg->cpi_meta_writable[ i ] = w;
+    }
+    cfg->text_sz = iter&1UL ? build_set_data_len_text( cfg->text_buf, 0UL, 8UL*fd_rng_ulong_roll( rng, 9UL ) ) : build_noop_text( cfg->text_buf );
+
+    known_fault_t fault[ 2 ];
+    ulong fault_cnt = !( iter%3UL ) ? 0UL : 1UL+(ulong)fd_rng_uint_roll( rng, 2U );
+    for( ulong f=0UL; f<2UL; f++ ) fault[ f ] = (known_fault_t){ .what = fd_rng_uint_roll( rng, 12U ), .at = (ulong)fd_rng_uint( rng ), .with = (ulong)fd_rng_uint( rng ) };
+
+    for( int rust_abi=0; rust_abi<2; rust_abi++ ) {
+      known_hook_cnt = 0UL;
+      known_run( mini, cfg, rust_abi, fault, fault_cnt, 1, want );
+      /* The key of each account info, the C interface also of each account
+         meta, and owner and lamports of each account once */
+      if( !fault_cnt ) FD_TEST( known_hook_cnt>=( rust_abi ? 1UL : 2UL )*cfg->n_outer+2UL*cfg->n_accts );
+      known_run( mini, cfg, rust_abi, fault, fault_cnt, 0, got  );
+      if( FD_UNLIKELY( memcmp( want, got, sizeof(known_result_t) ) ) ) {
+        FD_LOG_ERR(( "iteration %lu (%s, faults %u %u of %lu): returned %i and %i, error %i and %i, cu %lu and %lu, segv %lx and %lx", iter, rust_abi ? "rust" : "c",
+                     fault[ 0 ].what, fault[ 1 ].what, fault_cnt, want->ret, got->ret, want->exec_err, got->exec_err, want->cu, got->cu, want->segv[ 0 ], got->segv[ 0 ] ));
+      }
+      if( got->ret ) err_cnt++;
+      else           ok_cnt++;
+      if( !fault_cnt ) {
+        FD_TEST( !got->ret );
+        /* No address was looked up: that leaves the region it was in here.
+           If the callee changed the length of the account, it is stored. */
+        fd_vm_t const * vm = mini->vm;
+        if( !( iter&1UL ) ) FD_TEST( vm->input_cur_idx==vm->input_mem_regions_cnt-1U );
+      }
+    }
+  }
+  FD_LOG_NOTICE(( "known addresses: %lu calls succeeded, %lu failed", ok_cnt, err_cnt ));
+  FD_TEST( ok_cnt>=200UL && err_cnt>=200UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -2651,6 +2872,9 @@ main( int argc, char ** argv ) {
   test_cpi_to_authorized_program_restricted( mini );
   test_callee_cu_exhaustion_during         ( mini );
   test_cpi_caller_input_bounds_after_shrink( mini );
+
+  /* ===== Addresses known from serialization ===== */
+  test_cpi_known_addresses( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
