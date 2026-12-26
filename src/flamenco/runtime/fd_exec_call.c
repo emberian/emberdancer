@@ -4,6 +4,7 @@
 #include "fd_exec_fission_lib.h"
 #include "fd_bank.h"
 #include "fd_exec_conveyor.h"
+#include "fd_exec_payer.h"
 #include "fd_exec_workload.h"
 #include "fd_executor.h"
 #include "fd_runtime.h"
@@ -830,6 +831,7 @@ fd_exec_call_try( fd_exec_instr_ctx_t *           ctx,
   fd_bank_t *             bank  = ctx->bank;
   fd_instr_info_t const * instr = ctx->instr;
   if( FD_UNLIKELY( t_call.inside || is_deprecated || fd_exec_spec_tls_bind || fd_exec_workload_tls ) ) return 0;
+  if( FD_UNLIKELY( fd_exec_payer_tls ) ) return 0; /* a trace does not say what it looks at */
   if( FD_UNLIKELY( ( rt->log.log_collector && !rt->log.log_collector->disabled ) || rt->log.enable_vm_tracing || rt->log.dump_proto_ctx || rt->log.capture_ctx ||
                    fd_zk_sidecar_active( bank ) || out->details.compute_budget.heap_size>FD_VM_HEAP_DEFAULT ) ) return 0;
   pthread_once( &g_call.once, call_load );

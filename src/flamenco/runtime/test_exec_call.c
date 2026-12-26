@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "fd_exec_call.h"
+#include "fd_exec_payer.h"
 #include "../vm/fd_vm_trjitt.h"
 #include "../features/fd_features.h"
 #include "../../ballet/lthash/fd_lthash.h"
@@ -363,6 +364,8 @@ make_block( world_t *         w,
 
 static fd_exec_wave_tx_summary_t ref_sums[ BLK_CNT ], sums[ BLK_CNT ];
 
+/* With early, the block is executed as fd_exec_early.c does it: what
+   looks at a balance has to say so, and paths do not. */
 static void
 test_mode( fd_svm_mini_t * mini,
            world_t *       w,
@@ -371,6 +374,7 @@ test_mode( fd_svm_mini_t * mini,
            int             mode,
            ulong           seed,
            int             warm,
+           int             early,
            fd_sha512_t *   sha ) {
   fd_bank_t * root = fd_svm_mini_bank( mini, root_idx );
   fd_hash_t   bh   = root->f.poh;
@@ -388,7 +392,10 @@ test_mode( fd_svm_mini_t * mini,
   fd_exec_call_set_mode( mode, 1 );
   idx  = fd_svm_mini_attach_child( mini, root_idx, slot );
   bank = fd_svm_mini_bank( mini, idx );
+  static fd_exec_payer_t payer[ 1 ];
+  if( early ) fd_exec_payer_begin( payer, 1 );
   run_sequential( mini->runtime, bank, w->txns, BLK_CNT, sums, 0 );
+  if( early ) fd_exec_payer_end();
   fd_exec_call_set_mode( FD_EXEC_CALL_OFF, 1 );
   fd_exec_call_get_stats( s1 );
   *got = *fd_bank_lthash_locking_query( bank ); fd_bank_lthash_end_locking_query( bank );
@@ -412,6 +419,7 @@ test_mode( fd_svm_mini_t * mini,
                   seed, mode, w->routes, w->hops, held, seen, s1->held[ 0 ]-s0->held[ 0 ], s1->seen[ 0 ]-s0->seen[ 0 ], s1->below-s0->below,
                   s1->published-s0->published, s1->checked-s0->checked, failed, deep ));
   FD_TEST( failed && failed<BLK_CNT/2UL && deep );
+  if( early ) { FD_TEST( !seen && !held && s1->held[ 0 ]==s0->held[ 0 ] && s1->jobs==s0->jobs ); return; }
   FD_TEST( held );
   if( warm ) FD_TEST( held==seen ); /* no route was seen before, and every market in it is on a path */
   if( mode==FD_EXEC_CALL_VERIFY ) FD_TEST( s1->checked-s0->checked==s1->held[ 0 ]+s1->held[ 1 ]-s0->held[ 0 ]-s0->held[ 1 ] );
@@ -451,9 +459,10 @@ main( int     argc,
   fd_features_enable_cleaned_up( &root->f.features );
   make_world( &w, mini->runtime->accdb, fd_svm_mini_fork_id( mini, root_idx ), root, sha );
 
-  test_mode( mini, &w, root_idx, 101UL, FD_EXEC_CALL_ON,     1UL, 0, sha );
-  test_mode( mini, &w, root_idx, 101UL, FD_EXEC_CALL_ON,     2UL, 0, sha );
-  for( ulong s=3UL; s<11UL; s++ ) test_mode( mini, &w, root_idx, 101UL, s&1UL ? FD_EXEC_CALL_ON : FD_EXEC_CALL_VERIFY, s, 1, sha );
+  test_mode( mini, &w, root_idx, 101UL, FD_EXEC_CALL_ON,     1UL, 0, 0, sha );
+  test_mode( mini, &w, root_idx, 101UL, FD_EXEC_CALL_ON,     2UL, 0, 0, sha );
+  for( ulong s=3UL; s<11UL; s++ ) test_mode( mini, &w, root_idx, 101UL, s&1UL ? FD_EXEC_CALL_ON : FD_EXEC_CALL_VERIFY, s, 1, 0, sha );
+  test_mode( mini, &w, root_idx, 101UL, FD_EXEC_CALL_ON,    11UL, 1, 1, sha );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
