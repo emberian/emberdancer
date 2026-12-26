@@ -2039,6 +2039,181 @@ test_spl_token( int          mode,
   free( ws_m );
 }
 
+/* Token instructions that open and close accounts, for an account that is
+   a plain one before the transaction: its fee payer, or one that is
+   derived from it.  The balance of such an account may be another one at
+   the turn than when the transaction ran early.  Of a wrapped SOL account
+   the balance goes into the data, and what a closed account has goes to
+   somebody else, so there the early result must not be used.  Nothing
+   but whether it is enough counts for an account of another mint.
+
+     case 0: the fee payer becomes a wrapped SOL account
+     case 1: a derived account becomes one, is closed, and is sent
+             lamports again.  Without these it ends empty, for which only
+             the balance that it had will do anyway.
+     case 2: the same for another mint
+     case 3: the fee payer becomes an account of another mint */
+static void
+test_spl_lifecycle( int          mode,
+                    char const * path ) {
+  FILE * f = fopen( path, "rb" );
+  if( FD_UNLIKELY( !f ) ) FD_LOG_ERR(( "cannot read %s", path ));
+  static uchar elf[ 1UL<<20 ];
+  ulong elf_sz = fread( elf, 1UL, sizeof(elf), f );
+  FD_TEST( elf_sz && elf_sz<sizeof(elf) && !fclose( f ) );
+
+  fd_accdb_t *           accdb = g_mini->runtime->accdb;
+  ulong        ws_sz = fd_wavestate_footprint( 4096UL, 256UL, 8UL );
+  void *       ws_m  = aligned_alloc( fd_wavestate_align(), ws_sz );
+  FD_TEST( ws_m );
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_pubkey_t prog;   FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", prog.uc   ) );
+  fd_pubkey_t native; FD_TEST( fd_base58_decode_32( "So11111111111111111111111111111111111111112", native.uc ) );
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_ALL );
+
+  ulong wrong = 0UL;
+  for( ulong c=0UL; c<4UL; c++ ) {
+    /* The direct token instructions are for a threshold of 1 */
+    fd_rent_t const rent = { .lamports_per_uint8_year=6960UL, .exemption_threshold=1.0, .burn_percent=50 };
+    fd_svm_mini_params_t params[ 1 ];
+    fd_svm_mini_params_default( params );
+    params->rent = &rent;
+    ulong              root      = fd_svm_mini_reset( g_mini, params );
+    g_mini->runtime->status_cache = NULL;
+    fd_bank_t *        root_bank = fd_svm_mini_bank( g_mini, root );
+    fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( g_mini, root );
+    put_acct( accdb, root_fk, root_bank, &prog, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, elf, elf_sz );
+    fd_pubkey_t mint = c<2UL ? native : key_of( 250UL );
+    uchar md[ 82 ] = {0};
+    md[ 44 ] = 9U; md[ 45 ] = 1U;
+    put_acct( accdb, root_fk, root_bank, &mint, &prog, 100000000UL, 0, md, sizeof(md) );
+
+    fd_pubkey_t giver = key_of( 271UL ), payer = key_of( 272UL ), dest = key_of( 273UL ), derived;
+    fd_sha256_t sha[ 1 ];
+    fd_sha256_init( sha ); fd_sha256_append( sha, payer.uc, 32UL ); fd_sha256_append( sha, "x", 1UL ); fd_sha256_append( sha, prog.uc, 32UL ); fd_sha256_fini( sha, derived.uc );
+    int         is_payer = c==0UL || c==3UL;
+    fd_pubkey_t acct     = is_payer ? payer : derived;
+    put_acct( accdb, root_fk, root_bank, &giver,   &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+    put_acct( accdb, root_fk, root_bank, &payer,   &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+    put_acct( accdb, root_fk, root_bank, &dest,    &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+    put_acct( accdb, root_fk, root_bank, &derived, &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+
+    fd_hash_t   bh;
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    /* WaveState says that nothing but the balance has changed */
+    fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_m, 4096UL, 256UL, 8UL, 54321UL ) );
+    FD_TEST( ws );
+    fd_wavestate_attach( accdb, ws );
+    fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+    fd_pubkey_t const * all[ 5 ] = { &giver, &payer, &dest, &derived, &mint };
+    for( ulong i=0UL; i<5UL; i++ ) fd_wavestate_fill( accdb, fd_wavestate_make( ws, all[ i ]->uc, fd_wavestate_metrics( accdb ) ) );
+    uchar data[ 128 ];
+    fd_txn_builder_t b[ 1 ];
+
+    /* 0: somebody sends lamports to the account.  Not run early. */
+    FD_TEST( fd_txn_builder_new( b, 2UL ) && fd_txn_builder_fee_payer_set( b, &giver ) );
+    fd_txn_builder_blockhash_set( b, &bh );
+    FD_STORE( uint, data, 2U ); FD_STORE( ulong, data+4UL, 1234567UL );
+    FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, data, 12UL ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &giver, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &acct,  FD_TXN_ACCT_CAT_WRITABLE ) );
+    fd_txn_builder_instr_close( b );
+    memset( &g_txn[ 0 ], 0, sizeof(fd_txn_p_t) );
+    FD_TEST( fd_txn_build_p( b, &g_txn[ 0 ] ) );
+    fd_txn_builder_delete( b );
+
+    /* 1: the account is made one of the token program */
+    FD_TEST( fd_txn_builder_new( b, 3UL ) && fd_txn_builder_fee_payer_set( b, &payer ) );
+    fd_txn_builder_blockhash_set( b, &bh );
+    if( is_payer ) {
+      FD_STORE( uint, data, 8U ); FD_STORE( ulong, data+4UL, 165UL ); /* Allocate */
+      FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, data, 12UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+      fd_txn_builder_instr_close( b );
+      FD_STORE( uint, data, 1U ); memcpy( data+4UL, prog.uc, 32UL );  /* Assign */
+      FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, data, 36UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+      fd_txn_builder_instr_close( b );
+    } else {
+      FD_STORE( uint, data, 9U ); memcpy( data+4UL, payer.uc, 32UL ); /* AllocateWithSeed, which assigns too */
+      FD_STORE( ulong, data+36UL, 1UL ); data[ 44 ] = 'x'; FD_STORE( ulong, data+45UL, 165UL ); memcpy( data+53UL, prog.uc, 32UL );
+      FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, data, 85UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct,  FD_TXN_ACCT_CAT_WRITABLE ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &payer, FD_TXN_ACCT_CAT_SIGNER   ) );
+      fd_txn_builder_instr_close( b );
+    }
+    data[ 0 ] = 18U; memcpy( data+1UL, payer.uc, 32UL );              /* InitializeAccount3 */
+    FD_TEST( fd_txn_builder_instr_open( b, &prog, data, 33UL ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &acct, FD_TXN_ACCT_CAT_WRITABLE ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &mint, 0U ) );
+    fd_txn_builder_instr_close( b );
+    if( !is_payer ) {
+      data[ 0 ] = 9U;                                                 /* CloseAccount */
+      FD_TEST( fd_txn_builder_instr_open( b, &prog, data, 1UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct,  FD_TXN_ACCT_CAT_WRITABLE ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &dest,  FD_TXN_ACCT_CAT_WRITABLE ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &payer, FD_TXN_ACCT_CAT_SIGNER   ) );
+      fd_txn_builder_instr_close( b );
+      FD_STORE( uint, data, 2U ); FD_STORE( ulong, data+4UL, 5000000UL ); /* Transfer */
+      FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, data, 12UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &payer, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct,  FD_TXN_ACCT_CAT_WRITABLE ) );
+      fd_txn_builder_instr_close( b );
+    }
+    memset( &g_txn[ 1 ], 0, sizeof(fd_txn_p_t) );
+    FD_TEST( fd_txn_build_p( b, &g_txn[ 1 ] ) );
+    fd_txn_builder_delete( b );
+
+    memset( early->wprob, 0, sizeof(early->wprob) );
+    fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
+    fd_exec_conveyor_get_stats( st0 );
+    fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    while( poll( H ) ) {}
+    fd_exec_conveyor_get_stats( st1 );
+    FD_TEST( ENT_ST( FD_VOLATILE_CONST( early->block[ 0 ].ent[ 1 ].state ) )==ENT_DONE );
+    FD_TEST( st1->token_fastpath_lifecycle_hits-st0->token_fastpath_lifecycle_hits==( is_payer ? 1UL : 2UL ) );
+
+    ulong m0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+    for( ulong i=0UL; i<2UL; i++ ) { turn( T,    bank, i ); FD_TEST( !g_out.err.txn_err ); }
+    fd_wavestate_settle( accdb, bank->accdb_fork_id );
+    fd_wavestate_attach( accdb, NULL );
+    for( ulong i=0UL; i<2UL; i++ ) { turn( NULL, ref,  i ); FD_TEST( !g_out.err.txn_err ); }
+    ulong moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-m0;
+
+    for( ulong i=0UL; i<4UL; i++ ) {
+      struct { ulong lamports; ulong data_len; uchar owner[ 32 ]; uchar data[ 165 ]; } x[ 2 ];
+      memset( x, 0, sizeof(x) );
+      for( ulong k=0UL; k<2UL; k++ ) {
+        fd_acc_t acc = fd_accdb_read_one( accdb, ( k ? ref : bank )->accdb_fork_id, all[ i ]->uc );
+        if( acc.lamports ) {
+          FD_TEST( acc.data_len<=165UL );
+          x[ k ].lamports = acc.lamports;
+          x[ k ].data_len = acc.data_len;
+          memcpy( x[ k ].owner, acc.owner, 32UL );
+          memcpy( x[ k ].data,  acc.data,  acc.data_len );
+        }
+        fd_accdb_unread_one( accdb, &acc );
+      }
+      if( FD_UNLIKELY( memcmp( &x[ 0 ], &x[ 1 ], sizeof(x[ 0 ]) ) ) ) {
+        wrong++;
+        FD_LOG_WARNING(( "case %lu account %lu: %lu lamports, %lu bytes, amount %lu; expected %lu, %lu, %lu", c, i,
+                         x[ 0 ].lamports, x[ 0 ].data_len, FD_LOAD( ulong, x[ 0 ].data+64UL ), x[ 1 ].lamports, x[ 1 ].data_len, FD_LOAD( ulong, x[ 1 ].data+64UL ) ));
+      }
+    }
+    FD_LOG_NOTICE(( "mode %d: token accounts opened and closed, case %lu: early result %s", mode, c, moved ? "taken with another balance" : "not taken so" ));
+    if( c==3UL ) FD_TEST( moved );
+    fd_exec_early_close( early, bank->idx );
+  }
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_OFF );
+  free( ws_m );
+  FD_TEST( !wrong );
+}
+
 /* A result that is not what the turn gives stops verify mode */
 static void
 test_differs( void ) {
@@ -2534,6 +2709,8 @@ main( int     argc,
   if( spl_elf ) {
     test_spl_token( FD_EXEC_EARLY_ON,     spl_elf );
     test_spl_token( FD_EXEC_EARLY_VERIFY, spl_elf );
+    test_spl_lifecycle( FD_EXEC_EARLY_ON,     spl_elf );
+    test_spl_lifecycle( FD_EXEC_EARLY_VERIFY, spl_elf );
   } else FD_LOG_NOTICE(( "skip: SPL Token (--spl ELF)" ));
 
   /* Last, as from here on programs run in native code */

@@ -995,6 +995,26 @@ conveyor_try_token_lifecycle( fd_exec_instr_ctx_t * instr_ctx,
   if( FD_UNLIKELY( pre_insn_cus<heap_cost+cu ) ) return 0;
 
   /* Certain to succeed from here on */
+
+  /* What is read matters only if the instruction is handled: the VM says
+     itself what it reads.  The two that name a mint do not care for its
+     supply.  The balance goes into the data of a wrapped SOL account, and
+     to the destination of a close.  Else it only has to be enough. */
+  if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+    ushort const mint_at = tag==18U ? 1U : tag==21U ? 0U : USHORT_MAX;
+    for( ushort i=0U; i<instr->acct_cnt; i++ ) {
+      ushort ti = instr->accounts[ i ].index_in_transaction;
+      if( FD_UNLIKELY( ti>=txn_out->accounts.cnt || !txn_out->accounts.account[ ti ] ) ) continue;
+      if( i==mint_at ) fd_exec_payer_data_read_except( txn_out->accounts.account[ ti ], FD_TOKEN_SUPPLY_OFF, 8UL );
+      else             fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
+    }
+    if( tag==9U || tag==17U || ( tag==18U && spl && fd_pubkey_eq( fd_type_pun_const( b1.acc->pubkey ), &g_spl_native_mint ) ) ) {
+      fd_exec_payer_see( acc );
+    } else if( tag==18U ) {
+      fd_exec_payer_ask( acc, acc->lamports, fd_rent_exempt_minimum_balance( &bank->f.rent, len ) );
+    }
+  }
+
   if( tag!=21U && !( tag==22U && spl ) ) {
     uchar * out = NULL; ulong out_len = 0UL;
     FD_TEST( !fd_borrowed_account_get_data_mut( &b0, &out, &out_len ) );
@@ -1071,20 +1091,6 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   uchar const tag = instr->data[ 0 ];
   if( proved_only && ( prog_kind!=FD_TOKEN_KIND_SPL || ( tag!=3U && tag!=12U ) ) ) return 0;
 
-  /* What is read here matters only if the instruction is handled: the VM
-     says itself what it reads.  Transfers, burns, freezes and thaws say
-     it when they are.  Of the rest, the two that name a mint do not care
-     for its supply. */
-  int const lifecycle = tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U;
-  if( FD_UNLIKELY( fd_exec_payer_tls && lifecycle ) ) {
-    ushort const mint_at = tag==18U ? 1U : tag==21U ? 0U : USHORT_MAX;
-    for( ushort i=0U; i<instr->acct_cnt; i++ ) {
-      ushort ti = instr->accounts[ i ].index_in_transaction;
-      if( FD_UNLIKELY( ti>=txn_out->accounts.cnt || !txn_out->accounts.account[ ti ] ) ) continue;
-      if( i==mint_at ) fd_exec_payer_data_read_except( txn_out->accounts.account[ ti ], FD_TOKEN_SUPPLY_OFF, 8UL );
-      else             fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
-    }
-  }
   if( tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U ) return conveyor_try_token_lifecycle( instr_ctx, prog_kind, out_instr_err );
   if( prog_kind == FD_TOKEN_KIND_SPL && ( tag == 7U || tag == 8U || tag == 14U || tag == 15U ) ) return conveyor_try_spl_burn_mint( instr_ctx, out_instr_err );
   if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 8U || tag == 10U || tag == 11U || tag == 15U ) ) return conveyor_try_t22_burn_thaw( instr_ctx, out_instr_err );
