@@ -496,6 +496,17 @@ race_compiler( void * _svc ) {
   return NULL;
 }
 
+static void *
+race_prewarm( void * _ctl ) {
+  ulong marked = 0UL;
+  while( !__atomic_load_n( &g_race_stop, __ATOMIC_RELAXED ) ) {
+    marked += fd_vm_jitcode_prewarm_waiting( _ctl );
+    fd_log_sleep( 100000L ); /* most of the time there are some that wait for their units */
+  }
+  FD_TEST( marked );
+  return NULL;
+}
+
 /* Check both sides of the directory after insertions and evictions. */
 static void
 check_directory( fd_vm_jitcode_t const * code ) {
@@ -534,10 +545,11 @@ test_race( long dur_ns ) {
     rec_load( i, g_race_id[ i ] );
     pthread_rwlock_init( &g_race_lock[ i ], NULL );
   }
-  pthread_t r[ 6 ], c[ 2 ];
+  pthread_t r[ 6 ], c[ 2 ], p[ 1 ];
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !pthread_create( &r[ i ], NULL, race_reader, (void *)( i+1UL ) ) );
   FD_TEST( !pthread_create( &c[ 0 ], NULL, race_compiler, g_race->svc ) );
   FD_TEST( !pthread_create( &c[ 1 ], NULL, race_compiler, svc2 ) );
+  FD_TEST( !pthread_create( p, NULL, race_prewarm, g_race->ctl ) );
   /* On a busy machine it takes longer until all of what is asked for below
      has happened */
   fd_vm_jitcode_stats_t const * st = &svc2->code->stats;
@@ -550,6 +562,7 @@ test_race( long dur_ns ) {
   __atomic_store_n( &g_race_stop, 1, __ATOMIC_RELAXED );
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !pthread_join( r[ i ], NULL ) );
   for( ulong i=0UL; i<2UL; i++ ) FD_TEST( !pthread_join( c[ i ], NULL ) );
+  FD_TEST( !pthread_join( *p, NULL ) );
 
   FD_LOG_NOTICE(( "race: %lu lookups, %lu native; %lu compiled first, %lu of them laid out, %lu again, %lu evictions, %lu shared, %lu superseded, %lu sampled again",
                   g_race_total, g_race_native, st->quick_compiles-st->layouts, st->laid_first, st->layouts, st->evictions, st->shared_hits, st->stale_requests, relaid ));
@@ -1162,6 +1175,66 @@ test_kind_lines( void ) {
   }
 }
 
+/* Programs that do not pay for a compile are compiled once somebody asks
+   for all that wait, after those that do, and not before that. */
+static void
+test_prewarm_waiting( void ) {
+  env_t env[1]; env_new_with( env, 1024UL, FD_VM_JITCODE_POLICY_FULL, NULL, &g_profiler );
+  fd_vm_jitcode_ctl_t * ctl = env->svc->ctl;
+
+  fd_progcache_rec_t * a = rec_load( 0UL, 601UL );
+  fd_progcache_rec_t * b = rec_load( 1UL, 602UL );
+  fd_progcache_rec_t * c = rec_load( 2UL, 603UL );
+
+  /* a and b stay below PAY; c reaches PAY.  Without prewarm_waiting,
+     only c is compiled (adaptive mainnet policy intact). */
+  FD_TEST( call_noted( env, a, 2UL, 1UL, 1U )==2UL );
+  FD_TEST( call_noted( env, b, FD_VM_JITCODE_LAYOUT_RUNS_MIN, 1UL, 2U )==FD_VM_JITCODE_LAYOUT_RUNS_MIN );
+  FD_TEST( !lookup_check( env->exec, c, 603UL, PAY ) );
+  ulong c0 = g_compile_cnt;
+  FD_TEST( serve_all( env->svc )==1UL && g_compile_cnt==c0+1UL );
+  FD_TEST( g_last==603UL && lookup_check( env->exec, c, 603UL, 1UL )==FD_VM_JITCODE_TIER_FULL );
+  FD_TEST( !lookup_check( env->exec, a, 601UL, 0UL ) && !lookup_check( env->exec, b, 602UL, 0UL ) );
+  FD_TEST( ctl->want_cnt==2U );
+
+  /* Add a hot program d alongside waiting cold programs a and b, then
+     mark all waiting programs as prewarmed.  Hot d must still compile
+     first, followed by a and b with their noted block layouts. */
+  fd_progcache_rec_t * d = rec_load( 3UL, 604UL );
+  FD_TEST( !lookup_check( env->exec, d, 604UL, PAY ) );
+  FD_TEST( fd_vm_jitcode_prewarm_waiting( ctl )==3UL );
+  FD_TEST( !fd_vm_jitcode_prewarm_waiting( ctl ) ); /* idempotent */
+
+  /* First poll checks store for NEED_NEW d (look-only), second compiles d */
+  FD_TEST( fd_vm_jitcode_svc_poll( env->svc )==1 && g_compile_cnt==c0+1UL );
+  FD_TEST( fd_vm_jitcode_svc_poll( env->svc )==1 && g_compile_cnt==c0+2UL && g_last==604UL );
+  /* Remaining two polls compile cold a and b */
+  FD_TEST( serve_all( env->svc )==2UL && g_compile_cnt==c0+4UL && !ctl->want_cnt );
+  FD_TEST( lookup_check( env->exec, a, 601UL, 1UL )==FD_VM_JITCODE_TIER_FULL );
+  FD_TEST( lookup_check( env->exec, b, 602UL, 1UL )==FD_VM_JITCODE_TIER_FULL );
+  FD_TEST( lookup_check( env->exec, d, 604UL, 1UL )==FD_VM_JITCODE_TIER_FULL );
+  FD_TEST( env->svc->code->stats.full_compiles==4UL );
+  FD_TEST( env->svc->code->stats.laid_first==2UL );
+  FD_TEST( !ctl->heat[ a->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ].settled );
+  FD_TEST(  ctl->heat[ b->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ].settled );
+  FD_TEST( !fd_vm_jitcode_prewarm_waiting( ctl ) );
+
+  /* Asking wakes compilers that had nothing to do */
+  fd_progcache_rec_t * e = rec_load( 4UL, 605UL );
+  FD_TEST( !lookup_check( env->exec, e, 605UL, 1UL ) );
+  FD_TEST( !serve_all( env->svc ) && fd_vm_jitcode_svc_idle( env->svc ) );
+  FD_TEST( fd_vm_jitcode_prewarm_waiting( ctl )==1UL && !fd_vm_jitcode_svc_idle( env->svc ) );
+  FD_TEST( serve_all( env->svc )==1UL && g_last==605UL && !ctl->want_cnt );
+
+  /* The place of one that was asked for is as good as new for the next */
+  fd_progcache_rec_t * f = rec_load( 5UL, 606UL );
+  FD_TEST( !lookup_check( env->exec, f, 606UL, 1UL ) );
+  FD_TEST( !serve_all( env->svc ) && ctl->want_cnt==1U );
+
+  rec_unload( a ); rec_unload( b ); rec_unload( c ); rec_unload( d ); rec_unload( e ); rec_unload( f );
+  env_delete( env );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1195,6 +1268,7 @@ main( int     argc,
   test_prices();
   test_runs_overwritten();
   test_run_long();
+  test_prewarm_waiting();
   test_race( race_ms*1000000L );
 
   FD_LOG_NOTICE(( "pass" ));

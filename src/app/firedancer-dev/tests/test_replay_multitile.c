@@ -1951,7 +1951,7 @@ main( int     argc,
   char const * slot_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--slot-out",       NULL, NULL      ); /* slot, milliseconds since the start of the clock, own time of the slot */
   int          prefault    = fd_env_strip_cmdline_int  ( &argc, &argv, "--prefault",       NULL, 0         ); /* all pages of the workspaces are in memory before the clock starts */
   char const * touched     = fd_env_strip_cmdline_cstr ( &argc, &argv, "--touched",        NULL, NULL      ); /* list of pages, see pages_touch */
-  int          drain       = fd_env_strip_cmdline_int  ( &argc, &argv, "--drain",          NULL, 0         ); /* behind the clock: wait until the compiler tiles have nothing left to do (fills --jit-store) */
+  int          drain       = fd_env_strip_cmdline_int  ( &argc, &argv, "--drain",          NULL, 0         ); /* behind the clock: have everything that ran compiled, whether it pays or not (fills --jit-store) */
   int          rest_ok     = fd_env_strip_cmdline_int  ( &argc, &argv, "--keep-going",     NULL, 0         ); /* a wrong receipt does not end the test with an error */
   judge->plant             = fd_env_strip_cmdline_ulong( &argc, &argv, "--plant",          NULL, ULONG_MAX );
   ulong const  lim[ 7 ]    = {
@@ -2298,11 +2298,16 @@ main( int     argc,
 
   usleep( 50000 ); /* metrics are written out in housekeeping */
 #if !IS_UPSTREAM
-  if( drain ) {
+  if( drain && strcmp( vm_mode, "interp" ) ) {
+    ulong ctl_id = fd_pod_query_ulong( topo->props, "jitctl", ULONG_MAX );
+    FD_TEST( ctl_id!=ULONG_MAX );
+    fd_vm_jitcode_ctl_t * ctl = fd_topo_obj_laddr( topo, ctl_id );
     ulong last = ULONG_MAX;
     for( ulong same=0UL; same<5UL; ) {
-      ulong now = tile_metric( "jit", FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF )+tile_metric( "jit", FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF )+layout_cnt();
-      same = now==last ? same+1UL : 0UL;
+      ulong marked  = fd_vm_jitcode_prewarm_waiting( ctl );
+      ulong pending = (ulong)__atomic_load_n( &ctl->want_cnt, __ATOMIC_ACQUIRE );
+      ulong now     = tile_metric( "jit", FD_METRICS_COUNTER_JIT_QUICK_COMPILED_OFF )+tile_metric( "jit", FD_METRICS_COUNTER_JIT_FULL_COMPILED_OFF )+layout_cnt();
+      same = ( !marked && !pending && now==last ) ? same+1UL : 0UL;
       last = now;
       sleep( 1U );
     }

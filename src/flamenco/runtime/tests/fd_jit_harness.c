@@ -133,3 +133,12 @@ fd_jit_harness_wait_idle( fd_jit_harness_t * h ) {
     nanosleep( &ts, NULL );
   }
 }
+
+void
+fd_jit_harness_prewarm_wait_idle( fd_jit_harness_t * h ) {
+  ulong marked;
+  do {
+    marked = fd_vm_jitcode_prewarm_waiting( h->ctl );
+    fd_jit_harness_wait_idle( h );
+  } while( marked );
+}

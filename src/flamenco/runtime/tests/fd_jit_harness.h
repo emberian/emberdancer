@@ -39,6 +39,11 @@ fd_jit_harness_code( fd_jit_harness_t const * h );
 void
 fd_jit_harness_wait_idle( fd_jit_harness_t * h );
 
+/* The same, after every program that ran and has no native code yet was
+   compiled, whether it pays or not */
+void
+fd_jit_harness_prewarm_wait_idle( fd_jit_harness_t * h );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_tests_fd_jit_harness_h */

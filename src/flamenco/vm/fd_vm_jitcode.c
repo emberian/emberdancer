@@ -313,6 +313,21 @@ fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
   }
 }
 
+ulong
+fd_vm_jitcode_prewarm_waiting( fd_vm_jitcode_ctl_t * ctl ) {
+  ulong high = __atomic_load_n( &ctl->want_high, __ATOMIC_ACQUIRE );
+  ulong cnt  = 0UL;
+  for( ulong i=0UL; i<high; i++ ) {
+    fd_vm_jitcode_need_t * need  = &ctl->want[ i ].need;
+    uint                   state = __atomic_load_n( &need->state, __ATOMIC_ACQUIRE );
+    /* One that is TAKEN may only be looked up in the store and go back */
+    if( state==FD_VM_JITCODE_NEED_FREE || state==FD_VM_JITCODE_NEED_FILLING ) continue;
+    cnt += !__atomic_exchange_n( &need->prewarm, 1U, __ATOMIC_ACQ_REL );
+  }
+  if( cnt ) need_changed( ctl );
+  return cnt;
+}
+
 static inline int
 spec_eligible_prog( fd_vm_jitcode_t const *       code,
                     fd_vm_jitcode_ctl_t const *   ctl,

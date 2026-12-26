@@ -617,6 +617,16 @@ fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
                        ulong                  rec_idx,
                        uint                   syscall_set );
 
+/* fd_vm_jitcode_prewarm_waiting has compilers compile every program that
+   waits for its first native code, also those that ran fewer than
+   FIRST_CU units per instruction, once they have nothing better to do.
+   Returns how many it was the first to ask for.  For replays that want
+   everything compiled before the clock starts.  Any thread may call it,
+   while others execute and compile: a place that changes hands under it
+   can at most have one more program compiled early. */
+ulong
+fd_vm_jitcode_prewarm_waiting( fd_vm_jitcode_ctl_t * ctl );
+
 /* fd_vm_jitcode_peek returns where the native code of rec's program
    begins, or NULL if it has none.  It needs no bracket, so the code may
    be gone or replaced at any time: the address is only good to be

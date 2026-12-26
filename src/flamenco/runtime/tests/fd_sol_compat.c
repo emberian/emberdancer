@@ -2,6 +2,7 @@
 #include "fd_solfuzz_private.h"
 #include "fd_sol_compat.h"
 #include "fd_jit_harness.h"
+#include "../../vm/fd_vm_trjitt.h"
 #include "../fd_exec_call.h"
 #include "../fd_exec_conveyor.h"
 #include "../fd_exec_wave.h"
@@ -398,6 +399,9 @@ sol_compat_token_fastpath_verified_v1( void ) {
 
 void
 sol_compat_jit_wait_idle_v1( void ) {
-  if( runner && runner->jit ) fd_jit_harness_wait_idle( runner->jit );
+  if( runner && runner->jit ) {
+    fd_vm_trjitt_flush(); /* units this thread has not reported yet */
+    fd_jit_harness_prewarm_wait_idle( runner->jit );
+  }
   fd_exec_call_wait_idle();
 }
