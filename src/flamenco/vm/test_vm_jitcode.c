@@ -28,6 +28,7 @@ static fd_progcache_join_t g_pc[1];
 static uchar *             g_data;
 static ulong               g_compile_cnt;
 static uint                g_run_cnt;    /* blocks of the last run a profile was given */
+static uint                g_run_long;   /* runs of 500 blocks that profiles were given */
 static ulong               g_order_cnt;  /* order the last compile was given */
 static uint                g_order[ 8 ];
 static int                 g_reject;     /* compiler refuses everything */
@@ -92,7 +93,8 @@ fake_profile_program( void * _p, uchar const * text, ulong text_sz, uint sbpf_ve
 static int
 fake_profile_add_run( void * _p, uint kind, uint const * start, uint cnt ) {
   fake_profile_t * p = _p;
-  g_run_cnt = cnt;
+  g_run_cnt   = cnt;
+  g_run_long += cnt==500U;
   if( cnt>8U ) for( uint i=0U; i<cnt; i++ ) FD_TEST( start[ i ]==7U*i ); /* test_run_long */
   FD_TEST( p->text0 ); /* without its program the blocks a run falls into are missing */
   if( g_race_on ) FD_TEST( (ulong)start[ 0 ]==p->text0 );
@@ -693,7 +695,8 @@ test_layout( void ) {
 
   /* A program that waits long: only so many calls are noted */
   rec = rec_load( 5UL, 76UL );
-  FD_TEST( call_noted( env, rec, 3UL*FD_VM_JITCODE_WANT_RUNS, 1UL, 1U )==FD_VM_JITCODE_WANT_RUNS && g_compile_cnt==c0+1UL );
+  FD_TEST( PAY-1UL>FD_VM_JITCODE_WANT_RUNS );
+  FD_TEST( call_noted( env, rec, PAY-1UL, 1UL, 1U )==FD_VM_JITCODE_WANT_RUNS && g_compile_cnt==c0+1UL );
   rec_unload( rec );
 
   /* Too few: compiled again when it has run enough to pay for it and
@@ -839,6 +842,34 @@ test_bimodal_layout( void ) {
     if( k ) fd_vm_jitcode_store_close( store );
   }
   FD_TEST( !unlink( path ) && !rmdir( dir ) );
+}
+
+/* A large program is interpreted for many calls before it has paid for
+   its first compile, small ones at first and then those it does its work
+   in.  The layout is made from both kinds, and knows how heavy they get. */
+static void
+test_late_compile_heavy_calls( void ) {
+  ulong const small = 80UL, large = 80UL, small_cu = 500UL, large_cu = 25600UL;
+  env_t env[1]; env_new_with( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, NULL, &g_profiler );
+  fd_progcache_rec_t * rec = rec_load( 0UL, 800UL );
+  ulong c0 = g_compile_cnt;
+  FD_TEST( call_blocks( env, rec, 1UL, small_cu, 1U, 4U, 0 )==1UL );
+  /* As large as makes the last call the one that pays */
+  env->svc->ctl->want[ 0 ].need.text_cnt = (uint)( ( small*small_cu+large*large_cu )/FD_VM_JITCODE_FIRST_CU-FD_VM_JITCODE_COST( 0UL ) );
+
+  FD_TEST( call_blocks( env, rec, small-1UL, small_cu, 1U,   4U, 1 )==small-1UL );
+  FD_TEST( call_blocks( env, rec, large-1UL, large_cu, 1U, 500U, 1 )==large-1UL && g_compile_cnt==c0 );
+  g_run_long = 0U;
+  FD_TEST( call_blocks( env, rec, 1UL,       large_cu, 1U, 500U, 1 )==1UL       && g_compile_cnt==c0+1UL );
+  FD_TEST( g_run_long==large && g_run_cnt==4U ); /* the newest first, down to the very first one */
+  FD_TEST( env->svc->code->stats.laid_first==1UL && !env->svc->code->stats.runs_lost );
+
+  /* Settled, and more calls like these do not have it compiled again */
+  fd_vm_jitcode_heat_t const * h = &env->svc->ctl->heat[ rec->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ];
+  FD_TEST( h->settled && h->heavy==FD_VM_JITCODE_HEAVY_GAIN*large_cu );
+  FD_TEST( !call_blocks( env, rec, 1000UL, large_cu, 1U, 500U, 1 ) && g_compile_cnt==c0+1UL && !h->relaid );
+  rec_unload( rec );
+  env_delete( env );
 }
 
 /* What a program must have run before it is compiled, and which of a
@@ -1022,6 +1053,7 @@ main( int     argc,
   test_preload();
   test_layout();
   test_bimodal_layout();
+  test_late_compile_heavy_calls();
   test_prices();
   test_runs_overwritten();
   test_run_long();

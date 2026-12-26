@@ -101,7 +101,13 @@
 #define FD_VM_JITCODE_RAN_BATCH   (65536UL) /* units accumulated locally before touching shared heat */
 #define FD_VM_JITCODE_RAN_CNT     (64UL)    /* power of 2, <= 64 (tracked in ran_dirty)             */
 
-#define FD_VM_JITCODE_WANT_RUNS       (64U) /* calls of a waiting program whose blocks are noted */
+/* Calls of a waiting program whose blocks are noted.  Most programs are
+   compiled within 64 calls, but one that is large, or starts with small
+   calls, waits for hundreds (GcKJeQNP..: 239), and the later ones may be
+   those it does its work in.  All of them count: a layout from only the
+   64 with the most units touches more code lines than one from the first
+   64, as it knows less about what most calls do (44 mainnet programs). */
+#define FD_VM_JITCODE_WANT_RUNS       (256U)
 #define FD_VM_JITCODE_LAYOUT_RUNS_MIN (16U) /* a layout by this many calls is kept */
 #define FD_VM_JITCODE_LAYOUT_RUNS     (32U) /* calls sampled for a second compile  */
 #define FD_VM_JITCODE_SAMPLE_DEFAULT  (16U)
