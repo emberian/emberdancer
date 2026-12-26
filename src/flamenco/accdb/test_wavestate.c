@@ -1815,6 +1815,35 @@ names_check( env_t *             e,
   }
 }
 
+/* A version whose fork was rooted, and is gone since, is found by the
+   generation of the root alone.  WaveState does not have it. */
+static void
+test_name_rooted( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_pubkey_t key;
+  uchar owner[ 32 ];
+  make_key( key.uc, 810UL );
+  make_key( owner,  811UL );
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, f1, key.uc, 5UL, owner, NULL, 0UL, 0 );
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_accdb_fork_id_t f3 = fd_accdb_attach_child( db, f2 );
+  fd_accdb_advance_root( db, f1 );
+  fd_accdb_advance_root( db, f2 );
+  int busy = 0;
+  for( ulong i=0UL; i<8UL; i++ ) fd_accdb_background( db, &busy );
+  /* Nobody descends from f1 any more once its slot is used again */
+  for( ulong i=0UL; fd_accdb_attach_child( db, f3 ).val!=f1.val; i++ ) FD_TEST( i<64UL );
+  fd_wavestate_follow( db, f3, f2 );
+  ulong name;
+  uchar own;
+  fd_accdb_names( db, f3, 1UL, &key, &name, &own );
+  FD_TEST( name!=FD_ACCDB_NAME_NONE && !own );
+  env_fini( &e );
+}
+
 /* A fill from the active fork keeps the index name only until
    WaveState commits a new version. */
 static void
@@ -2092,6 +2121,7 @@ main( int argc, char ** argv ) {
   test_guard_stamps();
   test_guard_stamps_race();
   test_origin_name();
+  test_name_rooted();
   test_names_stay();
   test_names_wait_for_commit();
   test_dirty_chunks_unseen_commit();

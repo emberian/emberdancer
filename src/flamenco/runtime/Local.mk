@@ -113,6 +113,8 @@ $(call make-unit-test,test_exec_conveyor,test_exec_conveyor,fd_flamenco_test fd_
 $(call run-unit-test,test_exec_conveyor)
 $(call make-unit-test,test_exec_fission,test_exec_fission,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_fission)
+$(call make-unit-test,test_exec_fission_tile,test_exec_fission_tile,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_exec_fission_tile)
 $(call make-unit-test,test_exec_call,test_exec_call,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_call)
 $(call make-unit-test,test_exec_early,test_exec_early,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)

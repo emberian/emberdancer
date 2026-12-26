@@ -1409,6 +1409,80 @@ test_chunk_merge( int mode ) {
   free( env->ws_mem );
 }
 
+/* A version 1 transaction names up to MAX_TX_ACCOUNT_LOCKS accounts, more
+   than WaveState stages in one batch.  The one it stores to, and one that
+   the transaction before it changes, are behind the first batch. */
+static void
+test_many_accounts( int mode ) {
+  static data_op_t const ops[ 2 ][ OP_MAX ] = {
+    { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+    { { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2, .read_off=128UL, .read_sz=8UL } }
+  };
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  ulong const cnts[] = { 64UL, 65UL, MAX_TX_ACCOUNT_LOCKS };
+  for( ulong c=0UL; c<sizeof(cnts)/sizeof(ulong); c++ ) {
+    ulong cnt = cnts[ c ];
+    env->slab_sz = SLAB_SZ;
+    chunk_begin( env, mode, ops, 2UL );
+    env->bank->f.features.enable_tx_v1 = env->bank->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+    env->ref ->f.features.enable_tx_v1 = env->ref ->f.features.increase_tx_v1_account_lock_limit_96 = 0UL;
+
+    /* Payer, who is paid, others that do not exist, POOL, the program */
+    fd_txn_p_t * txn = &g_txn[ 1 ];
+    uchar bh[ 32 ];
+    memcpy( bh, g_txn[ 0 ].payload+TXN( &g_txn[ 0 ] )->recent_blockhash_off, 32UL );
+    memset( txn, 0, sizeof(fd_txn_p_t) );
+    uchar * p = txn->payload;
+    ulong   i = 0UL;
+    p[ i++ ] = (uchar)( 0x80U|FD_TXN_V1 );
+    p[ i++ ] = 1U; /* signatures */
+    p[ i++ ] = 0U;
+    p[ i++ ] = 1U; /* read-only: the program */
+    FD_STORE( uint, p+i, 15U );       i +=  4UL; /* fee, compute unit limit, loaded data limit */
+    memcpy( p+i, bh, 32UL );          i += 32UL;
+    p[ i++ ] = 1U; /* instructions */
+    p[ i++ ] = (uchar)cnt;
+    for( ulong j=0UL; j<cnt; j++ ) {
+      fd_pubkey_t k = j==cnt-1UL ? fd_solana_system_program_id : key_of( j==0UL ? 1UL : j==1UL ? ACCTS+1UL : j==cnt-2UL ? POOL : 300UL+j );
+      memcpy( p+i, k.uc, 32UL );      i += 32UL;
+    }
+    FD_STORE( ulong, p+i, 0UL );      i +=  8UL;
+    FD_STORE( uint,  p+i, 10000U );   i +=  4UL;
+    FD_STORE( uint,  p+i, 1U<<20 );   i +=  4UL;
+    fd_system_program_instruction_t instr = { .discriminant = FD_SYSTEM_PROGRAM_INSTR_TRANSFER, .inner.transfer = 1000001UL };
+    uchar data[ 16 ];
+    ulong data_sz = 0UL;
+    FD_TEST( !fd_system_program_instruction_encode( &instr, data, sizeof(data), &data_sz ) );
+    p[ i++ ] = (uchar)( cnt-1UL );
+    p[ i++ ] = 2U;
+    FD_STORE( ushort, p+i, (ushort)data_sz ); i += 2UL;
+    p[ i++ ] = 0U;
+    p[ i++ ] = 1U;
+    memcpy( p+i, data, data_sz );     i += data_sz+64UL; /* nobody looks at the signature */
+    txn->payload_sz = (ushort)i;
+    FD_TEST( fd_txn_parse( p, i, TXN( txn ), NULL )>0UL );
+
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, txn,          1 );
+    while( poll( H ) ) {}
+    early_block_t * b = &g_early[ mode ]->block[ ( g_early[ mode ]->open&255UL )-1UL ];
+    FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+    ulong merged = T->metrics.merged_taken;
+    turn( T, env->bank, 0UL );
+    int took = turn( T, env->bank, 1UL );
+    FD_TEST( !g_out.err.txn_err && g_out.accounts.cnt==cnt && balance( env->bank, ACCTS+1UL )==1000001UL );
+    /* The rest is not staged: that POOL changed has the last one run again */
+    int merges = cnt-2UL<64UL;
+    if( FD_UNLIKELY( T->metrics.merged_taken-merged!=(ulong)merges ) ) FD_LOG_ERR(( "mode %d: %lu accounts: expected merge %d", mode, cnt, merges ));
+    FD_TEST( took==( merges && mode!=FD_EXEC_EARLY_VERIFY ) );
+    chunk_end( env, mode, 2UL );
+  }
+  free( env->ws_mem );
+}
+
 /* Random stores to random places, some of what was there */
 static void
 test_chunk_random( fd_rng_t * rng,
@@ -2043,6 +2117,7 @@ test_block_reuse( void ) {
       ov_publish( b, 0UL, i, &r.out, 0 );
       FD_TEST( b->tag[ row ][ (i%TAG_SPAN)/64UL ] && b->ov[ ov_idx_of( &r.key ) ][ 0 ].seq );
     }
+    set_insert( b->suspect, n );
     if( n==1UL ) {
       block_reset_guesses( b );
       FD_TEST( b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]==1UL );
@@ -2050,6 +2125,7 @@ test_block_reuse( void ) {
     }
     fd_exec_early_close( early, 7UL );
     FD_TEST( block_new( early, 7UL )==b );
+    FD_TEST( !b->suspect[ 0 ] );
     for( ulong i=0UL; i<TAG_CNT; i++ ) for( ulong j=0UL; j<TAG_WORD; j++ )
       FD_TEST( !b->tag[ i ][ j ] && !b->wr_tag[ i ][ j ] );
     for( ulong i=0UL; i<OV_DIR_CNT; i++ ) for( ulong j=0UL; j<OV_SLOTS_PER; j++ )
@@ -2383,9 +2459,25 @@ main( int     argc,
   for( int mode=0; mode<3; mode++ ) {
     void * mem = mmap( NULL, fd_exec_early_footprint( 2UL ), PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0 );
     FD_TEST( mem!=MAP_FAILED && !fd_exec_early_join( mem ) );
+    /* Whatever the memory held, a first block starts with empty tables */
+    for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
+      early_block_t * b = &((fd_exec_early_t *)mem)->block[ i ];
+      memset( b->suspect, 0xa5, sizeof(b->suspect) );
+      memset( b->tag,     0xa5, sizeof(b->tag)     );
+      memset( b->wr_tag,  0xa5, sizeof(b->wr_tag)  );
+      memset( b->ov,      0xa5, sizeof(b->ov)      );
+    }
     FD_TEST( (g_early[ mode ] = fd_exec_early_join( fd_exec_early_new( mem, 2UL, mode ) )) );
     for( ulong t=0UL; t<2UL; t++ ) FD_TEST( (g_tile[ mode ][ t ] = fd_exec_early_tile_new( g_early[ mode ], t )) );
     FD_TEST( !fd_exec_early_tile_new( g_early[ mode ], 2UL ) );
+    for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
+      early_block_t * b = block_new( g_early[ mode ], 100UL+i );
+      FD_TEST( b );
+      for( ulong j=0UL; j<TAG_WORD; j++ ) FD_TEST( !b->suspect[ j ] );
+      for( ulong k=0UL; k<TAG_CNT; k++ ) for( ulong j=0UL; j<TAG_WORD; j++ ) FD_TEST( !b->tag[ k ][ j ] && !b->wr_tag[ k ][ j ] );
+      for( ulong k=0UL; k<OV_DIR_CNT; k++ ) for( ulong j=0UL; j<OV_SLOTS_PER; j++ ) FD_TEST( !b->ov[ k ][ j ].seq );
+    }
+    for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) fd_exec_early_close( g_early[ mode ], 100UL+i );
   }
 
   test_turns();
@@ -2414,6 +2506,8 @@ main( int     argc,
   test_sparse_runs();
   test_chunk_merge( FD_EXEC_EARLY_ON     );
   test_chunk_merge( FD_EXEC_EARLY_VERIFY );
+  test_many_accounts( FD_EXEC_EARLY_ON     );
+  test_many_accounts( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_chunk_random( rng, mode );
   test_far();
   test_pull();
