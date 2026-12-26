@@ -3024,6 +3024,10 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
              call returns 1
      kind 2: the address is written over account data that was read
              before, and its first bit decides
+     kind 3: the address would go into the read-only data.  Seeds that
+             give none are sampled: nothing is written, but the code has
+             noted those words.  With seeds that give one the system call
+             fails, and the words are looked at when it gives up.
 
    A program that does not find r0 and r1 as they have to be ends at once,
    and with success. */
@@ -3038,7 +3042,7 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_vm_t     _ref[ 1 ]; fd_vm_t     * ref = fd_vm_join( fd_vm_new( _ref ) );
   ulong all_bad = 0UL;
 
-  for( ulong kind=0UL; kind<3UL; kind++ ) {
+  for( ulong kind=0UL; kind<4UL; kind++ ) {
     ulong const pool_off = 96UL + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE + 96UL;
     ulong prog[ 64 ];
     ulong n = 0UL;
@@ -3071,10 +3075,11 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
     PI( FD_SBPF_OP_MOV64_IMM, 2, 0,   0, 1 );
     PI( FD_SBPF_OP_MOV64_REG, 3, 10,  0, 0 );
     PI( FD_SBPF_OP_ADD64_IMM, 3, 0,   0, -64 );
-    PI( FD_SBPF_OP_MOV64_REG, 4, kind==2UL ? 9 : 10, 0, 0 );
-    PI( FD_SBPF_OP_ADD64_IMM, 4, 0,   0, kind==2UL ? 0 : -128 );
+    if( kind==3UL ) PI( FD_SBPF_OP_MOV64_IMM, 4, 0, 0, 16 );
+    else            PI( FD_SBPF_OP_MOV64_REG, 4, kind==2UL ? 9 : 10, 0, 0 );
+    PI( FD_SBPF_OP_ADD64_IMM, 4, 0,   0, kind<2UL ? -128 : 0 );
     PI( FD_SBPF_OP_CALL_IMM,  0, 0,   0, 0x9377323cU );                                  /* sol_create_program_address */
-    if( kind<2UL ) PI( FD_SBPF_OP_MOV64_REG, 5, 0, 0, 0 );
+    if( kind!=2UL ) PI( FD_SBPF_OP_MOV64_REG, 5, 0, 0, 0 );
     else {
       PI( FD_SBPF_OP_LDXB,      5, 9,   0, 0 );
       PI( FD_SBPF_OP_AND64_IMM, 5, 0,   0, 1 );
@@ -3110,6 +3115,10 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
                              (uchar const *)prog, n * 8UL, prog, n, 0UL, n * 8UL,
                              0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
         e2 = fd_vm_exec_notrace_interp( ref );
+        if( kind==3UL ) {
+          if( ( e2==FD_VM_SUCCESS )==!other ) break;
+          continue;
+        }
         FD_TEST( ( e2==FD_VM_SUCCESS )==!flag );
         if( flag ) break;
         /* What was read before plus 1 or 2 is at 8 on the one path and at 16 on the other */

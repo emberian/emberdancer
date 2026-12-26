@@ -5284,8 +5284,20 @@ trjitt_jitspec_kind_undo( fd_vm_jitspec_t const * spec,
          the heap too.  Both were zero, and trjitt_jitspec_kind_clean,
          which is next, zeroes all that was written there. */
       ulong region = va >> 32;
-      ulong cap    = region == FD_VM_STACK_REGION ? inv->ctx.stack_len : region == FD_VM_HEAP_REGION ? inv->ctx.heap_len : 0UL;
-      if( FD_UNLIKELY( (va & FD_VM_OFFSET_MASK) + 8UL > cap ) ) return 0;
+      if( region == FD_VM_STACK_REGION || region == FD_VM_HEAP_REGION ) {
+        ulong cap = region == FD_VM_STACK_REGION ? inv->ctx.stack_len : inv->ctx.heap_len;
+        if( FD_UNLIKELY( (va & FD_VM_OFFSET_MASK) + 8UL > cap ) ) return 0;
+        continue;
+      }
+      /* Before a system call that may write, the code notes the words
+         that it names, wherever they are: also in the read-only data,
+         where the call then writes nothing or is refused.  Such a word
+         is still what was noted.  The proved program that takes a
+         journal back loads it, finds it the same and goes on; so does
+         this. */
+      ulong ro = va - inv->ctx.rodata_vaddr;
+      if( FD_UNLIKELY( va < inv->ctx.rodata_vaddr || ro > inv->ctx.rodata_len || inv->ctx.rodata_len - ro < 8UL ||
+                       memcmp( inv->ctx.rodata_ptr + ro, jnl + at + 8UL, 8UL ) ) ) return 0;
       continue;
     }
     ulong rel = va - FD_VM_MEM_MAP_INPUT_REGION_START;
