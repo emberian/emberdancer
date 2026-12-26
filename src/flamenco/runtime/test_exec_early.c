@@ -42,11 +42,19 @@ static fd_txn_p_t             g_txn[ TXNS ];
    transaction reads read_sz bytes at read_off and says so, and stores
    that many bytes at off: byte more than the last one it read, or, with
    same, what data_reset left there.  It says where it stores, or with
-   own only that it does. */
+   own only that it does.  With touch it stores no bytes, as a store of
+   length 0 that a program has the host make for it
+   (fd_vm_find_input_mem_region): the data becomes the transaction's
+   own, and no chunk of it is marked.  With resize the account gets that
+   length, which has to be shorter, and with assign an owner of these
+   bytes. */
 struct data_op {
   ulong acct; ulong off; ulong ask; long delta; int put; uchar byte; int peek;
   ulong store; ulong read_off; ulong read_sz; int same; int own;
   int   no_rest; /* only asks, and does not read the rest */
+  int   touch;
+  ulong resize;
+  uchar assign;
 };
 typedef struct data_op data_op_t;
 #define OP_MAX (4UL)
@@ -99,6 +107,23 @@ exec_txn( fd_runtime_t *      runtime,
       txn_out->accounts.touched[ i ] = 1;
       fd_accdb_acc_own( acc );
       acc->data[ op->off ] = op->byte;
+      continue;
+    }
+    if( op->resize ) {
+      FD_TEST( op->resize<acc->data_len );
+      fd_exec_payer_data_read_all( acc ); /* as fd_borrowed_account_set_data_length */
+      txn_out->accounts.touched[ i ] = 1;
+      acc->data_len = op->resize;
+      continue;
+    }
+    if( op->assign ) {
+      txn_out->accounts.touched[ i ] = 1;
+      memset( acc->owner, op->assign, 32UL );
+      continue;
+    }
+    if( op->touch ) {
+      txn_out->accounts.touched[ i ] = 1;
+      fd_accdb_acc_own_range( acc, op->off, 0UL );
       continue;
     }
     if( op->store ) {
@@ -1423,6 +1448,258 @@ test_chunk_merge( int mode ) {
   FD_TEST( T->metrics.merged_taken==merged+1UL );
   chunk_end( env, mode, 2UL );
   free( env->ws_mem );
+}
+
+/* Lamports are sent to an account with data.  Its balance is in the
+   result as a number, so the result holds only while nobody else changes
+   that balance, and of its data only what the run stored may be put into
+   an account that others wrote to since.  In each case transaction 0 has
+   its turn after transaction 1 ran, and to[ i ] gets the lamports of
+   transaction i. */
+static void
+test_lamports_and_data( int mode ) {
+  static struct { char const * name; int takes; ulong to[ 2 ]; data_op_t ops[ 2 ][ OP_MAX ]; } const c[] = {
+    { "its data was not looked at", 1, { ACCTS, POOL },
+      { { { .acct=POOL, .off=64UL, .store=8UL, .byte=0xA1 } },
+        { { 0 } } } },
+    { "made its own, and nothing stored", 1, { ACCTS, SLAB },
+      { { { .acct=SLAB, .off=64UL, .store=8UL, .byte=0xA1 } },
+        { { .acct=SLAB, .off=640UL, .touch=1 } } } },
+    { "made its own, nothing stored, another chunk read", 1, { ACCTS, SLAB },
+      { { { .acct=SLAB, .off=64UL, .store=8UL, .byte=0xA1 } },
+        { { .acct=SLAB, .off=640UL, .touch=1 }, { .acct=POOL, .off=192UL, .store=1UL, .byte=0xB2, .read_off=0UL, .read_sz=1UL } } } },
+    { "made its own, nothing stored, that chunk read", 0, { ACCTS, SLAB },
+      { { { .acct=SLAB, .off=64UL, .store=8UL, .byte=0xA1 } },
+        { { .acct=SLAB, .off=640UL, .touch=1 }, { .acct=SLAB, .off=320UL, .store=1UL, .byte=0xB2, .read_off=70UL, .read_sz=1UL } } } },
+    { "a word of it moved", 1, { ACCTS, POOL },
+      { { { .acct=POOL, .off=COUNTER_A, .delta=3L } },
+        { { .acct=POOL, .off=COUNTER_A, .ask=5UL, .delta=1L } } } },
+    { "its balance changed under a word that moved", 0, { POOL, ACCTS+1UL },
+      { { { 0 } },
+        { { .acct=POOL, .off=COUNTER_A, .ask=5UL, .delta=1L } } } },
+    { "its balance changed under a store", 0, { SLAB, ACCTS+1UL },
+      { { { 0 } },
+        { { .acct=SLAB, .off=320UL, .store=1UL, .byte=0xB2 } } } },
+    { "two send it lamports", 0, { POOL, POOL },
+      { { { 0 } },
+        { { 0 } } } },
+  };
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  for( ulong k=0UL; k<sizeof(c)/sizeof(c[ 0 ]); k++ ) {
+    env->slab_sz = 1000UL; /* chunks of 16 bytes, the smallest that a program's stores are noted by */
+    chunk_begin( env, mode, c[ k ].ops, 2UL );
+    fd_hash_t const * bh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
+    for( ulong i=0UL; i<2UL; i++ ) {
+      ulong more[ 3 ], more_cnt = 0UL;
+      for( ulong a=MINT; a<=SLAB; a++ ) if( a!=c[ k ].to[ i ] ) more[ more_cnt++ ] = a;
+      transfer_more( &g_txn[ i ], bh, i, c[ k ].to[ i ], 1000000UL+i, 0, more, more_cnt );
+    }
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    while( poll( H ) ) {}
+    early_block_t * b = &g_early[ mode ]->block[ ( g_early[ mode ]->open&255UL )-1UL ];
+    FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+    ulong moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+    ulong stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ];
+    turn( T, env->bank, 0UL );
+    int took = turn( T, env->bank, 1UL );
+    moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-moved;
+    stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ]-stale;
+    if( FD_UNLIKELY( moved!=(ulong)c[ k ].takes || stale!=(ulong)!c[ k ].takes ) ) FD_LOG_ERR(( "mode %d: %s: expected takes %d", mode, c[ k ].name, c[ k ].takes ));
+    FD_TEST( took==( c[ k ].takes && mode!=FD_EXEC_EARLY_VERIFY ) );
+
+    /* As chunk_end, with the name of the case and the balance of SLAB */
+    fd_accdb_t * accdb = g_mini->runtime->accdb;
+    fd_wavestate_settle( accdb, env->bank->accdb_fork_id );
+    fd_wavestate_attach( accdb, NULL );
+    for( ulong i=0UL; i<2UL; i++ ) turn( NULL, env->ref, i );
+    fd_pubkey_t key = key_of( SLAB );
+    static uchar x[ 1000 ];
+    fd_acc_t ro = fd_accdb_read_one( accdb, env->bank->accdb_fork_id, key.uc );
+    ulong    lamports = ro.lamports;
+    FD_TEST( ro.data_len==sizeof(x) );
+    memcpy( x, ro.data, sizeof(x) );
+    fd_accdb_unread_one( accdb, &ro );
+    ro = fd_accdb_read_one( accdb, env->ref->accdb_fork_id, key.uc );
+    int same = ro.lamports==lamports && ro.data_len==sizeof(x) && !memcmp( x, ro.data, sizeof(x) );
+    ulong at = 0UL; while( at<sizeof(x) && same==0 && x[ at ]==ro.data[ at ] ) at++;
+    fd_accdb_unread_one( accdb, &ro );
+    if( FD_UNLIKELY( !same ) ) FD_LOG_ERR(( "mode %d: %s: the account is not what the runtime alone leaves (first other byte %lu of %lu, balance %lu)", mode, c[ k ].name, at, sizeof(x), lamports ));
+    same_state( env->bank, env->ref );
+    data_same( env->bank, env->ref, MINT, 0UL );
+    data_same( env->bank, env->ref, POOL, 0UL );
+    fd_exec_early_close( g_early[ mode ], env->bank->idx );
+    g_op_on = 0;
+  }
+  free( env->ws_mem );
+}
+
+/* An account is of another owner or length at the turn, or is there and
+   was not, and the run did not look at its data.  Its result does not
+   hold: the owner is in what it stores, the length in what the
+   transaction costs, and a fee payer without lamports pays no fee. */
+#define NOBODY (60UL)
+static void
+test_header( int mode ) {
+  static struct { char const * name; ulong from1; ulong to0; data_op_t ops[ 2 ][ OP_MAX ]; } const c[] = {
+    { "another owner", 1UL, ACCTS,
+      { { { .acct=POOL, .assign=9 } },
+        { { .acct=POOL, .off=192UL, .store=1UL, .byte=0xB2 } } } },
+    { "shorter", 1UL, ACCTS,
+      { { { .acct=POOL, .resize=300UL } },
+        { { 0 } } } },
+    { "shorter, and it stores elsewhere", 1UL, ACCTS,
+      { { { .acct=SLAB, .resize=999UL } },
+        { { .acct=SLAB, .off=320UL, .store=1UL, .byte=0xB2 } } } },
+    { "a fee payer that was not there", NOBODY, NOBODY,
+      { { { 0 } },
+        { { 0 } } } },
+  };
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  for( ulong k=0UL; k<sizeof(c)/sizeof(c[ 0 ]); k++ ) {
+    env->slab_sz = 1000UL;
+    chunk_begin( env, mode, c[ k ].ops, 2UL );
+    fd_hash_t const * bh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
+    ulong const more[ 3 ] = { MINT, POOL, SLAB };
+    if( c[ k ].from1==NOBODY ) { /* such a transaction is in the block, and does nothing */
+      env->bank->f.features.relax_fee_payer_constraint = 0UL;
+      env->ref ->f.features.relax_fee_payer_constraint = 0UL;
+    }
+    transfer_more( &g_txn[ 0 ], bh, 0UL,           c[ k ].to0, 5000000UL, 0, more, 3UL );
+    transfer_more( &g_txn[ 1 ], bh, c[ k ].from1, ACCTS+1UL,  1000001UL, 0, more, 3UL );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    while( poll( H ) ) {}
+    early_block_t * b = &g_early[ mode ]->block[ ( g_early[ mode ]->open&255UL )-1UL ];
+    int   kept  = ENT_ST( b->ent[ 1 ].state )==ENT_DONE;
+    ulong taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]+T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+    FD_TEST( kept );
+    turn( T, env->bank, 0UL );
+    int took = turn( T, env->bank, 1UL );
+    taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]+T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-taken;
+    if( FD_UNLIKELY( took || taken ) ) FD_LOG_ERR(( "mode %d: %s: the early result was taken", mode, c[ k ].name ));
+
+    fd_accdb_t * accdb = g_mini->runtime->accdb;
+    fd_wavestate_settle( accdb, env->bank->accdb_fork_id );
+    fd_wavestate_attach( accdb, NULL );
+    for( ulong i=0UL; i<2UL; i++ ) turn( NULL, env->ref, i );
+    same_state( env->bank, env->ref );
+    FD_TEST( balance( env->bank, NOBODY )==balance( env->ref, NOBODY ) );
+    data_same( env->bank, env->ref, MINT, 0UL );
+    data_same( env->bank, env->ref, POOL, 0UL );
+    fd_pubkey_t  key = key_of( SLAB );
+    static uchar x_data[ 1000 ];
+    fd_acc_t     x = fd_accdb_read_one( accdb, env->bank->accdb_fork_id, key.uc );
+    FD_TEST( x.data_len<=sizeof(x_data) );
+    memcpy( x_data, x.data, x.data_len );
+    fd_accdb_unread_one( accdb, &x ); /* one at a time */
+    fd_acc_t     y = fd_accdb_read_one( accdb, env->ref->accdb_fork_id, key.uc );
+    int same = x.lamports==y.lamports && x.data_len==y.data_len && !memcmp( x.owner, y.owner, 32UL ) && !memcmp( x_data, y.data, y.data_len );
+    fd_accdb_unread_one( accdb, &y );
+    if( FD_UNLIKELY( !same ) ) FD_LOG_ERR(( "mode %d: %s: the account is not what the runtime alone leaves", mode, c[ k ].name ));
+    fd_exec_early_close( g_early[ mode ], env->bank->idx );
+    g_op_on = 0;
+  }
+  free( env->ws_mem );
+}
+
+/* Random transfers to accounts with and without data, between fee
+   payers too, with random stores, questions and changes of words in the
+   same accounts */
+static void
+test_lamports_random( fd_rng_t * rng,
+                      int        mode ) {
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  env->slab_sz = 1000UL;
+  ulong moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ], stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ], n = 0UL;
+  for( ulong rep=0UL; rep<200UL; rep++ ) {
+    static data_op_t ops[ TXNS ][ OP_MAX ];
+    memset( ops, 0, sizeof(ops) );
+    ulong cnt = 24UL;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      for( ulong o=0UL; o<2UL; o++ ) {
+        data_op_t * op = &ops[ i ][ o ];
+        uint        k  = fd_rng_uint_roll( rng, 4U );
+        if( !k ) continue;
+        op->acct = k==1U ? MINT : k==2U ? POOL : SLAB;
+        ulong sz = k==1U ? 82UL : k==2U ? 301UL : env->slab_sz;
+        uint  what = fd_rng_uint_roll( rng, 8U );
+        if( what<3U ) { /* a word */
+          op->off     = k==1U ? SUPPLY : k==2U ? ( fd_rng_uint_roll( rng, 2U ) ? COUNTER_A : COUNTER_B ) : 8UL*fd_rng_ulong_roll( rng, 100UL );
+          op->ask     = fd_rng_uint_roll( rng, 2U ) ? 0UL : fd_rng_ulong_roll( rng, 20UL );
+          op->delta   = fd_rng_uint_roll( rng, 3U ) ? (long)fd_rng_ulong_roll( rng, 7UL )-3L : 0L;
+          op->no_rest = !fd_rng_uint_roll( rng, 3U );
+          op->peek    = !fd_rng_uint_roll( rng, 8U );
+          if( k==3U ) op->ask = 0UL, op->delta = op->delta<0L ? 0L : op->delta; /* random bytes: only up */
+        } else if( what==3U ) {
+          op->off   = fd_rng_ulong_roll( rng, sz );
+          op->touch = 1;
+        } else {
+          op->off   = fd_rng_ulong_roll( rng, sz );
+          op->store = 1UL+fd_rng_ulong_roll( rng, fd_ulong_min( sz-op->off, 12UL ) );
+          op->byte  = fd_rng_uchar( rng );
+          op->same  = !fd_rng_uint_roll( rng, 3U );
+          op->own   = !fd_rng_uint_roll( rng, 12U );
+          if( fd_rng_uint_roll( rng, 2U ) ) {
+            op->read_off = fd_rng_ulong_roll( rng, sz );
+            op->read_sz  = 1UL+fd_rng_ulong_roll( rng, fd_ulong_min( sz-op->read_off, 12UL ) );
+          }
+        }
+      }
+    }
+    chunk_begin( env, mode, (data_op_t const (*)[ OP_MAX ])ops, cnt );
+    fd_hash_t const * bh = fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( env->bank ), env->bank->blockhash_queues_fork_id );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      uint  r  = fd_rng_uint_roll( rng, 8U );
+      ulong to = r<3U ? ACCTS+i%ACCTS : r==3U ? ( i+1UL+fd_rng_ulong_roll( rng, ACCTS-1UL ) )%ACCTS : r==4U ? MINT : r==5U ? POOL : SLAB;
+      ulong more[ 3 ], more_cnt = 0UL;
+      for( ulong a=MINT; a<=SLAB; a++ ) if( a!=to ) more[ more_cnt++ ] = a;
+      transfer_more( &g_txn[ i ], bh, i%ACCTS, to, 1000000UL+i, 0, more, more_cnt );
+    }
+    ulong published = 0UL;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      while( published<cnt && ( published<=i || fd_rng_uint_roll( rng, 4U ) ) ) {
+        fd_exec_early_publish( g_early[ mode ], env->bank->idx, published, &g_txn[ published ], fd_rng_uint_roll( rng, 3U ) ? 1 : -1 );
+        published++;
+      }
+      for( ulong k=fd_rng_ulong_roll( rng, 5UL ); k; k-- ) poll( H );
+      turn( T, env->bank, i );
+      n++;
+    }
+    fd_accdb_t * accdb = g_mini->runtime->accdb;
+    fd_wavestate_settle( accdb, env->bank->accdb_fork_id );
+    fd_wavestate_attach( accdb, NULL );
+    for( ulong i=0UL; i<cnt; i++ ) turn( NULL, env->ref, i );
+    same_state( env->bank, env->ref );
+    data_same( env->bank, env->ref, MINT, 0UL );
+    data_same( env->bank, env->ref, POOL, 0UL );
+    fd_pubkey_t key = key_of( SLAB );
+    static uchar x[ 1000 ];
+    fd_acc_t ro = fd_accdb_read_one( accdb, env->bank->accdb_fork_id, key.uc );
+    ulong    lamports = ro.lamports;
+    FD_TEST( ro.data_len==sizeof(x) );
+    memcpy( x, ro.data, sizeof(x) );
+    fd_accdb_unread_one( accdb, &ro );
+    ro = fd_accdb_read_one( accdb, env->ref->accdb_fork_id, key.uc );
+    FD_TEST( ro.lamports==lamports && ro.data_len==sizeof(x) && !memcmp( x, ro.data, sizeof(x) ) );
+    fd_accdb_unread_one( accdb, &ro );
+    fd_exec_early_close( g_early[ mode ], env->bank->idx );
+    g_op_on = 0;
+  }
+  free( env->ws_mem );
+  moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-moved;
+  stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ]-stale;
+  FD_LOG_NOTICE(( "mode %d: of %lu transactions with lamports for accounts with data %lu had an early result that held after a change, and %lu one that was stale", mode, n, moved, stale ));
+  FD_TEST( mode==FD_EXEC_EARLY_SELF || ( moved>50UL && stale>50UL ) );
 }
 
 /* A version 1 transaction names up to MAX_TX_ACCOUNT_LOCKS accounts, more
@@ -2781,6 +3058,13 @@ main( int     argc,
   test_sparse_runs();
   test_chunk_merge( FD_EXEC_EARLY_ON     );
   test_chunk_merge( FD_EXEC_EARLY_VERIFY );
+  test_lamports_and_data( FD_EXEC_EARLY_ON     );
+  test_lamports_and_data( FD_EXEC_EARLY_VERIFY );
+  test_header( FD_EXEC_EARLY_ON     );
+  test_header( FD_EXEC_EARLY_VERIFY );
+  test_lamports_random( rng, FD_EXEC_EARLY_VERIFY );
+  test_lamports_random( rng, FD_EXEC_EARLY_ON     );
+  test_lamports_random( rng, FD_EXEC_EARLY_SELF   );
   test_many_accounts( FD_EXEC_EARLY_ON     );
   test_many_accounts( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_chunk_random( rng, mode );

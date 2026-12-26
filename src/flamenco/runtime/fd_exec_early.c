@@ -1583,8 +1583,22 @@ programdata_names( fd_exec_early_tile_t * tile,
   return cnt;
 }
 
+/* data_stored returns whether the run may have stored to the data of
+   acc.  A copy alone is not a store: fd_accdb_acc_own_range makes one
+   for a store of no bytes, and marks nothing. */
+static inline int
+data_stored( fd_acc_t const * acc ) {
+  if( acc->data==acc->prior_data ) return 0;
+  if( !acc->_dirty_shift ) return 1;
+  ulong lo, hi = 0UL;
+  return fd_accdb_acc_dirty_next( acc, &lo, &hi );
+}
+
 /* data_how decides how the data of a changed account is kept, and sets sz
-   to the bytes that takes. */
+   to the bytes that takes.  Data that was not stored to is never kept as
+   STORE_DATA_ALL: such a result may be taken after others wrote to the
+   account (written_chunks_of names no chunk then), and all of the data
+   would go over what they wrote. */
 static int
 data_how( fd_acc_t const * acc,
           uint *           run_cnt,
@@ -1592,7 +1606,7 @@ data_how( fd_acc_t const * acc,
   *run_cnt = 0U;
   *sz      = 0UL;
   if( FD_UNLIKELY( !acc->lamports || !acc->data_len ) ) return STORE_DATA_ALL;
-  if( acc->data==acc->prior_data ) {
+  if( !data_stored( acc ) ) {
     if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_SAME_OV; }
     return STORE_DATA_SAME;
   }
