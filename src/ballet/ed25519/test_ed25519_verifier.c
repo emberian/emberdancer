@@ -173,6 +173,62 @@ lanes_new( ulong ent_cnt ) {
   return mem;
 }
 
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
+/* Eight signers with the same primary set.  With just one choice
+   four of them would have displaced the other four.  Check each
+   warmed key from another join, including all three error codes in
+   the same group as the hits. */
+static void
+test_lane_placement( void ) {
+  void * lanes = lanes_new( 8UL );
+  fd_ed25519_lane_join_t writer[1];
+  FD_TEST( fd_ed25519_lane_cache_join( writer, lanes ) );
+  ulong fp = fd_ed25519_verifier_footprint( FD_ED25519_VERIFIER_CACHE_OFF );
+  void * mem = aligned_alloc( fd_ed25519_verifier_align(), fp );
+  FD_TEST( mem );
+  fd_ed25519_verifier_t * v = fd_ed25519_verifier_join( fd_ed25519_verifier_new( mem, FD_ED25519_VERIFIER_CACHE_OFF, 0UL ) );
+  FD_TEST( v && fd_ed25519_verifier_attach_lanes( v, lanes ) );
+
+  uchar keys[8][32], signatures[8][64], secret[32] = {0};
+  uchar const * msgs[8];
+  uchar const * sigs[8];
+  uchar const * pubs[8];
+  ulong sizes[8];
+  ulong n = 0UL;
+  for( ulong k=0UL; k<256UL && n<8UL; k++ ) {
+    secret[0] = (uchar)k;
+    fd_ed25519_public_from_private( keys[n], secret, sha );
+    ulong hash = fd_hash( 1234UL, keys[n], 32UL );
+    if( (hash&1UL) || !(hash&(1UL<<16)) ) continue;
+    msgs[n] = keys[n];
+    sizes[n] = 32UL;
+    pubs[n] = keys[n];
+    sigs[n] = fd_ed25519_sign( signatures[n], msgs[n], sizes[n], pubs[n], secret, sha );
+    FD_TEST( fd_ed25519_verify( msgs[n], sizes[n], sigs[n], pubs[n], sha )==FD_ED25519_SUCCESS );
+    fd_ed25519_lane_cache_offer( writer, pubs[n] );
+    FD_TEST( !fd_ed25519_verifier_has_lanes( v, pubs[n] ) );
+    fd_ed25519_lane_cache_offer( writer, pubs[n] );
+    n++;
+  }
+  FD_TEST( n==8UL && !writer->wait_cnt );
+  for( ulong j=0UL; j<n; j++ ) FD_TEST( fd_ed25519_verifier_has_lanes( v, pubs[j] ) );
+
+  int results[8];
+  fd_ed25519_verifier_verify_sigs( v, msgs, sizes, sigs, pubs, results, n );
+  for( ulong j=0UL; j<n; j++ ) FD_TEST( results[j]==FD_ED25519_SUCCESS );
+  uchar small[32] = {1};
+  pubs[0] = small;
+  signatures[1][63] |= 0x80;
+  sizes[2]--;
+  fd_ed25519_verifier_verify_sigs( v, msgs, sizes, sigs, pubs, results, n );
+  FD_TEST( results[0]==FD_ED25519_ERR_PUBKEY && results[1]==FD_ED25519_ERR_SIG && results[2]==FD_ED25519_ERR_MSG );
+  for( ulong j=0UL; j<n; j++ ) FD_TEST( results[j]==fd_ed25519_verify( msgs[j], sizes[j], sigs[j], pubs[j], sha ) );
+  FD_TEST( fd_ed25519_verifier_delete( fd_ed25519_verifier_leave( v ) )==mem );
+  free( mem );
+  free( lanes );
+}
+#endif
+
 /* fd_ed25519_sign with a public key that is not [a]B */
 static void
 sign_for( fd_sha512_t * sha,
@@ -344,6 +400,9 @@ main( int     argc,
   void * lanes = lanes_new( 1024UL );
   test_verifier( rng, FD_ED25519_VERIFIER_CACHE_DEFAULT, lanes );
   free( lanes );
+#if defined(FD_ED25519_CRC_IMPL_AVX512)
+  test_lane_placement();
+#endif
   make_many( rng );
   test_repeated( 1UL, 2048UL, FD_ED25519_VERIFIER_CACHE_DEFAULT );
   test_repeated( 1UL, 0UL,    FD_ED25519_VERIFIER_CACHE_OFF     );

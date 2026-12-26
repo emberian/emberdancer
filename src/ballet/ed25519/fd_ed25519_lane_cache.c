@@ -184,30 +184,47 @@ key_hash( fd_ed25519_lane_cache_t const * cache,
   return fd_hash( cache->seed, public_key, 32UL );
 }
 
+/* A busy set need not evict a signer while another set has room.
+   Take four choices from the same hash.  A repeated choice (e.g. a
+   one-set cache) is harmless.  No table moves after publication. */
+
+#define CHOICE_CNT (4UL)
+
+static inline ulong
+key_set( fd_ed25519_lane_cache_t const * cache,
+         ulong                           hash,
+         ulong                           choice ) {
+  return fd_ulong_rotate_right( hash, (int)(16UL*choice) ) & ( cache->set_cnt-1UL );
+}
+
 int
 fd_ed25519_lane_cache_query( fd_ed25519_lane_join_t * join,
                              uchar const              public_key[ 32 ],
                              fd_ed25519_lane_ref_t *  ref ) {
   fd_ed25519_lane_cache_t * cache = join->cache;
-  ulong   idx = key_hash( cache, public_key ) & ( cache->set_cnt-1UL );
-  set_t * set = cache_set( cache )+idx;
-  for( ulong w=0UL; w<WAY_CNT; w++ ) {
-    ulong ver = FD_VOLATILE_CONST( set->ver[ w ] );
-    FD_COMPILER_MFENCE(); /* the version before the key */
-    if( !ver || ( ver&1UL ) || !fd_memeq( set->key[ w ], public_key, 32UL ) ) continue;
-    FD_VOLATILE( set->use[ w ] ) = (ulong)fd_tickcount();
-    fd_ed25519_lane_key_t const * key = cache_key( cache ) + idx*WAY_CNT + w;
-    /* A signature reads most of the tables, in an order that nobody can
-       foresee.  Fetch them while the messages are hashed. */
-    for( ulong off=0UL; off<sizeof(fd_ed25519_lane_key_t); off+=64UL ) __builtin_prefetch( (uchar const *)key+off, 0, 2 );
-    *ref = (fd_ed25519_lane_ref_t){ .key = key, .ver = &set->ver[ w ], .ver_seen = ver };
-    return 1;
+  ulong hash = key_hash( cache, public_key );
+  for( ulong i=0UL; i<CHOICE_CNT; i++ ) {
+    ulong   idx = key_set( cache, hash, i );
+    set_t * set = cache_set( cache )+idx;
+    for( ulong w=0UL; w<WAY_CNT; w++ ) {
+      ulong ver = FD_VOLATILE_CONST( set->ver[ w ] );
+      FD_COMPILER_MFENCE(); /* the version before the key */
+      if( !ver || ( ver&1UL ) || !fd_memeq( set->key[ w ], public_key, 32UL ) ) continue;
+      FD_VOLATILE( set->use[ w ] ) = (ulong)fd_tickcount();
+      fd_ed25519_lane_key_t const * key = cache_key( cache ) + idx*WAY_CNT + w;
+      /* A signature reads most of the tables, in an order that nobody can
+         foresee.  Fetch them while the messages are hashed. */
+      for( ulong off=0UL; off<sizeof(fd_ed25519_lane_key_t); off+=64UL ) __builtin_prefetch( (uchar const *)key+off, 0, 2 );
+      *ref = (fd_ed25519_lane_ref_t){ .key = key, .ver = &set->ver[ w ], .ver_seen = ver };
+      return 1;
+    }
   }
   return 0;
 }
 
 /* build makes the tables of the waiting keys, one per lane, and puts
-   each in the place of the key of its set that was used least recently. */
+   each in the emptiest of its sets, breaking ties in query order.
+   If all are full, replace the least recently used of their entries. */
 
 static void
 build( fd_ed25519_lane_join_t * join ) {
@@ -231,19 +248,35 @@ build( fd_ed25519_lane_join_t * join ) {
   }
 
   for( ulong j=0UL; j<cnt; j++ ) {
-    ulong   idx = key_hash( cache, join->wait[ j ] ) & ( cache->set_cnt-1UL );
-    set_t * set = cache_set( cache )+idx;
-    ulong   w   = ULONG_MAX;
-    int     has = 0; /* another join may have been faster */
-    for( ulong v=0UL; v<WAY_CNT; v++ ) {
-      ulong ver = FD_VOLATILE_CONST( set->ver[ v ] );
-      if( ver&1UL ) continue;
-      has |= ver && fd_memeq( set->key[ v ], join->wait[ j ], 32UL );
-      if( w==ULONG_MAX || FD_VOLATILE_CONST( set->use[ v ] )<FD_VOLATILE_CONST( set->use[ w ] ) ) w = v;
+    ulong hash = key_hash( cache, join->wait[ j ] );
+    ulong idx = 0UL, w = ULONG_MAX, ver = 0UL;
+    ulong most_free = 0UL, oldest = ULONG_MAX;
+    int   has = 0; /* another join may have been faster */
+    for( ulong i=0UL; i<CHOICE_CNT; i++ ) {
+      ulong   k   = key_set( cache, hash, i );
+      set_t * cur = cache_set( cache )+k;
+      ulong   free_cnt = 0UL;
+      for( ulong v=0UL; v<WAY_CNT; v++ ) {
+        ulong seen = FD_VOLATILE_CONST( cur->ver[ v ] );
+        if( seen&1UL ) continue;
+        if( !seen ) {
+          if( ++free_cnt>most_free ) {
+            most_free = free_cnt;
+            idx = k; w = v; ver = seen;
+          }
+          continue;
+        }
+        has |= fd_memeq( cur->key[ v ], join->wait[ j ], 32UL );
+        ulong use = FD_VOLATILE_CONST( cur->use[ v ] );
+        if( !most_free && use<oldest ) {
+          oldest = use;
+          idx = k; w = v; ver = seen;
+        }
+      }
     }
     if( FD_UNLIKELY( has || w==ULONG_MAX ) ) continue;
-    ulong ver = FD_VOLATILE_CONST( set->ver[ w ] );
-    if( FD_UNLIKELY( ( ver&1UL ) || FD_ATOMIC_CAS( &set->ver[ w ], ver, ver+1UL )!=ver ) ) continue;
+    set_t * set = cache_set( cache )+idx;
+    if( FD_UNLIKELY( FD_ATOMIC_CAS( &set->ver[ w ], ver, ver+1UL )!=ver ) ) continue;
     FD_COMPILER_MFENCE(); /* odd before the entry */
     memcpy( set->key[ w ], join->wait[ j ], 32UL );
     fd_ed25519_lane_key_t * key = cache_key( cache ) + idx*WAY_CNT + w;
