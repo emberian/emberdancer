@@ -67,6 +67,12 @@
 #define FD_EXEC_PAYER_DATA_ACCT_MAX  (4096UL)
 #define FD_EXEC_PAYER_LAZY_STEP_MAX  (8U)
 
+/* The VM can tell which chunks of an account a program stores to
+   (fd_acc_t._dirty_shift) if chunks have at least this size.  Accounts
+   with smaller chunks are not tracked any more once a program that may
+   write to them runs (fd_exec_payer_vm_enter). */
+#define FD_EXEC_PAYER_VM_SHIFT_MIN   (12U)
+
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
 
@@ -580,7 +586,8 @@ fd_exec_payer_data_is_lazy( fd_exec_payer_t const * p,
 }
 
 /* fd_exec_payer_vm_enter and _leave enclose the execution of a program
-   that is watched. */
+   that is watched.  _enter has to come before the program's memory map
+   is made: it gives up on tracking the stores to small accounts. */
 
 void
 fd_exec_payer_vm_enter( fd_exec_payer_t * p,

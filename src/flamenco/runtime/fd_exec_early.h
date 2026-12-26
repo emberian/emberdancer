@@ -53,6 +53,15 @@
    not hold any more.  This is only so that they are ready in time: what
    decides is the comparison at the turn.
 
+   Two transactions may write to different parts of one account.  The
+   accounts database knows which of an account's 64 chunks were changed
+   since a version (fd_accdb_read_meta_tier), and a run which chunks it
+   read and which it stored to.  If those that were changed are among
+   neither, the result holds, and only the chunks that the run stored to
+   are put into the account as it is now: all of them, also those that
+   the run left as they were.  A run that does not know what it stored to
+   counts as one that stored to everything.
+
    Transactions that name a program loader are never run early.
 
    fd_exec_early_t is memory that the replay tile and all execution
@@ -70,13 +79,18 @@
 
 /* Blocks whose transactions can be held at a time, and transactions of
    each.  Those of further blocks, and further ones of a block, are not
-   run early. */
+   run early, and are counted in fd_exec_early_metrics_t.dropped. */
 #define FD_EXEC_EARLY_BLOCK_MAX (16UL)
-#define FD_EXEC_EARLY_TXN_MAX   (4096UL)
+#define FD_EXEC_EARLY_TXN_MAX   (8192UL)
 
 /* How many of the transactions whose turn has not come, from the first
    one in the block, are looked at for an early run. */
 #define FD_EXEC_EARLY_WINDOW    (64UL)
+
+/* The first so many of them are run in order.  Which of the others is
+   next depends on how long it may take, whether it calls the program
+   that the tile ran last, and how far away its turn is. */
+#define FD_EXEC_EARLY_URGENT    (8UL)
 
 /* FD_EXEC_EARLY_VERIFY: whenever a result is taken, execute the
    transaction as well, compare, and stop at a difference.
@@ -138,6 +152,9 @@ struct fd_exec_early_metrics {
   ulong tier1_taken;      /* results validated via Tier-1 unread account.data severing */
   ulong tier3_taken;      /* results validated via Tier-3 disjoint 64-bit read_chunks */
   ulong data_moved_taken; /* results validated via Tier-2 rooms of u64 words inside account.data */
+  ulong merged_taken;     /* results of which only the chunks they stored to were put into an account that others had written */
+  ulong pull_ahead;       /* runs begun before those of transactions with an earlier turn */
+  ulong dropped;          /* transactions there was no room for, see FD_EXEC_EARLY_TXN_MAX */
 };
 typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
 
@@ -318,7 +335,8 @@ fd_exec_early_metrics_t const *
 fd_exec_early_metrics( fd_exec_early_tile_t const * tile );
 
 /* fd_exec_early_stats_sum aggregates per-tile early metrics from shared
-   memory into out (including cross_mispredict from the coordinator). */
+   memory into out (including cross_mispredict and dropped from the
+   replay tile). */
 
 void
 fd_exec_early_stats_sum( fd_exec_early_t const *   early,

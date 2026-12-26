@@ -36,14 +36,40 @@ static fd_txn_p_t             g_txn[ TXNS ];
 /* A change to account data that a transaction makes besides its transfer,
    as the native token instructions make theirs: if there is at least ask
    in the u64 at off of account acct, delta is added to it, unless it
-   would overflow.  With put, byte off is set instead. */
-struct data_op { ulong acct; ulong off; ulong ask; long delta; int put; uchar byte; int peek; };
+   would overflow.  Without delta it is only looked at.  With put, byte off is set instead.  With store, the
+   transaction reads read_sz bytes at read_off and says so, and stores
+   that many bytes at off: byte more than the last one it read, or, with
+   same, what data_reset left there.  It says where it stores, or with
+   own only that it does. */
+struct data_op {
+  ulong acct; ulong off; ulong ask; long delta; int put; uchar byte; int peek;
+  ulong store; ulong read_off; ulong read_sz; int same; int own;
+  int   no_rest; /* only asks, and does not read the rest */
+};
 typedef struct data_op data_op_t;
 #define OP_MAX (4UL)
 static data_op_t g_op[ TXNS ][ OP_MAX ];
 static int       g_op_on;
 
 static fd_pubkey_t key_of( ulong i );
+
+/* Words in account data that only move.  MINT is 82 bytes long, with a
+   supply at byte 36.  POOL is 301 bytes long and has counters at bytes 77
+   and 201.  SLAB is as long as WaveState holds. */
+#define MINT       (100UL)
+#define POOL       (101UL)
+#define SLAB       (102UL)
+#define SLAB_SZ    (FD_WAVESTATE_STORE_MAX)
+#define SUPPLY     (36UL)
+#define COUNTER_A  (77UL)
+#define COUNTER_B  (201UL)
+
+/* Byte j of account i after data_reset, but for these words */
+static uchar
+data_at( ulong i,
+         ulong j ) {
+  return (uchar)( ( i==MINT ? 3UL : i==POOL ? 5UL : 7UL )*j );
+}
 
 static void
 exec_txn( fd_runtime_t *      runtime,
@@ -67,13 +93,25 @@ exec_txn( fd_runtime_t *      runtime,
       acc->data[ op->off ] = op->byte;
       continue;
     }
+    if( op->store ) {
+      uchar v = op->byte;
+      if( op->read_sz ) {
+        fd_exec_payer_data_read_range( fd_exec_payer_tls, acc, op->read_off, op->read_sz );
+        v = (uchar)( v+acc->data[ op->read_off+op->read_sz-1UL ] );
+      }
+      txn_out->accounts.touched[ i ] = 1;
+      if( op->own ) fd_accdb_acc_own( acc );
+      else          fd_accdb_acc_own_range( acc, op->off, op->store );
+      for( ulong j=op->off; j<op->off+op->store; j++ ) acc->data[ j ] = op->same ? data_at( op->acct, j ) : v;
+      continue;
+    }
     ulong now = FD_LOAD( ulong, acc->data+op->off );
     ulong d   = (ulong)op->delta;
     fd_exec_payer_data_ask( acc, op->off, op->ask );
     if( op->delta>0L ) fd_exec_payer_data_ask( acc, op->off, 0UL-d );
-    fd_exec_payer_data_read_rest( acc );
+    if( !op->no_rest ) fd_exec_payer_data_read_rest( acc );
     if( op->peek ) fd_exec_payer_data_read_range( fd_exec_payer_tls, acc, op->off+7UL, 1UL );
-    if( now<op->ask || ( op->delta>0L && now+d<d ) ) continue;
+    if( !op->delta || now<op->ask || ( op->delta>0L && now+d<d ) ) continue;
     txn_out->accounts.touched[ i ] = 1;
     fd_accdb_acc_own( acc );
     fd_exec_payer_data_store( acc, op->off, now+d );
@@ -165,10 +203,11 @@ reset( void ) {
 /* The turn of transaction i, with or without early runs.  Returns
    whether an early result was taken. */
 static int
-turn( fd_exec_early_tile_t * tile,
-      fd_bank_t *            bank,
-      ulong                  i ) {
-  fd_txn_in_t in = { .txn = &g_txn[ i ], .index_in_slot = i };
+turn_txn( fd_exec_early_tile_t * tile,
+          fd_bank_t *            bank,
+          fd_txn_p_t *           txn,
+          ulong                  i ) {
+  fd_txn_in_t in = { .txn = txn, .index_in_slot = i };
   int took = 0;
   g_out.err.is_committable = 1;
   if( tile ) took = fd_exec_early_execute( tile, g_mini->runtime, bank, &in, &g_out );
@@ -177,6 +216,13 @@ turn( fd_exec_early_tile_t * tile,
   fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
   if( tile ) fd_exec_early_committed( tile, g_mini->runtime );
   return took;
+}
+
+static int
+turn( fd_exec_early_tile_t * tile,
+      fd_bank_t *            bank,
+      ulong                  i ) {
+  return turn_txn( tile, bank, &g_txn[ i ], i );
 }
 
 static int
@@ -586,15 +632,6 @@ test_random( fd_rng_t * rng,
   FD_TEST( mode==FD_EXEC_EARLY_SELF ? taken==n : taken>0UL && taken<=n );
 }
 
-/* Words in account data that only move.  MINT is 82 bytes long, with a
-   supply at byte 36.  POOL is 301 bytes long and has counters at bytes 77
-   and 201. */
-#define MINT       (100UL)
-#define POOL       (101UL)
-#define SUPPLY     (36UL)
-#define COUNTER_A  (77UL)
-#define COUNTER_B  (201UL)
-
 static void
 data_put( ulong         i,
           uchar const * data,
@@ -613,8 +650,8 @@ static ulong
 data_reset( ulong supply ) {
   ulong root = reset();
   uchar mint[ 82 ], pool[ 301 ];
-  for( ulong i=0UL; i<sizeof(mint); i++ ) mint[ i ] = (uchar)( 3UL*i );
-  for( ulong i=0UL; i<sizeof(pool); i++ ) pool[ i ] = (uchar)( 5UL*i );
+  for( ulong i=0UL; i<sizeof(mint); i++ ) mint[ i ] = data_at( MINT, i );
+  for( ulong i=0UL; i<sizeof(pool); i++ ) pool[ i ] = data_at( POOL, i );
   FD_STORE( ulong, mint+SUPPLY,    supply );
   FD_STORE( ulong, pool+COUNTER_A, 10UL );
   FD_STORE( ulong, pool+COUNTER_B, ULONG_MAX-1000UL );
@@ -1104,6 +1141,338 @@ test_wavestate_data_rooms( int mode ) {
   fd_exec_early_close( early, bank->idx );
   free( ws_m );
   g_op_on = 0;
+}
+
+/* A block of transactions on MINT, POOL and SLAB, with WaveState */
+struct chunk_env {
+  void *           ws_mem;
+  ulong            root;
+  fd_bank_t *      bank;
+  fd_bank_t *      ref;
+};
+typedef struct chunk_env chunk_env_t;
+
+static void
+chunk_begin( chunk_env_t *   env,
+             int             mode,
+             data_op_t const ops[][ OP_MAX ],
+             ulong           cnt ) {
+  static ulong seed = 1UL;
+  fd_exec_early_t * early = g_early[ mode ];
+  static uchar slab[ SLAB_SZ ];
+  for( ulong j=0UL; j<SLAB_SZ; j++ ) slab[ j ] = data_at( SLAB, j );
+  env->root = data_reset( 1000UL );
+  data_put( SLAB, slab, SLAB_SZ );
+  fd_accdb_t *     accdb = g_mini->runtime->accdb;
+  fd_wavestate_t * ws    = fd_wavestate_join( fd_wavestate_new( env->ws_mem, 4096UL, 256UL, 8UL, seed++ ) );
+  FD_TEST( ws );
+  fd_hash_t bh;
+  env->bank = bank_new( env->root, 2UL, &bh );
+  env->ref  = bank_new( env->root, 2UL, &bh );
+  fd_wavestate_attach( accdb, ws );
+  fd_wavestate_follow( accdb, env->bank->accdb_fork_id, fd_svm_mini_fork_id( g_mini, env->root ) );
+  ulong const more[ 3 ] = { MINT, POOL, SLAB };
+  for( ulong k=0UL; k<3UL; k++ ) {
+    fd_pubkey_t key = key_of( more[ k ] );
+    fd_wavestate_fill( accdb, fd_wavestate_make( ws, key.uc, fd_wavestate_metrics( accdb ) ) );
+  }
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    memcpy( g_op[ i ], ops[ i ], sizeof(g_op[ i ]) );
+    transfer_more( &g_txn[ i ], &bh, i%ACCTS, ACCTS+i%ACCTS, 1000000UL+i, 0, more, 3UL );
+  }
+  fd_exec_early_open( early, env->bank->idx, env->bank->bank_seq );
+}
+
+/* What the block left, against the runtime alone */
+static void
+chunk_end( chunk_env_t * env,
+           int           mode,
+           ulong         cnt ) {
+  fd_accdb_t * accdb = g_mini->runtime->accdb;
+  fd_wavestate_settle( accdb, env->bank->accdb_fork_id );
+  fd_wavestate_attach( accdb, NULL );
+  for( ulong i=0UL; i<cnt; i++ ) turn( NULL, env->ref, i );
+  same_state( env->bank, env->ref );
+  data_same( env->bank, env->ref, MINT, 0UL );
+  data_same( env->bank, env->ref, POOL, 0UL );
+  static uchar x[ SLAB_SZ ];
+  fd_pubkey_t key = key_of( SLAB );
+  fd_acc_t    ro  = fd_accdb_read_one( accdb, env->bank->accdb_fork_id, key.uc );
+  FD_TEST( ro.data_len==SLAB_SZ );
+  memcpy( x, ro.data, SLAB_SZ );
+  fd_accdb_unread_one( accdb, &ro );
+  ro = fd_accdb_read_one( accdb, env->ref->accdb_fork_id, key.uc );
+  FD_TEST( ro.data_len==SLAB_SZ && !memcmp( x, ro.data, SLAB_SZ ) );
+  fd_accdb_unread_one( accdb, &ro );
+  fd_exec_early_close( g_early[ mode ], env->bank->idx );
+  g_op_on = 0;
+}
+
+/* Two transactions write to one account.  The second one ran before the
+   first one's turn: whether its result holds depends on which chunks it
+   read and stored to. */
+static void
+test_chunk_merge( int mode ) {
+  /* Chunks have 4 bytes in MINT, 8 in POOL and 512 in SLAB, where stores
+     are noted by 4096 bytes. */
+  static struct { char const * name; int takes; data_op_t ops[ 2 ][ OP_MAX ]; } const c[] = {
+    /* These leave the account as the run found it, and have to undo what
+       the first transaction does */
+    { "stores what was there", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=64UL,  .store=8UL, .same=1 } } } },
+    { "stores what was there, and does not say where", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=64UL,  .store=8UL, .same=1, .own=1 } } } },
+    { "disjoint", 1,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2, .read_off=128UL, .read_sz=8UL } } } },
+    { "disjoint, nothing read", 1,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2 } } } },
+    { "next to each other", 1,
+      { { { .acct=MINT, .off=40UL,  .store=4UL, .byte=0xA1 } },
+        { { .acct=MINT, .off=44UL,  .store=4UL, .byte=0xB2 } } } },
+    { "the short last chunk", 1,
+      { { { .acct=POOL, .off=296UL, .store=5UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=0UL,   .store=16UL, .byte=0xB2, .read_off=288UL, .read_sz=8UL } } } },
+    { "large account", 1,
+      { { { .acct=SLAB, .off=100UL,   .store=700UL, .byte=0xA1 } },
+        { { .acct=SLAB, .off=20000UL, .store=9UL,   .byte=0xB2, .read_off=5000UL, .read_sz=100UL } } } },
+    { "stores what was there, elsewhere", 1,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=240UL, .store=8UL, .same=1 } } } },
+    { "stores what was there, and more", 1,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=240UL, .store=8UL, .same=1 }, { .acct=POOL, .off=256UL, .store=1UL, .byte=0xB2 } } } },
+    { "a word that did not matter", 1,
+      { { { .acct=POOL, .off=128UL, .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=128UL, .no_rest=1 }, { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2 } } } },
+    { "same chunk", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xB2 } } } },
+    { "other bytes of one chunk", 0,
+      { { { .acct=POOL, .off=65UL,  .store=1UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=66UL,  .store=1UL, .byte=0xB2 } } } },
+    { "read", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2, .read_off=64UL, .read_sz=8UL } } } },
+    { "read, and stores what was there elsewhere", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=240UL, .store=8UL, .same=1, .read_off=64UL, .read_sz=8UL } } } },
+    { "large account, stores noted as one", 0,
+      { { { .acct=SLAB, .off=17000UL, .store=8UL, .byte=0xA1 } },
+        { { .acct=SLAB, .off=20000UL, .store=8UL, .byte=0xB2 } } } },
+    { "does not say where", 0,
+      { { { .acct=POOL, .off=64UL,  .store=8UL, .byte=0xA1 } },
+        { { .acct=POOL, .off=192UL, .store=8UL, .byte=0xB2, .own=1 } } } },
+    /* There is as much as asked for only before the first one */
+    { "a word that did matter", 0,
+      { { { .acct=POOL, .off=COUNTER_A, .store=8UL, .byte=0 } },
+        { { .acct=POOL, .off=COUNTER_A, .ask=5UL, .no_rest=1 }, { .acct=POOL, .off=240UL, .store=8UL, .byte=0xB2 } } } },
+  };
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  for( ulong k=0UL; k<sizeof(c)/sizeof(c[ 0 ]); k++ ) {
+    chunk_begin( env, mode, c[ k ].ops, 2UL );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    while( poll( H ) ) {}
+    early_block_t * b = &g_early[ mode ]->block[ ( g_early[ mode ]->open&255UL )-1UL ];
+    FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+    ulong stale  = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    ulong moved  = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+    ulong merged = T->metrics.merged_taken;
+    turn( T, env->bank, 0UL );
+    int took = turn( T, env->bank, 1UL );
+    if( FD_UNLIKELY( T->metrics.merged_taken-merged!=(ulong)c[ k ].takes ) ) FD_LOG_ERR(( "mode %d: %s: expected takes %d", mode, c[ k ].name, c[ k ].takes ));
+    FD_TEST( took==( c[ k ].takes && mode!=FD_EXEC_EARLY_VERIFY ) );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-moved==(ulong)c[ k ].takes );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ]-stale==(ulong)!c[ k ].takes );
+    chunk_end( env, mode, 2UL );
+  }
+  free( env->ws_mem );
+}
+
+/* Random stores to random places, some of what was there */
+static void
+test_chunk_random( fd_rng_t * rng,
+                   int        mode ) {
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  ulong merged = T->metrics.merged_taken, stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ], n = 0UL;
+  for( ulong rep=0UL; rep<60UL; rep++ ) {
+    static data_op_t ops[ TXNS ][ OP_MAX ];
+    memset( ops, 0, sizeof(ops) );
+    ulong cnt = 24UL;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      for( ulong o=0UL; o<2UL; o++ ) {
+        data_op_t * op = &ops[ i ][ o ];
+        uint        k  = fd_rng_uint_roll( rng, 4U );
+        if( !k ) continue;
+        op->acct = k==1U ? MINT : k==2U ? POOL : SLAB;
+        ulong sz = k==1U ? 82UL : k==2U ? 301UL : SLAB_SZ;
+        op->off   = fd_rng_ulong_roll( rng, sz );
+        op->store = 1UL+fd_rng_ulong_roll( rng, fd_ulong_min( sz-op->off, 12UL ) );
+        op->byte  = fd_rng_uchar( rng );
+        op->same  = !fd_rng_uint_roll( rng, 3U );
+        op->own   = !fd_rng_uint_roll( rng, 12U );
+        if( fd_rng_uint_roll( rng, 2U ) ) {
+          op->read_off = fd_rng_ulong_roll( rng, sz );
+          op->read_sz  = 1UL+fd_rng_ulong_roll( rng, fd_ulong_min( sz-op->read_off, 12UL ) );
+        }
+      }
+    }
+    chunk_begin( env, mode, (data_op_t const (*)[ OP_MAX ])ops, cnt );
+    ulong published = 0UL;
+    for( ulong i=0UL; i<cnt; i++ ) {
+      while( published<cnt && ( published<=i || fd_rng_uint_roll( rng, 4U ) ) ) {
+        fd_exec_early_publish( g_early[ mode ], env->bank->idx, published, &g_txn[ published ], fd_rng_uint_roll( rng, 3U ) ? 1 : -1 );
+        published++;
+      }
+      for( ulong k=fd_rng_ulong_roll( rng, 5UL ); k; k-- ) poll( H );
+      turn( T, env->bank, i );
+      n++;
+    }
+    chunk_end( env, mode, cnt );
+  }
+  free( env->ws_mem );
+  merged = T->metrics.merged_taken-merged;
+  stale  = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-stale;
+  FD_LOG_NOTICE(( "mode %d: of %lu transactions %lu had an early result put into an account that others had written, and %lu one that was stale", mode, n, merged, stale ));
+  FD_TEST( mode==FD_EXEC_EARLY_SELF || ( merged>20UL && stale>20UL ) );
+}
+
+/* Transactions far into a block, and some that use one bit of the tags */
+static void
+test_far( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  memset( early->wprob, 0, sizeof(early->wprob) );
+
+  ulong const a = FD_EXEC_EARLY_TXN_MAX-TAG_SPAN-10UL, c = a+TAG_SPAN, d = c+1UL;
+  FD_TEST( a>4096UL && d<FD_EXEC_EARLY_TXN_MAX );
+  fd_exec_early_metrics_t m0[ 1 ], m1[ 1 ];
+  fd_exec_early_stats_sum( early, m0 );
+  ulong const more = 6UL; /* a names it, c does not, and d is the first that changes it */
+  transfer_more( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0, &more, 1UL );
+  transfer( &g_txn[ 1 ], &bh, 2UL, 3UL, 2000000UL, 0 );
+  transfer( &g_txn[ 2 ], &bh, 4UL, 6UL, 3000000UL, 0 );
+  for( ulong i=0UL; i<FD_EXEC_EARLY_TXN_MAX+2UL; i++ ) {
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i==c ? 1UL : i==d ? 2UL : 0UL ], i==a || i==c ? 1 : -1 );
+  }
+  fd_exec_early_stats_sum( early, m1 );
+  FD_TEST( m1->dropped-m0->dropped==2UL );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
+  FD_TEST( b->txn_cnt==FD_EXEC_EARLY_TXN_MAX );
+
+  while( poll( H ) ) {}
+  FD_TEST( ENT_ST( b->ent[ a ].state )==ENT_DONE && ENT_ST( b->ent[ c ].state )==ENT_NONE ); /* c has a's bit */
+  FD_TEST( turn_txn( T, bank, &g_txn[ 0 ], a ) );
+  while( poll( H ) ) {}
+  FD_TEST( ENT_ST( b->ent[ c ].state )==ENT_DONE );
+  ulong looked = H->metrics.looked;
+  FD_TEST( !turn_txn( T, bank, &g_txn[ 2 ], d ) );
+  for( ulong w=0UL; w<TAG_WORD; w++ ) FD_TEST( !b->suspect[ w ] );
+  while( poll( H ) ) {}
+  FD_TEST( H->metrics.looked==looked );
+  FD_TEST( turn_txn( T, bank, &g_txn[ 1 ], c ) );
+  turn( NULL, ref, 0UL ); turn( NULL, ref, 2UL ); turn( NULL, ref, 1UL );
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+
+  /* The writer of a hot account whose bit is that of an earlier
+     transaction which does not name it */
+  bank = bank_new( root, 3UL, &bh );
+  fd_pubkey_t hot = key_of( 1UL );
+  for( ulong k=0UL; k<8UL; k++ ) wprob_record( early, &hot, 1 );
+  FD_TEST( acct_likely_writes( early, &hot ) );
+  transfer( &g_txn[ 0 ], &bh, 3UL, 4UL, 1000000UL, 0 );
+  transfer( &g_txn[ 1 ], &bh, 2UL, 1UL, 1000000UL, 0 );
+  for( ulong i=0UL; i<TAG_SPAN+16UL; i++ ) {
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i==10UL || i==12UL || i==8UL+TAG_SPAN ? 1UL : 0UL ], 1 );
+  }
+  b = block_query( early, bank->idx );
+  FD_TEST( !should_wait_for( early, b, 10UL, 0UL ) ); /* not for 8 */
+  FD_TEST(  should_wait_for( early, b, 12UL, 0UL ) ); /* for 10 */
+  b->ent[ 8 ].state = ENT_COMMITTED;
+  FD_TEST( !should_wait_for( early, b, 10UL, 0UL ) );
+  FD_TEST( b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]>>8 & 1UL ); /* that of 8+TAG_SPAN */
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* An instruction of program prog that asks for cu compute units */
+static void
+call_txn( fd_txn_p_t *      out,
+          fd_hash_t const * blockhash,
+          ulong             prog,
+          uint              cu ) {
+  uchar budget[ 5 ] = { FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_LIMIT };
+  FD_STORE( uint, budget+1UL, cu );
+  fd_pubkey_t a = key_of( 0UL ), p = key_of( prog );
+  fd_txn_builder_t builder[ 1 ];
+  FD_TEST( fd_txn_builder_new( builder, 2UL ) );
+  FD_TEST( fd_txn_builder_fee_payer_set( builder, &a ) );
+  fd_txn_builder_blockhash_set( builder, blockhash );
+  if( cu ) {
+    FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_compute_budget_program_id, budget, sizeof(budget) ) );
+    fd_txn_builder_instr_close( builder );
+  }
+  FD_TEST( fd_txn_builder_instr_open( builder, &p, budget, 1UL ) );
+  fd_txn_builder_instr_close( builder );
+  memset( out, 0, sizeof(fd_txn_p_t) );
+  FD_TEST( fd_txn_build_p( builder, out ) );
+  fd_txn_builder_delete( builder );
+}
+
+/* In which order transactions are run early */
+static void
+test_pull( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  ulong const U = FD_EXEC_EARLY_URGENT;
+  static struct { ulong prog; uint cu; } const far[ 6 ] = {
+    { 300UL, 1000U }, { 301UL, 1000U }, { 300UL, 1400000U }, { 302UL, 1000U }, { 301UL, 1000U }, { 300UL, 0U } };
+  for( ulong i=0UL; i<U+6UL; i++ ) {
+    if( i<U ) call_txn( &g_txn[ i ], &bh, 300UL, 1000U );
+    else      call_txn( &g_txn[ i ], &bh, far[ i-U ].prog, far[ i-U ].cu );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  }
+  early_block_t * b = block_query( early, bank->idx );
+  early_hint_t const * h = b->hint;
+  FD_TEST( h[ 0 ].cu==1000U && h[ U+2UL ].cu==1400000U && h[ U+5UL ].cu==200000U );
+  FD_TEST( h[ 0 ].prog && h[ 0 ].prog==h[ U ].prog && h[ U+1UL ].prog==h[ U+4UL ].prog && h[ U ].prog!=h[ U+1UL ].prog && h[ U+3UL ].prog!=h[ U+1UL ].prog );
+
+  ulong ahead = H->metrics.pull_ahead;
+  H->last_prog = h[ U+1UL ].prog;
+  for( ulong i=0UL; i<U; i++ ) FD_TEST( find_new( H, early, b )==i ); /* the nearest, whatever they are */
+  FD_TEST( H->metrics.pull_ahead==ahead );
+  static ulong const want[ 6 ] = { 2UL, 1UL, 4UL, 5UL, 0UL, 3UL }; /* long, warm, warm, less long, near, far */
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( find_new( H, early, b )==U+want[ i ] );
+  FD_TEST( find_new( H, early, b )==ULONG_MAX );
+  FD_TEST( H->metrics.pull_ahead-ahead==4UL );
+
+  /* A turn moves the urgent ones on: the longest can wait no longer than
+     that */
+  for( ulong i=0UL; i<U+6UL; i++ ) b->ent[ i ].state = ENT_NONE;
+  for( ulong i=0UL; i<4UL;   i++ ) b->ent[ i ].state = ENT_COMMITTED;
+  for( ulong i=4UL; i<U+4UL; i++ ) FD_TEST( find_new( H, early, b )==i );
+  fd_exec_early_close( early, bank->idx );
 }
 
 /* SPL Token Burn (8), BurnChecked (15), MintTo (7), MintToChecked (14),
@@ -1610,6 +1979,11 @@ main( int     argc,
   test_wavestate_data_rooms( FD_EXEC_EARLY_ON     );
   test_wavestate_data_rooms( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_data_random( rng, mode );
+  test_chunk_merge( FD_EXEC_EARLY_ON     );
+  test_chunk_merge( FD_EXEC_EARLY_VERIFY );
+  for( int mode=0; mode<3; mode++ ) test_chunk_random( rng, mode );
+  test_far();
+  test_pull();
   if( token22 ) {
     test_token22( FD_EXEC_EARLY_ON,     token22 );
     test_token22( FD_EXEC_EARLY_VERIFY, token22 );

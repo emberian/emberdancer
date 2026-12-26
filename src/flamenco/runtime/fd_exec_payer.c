@@ -88,6 +88,15 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
   p->vm[ k ].vm       = vm;
   p->vm[ k ].cnt      = 0U;
   p->vm[ k ].data_cnt = 0U;
+
+  /* Nobody says which small chunks a program stores to */
+  if( FD_LIKELY( vm->acc_region_metas ) ) {
+    for( ulong i=0UL; i<vm->instr_ctx->instr->acct_cnt; i++ ) {
+      fd_acc_t * acc = vm->acc_region_metas[ i ].acc;
+      if( acc && acc->_dirty_shift<FD_EXEC_PAYER_VM_SHIFT_MIN ) acc->_dirty_shift = 0U;
+    }
+  }
+
   if( FD_UNLIKELY( ( !p->acc && !p->extra_cnt && !p->track_cnt ) || !vm->acc_region_metas ) ) return;
 
   /* Set only now: loading accounts asks whether there is a hook */

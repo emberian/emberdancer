@@ -8,6 +8,7 @@
 #include "fd_system_ids.h"
 #include "../progcache/fd_progcache_user.h"
 #include "program/fd_bpf_loader_program.h"
+#include "program/fd_compute_budget_program.h"
 #include "program/fd_system_program.h"
 #include "sysvar/fd_sysvar_cache.h"
 #include "sysvar/fd_sysvar_clock.h"
@@ -22,7 +23,7 @@
 #define EARLY_MAGIC (0xF17EDA2CE7EA7110UL)
 
 /* Transactions of one block, packed */
-#define TXN_MEM_SZ  (6UL<<20)
+#define TXN_MEM_SZ  (8UL<<20)
 
 /* Results of one tile: how many, and memory for all of them.  One result
    takes at most a quarter of it. */
@@ -50,6 +51,7 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
    write */
 #define TRACK_SZ_MIN    (32768UL)
 #define TRACK_SHIFT_MIN (12U)
+FD_STATIC_ASSERT( TRACK_SHIFT_MIN>=FD_EXEC_PAYER_VM_SHIFT_MIN, track );
 
 /* Overlay chaining & cross-block sysvar bounds.  NAME_OVERLAY matches
    EarlyKernel.overlay_ in Trjitt/Decompile/EarlyKernel.lean. */
@@ -96,7 +98,10 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 /* Who read an account: TAG_CNT sets of transactions, chosen by the
    account's address.  Transaction i is bit i%TAG_SPAN, so only that many
    from the first one whose turn has not come can be told apart, and no
-   others are run. */
+   others are run.  A transaction that had its turn is taken out before
+   the bit is used again (tags_leave).  Writers are entered in wr_tag
+   when they are parsed, which can be further ahead than TAG_SPAN: there
+   a bit only says where to look (names_writable). */
 #define TAG_CNT  (4096UL)
 #define TAG_SPAN (1024UL)
 #define TAG_WORD (TAG_SPAN/64UL)
@@ -111,6 +116,13 @@ struct early_ent {
   uint  tries;  /* runs that ended without a result */
 };
 typedef struct early_ent early_ent_t;
+
+/* What find_new goes by */
+struct early_hint {
+  uint prog;   /* of the first instruction's program that is not ComputeBudget: a hash, or 0 */
+  uint cu;     /* compute units it asked for */
+};
+typedef struct early_hint early_hint_t;
 
 /* A lock-free seqlock-protected reference to an uncommitted account
    post-state stored inside tile_idx's shm result res_id at store[store_k]. */
@@ -172,6 +184,7 @@ struct __attribute__((aligned(128))) early_block {
   fd_pubkey_t    prewarm_prog[ PREWARM_PROG_MAX ];
   ulong          suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
   early_ent_t    ent    [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
+  early_hint_t   hint   [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
   ulong          tag    [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128)));
   ulong          wr_tag [ TAG_CNT ][ TAG_WORD ] __attribute__((aligned(128))); /* static writable-lock writers */
   early_ov_ref_t ov     [ OV_DIR_CNT ][ OV_SLOTS_PER ] __attribute__((aligned(128)));
@@ -234,15 +247,16 @@ typedef struct early_room early_room_t;
 
 /* Per-account header & data-read witness for Tier-1 unread-data
    severing and Tier-3 64-bit read_chunks validation via
-   trjitt_early_account_tier. */
+   trjitt_early_account_tier.  Chunks are those of
+   fd_wavestate_chunk_shift( data_len ), as in fd_accdb_read_meta_tier. */
 struct early_acct_meta {
   ulong read_chunks;
+  ulong written_chunks; /* chunks the run stored to, whatever it stored, see written_chunks_of */
   ulong lamports;
   uint  data_len;
   uchar executable;
   uchar data_read_touched;
-  uchar data_written;
-  uchar pad_;
+  uchar pad_[ 2 ];
   uchar owner[ 32UL ];
 };
 typedef struct early_acct_meta early_acct_meta_t;
@@ -271,10 +285,13 @@ struct early_data_room {
 };
 typedef struct early_data_room early_data_room_t;
 
-/* What result_holds found in the words that have a room */
+/* What result_holds found in the words that have a room, and the set of
+   accounts whose data was written by others since: of these only
+   written_chunks may be stored. */
 struct early_now {
-  ulong lam [ FD_EXEC_PAYER_ROOM_MAX      ];
-  ulong data[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+  ulong lam   [ FD_EXEC_PAYER_ROOM_MAX      ];
+  ulong data  [ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+  ulong merged[ (ACCT_MAX+63UL)/64UL ];
 };
 typedef struct early_now early_now_t;
 
@@ -351,6 +368,7 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
   ulong guess __attribute__((aligned(128)));
   ulong next_guess_seq;
   ulong guess_mispredict_cnt;
+  ulong dropped_cnt; /* see fd_exec_early_metrics_t */
 
   ulong idle    __attribute__((aligned(128))); /* see fd_exec_early_idle */
   ulong running __attribute__((aligned(128))); /* see fd_exec_early_running */
@@ -385,6 +403,7 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   long  quiet_until;
   long  quiet_ticks;
   ulong last_open;
+  uint  last_prog; /* early_hint.prog of the transaction the tile ran last */
 
   early_block_t * turn_block;  /* of the transaction whose turn it is, NULL if not known */
   ulong           turn_idx;
@@ -497,6 +516,7 @@ fd_exec_early_new( void * mem,
   early->guess                = 0UL;
   early->next_guess_seq       = 0UL;
   early->guess_mispredict_cnt = 0UL;
+  early->dropped_cnt          = 0UL;
   early->idle                 = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
   early->running              = 0UL;
   early->frontier_cnt         = tile_cnt>=6UL ? 2UL : tile_cnt>=4UL ? 1UL : 0UL;
@@ -602,6 +622,28 @@ set_insert( ulong * set,
   if( !( FD_VOLATILE_CONST( *w )&bit ) ) FD_ATOMIC_FETCH_AND_OR( w, bit );
 }
 
+static early_hint_t
+hint_of( fd_txn_t const * desc,
+         uchar const *    payload ) {
+  fd_pubkey_t const * accts = (fd_pubkey_t const *)( payload+desc->acct_addr_off );
+  uint                prog  = 0U;
+  ulong               cu    = 0UL; /* asked for, or by default */
+  int                 asked = 0;
+  for( ulong k=0UL; k<desc->instr_cnt; k++ ) {
+    fd_txn_instr_t const * instr = &desc->instr[ k ];
+    if( FD_UNLIKELY( instr->program_id>=desc->acct_addr_cnt ) ) continue;
+    fd_pubkey_t const * pk = &accts[ instr->program_id ];
+    if( fd_pubkey_eq( pk, &fd_solana_compute_budget_program_id ) ) {
+      uchar const * data = payload+instr->data_off;
+      if( instr->data_sz>=5U && data[ 0 ]==FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_LIMIT ) { cu = FD_LOAD( uint, data+1UL ); asked = 1; }
+      continue;
+    }
+    if( !prog  ) prog = (uint)( pubkey_hash64( pk )>>32 ) | 1U;
+    if( !asked ) cu  += 200000UL;
+  }
+  return (early_hint_t){ .prog = prog, .cu = (uint)fd_ulong_min( cu, FD_MAX_COMPUTE_UNIT_LIMIT ) };
+}
+
 void
 fd_exec_early_publish( fd_exec_early_t *  early,
                        ulong              bank_idx,
@@ -614,13 +656,19 @@ fd_exec_early_publish( fd_exec_early_t *  early,
     b = block_new( early, bank_idx );
     if( FD_UNLIKELY( !b ) ) return;
   }
-  if( FD_UNLIKELY( index_in_slot!=b->txn_cnt || index_in_slot>=FD_EXEC_EARLY_TXN_MAX ) ) return;
+  if( FD_UNLIKELY( index_in_slot!=b->txn_cnt || index_in_slot>=FD_EXEC_EARLY_TXN_MAX ) ) {
+    FD_VOLATILE( early->dropped_cnt ) = early->dropped_cnt+1UL;
+    return;
+  }
 
   fd_txn_t const * desc    = TXN( txn );
   ulong            desc_sz = fd_txn_footprint( desc->instr_cnt, desc->addr_table_lookup_cnt );
   ulong            desc_at = fd_ulong_align_up( sizeof(early_txn_t)+txn->payload_sz, alignof(fd_txn_t) );
   ulong            sz      = fd_ulong_align_up( desc_at+desc_sz, 64UL );
-  if( FD_UNLIKELY( b->mem_used+sz>TXN_MEM_SZ ) ) return;
+  if( FD_UNLIKELY( b->mem_used+sz>TXN_MEM_SZ ) ) {
+    FD_VOLATILE( early->dropped_cnt ) = early->dropped_cnt+1UL;
+    return;
+  }
 
   early_txn_t * p = (early_txn_t *)( b->mem+b->mem_used );
   p->payload_sz = txn->payload_sz;
@@ -674,6 +722,7 @@ fd_exec_early_publish( fd_exec_early_t *  early,
   e->state = !able ? ENT_BAD : able<0 ? ENT_SKIP : ENT_NONE;
   e->off   = b->mem_used;
   e->tries = 0U;
+  b->hint[ index_in_slot ] = hint_of( desc, txn->payload );
   b->mem_used += (uint)sz;
   FD_COMPILER_MFENCE();  /* the transaction before its count */
   FD_VOLATILE( b->txn_cnt ) = (uint)index_in_slot+1U;
@@ -1089,8 +1138,11 @@ fd_exec_early_stats_sum( fd_exec_early_t const *   early,
     out->tier1_taken      += m->tier1_taken;
     out->tier3_taken      += m->tier3_taken;
     out->data_moved_taken += m->data_moved_taken;
+    out->merged_taken     += m->merged_taken;
+    out->pull_ahead       += m->pull_ahead;
   }
   out->cross_mispredict = FD_VOLATILE_CONST( early->guess_mispredict_cnt );
+  out->dropped          = FD_VOLATILE_CONST( early->dropped_cnt );
 }
 
 /* res_reserve returns memory for a result of sz bytes, after it has
@@ -1115,6 +1167,36 @@ res_reserve( fd_exec_early_tile_t * tile,
   }
   FD_COMPILER_MFENCE();
   return (early_out_t *)( tile->shm->mem+at );
+}
+
+/* track_begin has the stores to a staged account noted that has data, by
+   writers that say where they store (fd_accdb_acc_own_range).  Chunks of
+   small accounts are the ones of WaveState. */
+static void
+track_begin( fd_acc_t * acc ) {
+  memset( acc->_dirty, 0, sizeof(acc->_dirty) );
+  if( acc->data_len>=TRACK_SZ_MIN ) {
+    acc->_dirty_shift = TRACK_SHIFT_MIN;
+    while( ( acc->data_len-1UL )>>acc->_dirty_shift>=256UL ) acc->_dirty_shift++;
+  } else {
+    acc->_dirty_shift = fd_wavestate_chunk_shift( acc->data_len );
+  }
+}
+
+/* written_chunks_of returns the chunks of an account's data that were
+   stored to.  Comparing with prior_data does not tell: a store of what
+   was there already has to overwrite what others write in between.  If
+   it is not known, or the length changed, these are all. */
+static ulong
+written_chunks_of( fd_acc_t const * acc ) {
+  if( !acc->data_len && !acc->prior_data_len ) return 0UL;
+  if( FD_UNLIKELY( !acc->lamports || acc->data_len!=acc->prior_data_len ) ) return ~0UL;
+  if( acc->data==acc->prior_data ) return 0UL;
+  if( !acc->_dirty_shift ) return ~0UL;
+  uint  shift = fd_wavestate_chunk_shift( acc->data_len );
+  ulong mask  = 0UL;
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) mask |= fd_wavestate_chunk_range_mask( lo, hi-lo, shift );
+  return mask;
 }
 
 /* Binds an already-populated copy buffer was[0..data_len) into tile->bind. */
@@ -1147,15 +1229,11 @@ acct_stage_bind( fd_exec_early_tile_t * tile,
   acc->_staging         = UINT_MAX;
   acc->_rec             = FD_WAVESTATE_REC_NULL;
   acc->_own             = own;
-  if( acc->data_len>=LAZY_SZ_MIN ) {
+  if( acc->data_len && acc->prior_data ) {
     acc->data  = was;
     acc->_lazy = FD_ACCDB_LAZY_UNOWN;
-    if( acc->data_len>=TRACK_SZ_MIN ) {
-      acc->_dirty_shift = TRACK_SHIFT_MIN;
-      while( ( acc->data_len-1UL )>>acc->_dirty_shift>=256UL ) acc->_dirty_shift++;
-    }
+    track_begin( acc );
   } else {
-    if( acc->data_len ) memcpy( own, was, acc->data_len );
     acc->data  = own;
     acc->_lazy = FD_ACCDB_LAZY_NONE;
   }
@@ -1419,7 +1497,7 @@ data_how( fd_acc_t const * acc,
     if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_SAME_OV; }
     return STORE_DATA_SAME;
   }
-  if( acc->_dirty_shift && acc->data_len<=acc->prior_data_len ) {
+  if( acc->_dirty_shift>=TRACK_SHIFT_MIN && acc->data_len<=acc->prior_data_len ) { /* smaller ones are kept whole, for ov_publish */
     for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) { ++*run_cnt; *sz += 8UL+fd_ulong_align_up( hi-lo, 8UL ); }
     return STORE_DATA_RUNS;
   }
@@ -1657,15 +1735,25 @@ result_keep( fd_exec_early_tile_t * tile,
     meta[ i ].lamports     = lam;
     meta[ i ].data_len     = ( acc && lam ) ? (uint)acc->prior_data_len : 0U;
     meta[ i ].executable   = (uchar)( acc && lam && acc->prior_executable );
-    meta[ i ].data_written = 0U;
-    meta[ i ].pad_         = 0U;
+    meta[ i ].written_chunks = ( acc && !out->err.txn_err && out->accounts.is_writable[ i ] && out->accounts.touched[ i ] ) ? written_chunks_of( acc ) : 0UL; /* also if it left the account as it was */
+    memset( meta[ i ].pad_, 0, sizeof(meta[ i ].pad_) );
     if( acc && lam ) memcpy( meta[ i ].owner, acc->prior_owner, 32UL );
     else             memset( meta[ i ].owner, 0,                32UL );
     if( FD_LIKELY( track_ok && acc && tile->payer.track[ i ].acc==acc ) ) {
       fd_exec_read_track_t const * trk = &tile->payer.track[ i ];
       meta[ i ].data_read_touched = trk->data_read_touched;
       if( FD_LIKELY( !trk->read_rest ) ) {
-        meta[ i ].read_chunks = trk->read_chunks;
+        /* A word it asked about has to be as it was, unless the answer
+           never mattered: a room is only looked at in data_rooms_hold. */
+        ulong asked = 0UL;
+        for( ulong e=0UL; e<tile->payer.data_room_cnt; e++ ) {
+          fd_exec_payer_data_room_t const * dr = &tile->payer.data_room[ e ];
+          if( FD_LIKELY( (ulong)dr->track!=i ) ) continue;
+          if( !dr->seen && !dr->least && dr->most==ULONG_MAX && dr->left==dr->start ) continue;
+          asked |= fd_wavestate_chunk_range_mask( dr->off, 8UL, (uint)trk->chunk_shift );
+        }
+        meta[ i ].read_chunks = trk->read_chunks | asked;
+        if( asked ) meta[ i ].data_read_touched = 1U;
       } else {
         ulong dlen  = trk->data_len;
         uint  shift = (uint)trk->chunk_shift;
@@ -1694,15 +1782,6 @@ result_keep( fd_exec_early_tile_t * tile,
     } else {
       meta[ i ].data_read_touched = (uchar)( meta[ i ].data_len>0U );
       meta[ i ].read_chunks       = meta[ i ].data_len>0U ? ~0UL : 0UL;
-    }
-  }
-  if( FD_LIKELY( !out->err.txn_err ) ) {
-    for( ulong k=0UL; k<store_cnt; k++ ) {
-      if( ( how[ k ]==STORE_DATA_ALL || how[ k ]==STORE_DATA_RUNS ) &&
-          out->accounts.account[ idx[ k ] ] &&
-          out->accounts.account[ idx[ k ] ]->data_len>0UL ) {
-        meta[ idx[ k ] ].data_written = 1U;
-      }
     }
   }
 
@@ -1931,10 +2010,7 @@ early_run_once( fd_exec_early_tile_t * tile,
       if( acc->data_len && acc->prior_data ) {
         acc->data  = acc->prior_data;
         acc->_lazy = FD_ACCDB_LAZY_UNOWN;
-        if( acc->data_len>=TRACK_SZ_MIN ) {
-          acc->_dirty_shift = TRACK_SHIFT_MIN;
-          while( ( acc->data_len-1UL )>>acc->_dirty_shift>=256UL ) acc->_dirty_shift++;
-        }
+        track_begin( acc );
       } else {
         acc->prior_data = acc->lamports ? acc->prior_owner : NULL;
         acc->data       = own;
@@ -2213,6 +2289,7 @@ result_holds( fd_exec_early_tile_t * tile,
   ulong now[ 2UL*ACCT_MAX ];
   uchar own[ 2UL*ACCT_MAX ];
   if( out_tier_flags ) *out_tier_flags = 0U;
+  memset( room_now->merged, 0, sizeof(room_now->merged) );
   for( uchar m=0; m<r->room_cnt; m++ ) room_now->lam[ m ] = r->room[ m ].start;
   if( FD_UNLIKELY( r->data_room_cnt ) ) {
     early_data_room_t const * data_room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
@@ -2265,7 +2342,9 @@ result_holds( fd_exec_early_tile_t * tile,
       ( !lamports==!am->lamports ) &&
       ( !lamports || !memcmp( owner, am->owner, 32UL ) )
     );
-    uint8_t tier = ( am->data_written && dirty_chunks_since!=0UL ) ? (uint8_t)0U : trjitt_early_account_tier(
+    /* What the run stored has to go where nobody else wrote.  No chunk
+       counts as overwritten in full: own_range rounds up to chunks. */
+    uint8_t tier = !trjitt_early_chunk_merge_ok( am->written_chunks, 0UL, dirty_chunks_since ) ? (uint8_t)0U : trjitt_early_account_tier(
         name[ i ], now[ i ], ov_arg,
         hdr_same, am->data_read_touched,
         lam_lo, lam_hi, lamports,
@@ -2281,6 +2360,10 @@ result_holds( fd_exec_early_tile_t * tile,
     }
     if( tier==2U && am->data_len>0U ) tier_flags |= 1U;
     else if( tier==3U )               tier_flags |= 2U;
+    if( am->written_chunks && dirty_chunks_since ) {
+      room_now->merged[ i/64UL ] |= 1UL<<( i%64UL );
+      tier_flags |= 8U;
+    }
     if( m<r->room_cnt ) room_now->lam[ m ] = lamports;
   }
   if( out_tier_flags ) *out_tier_flags = tier_flags;
@@ -2290,6 +2373,13 @@ result_holds( fd_exec_early_tile_t * tile,
 static inline int
 turn_takes( int turn ) {
   return turn==FD_EXEC_EARLY_TURN_TAKEN || turn==FD_EXEC_EARLY_TURN_TAKEN_MOVED;
+}
+
+/* Terminal states that hold no early result, so b->low may advance past
+   them.  Their bits in tag and suspect are of no use any more. */
+static inline int
+ent_settled( ulong st ) {
+  return st==ENT_TURN || st==ENT_COMMITTED || st==ENT_BAD || st==ENT_SKIP;
 }
 
 static inline ulong *
@@ -2311,6 +2401,49 @@ tags_enter( early_block_t *     b,
   for( ulong i=0UL; i<cnt; i++ ) set_insert( tag_of( b, &key[ i ] ), idx );
   FD_HW_MFENCE();  /* StoreLoad */
   if( FD_UNLIKELY( FD_VOLATILE_CONST( b->turns )!=turns ) ) set_insert( b->suspect, idx );
+}
+
+/* tags_leave takes the transaction of result r, of block b, out of the
+   sets it was entered in, once it had its turn.  If one that has the
+   same bit may be in them already the bit stays.  Then, or if one enters
+   meanwhile, a result is looked at once too often or too rarely, and the
+   turn decides as ever. */
+static void
+tags_leave( early_block_t *     b,
+            early_out_t const * r ) {
+  ulong idx = r->index_in_slot;
+  ulong cnt = FD_VOLATILE_CONST( b->txn_cnt );
+  if( FD_UNLIKELY( idx>=cnt || !ent_settled( ENT_ST( FD_VOLATILE_CONST( b->ent[ idx ].state ) ) ) ) ) return;
+  for( ulong j=idx+TAG_SPAN; j<cnt; j+=TAG_SPAN ) {
+    ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ j ].state ) );
+    if( FD_UNLIKELY( st==ENT_RUN || st==ENT_DONE ) ) return;
+  }
+  fd_pubkey_t const * key = (fd_pubkey_t const *)( (uchar const *)r+r->key_off );
+  ulong               n   = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
+  ulong               w   = ( idx%TAG_SPAN )/64UL;
+  ulong               bit = 1UL<<( idx%64UL );
+  for( ulong i=0UL; i<n; i++ ) {
+    ulong * tag = tag_of( b, &key[ i ] );
+    if( FD_VOLATILE_CONST( tag[ w ] )&bit ) FD_ATOMIC_FETCH_AND_AND( &tag[ w ], ~bit );
+  }
+  if( FD_VOLATILE_CONST( b->suspect[ w ] )&bit ) FD_ATOMIC_FETCH_AND_AND( &b->suspect[ w ], ~bit );
+}
+
+/* res_collect gives back the memory of the tile's oldest results as far
+   as nobody needs them any more.  b is the block that is open. */
+static void
+res_collect( fd_exec_early_tile_t * tile,
+             early_block_t *        b,
+             ulong                  bank_seq ) {
+  while( tile->res_tail<tile->res_head ) {
+    early_res_t const * res = &tile->shm->res[ tile->res_tail%RES_MAX ];
+    if( FD_VOLATILE_CONST( res->state )!=( ( tile->res_tail<<2 )|RES_FREE ) ) break;
+    FD_COMPILER_MFENCE();
+    early_out_t const * r = (early_out_t const *)( tile->shm->mem+res->off%RES_MEM_SZ );
+    if( FD_LIKELY( r->is_guess ? ( b->guess_verified_seq && r->guess_seq==b->guess_verified_seq ) : r->bank_seq==bank_seq ) ) tags_leave( b, r );
+    tile->res_tail++;
+    tile->mem_tail = tile->res_tail<tile->res_head ? tile->shm->res[ tile->res_tail%RES_MAX ].off : tile->mem_head;
+  }
 }
 
 /* find_suspect looks at some of the results that read something that was
@@ -2379,11 +2512,18 @@ find_suspect( fd_exec_early_tile_t * tile,
   return ULONG_MAX;
 }
 
-/* Terminal states that hold no early result and have no bits in tag or
-   suspect, so b->low may advance past them. */
-static inline int
-ent_settled( ulong st ) {
-  return st==ENT_TURN || st==ENT_COMMITTED || st==ENT_BAD || st==ENT_SKIP;
+/* names_writable returns whether transaction idx itself names key as an
+   account it may write to, not through a lookup table */
+static int
+names_writable( early_block_t const * b,
+                ulong                 idx,
+                fd_pubkey_t const *   key ) {
+  early_txn_t const * p       = (early_txn_t const *)( b->mem+b->ent[ idx ].off );
+  ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p->payload_sz, alignof(fd_txn_t) );
+  fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p+desc_at );
+  fd_pubkey_t const * accts   = (fd_pubkey_t const *)( (uchar const *)( p+1 )+desc->acct_addr_off );
+  for( ushort a=1; a<desc->acct_addr_cnt; a++ ) if( fd_pubkey_eq( &accts[ a ], key ) ) return fd_txn_is_writable( desc, a );
+  return 0;
 }
 
 /* Write-probability gating (wait_for): returns 1 if an earlier
@@ -2403,6 +2543,7 @@ should_wait_for( fd_exec_early_t const * early,
   ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p_txn->payload_sz, alignof(fd_txn_t) );
   fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p_txn+desc_at );
   fd_pubkey_t const * accts   = (fd_pubkey_t const *)( (uchar const *)( p_txn+1 )+desc->acct_addr_off );
+  ulong               txn_cnt = FD_VOLATILE_CONST( b->txn_cnt );
   ulong               span_lo = idx>TAG_SPAN ? idx-TAG_SPAN : 0UL;
   if( commit_low>span_lo ) span_lo = commit_low;
 
@@ -2418,17 +2559,35 @@ should_wait_for( fd_exec_early_t const * early,
       ulong pred = at++;
       ulong pst  = ENT_ST( FD_VOLATILE_CONST( b->ent[ pred ].state ) );
       if( pst==ENT_COMMITTED ) {
-        FD_ATOMIC_FETCH_AND_AND( w, ~( 1UL<<( pred%64UL ) ) );
+        if( pred+TAG_SPAN>=txn_cnt ) FD_ATOMIC_FETCH_AND_AND( w, ~( 1UL<<( pred%64UL ) ) ); /* else it may be of a later one */
         continue;
       }
       if( pst==ENT_DONE || pst==ENT_BAD ) continue; /* overlay ready or skipped: do not stall */
+      if( FD_UNLIKELY( !names_writable( b, pred, &accts[ a ] ) ) ) continue; /* the bit is of another transaction, or another account */
       return 1;
     }
   }
   return 0;
 }
 
-/* find_new claims the first eligible transaction nobody has run yet */
+/* pull_score says which of the transactions that are not urgent is run
+   first: that with the highest.  Time that a long one takes is time that
+   its turn would take, and native code of the program that ran last is
+   still in the instruction cache.  dist is how many turns are before it:
+   among equals the nearest is first. */
+#define PULL_SAME_PROG (400000L) /* compute units that the warm code is worth */
+#define PULL_PER_TURN  (4000L)   /* and that one turn nearer is */
+
+static inline long
+pull_score( early_hint_t const * hint,
+            uint                 last_prog,
+            ulong                dist ) {
+  return (long)hint->cu + ( hint->prog && hint->prog==last_prog ? PULL_SAME_PROG : 0L ) - (long)dist*PULL_PER_TURN;
+}
+
+/* find_new claims a transaction nobody has run yet: the first eligible
+   one among the next FD_EXEC_EARLY_URGENT, or else the one with the best
+   pull_score of the window */
 static ulong
 find_new( fd_exec_early_tile_t * tile,
           fd_exec_early_t *      early,
@@ -2451,18 +2610,50 @@ find_new( fd_exec_early_tile_t * tile,
   ulong left = FD_EXEC_EARLY_WINDOW;
   ulong run  = ENT_RUN_AT( tile->tile_idx );
   cnt = fd_ulong_min( cnt, first+TAG_SPAN );
-  for( ulong i=first; i<cnt && left; i++ ) {
-    ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
-    if( st==ENT_NONE ) {
-      if( FD_UNLIKELY( should_wait_for( early, b, i, cfirst ) ) ) {
+  ulong i    = first;
+  while( i<cnt && left ) {
+    ulong cand [ FD_EXEC_EARLY_WINDOW ];
+    long  score[ FD_EXEC_EARLY_WINDOW ];
+    ulong cand_cnt = 0UL;
+    for( ; i<cnt && cand_cnt<left; i++ ) {
+      ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
+      if( st==ENT_NONE ) {
+        if( FD_LIKELY( i>=first+FD_EXEC_EARLY_URGENT ) ) {
+          cand [ cand_cnt ] = i;
+          score[ cand_cnt ] = pull_score( &b->hint[ i ], tile->last_prog, i-first );
+          cand_cnt++;
+          continue;
+        }
+        if( FD_UNLIKELY( should_wait_for( early, b, i, cfirst ) ) ) {
+          tile->metrics.gated_waits++;
+          continue;
+        }
+        if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ i ].state, ENT_NONE, run )==ENT_NONE ) ) return i;
+        st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
+      }
+      /* Already-completed ENT_DONE results must not blind the window */
+      left -= (ulong)( st==ENT_NONE || st==ENT_RUN );
+    }
+    /* Those that have to wait do not count, so the window goes on behind
+       them if nothing in it can be run */
+    while( cand_cnt ) {
+      ulong best = 0UL;
+      for( ulong k=1UL; k<cand_cnt; k++ ) if( score[ k ]>score[ best ] ) best = k;
+      ulong at    = cand[ best ];
+      int   ahead = best!=0UL;
+      cand_cnt--;
+      for( ulong k=best; k<cand_cnt; k++ ) { cand[ k ] = cand[ k+1UL ]; score[ k ] = score[ k+1UL ]; } /* stays in order */
+      if( FD_UNLIKELY( should_wait_for( early, b, at, cfirst ) ) ) {
         tile->metrics.gated_waits++;
         continue;
       }
-      if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ i ].state, ENT_NONE, run )==ENT_NONE ) ) return i;
-      st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
+      if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ at ].state, ENT_NONE, run )==ENT_NONE ) ) {
+        tile->metrics.pull_ahead += (ulong)ahead;
+        return at;
+      }
+      ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ at ].state ) );
+      left -= (ulong)( left && ( st==ENT_NONE || st==ENT_RUN ) );
     }
-    /* Already-completed ENT_DONE results must not blind the window */
-    left -= (ulong)( st==ENT_NONE || st==ENT_RUN );
   }
   return ULONG_MAX;
 }
@@ -2556,6 +2747,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                      !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
         long  t0     = fd_tickcount();
         int   looked = 0;
+        res_collect( tile, b, bank->bank_seq );
         ulong idx    = find_suspect( tile, rt, bank, b, &looked );
         int   again  = idx!=ULONG_MAX;
         if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
@@ -2572,6 +2764,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
             why = FD_EXEC_EARLY_RUN_STOPPED;
           } else {
             tile->metrics.again += (ulong)again;
+            tile->last_prog = b->hint[ idx ].prog;
             txn_unpack( tile, b, idx );
             tile->turns = FD_VOLATILE_CONST( b->turns );
             FD_COMPILER_MFENCE();  /* turns before the names */
@@ -2646,6 +2839,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
               tile->guess_bank.f.slot            = g->slot;
               tile->guess_bank.f.parent_slot     = g->parent_slot;
               tile->guess_bank.f.epoch           = g->epoch;
+              tile->last_prog = b->hint[ idx ].prog;
               txn_unpack( tile, b, idx );
               tile->turns = FD_VOLATILE_CONST( b->turns );
               FD_COMPILER_MFENCE();
@@ -2711,6 +2905,32 @@ room_shifted_balance( early_out_t const * r,
   return post_lamports;
 }
 
+static inline int
+is_merged( early_now_t const * room_now,
+           ulong               i ) {
+  return (int)( ( room_now->merged[ i/64UL ]>>( i%64UL ) )&1UL );
+}
+
+/* chunk_next finds the next chunk of an account of data_len bytes that
+   the run stored to, from chunk *c on.  Sets [*lo,*hi) to its bytes and
+   *c to the chunk after it, or returns 0 if there is none. */
+static int
+chunk_next( ulong   written_chunks,
+            ulong   data_len,
+            ulong * c,
+            ulong * lo,
+            ulong * hi ) {
+  uint shift = fd_wavestate_chunk_shift( data_len );
+  for( ; *c<64UL && ( *c<<shift )<data_len; ++*c ) {
+    if( !trjitt_early_chunk_select( written_chunks, 1UL<<*c, 1UL, 0UL ) ) continue;
+    *lo = *c<<shift;
+    *hi = *c==63UL ? data_len : fd_ulong_min( *lo+( 1UL<<shift ), data_len );
+    ++*c;
+    return 1;
+  }
+  return 0;
+}
+
 /* result_apply leaves in rt and out what the execution would have left
    there, with the accounts to store acquired.  room_now is from
    result_holds. */
@@ -2747,7 +2967,8 @@ result_apply( fd_runtime_t *      rt,
   out->accounts.fee_payer_rollback_lamports = room_shifted_balance( r, room_now, FD_FEE_PAYER_TXN_IDX, r->fee_payer_rollback_lamports );
   memcpy( out->accounts.nonce_rollback_data, base+r->nonce_off, r->nonce_rollback_data_len );
 
-  early_store_t const * st       = (early_store_t const *)( base+r->store_off );
+  early_store_t const *     st   = (early_store_t     const *)( base+r->store_off );
+  early_acct_meta_t const * meta = (early_acct_meta_t const *)( base+r->meta_off  );
   fd_acc_t *            acquired = rt->accounts.account;
   uchar const *         key[ ACCT_MAX ];
   int                   wr [ ACCT_MAX ];
@@ -2768,7 +2989,7 @@ result_apply( fd_runtime_t *      rt,
     acc->executable = st[ k ].executable;
     memcpy( acc->owner, st[ k ].owner, 32UL );
     uchar const * data = base+st[ k ].data_off;
-    if( st[ k ].how==STORE_DATA_RUNS ) {
+    if( st[ k ].how==STORE_DATA_RUNS ) { /* what was stored to, and nothing else, whether or not is_merged */
       for( uint q=0U; q<st[ k ].run_cnt; q++ ) {
         ulong lo = FD_LOAD( uint, data     );
         ulong sz = FD_LOAD( uint, data+4UL );
@@ -2776,6 +2997,11 @@ result_apply( fd_runtime_t *      rt,
         memcpy( acc->data+lo, data+8UL, sz );
         data += 8UL+fd_ulong_align_up( sz, 8UL );
       }
+    } else if( st[ k ].how==STORE_DATA_ALL && is_merged( room_now, i ) ) {
+      /* Words with a room are as the run found them, or it did not store
+         to them: no data_moved */
+      fd_accdb_acc_own( acc );
+      for( ulong c=0UL, lo, hi; chunk_next( meta[ i ].written_chunks, st[ k ].data_len, &c, &lo, &hi ); ) memcpy( acc->data+lo, data+lo, hi-lo );
     } else if( st[ k ].how==STORE_DATA_ALL && st[ k ].data_len ) {
       if( FD_LIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) {
         acc->data  = acc->_own;
@@ -2822,7 +3048,8 @@ result_differs( early_out_t const * r,
     return NULL;
   }
 
-  early_store_t const * st = (early_store_t const *)( base+r->store_off );
+  early_store_t const *     st   = (early_store_t     const *)( base+r->store_off );
+  early_acct_meta_t const * meta = (early_acct_meta_t const *)( base+r->meta_off  );
   ulong k = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     if( !out->accounts.is_writable[ i ] || !out->accounts.touched[ i ] ) continue;
@@ -2843,7 +3070,14 @@ result_differs( early_out_t const * r,
     uchar const * data = base+s->data_off;
     ulong         at   = 0UL; /* everything before is equal */
     int           eq   = 1;
-    if( s->how==STORE_DATA_ALL ) {
+    if( s->how==STORE_DATA_ALL && is_merged( room_now, i ) ) {
+      for( ulong c=0UL, lo, hi; eq && chunk_next( meta[ i ].written_chunks, s->data_len, &c, &lo, &hi ); ) {
+        eq = !memcmp( acc->data+at, acc->prior_data+at, lo-at ) && !memcmp( acc->data+lo, data+lo, hi-lo );
+        at = hi;
+      }
+      eq = eq && !memcmp( acc->data+at, acc->prior_data+at, s->data_len-at );
+    }
+    else if( s->how==STORE_DATA_ALL ) {
       uchar moved[ FD_EXEC_PAYER_DATA_ACCT_MAX ];
       if( FD_LIKELY( r->data_room_cnt && s->data_len<=sizeof(moved) ) ) { /* no longer account has a room */
         memcpy( moved, data, s->data_len );
@@ -2903,7 +3137,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
       b = &early->block[ ( open&255UL )-1UL ];
       tile->turn_block = b;
       tile->turn_idx   = idx;
-      if( FD_LIKELY( idx<FD_VOLATILE_CONST( b->txn_cnt ) ) ) word = FD_ATOMIC_XCHG( &b->ent[ idx ].state, ENT_TURN );
+      if( FD_LIKELY( idx<FD_VOLATILE_CONST( b->txn_cnt ) ) ) {
+        word            = FD_ATOMIC_XCHG( &b->ent[ idx ].state, ENT_TURN );
+        tile->last_prog = b->hint[ idx ].prog;
+      }
     }
   }
 
@@ -2960,6 +3197,7 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     if( tier_flags & 1U ) tile->metrics.tier1_taken++;
     if( tier_flags & 2U ) tile->metrics.tier3_taken++;
     if( tier_flags & 4U ) tile->metrics.data_moved_taken++;
+    if( tier_flags & 8U ) tile->metrics.merged_taken++;
   }
 
   int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;
