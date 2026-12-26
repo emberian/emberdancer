@@ -1316,10 +1316,16 @@ fission_execute( void *             user,
  * After: the whole block at once
  * ============================================================================ */
 
+static inline int
+chain_chunk_exact( ulong len ) {
+  return len<=(64UL<<fd_wavestate_chunk_shift( len ));
+}
+
 static void
 fission_store_accounts( fission_t *          f,
                         fd_accdb_t *         accdb,
                         sim_acct_t const * * a,
+                        ulong const *        chunks,
                         ulong                cnt ) {
   fd_bank_t *   bank = f->bank;
   uchar const * pk[ FISSION_STORE_MAX ];
@@ -1340,7 +1346,22 @@ fission_store_accounts( fission_t *          f,
     if( FD_LIKELY( c->lamports ) ) {
       memcpy( c->owner, a[ i ]->owner, 32UL );
       c->executable = a[ i ]->executable;
-      fd_accdb_acc_replace_data( c, a[ i ]->data, a[ i ]->data_len );
+      if( chunks && chunks[ i ]!=ULONG_MAX && c->prior_data_len==a[ i ]->data_len && chain_chunk_exact( c->prior_data_len ) ) {
+        /* Copy only the chunks that the chain wrote to and that are
+           other than before.  The map is for the release and for
+           WaveState, where a chunk too many can make an early result
+           stale. */
+        uint shift = fd_wavestate_chunk_shift( c->prior_data_len );
+        c->_dirty_shift = shift;
+        memset( c->_dirty, 0, sizeof(c->_dirty) );
+        for( ulong m=chunks[ i ]; m; m&=m-1UL ) {
+          ulong off = (ulong)fd_ulong_find_lsb( m )<<shift;
+          ulong sz  = fd_ulong_min( 1UL<<shift, c->prior_data_len-off );
+          if( FD_LIKELY( c->prior_data ) && !memcmp( c->prior_data+off, a[ i ]->data+off, sz ) ) continue;
+          fd_accdb_acc_own_range( c, off, sz );
+          memcpy( c->data+off, a[ i ]->data+off, sz );
+        }
+      } else fd_accdb_acc_replace_data( c, a[ i ]->data, a[ i ]->data_len );
     } else {
       memset( c->owner, 0, 32UL );
       c->executable = 0;
@@ -1509,10 +1530,10 @@ fission_commit_work( fission_t * f,
           ( !a->lamports || ( a->data_len==was->data_len && !a->executable==!was->executable && !memcmp( a->owner, was->owner, 32UL ) &&
                               ( !a->data_len || !memcmp( a->data, was->data, a->data_len ) ) ) ) ) continue;
       batch[ batch_cnt++ ] = a;
-      if( batch_cnt==FISSION_STORE_MAX ) { fission_store_accounts( f, rt->accdb, batch, batch_cnt ); batch_cnt = 0UL; }
+      if( batch_cnt==FISSION_STORE_MAX ) { fission_store_accounts( f, rt->accdb, batch, NULL, batch_cnt ); batch_cnt = 0UL; }
     }
   }
-  if( batch_cnt ) fission_store_accounts( f, rt->accdb, batch, batch_cnt );
+  if( batch_cnt ) fission_store_accounts( f, rt->accdb, batch, NULL, batch_cnt );
 }
 
 static void
@@ -1890,6 +1911,7 @@ struct chain_acct {
   uchar            special; /* transactions that name it are not for a chain */
   uchar            tip;     /* what it gains goes to bank->f.tips */
   uchar            dirty;
+  ulong            chunks;  /* touched data chunks, ULONG_MAX for a whole image */
   path_stamp_t     stamp;   /* version 0 once the runtime has changed it */
 };
 typedef struct chain_acct chain_acct_t;
@@ -2665,6 +2687,8 @@ chain_path_write( void *       _u,
   if( sz ) {
     memcpy( (uchar *)r->a.data+off, bytes, sz );
     r->stamp.dirty |= chain_stamp_words( off, sz );
+    ulong mask = fd_wavestate_chunk_range_mask( off, sz, fd_wavestate_chunk_shift( r->a.data_len ) );
+    r->chunks |= mask;
   }
 }
 
@@ -2709,6 +2733,7 @@ chain_load( fission_t *        f,
     r->special  = 1;
     r->tip      = (uchar)!!fd_pack_tip_is_tip_account( fd_type_pun_const( &r->key ) );
     r->dirty    = 0;
+    r->chunks   = 0UL;
     r->room     = 0UL;
     r->stamp    = (path_stamp_t){0};
     memset( &r->a, 0, sizeof(sim_acct_t) );
@@ -2836,6 +2861,7 @@ chain_take_over( fission_t *           f,
     r->a.executable = (uchar)( lam && p->executable );
     r->lam   = lam;
     r->dirty = 1;
+    r->chunks = ULONG_MAX;
     r->stamp = (path_stamp_t){0};
   }
   return 1;
@@ -3245,13 +3271,15 @@ chain_txn( fission_t *        f,
     }
     for( ulong i=0UL; i<2UL; i++ ) for( ulong b=o->wrote[ i ]; b; b&=b-1UL ) {
       chain_acct_t * r = rec[ 64UL*i+(ulong)fd_ulong_find_lsb( b ) ];
+      if( FD_UNLIKELY( !f->lib.path_run_write ) ) r->chunks = ULONG_MAX; /* path_run wrote directly */
       r->dirty      = 1;
       r->a.lamports = r->lam;
     }
     payer->dirty      = 1;
     payer->a.lamports = payer->lam;
     if( FD_UNLIKELY( nonce ) ) {
-      nonce->dirty = 1; /* also if the transaction failed */
+      nonce->dirty  = 1; /* also if the transaction failed */
+      nonce->chunks = ULONG_MAX;
       c->run_nonce++;
     }
     oc = &c->outcome[ o->tag ];
@@ -3362,13 +3390,15 @@ chain_run( fission_t * f,
   }
   if( FD_LIKELY( done ) ) {
     sim_acct_t const * batch[ FISSION_STORE_MAX ];
+    ulong              chunks[ FISSION_STORE_MAX ];
     ulong              n = 0UL;
     for( ulong i=0UL; i<c->acct_cnt; i++ ) {
       if( !c->acct[ i ].dirty ) continue;
+      chunks[ n ] = c->acct[ i ].chunks;
       batch[ n++ ] = &c->acct[ i ].a;
-      if( n==FISSION_STORE_MAX ) { fission_store_accounts( f, rt->accdb, batch, n ); n = 0UL; }
+      if( n==FISSION_STORE_MAX ) { fission_store_accounts( f, rt->accdb, batch, chunks, n ); n = 0UL; }
     }
-    if( n ) fission_store_accounts( f, rt->accdb, batch, n );
+    if( n ) fission_store_accounts( f, rt->accdb, batch, chunks, n );
     if( k->tips ) FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, k->tips );
     (void)fd_runtime_add_txn_totals( bank, &k->totals );
     if( rt->status_cache ) for( uint i=first; i!=t; i=c->node_next[ i ] ) {

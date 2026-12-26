@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#include "fd_exec_fission.h"
+#include "fd_exec_fission.c" /* exercise the direct path_run fallback without a second library */
 #include "fd_exec_conveyor.h"
 #include "../vm/fd_vm_trjitt.h"
 #include "../features/fd_features.h"
@@ -885,6 +885,173 @@ test_admit_without_news( fd_sha512_t * sha ) {
   free( shm );
 }
 
+/* One chain on a 4 KiB account.  Warm paths on a discarded fork, then
+   check both what WaveState saw and all the bytes left after settle. */
+static void
+test_chain_chunks( fd_svm_mini_t * mini,
+                   fd_sha512_t *   sha ) {
+  /* Increment the last chunk, flip a bit in chunk 1 or transfer a
+     lamport to the payer.  The first instruction word makes txns unique. */
+  static mini_sbpf_asm_t a;
+  short const payer = 96+4096+10240+8;
+  short const op    = payer+88+10240+8+8+8;
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     2, 1, op, 0 );
+  for( int i=0; i<2; i++ ) {
+    short off = (short)(96+(i ? 64 : 4032));
+    masm_emit( &a, FD_SBPF_OP_JNE_IMM, 2, 0, 5, (uint)i );
+    masm_emit( &a, FD_SBPF_OP_LDXDW,   3, 1, off, 0 );
+    masm_emit( &a, i ? FD_SBPF_OP_XOR64_IMM : FD_SBPF_OP_ADD64_IMM, 3, 0, 0, 1U );
+    masm_emit( &a, FD_SBPF_OP_STXDW,   1, 3, off, 0 );
+    masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+    masm_emit( &a, FD_SBPF_OP_EXIT,    0, 0, 0, 0 );
+  }
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     3, 1, 80, 0 );
+  masm_emit( &a, FD_SBPF_OP_SUB64_IMM, 3, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_STXDW,     1, 3, 80, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     3, 1, payer+72, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 3, 0, 0, 1U );
+  masm_emit( &a, FD_SBPF_OP_STXDW,     1, 3, payer+72, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+
+  fd_svm_mini_params_t params[ 1 ];
+  fd_svm_mini_params_default( params );
+  params->root_slot = 1000UL;
+  params->slots_per_epoch = 4096UL;
+  params->mock_validator_cnt = 2UL;
+  ulong root = fd_svm_mini_reset( mini, params );
+  fd_bank_t * bank = fd_svm_mini_bank( mini, root );
+  fd_accdb_fork_id_t fk = bank->accdb_fork_id;
+  fd_accdb_t * db = mini->runtime->accdb;
+  fd_features_enable_cleaned_up( &bank->f.features );
+  fd_hash_t bh = bank->f.poh;
+  test_kp_t kp;
+  make_kp( &kp, "chunks", 1U, sha );
+  fd_pubkey_t keys[ 3 ] = { kp.pub, {{1}}, {{2}} };
+  ulong elf_sz;
+  uchar * elf = build_test_sbpf_elf( &a, &elf_sz );
+  deploy_v3_prog( db, fk, bank, &keys[ 2 ], elf, elf_sz, 1UL );
+  free( elf );
+  uchar init[ 4096 ];
+  for( ulong i=0UL; i<sizeof(init); i++ ) init[ i ] = (uchar)i;
+  put_acct( db, fk, bank, keys, &fd_solana_system_program_id, 50000000UL, 0, NULL, 0UL );
+  put_acct( db, fk, bank, &keys[ 1 ], &keys[ 2 ], 50000000UL, 0, init, sizeof(init) );
+
+  fd_nonce_state_versions_t state = { .version = FD_NONCE_VERSION_CURRENT, .kind = FD_NONCE_STATE_INITIALIZED,
+                                      .authority = kp.pub, .durable_nonce = { .ul = { 123UL } }, .lamports_per_signature = 5000UL };
+  uchar nonce[ FD_SYSTEM_PROGRAM_NONCE_DLEN ];
+  ulong written;
+  FD_TEST( !fd_nonce_state_versions_encode( &state, nonce, sizeof(nonce), &written ) && written==sizeof(nonce) );
+  fd_pubkey_t nonces[ 32 ];
+  for( ulong t=0UL; t<32UL; t++ ) {
+    nonces[ t ] = (fd_pubkey_t){ .ul = { 100UL+t } };
+    put_acct( db, fk, bank, &nonces[ t ], &fd_solana_system_program_id, 50000000UL, 0, nonce, sizeof(nonce) );
+  }
+
+  void * frames = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( 48UL, 6UL, 2UL ) );
+  FD_TEST( frames && fd_bpf_frames_shmem_new( frames, 48UL, 6UL, 2UL ) );
+  fd_exec_wave_pool_t * pool = fd_exec_wave_pool_create(
+      (fd_accdb_shmem_t *)mini->accdb_shmem_mem, mini->accdb_fd, mini->progcache->join->shmem, frames, db, mini->runtime, 1U );
+  FD_TEST( pool );
+  fd_exec_fission_set_mode( FD_EXEC_FISSION_VERIFY );
+  fd_exec_fission_set_tuning( 0, 1 );
+  fission_t * f = fission_acquire( pool );
+  FD_TEST( f && f->lib.path_run_write && f->lib.path_run );
+  void * mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) );
+  FD_TEST( mem );
+  static fd_txn_p_t tx[ 32 ];
+  enum { COLD, SINGLE, FLIP, WARM_TRANSFER, TRANSFER, NONCE, DIRECT };
+  for( int round=COLD; round<=DIRECT; round++ ) {
+    for( ulong t=0UL; t<32UL; t++ ) {
+      ulong arg[ 2 ] = { 256UL*t, 0UL };
+      if( round==COLD ) arg[ 1 ] = !!t; /* only the runtime writes chunk 63 */
+      if( round==FLIP ) arg[ 1 ] = t&1UL;
+      if( round==WARM_TRANSFER || round==TRANSFER ) arg[ 1 ] = 2UL;
+      if( round==NONCE ) {
+        fd_pubkey_t nk[] = { kp.pub, keys[ 1 ], nonces[ t ], keys[ 2 ], fd_solana_system_program_id, fd_sysvar_recent_block_hashes_id };
+        uint advance = FD_SYSTEM_PROGRAM_INSTR_ADVANCE_NONCE_ACCOUNT;
+        test_ix_t ix[] = { { 4, 3, {2,5,0}, (uchar const *)&advance, 4 },
+                           { 3, 2, {1,0}, (uchar const *)arg, sizeof(arg) } };
+        build_signed_legacy_txn_multi( &tx[ t ], &kp, 3U, 6U, nk, &state.durable_nonce, ix, 2U, sha );
+      } else build_signed_legacy_txn( &tx[ t ], &kp, 1U, 3U, keys, &bh, 2U, 2U, (uchar[]){1,0}, (uchar const *)arg, sizeof(arg), sha );
+    }
+
+    ulong idx = fd_svm_mini_attach_child( mini, root, 1001UL );
+    bank = fd_svm_mini_bank( mini, idx );
+    run_sequential_reference( mini->runtime, bank, tx, 32UL, ref_sums );
+    uchar ref[ 4096 ], advanced[ sizeof(nonce) ];
+    fd_acc_t acc = fd_accdb_read_one( db, bank->accdb_fork_id, keys[ 1 ].uc );
+    FD_TEST( acc.data_len==sizeof(ref) );
+    memcpy( ref, acc.data, sizeof(ref) );
+    ulong state_lam = acc.lamports;
+    fd_accdb_unread_one( db, &acc );
+    if( round==NONCE ) {
+      acc = fd_accdb_read_one( db, bank->accdb_fork_id, nonces[ 0 ].uc );
+      FD_TEST( acc.data_len==sizeof(nonce) && memcmp( acc.data, nonce, sizeof(nonce) ) );
+      memcpy( advanced, acc.data, sizeof(nonce) );
+      fd_accdb_unread_one( db, &acc );
+    }
+    ulong payer_lam = fd_accdb_lamports( db, bank->accdb_fork_id, kp.pub.uc );
+    fd_svm_mini_cancel_fork( mini, idx );
+
+    idx = fd_svm_mini_attach_child( mini, root, 1001UL );
+    bank = fd_svm_mini_bank( mini, idx );
+    fd_accdb_t * worker = fd_exec_wave_pool_worker_runtime( pool, 0U )->accdb;
+    fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 4096UL, 256UL, 8UL, 12345UL ) );
+    FD_TEST( ws );
+    fd_wavestate_attach( db, ws );
+    if( worker!=db ) fd_wavestate_attach( worker, ws );
+    fd_wavestate_follow( db, bank->accdb_fork_id, fk );
+    uint id = fd_wavestate_make( ws, keys[ 1 ].uc, fd_wavestate_metrics( db ) );
+    fd_wavestate_fill( db, id );
+    if( round==DIRECT ) f->lib.path_run_write = NULL; /* last round, simulate an older library */
+    fd_exec_fission_stats_t before, after;
+    fd_exec_fission_get_stats( &before );
+    FD_TEST( fd_exec_wave_execute_block( pool, bank, tx, 32UL, sums, NULL ) );
+    fd_exec_fission_get_stats( &after );
+    ulong held = after.chain_held-before.chain_held;
+    ulong dirty = fd_wavestate_rec( ws, id )->last_dirty_chunks;
+    static char const * const label[] = { "cold", "single", "flip", "warm transfer", "transfer", "nonce", "direct" };
+    FD_LOG_NOTICE(( "chunk case %s held %lu full %lu nonce %lu dirty %#lx",
+                    label[ round ], held, after.chain_full-before.chain_full, after.chain_nonce-before.chain_nonce, dirty ));
+    FD_TEST( held && held+after.chain_full-before.chain_full==32UL );
+    if( round==COLD ) FD_TEST( held<32UL && dirty==((1UL<<63)|2UL) );
+    if( round==SINGLE ) FD_TEST( held==32UL && dirty==(1UL<<63) );
+    if( round==FLIP ) { /* Sixteen flips leave no diff at offset 64. */
+      FD_TEST( !memcmp( ref+64, init+64, 64UL ) );
+      FD_TEST( held==32UL && dirty==(1UL<<63) );
+    }
+    if( round==TRANSFER ) {
+      FD_TEST( held==32UL && state_lam==50000000UL-32UL && !dirty && !memcmp( ref, init, sizeof(init) ) );
+      chain_acct_t const * r = chain_acct_query( f, &keys[ 1 ], NULL );
+      FD_TEST( r && r->dirty && !r->chunks );
+    }
+    if( round==DIRECT ) FD_TEST( held==32UL && dirty==(1UL<<63) );
+    fd_wavestate_settle( db, bank->accdb_fork_id );
+    if( worker!=db ) fd_wavestate_attach( worker, NULL );
+    fd_wavestate_attach( db, NULL );
+    acc = fd_accdb_read_one( db, bank->accdb_fork_id, keys[ 1 ].uc );
+    FD_TEST( acc.lamports==state_lam && acc.data_len==sizeof(ref) && !memcmp( acc.data, ref, sizeof(ref) ) );
+    fd_accdb_unread_one( db, &acc );
+    if( round==NONCE ) {
+      FD_TEST( after.chain_nonce>before.chain_nonce );
+      for( ulong t=0UL; t<32UL; t++ ) {
+        acc = fd_accdb_read_one( db, bank->accdb_fork_id, nonces[ t ].uc );
+        FD_TEST( acc.data_len==sizeof(advanced) && !memcmp( acc.data, advanced, sizeof(advanced) ) );
+        fd_accdb_unread_one( db, &acc );
+      }
+    }
+    FD_TEST( fd_accdb_lamports( db, bank->accdb_fork_id, kp.pub.uc )==payer_lam );
+    for( ulong t=0UL; t<32UL; t++ ) FD_TEST( !sums[ t ].res && sums[ t ].cu_used==ref_sums[ t ].cu_used );
+    fd_svm_mini_cancel_fork( mini, idx );
+  }
+  free( mem );
+  fd_exec_wave_pool_destroy( pool );
+  free( frames );
+  fd_exec_fission_set_mode( FD_EXEC_FISSION_OFF );
+  fd_exec_fission_set_tuning( 1, 1 );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -912,6 +1079,7 @@ main( int     argc,
   }
   fd_exec_fission_set_tuning( 1, 1 );
 
+  test_chain_chunks( mini, sha );
   test_chain_program_closed( mini, sha, 1UL, 1U, FD_EXEC_FISSION_ON     );
   test_chain_program_closed( mini, sha, 2UL, 4U, FD_EXEC_FISSION_ON     );
   test_chain_program_closed( mini, sha, 3UL, 4U, FD_EXEC_FISSION_VERIFY );
