@@ -83,9 +83,10 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
   return err;
 }
 
-int
-fd_borrowed_account_set_owner( fd_borrowed_account_t * borrowed_acct,
-                               fd_pubkey_t const *     owner ) {
+static inline int
+set_owner_impl( fd_borrowed_account_t * borrowed_acct,
+                fd_pubkey_t const *     owner,
+                int                     freshly_zeroed ) {
 
   /* Only the owner can assign a new owner
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L93 */
@@ -101,7 +102,9 @@ fd_borrowed_account_set_owner( fd_borrowed_account_t * borrowed_acct,
 
   /* And only if the data is zero-initialized or empty
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L101 */
-  if( FD_UNLIKELY( !fd_borrowed_account_is_zeroed( borrowed_acct ) ) ) {
+  if( freshly_zeroed ) {
+    fd_exec_payer_data_read_all( borrowed_acct->acc );
+  } else if( FD_UNLIKELY( !fd_borrowed_account_is_zeroed( borrowed_acct ) ) ) {
     return FD_EXECUTOR_INSTR_ERR_MODIFIED_PROGRAM_ID;
   }
 
@@ -117,6 +120,18 @@ fd_borrowed_account_set_owner( fd_borrowed_account_t * borrowed_acct,
      https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L109 */
   fd_memcpy( borrowed_acct->acc->owner, owner, sizeof(fd_pubkey_t) );
   return FD_EXECUTOR_INSTR_SUCCESS;
+}
+
+int
+fd_borrowed_account_set_owner( fd_borrowed_account_t * borrowed_acct,
+                               fd_pubkey_t const *     owner ) {
+  return set_owner_impl( borrowed_acct, owner, 0 );
+}
+
+int
+fd_borrowed_account_set_owner_after_allocate( fd_borrowed_account_t * borrowed_acct,
+                                              fd_pubkey_t const *     owner ) {
+  return set_owner_impl( borrowed_acct, owner, 1 );
 }
 
 /* Overwrites the number of lamports of this account (transaction wide)

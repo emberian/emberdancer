@@ -47,7 +47,8 @@ Parameters:
 - cpi_acc_metas: list of account metas, again in the CPI ABI format
 - program_id: translated program pubkey
 - out_instr: output instruction
-- out_instr_acct_keys: output instruction account pubkeys
+- caller_map: output mapping from transaction indices to caller indices
+- out_instr_acct_keys: pubkeys for missing transaction accounts only
 - cpi_instr_data: instruction data in host address space
 
 TODO: return codes/errors?
@@ -55,6 +56,7 @@ TODO: return codes/errors?
 #define VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC FD_EXPAND_THEN_CONCAT2(fd_vm_syscall_cpi_instruction_to_instr_, VM_SYSCALL_CPI_ABI)
 static int
 VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
+                                          ushort                            caller_map[ MAX_TX_ACCOUNT_LOCKS ],
                                           VM_SYSCALL_CPI_INSTR_T const *    cpi_instr,
                                           VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_metas,
                                           fd_pubkey_t const *               program_id,
@@ -68,32 +70,27 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
   out_instr->acct_cnt     = (ushort)VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instr );
   if( FD_LIKELY( out_instr->data_sz ) ) memcpy( out_instr->data, cpi_instr_data, out_instr->data_sz );
 
-  /* Find the index of the CPI instruction's program account in the transaction */
-  ulong program_id_idx = fd_runtime_find_index_of_account( vm->instr_ctx->txn_out, program_id );
+  fd_txn_out_t const * txn_out = vm->instr_ctx->txn_out;
+  fd_cpi_key_index_t txn_index;
+  int indexed = out_instr->acct_cnt>=8U && txn_out->accounts.cnt>=8U;
+  if( indexed ) fd_cpi_txn_key_index( &txn_index, txn_out->accounts.keys, txn_out->accounts.cnt );
+
+  ulong program_id_idx = indexed ? fd_cpi_txn_key_find( &txn_index, txn_out->accounts.keys, program_id )
+                                 : fd_runtime_find_index_of_account( txn_out, program_id );
   if( FD_LIKELY( program_id_idx!=ULONG_MAX ) ) out_instr->program_id = (uchar)program_id_idx;
 
-  uchar  acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
-  ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
+  uchar acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
   fd_exec_instr_ctx_instr_account_map( vm->instr_ctx, caller_map );
 
   for( ushort i=0; i<VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instr ); i++ ) {
     VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_meta = &cpi_acct_metas[i];
     fd_pubkey_t const * pubkey = fd_type_pun_const( VM_SYSCALL_CPI_ACC_META_PUBKEY( vm, cpi_acct_meta ) );
-    out_instr_acct_keys[i] = *pubkey;
 
-    /* The parent flag(s) for is writable/signer is checked in
-       fd_vm_prepare_instruction. Signer privilege is allowed iff the account
-       is a signer in the caller or if it is a derived signer. */
-    /* TODO: error if flags are wrong */
-    out_instr->accounts[i] = fd_instruction_account_init( USHORT_MAX,
-                                                          USHORT_MAX,
-                                                          USHORT_MAX,
-                                                          VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( cpi_acct_meta ),
-                                                          VM_SYSCALL_CPI_ACC_META_IS_SIGNER( cpi_acct_meta ) );
-
-    /* Use USHORT_MAX to indicate account not found
-        https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L415-L425 */
-    ulong idx_in_txn = fd_runtime_find_index_of_account( vm->instr_ctx->txn_out, pubkey );
+    /* fd_vm_prepare_instruction checks privileges and reports missing keys
+       after all metas have been translated. */
+    ulong idx_in_txn = indexed ? fd_cpi_txn_key_find( &txn_index, txn_out->accounts.keys, pubkey )
+                               : fd_runtime_find_index_of_account( txn_out, pubkey );
+    if( FD_UNLIKELY( idx_in_txn==ULONG_MAX ) ) out_instr_acct_keys[i] = *pubkey;
 
     fd_instr_info_setup_instr_account( out_instr,
                                        acc_idx_seen,
@@ -222,12 +219,11 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
                               ulong                             acct_infos_va,
                               fd_pubkey_t const * *             account_info_keys, /* same length as account_infos_length */
                               ulong const *                     account_info_w0,   /* first ulong of each account_info_keys[j] */
-                              int const                         account_info_w0_dup,
+                              fd_cpi_key_index_t const *        info_index,
                               VM_SYSCALL_CPI_ACC_INFO_T const * account_infos,
                               ulong const                       account_infos_length,
                               fd_vm_cpi_translated_account_t *  translated_accounts,
                               ulong *                           out_len ) {
-  ushort next_j = 0U;
   for( ulong i=0UL; i<instruction_accounts_cnt; i++ ) {
     if( i!=instruction_accounts[i].index_in_callee ) {
       /* Skip duplicate accounts */
@@ -256,38 +252,10 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
        Instead, we should borrow the account before entering this function. */
     fd_borrowed_account_drop( &callee_acct );
 
-    /* Find the matching account_info index j: O(1) positional hints when all
-       account_infos have distinct 64-bit bloom bits (guaranteeing unique/lowest
-       j parity with Agave), falling back to a first-ulong-filtered scan.
+    /* Select the first matching AccountInfo, including for duplicate keys.
        https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1210 */
-    ulong  key_w0  = FD_LOAD( ulong, account_key->uc );
-    ushort match_j = USHORT_MAX;
-    if( FD_LIKELY( !account_info_w0_dup ) ) {
-      if( FD_LIKELY( (ulong)next_j < account_infos_length &&
-                     account_info_w0[ next_j ] == key_w0 &&
-                     fd_pubkey_eq( account_key, account_info_keys[ next_j ] ) ) ) {
-        match_j = next_j;
-      } else if( i < account_infos_length &&
-                 account_info_w0[ i ] == key_w0 &&
-                 fd_pubkey_eq( account_key, account_info_keys[ i ] ) ) {
-        match_j = (ushort)i;
-      }
-    }
-    if( FD_UNLIKELY( match_j == USHORT_MAX ) ) {
-      for( ushort j_scan=0U; j_scan<account_infos_length; j_scan++ ) {
-        if( account_info_w0[ j_scan ] == key_w0 &&
-            fd_pubkey_eq( account_key, account_info_keys[ j_scan ] ) ) {
-          match_j = j_scan;
-          break;
-        }
-      }
-    }
-
-    uint found = ( match_j != USHORT_MAX );
-    if( FD_LIKELY( found ) ) {
-      ushort j = match_j;
-      next_j   = (ushort)( j + 1U );
-
+    ushort j = fd_cpi_info_key_find( info_index, account_info_keys, account_info_w0, account_key );
+    if( FD_LIKELY( j!=USHORT_MAX ) ) {
       fd_vm_cpi_translated_account_t * translated_account = translated_accounts + *out_len;
       fd_vm_cpi_caller_account_t *     caller_account     = &translated_account->caller_account;
       ushort                           index_in_caller    = instruction_accounts[i].index_in_caller;
@@ -426,9 +394,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1241-L1244 */
       FD_VM_CU_UPDATE( vm, FD_LOAD( ulong, data_len ) / FD_VM_CPI_BYTES_PER_UNIT );
       (*out_len)++;
-    }
-
-    if( !found ) {
+    } else {
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1253-L1258 */
       FD_BASE58_ENCODE_32_BYTES( account_key->uc, id_b58 );
       fd_log_collector_msg_many( vm->instr_ctx, 2, "Instruction references an unknown account ", 42UL, id_b58, id_b58_len );
@@ -620,7 +586,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      C    ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L734-L777
 
      Note that we don't need any ABI-specific logic here, because the two ABIs are actually identical for the seeds.*/
-  fd_pubkey_t signers[ FD_CPI_MAX_SIGNER_CNT ] = {0};
+  fd_pubkey_t signers[ FD_CPI_MAX_SIGNER_CNT ];
   fd_pubkey_t * caller_program_id = &vm->instr_ctx->txn_out->accounts.keys[ vm->instr_ctx->instr->program_id ];
   if( FD_LIKELY( signers_seeds_cnt > 0UL ) ) {
     fd_vm_vec_t const * signers_seeds = FD_VM_MEM_SLICE_HADDR_LD( vm, signers_seeds_va, FD_VM_ALIGN_RUST_SLICE_U8_REF, fd_ulong_sat_mul( signers_seeds_cnt, FD_VM_VEC_SIZE ) );
@@ -670,7 +636,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   fd_pubkey_t cpi_instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ];
   fd_instr_info_t * instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length++ ];
 
-  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, cpi_instruction, cpi_account_metas, program_id, data, instruction_to_execute, cpi_instr_acct_keys );
+  ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
+  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, caller_map, cpi_instruction, cpi_account_metas, program_id, data, instruction_to_execute, cpi_instr_acct_keys );
   if( FD_UNLIKELY( err ) ) {
     return err;
   }
@@ -679,7 +646,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      before we can pass an instruction to the executor. */
   fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ];
   ulong instruction_accounts_cnt;
-  err = fd_vm_prepare_instruction( instruction_to_execute, vm->instr_ctx, program_id, cpi_instr_acct_keys, instruction_accounts, &instruction_accounts_cnt, signers, signers_seeds_cnt );
+  err = fd_vm_prepare_instruction( instruction_to_execute, vm->instr_ctx, caller_map, program_id, cpi_instr_acct_keys, instruction_accounts, &instruction_accounts_cnt, signers, signers_seeds_cnt );
   /* Errors are propagated in the function itself. */
   if( FD_UNLIKELY( err ) ) {
     return err;
@@ -715,20 +682,16 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
 
   fd_pubkey_t const * acct_info_keys[ FD_CPI_MAX_ACCOUNT_INFOS ];
   ulong               acct_info_w0  [ FD_CPI_MAX_ACCOUNT_INFOS ];
-  ulong               acct_w0_bloom = 0UL;
-  int                 acct_w0_dup   = 0;
   for( ulong acct_idx = 0UL; acct_idx < acct_info_cnt; acct_idx++ ) {
     /* Translate each pubkey address specified in account_infos.
        Failed translation should lead to an access violation and
        implies that obviously bad account_info has been supplied. */
     fd_pubkey_t const * k = FD_VM_MEM_HADDR_LD( vm, acc_infos[ acct_idx ].pubkey_addr, alignof(uchar), sizeof(fd_pubkey_t) );
     acct_info_keys[ acct_idx ] = k;
-    ulong w0 = FD_LOAD( ulong, k->uc );
-    acct_info_w0[ acct_idx ] = w0;
-    ulong bit = 1UL << ( ( w0 ^ ( w0 >> 32 ) ) & 63UL );
-    acct_w0_dup   |= (int)!!( acct_w0_bloom & bit );
-    acct_w0_bloom |= bit;
+    acct_info_w0[ acct_idx ] = FD_LOAD( ulong, k->uc );
   }
+  fd_cpi_key_index_t info_index;
+  fd_cpi_info_key_index( &info_index, acct_info_w0, acct_info_cnt );
 
   /* translate_accounts_common ***************************************************************
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1151-L1263 */
@@ -741,7 +704,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
     acct_infos_va,
     acct_info_keys,
     acct_info_w0,
-    acct_w0_dup,
+    &info_index,
     acc_infos,
     acct_info_cnt,
     translated_accounts,

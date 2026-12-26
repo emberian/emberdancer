@@ -9,10 +9,35 @@ FD_STATIC_ASSERT( FD_KECCAK256_FOOTPRINT==sizeof (fd_keccak256_t), unit_test );
 
 FD_STATIC_ASSERT( FD_KECCAK256_HASH_SZ==32UL, unit_test );
 
+static void
+test_rate_splits( void ) {
+  uchar buf[ 3UL*FD_KECCAK256_RATE+8UL ] __attribute__((aligned(8)));
+  for( ulong i=0UL; i<sizeof(buf); i++ ) buf[i] = (uchar)(i*73UL+11UL);
+  for( ulong offset=0UL; offset<8UL; offset++ ) {
+    uchar const * data = buf+offset;
+    for( ulong len=3UL*FD_KECCAK256_RATE-1UL; len<=3UL*FD_KECCAK256_RATE+1UL; len++ ) {
+      uchar expected[32], actual[32];
+      fd_keccak256_t sha[1];
+      fd_keccak256_init( sha );
+      /* A byte at a time always takes the scalar tail. */
+      for( ulong i=0UL; i<len; i++ ) fd_keccak256_append( sha, data+i, 1UL );
+      fd_keccak256_fini( sha, expected );
+      for( ulong split=0UL; split<=FD_KECCAK256_RATE+1UL; split++ ) {
+        fd_keccak256_init( sha );
+        fd_keccak256_append( sha, data, split );
+        fd_keccak256_append( sha, data+split, len-split );
+        fd_keccak256_fini( sha, actual );
+        FD_TEST( !memcmp( actual, expected, sizeof(actual) ) );
+      }
+    }
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  test_rate_splits();
 
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 0U, 0UL ) );
 

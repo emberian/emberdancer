@@ -797,8 +797,6 @@ fd_check_transaction_age( fd_bank_t *         bank,
   ulong     last_lamports_per_sig = last_bhash_info->lamports_per_signature;
 
   /* check_transaction_age */
-  fd_hash_t   next_durable_nonce   = {0};
-  fd_durable_nonce_from_blockhash( &next_durable_nonce, &last_blockhash );
   ushort      recent_blockhash_off = TXN( txn_in->txn )->recent_blockhash_off;
   fd_hash_t * recent_blockhash     = (fd_hash_t *)((uchar *)txn_in->txn->payload + recent_blockhash_off);
 
@@ -808,9 +806,10 @@ fd_check_transaction_age( fd_bank_t *         bank,
 
   int age_valid = fd_blockhashes_check_age( block_hash_queue, recent_blockhash, FD_SYSVAR_RECENT_HASHES_CAP );
   fd_blockhash_queues_query_fini( bhqs );
-  if( age_valid ) {
-    return FD_RUNTIME_EXECUTE_SUCCESS;
-  }
+  if( FD_LIKELY( age_valid ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
+
+  fd_hash_t next_durable_nonce;
+  fd_durable_nonce_from_blockhash( &next_durable_nonce, &last_blockhash );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L225-L237 */
   /* check_and_load_message_nonce_account */
@@ -924,14 +923,16 @@ fd_check_transaction_age( fd_bank_t *         bank,
         };
 
         FD_TEST( fd_nonce_state_versions_size( &new_state )<=FD_SYSTEM_PROGRAM_NONCE_DLEN );
-        fd_memcpy( txn_out->accounts.nonce_rollback_data, nonce_entry->data, nonce_entry->data_len );
-        txn_out->accounts.nonce_rollback_data_len = nonce_entry->data_len;
-
-        ulong written = 0UL;
-        int err = fd_nonce_state_versions_encode( &new_state, txn_out->accounts.nonce_rollback_data, txn_out->accounts.nonce_rollback_data_len, &written );
+        uchar * rollback = txn_out->accounts.nonce_rollback_data;
+        ulong   dlen     = nonce_entry->data_len;
+        ulong   written  = 0UL;
+        txn_out->accounts.nonce_rollback_data_len = dlen;
+        int err = fd_nonce_state_versions_encode( &new_state, rollback, dlen, &written );
         if( FD_UNLIKELY( err ) ) {
           return FD_RUNTIME_TXN_ERR_BLOCKHASH_FAIL_ADVANCE_NONCE_INSTR;
         }
+        /* Decoding accepts trailing account bytes.  Preserve them on rollback. */
+        if( FD_UNLIKELY( written<dlen ) ) fd_memcpy( rollback+written, nonce_entry->data+written, dlen-written );
 
         return FD_RUNTIME_EXECUTE_SUCCESS;
       }

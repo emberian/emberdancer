@@ -1986,15 +1986,10 @@ int
 fd_txn_account_is_demotion( const int        idx,
                             const fd_txn_t * txn_descriptor,
                             const uint       bpf_upgradeable_in_txn ) {
-  uint is_program = 0U;
-  for( ulong j=0UL; j<txn_descriptor->instr_cnt; j++ ) {
-    if( txn_descriptor->instr[j].program_id == idx ) {
-      is_program = 1U;
-      break;
-    }
-  }
-
-  return (is_program && !bpf_upgradeable_in_txn);
+  if( bpf_upgradeable_in_txn ) return 0;
+  for( ulong j=0UL; j<txn_descriptor->instr_cnt; j++ )
+    if( txn_descriptor->instr[j].program_id==idx ) return 1;
+  return 0;
 }
 
 uint
@@ -2008,31 +2003,42 @@ fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
   return 0U;
 }
 
+/* Apply the message and reserved-key rules before program demotion.
+   https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/sanitized.rs#L35-L36 */
+static inline int
+account_writable_candidate( fd_txn_t const *    txn,
+                            fd_pubkey_t const * key,
+                            ushort              idx ) {
+  return fd_txn_is_writable( txn, idx ) &&
+         !fd_pubkey_is_active_reserved_key( key ) &&
+         !fd_pubkey_is_pending_reserved_key( key );
+}
+
 int
 fd_runtime_account_is_writable_idx_flat( const ushort        idx,
                                          const fd_pubkey_t * addr_at_idx,
                                          const fd_txn_t *    txn_descriptor,
                                          const uint          bpf_upgradeable_in_txn ) {
-  /* https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/sanitized.rs#L35 */
-  if( !fd_txn_is_writable( txn_descriptor, idx ) ) {
-    return 0;
-  }
-
-  /* See comments in fd_system_ids.h.
-     https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/sanitized.rs#L36 */
-  if( fd_pubkey_is_active_reserved_key( addr_at_idx ) ||
-      fd_pubkey_is_pending_reserved_key( addr_at_idx ) ) {
-
-    return 0;
-  }
-
-  if( fd_txn_account_is_demotion( idx, txn_descriptor, bpf_upgradeable_in_txn ) ) {
-    return 0;
-  }
-
-  return 1;
+  return account_writable_candidate( txn_descriptor, addr_at_idx, idx ) &&
+         !fd_txn_account_is_demotion( idx, txn_descriptor, bpf_upgradeable_in_txn );
 }
 
+void
+fd_runtime_compute_writable( fd_txn_t const *    txn,
+                             fd_pubkey_t const * keys,
+                             ulong               cnt,
+                             uchar *             writable ) {
+  uint upgradeable = fd_txn_account_has_bpf_loader_upgradeable( keys, cnt );
+  for( ushort i=0U; i<cnt; i++ )
+    writable[i] = (uchar)account_writable_candidate( txn, &keys[i], i );
+
+  if( FD_LIKELY( !upgradeable ) ) {
+    for( ushort i=0U; i<txn->instr_cnt; i++ ) {
+      ushort idx = txn->instr[i].program_id;
+      if( FD_LIKELY( idx<cnt ) ) writable[idx] = 0U;
+    }
+  }
+}
 
 /* This function aims to mimic the writable accounts check to populate the writable accounts cache, used
    to determine if accounts are writable or not.
@@ -2166,10 +2172,10 @@ fd_runtime_prepare_bundle_accounts( fd_runtime_t *      runtime,
       return err;
     }
 
-    uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
+    fd_runtime_compute_writable( TXN( txn_in->txn ), txn_out->accounts.keys, txn_out->accounts.cnt, txn_out->accounts.is_writable );
     for( ushort j=0; j<txn_out->accounts.cnt; j++ ) {
       fd_pubkey_t const * key = &txn_out->accounts.keys[ j ];
-      int writable = fd_runtime_account_is_writable_idx_flat( j, key, TXN( txn_in->txn ), bpf_upgradeable );
+      int writable = txn_out->accounts.is_writable[ j ];
       ulong slot = fd_ulong_hash( FD_LOAD( ulong, key->uc ) ) & ( FD_BUNDLE_MAP_CNT-1UL );
       while( acquire_map[ slot ] && memcmp( acquire_pubkeys[ acquire_map[ slot ]-1UL ], key->uc, 32UL ) ) slot = ( slot+1UL ) & ( FD_BUNDLE_MAP_CNT-1UL );
       if( acquire_map[ slot ] ) {

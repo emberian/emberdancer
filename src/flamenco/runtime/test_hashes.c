@@ -1,5 +1,6 @@
 #include "../../util/fd_util_base.h"
 #include "fd_hashes.h"
+#include "fd_bank.h"
 #include "../../ballet/lthash/fd_lthash.h"
 #include <string.h>
 
@@ -744,6 +745,22 @@ test_fd_hashes_account_lthash_xn( void ) {
   FD_LOG_NOTICE(( "test_fd_hashes_account_lthash_xn passed" ));
 }
 
+static void
+test_pair_delta( void ) {
+  static fd_bank_t bank;
+  bank.lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
+  uchar pk[32] = {1U}, owner[32] = {2U};
+  uchar data[3] = { 3U, 4U, 5U };
+  ulong const balances[] = { 0UL, 11UL, 12UL, 0UL };
+  fd_lthash_value_t expected;
+  for( ulong i=1UL; i<4UL; i++ ) {
+    fd_hashes_update_pair( pk, owner, balances[i-1UL], 0, data, sizeof(data),
+                               owner, balances[i],     0, data, sizeof(data), &bank, NULL );
+    fd_hashes_account_lthash_simple( pk, owner, balances[i], 0, data, sizeof(data), &expected );
+    FD_TEST( fd_lthash_eq( &bank.f.lthash, &expected ) );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -752,6 +769,7 @@ main( int     argc,
   test_fd_hashes_account_lthash();
   test_fd_hashes_account_lthash_xn();
   test_fd_hashes_hash_bank();
+  test_pair_delta();
   test_fd_hashes_apply_hard_forks();
   test_fd_hashes_update_lthash();
 

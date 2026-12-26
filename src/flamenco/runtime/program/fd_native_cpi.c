@@ -35,9 +35,9 @@ fd_native_cpi_native_invoke( fd_exec_instr_ctx_t *             ctx,
   for( ushort j=0U; j<acct_metas_len; j++ ) {
     fd_vm_rust_account_meta_t const * acct_meta     = &acct_metas[j];
     fd_pubkey_t const *               acct_key      = fd_type_pun_const( acct_meta->pubkey );
-    instr_acct_keys[j] = *acct_key;
 
     ulong idx_in_txn = fd_runtime_find_index_of_account( ctx->txn_out, acct_key );
+    if( FD_UNLIKELY( idx_in_txn==ULONG_MAX ) ) instr_acct_keys[j] = *acct_key;
 
     fd_instr_info_setup_instr_account( instr_info,
                                        acc_idx_seen,
@@ -54,6 +54,7 @@ fd_native_cpi_native_invoke( fd_exec_instr_ctx_t *             ctx,
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L316-L324 */
   int exec_err = fd_vm_prepare_instruction( instr_info,
                                             ctx,
+                                            caller_map,
                                             native_program_id,
                                             instr_acct_keys,
                                             instruction_accounts,

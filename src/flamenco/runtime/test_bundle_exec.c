@@ -1715,6 +1715,45 @@ test_bundle_largest_class_limit( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "test bundle largest class limit... ok" ));
 }
 
+static void
+test_compute_writable( void ) {
+  fd_txn_p_t packet = {0};
+  fd_txn_t * txn = TXN( &packet );
+  fd_pubkey_t keys[ MAX_TX_ACCOUNT_LOCKS ] = {0};
+  uchar flags[ MAX_TX_ACCOUNT_LOCKS+1UL ];
+  for( ulong i=0UL; i<MAX_TX_ACCOUNT_LOCKS; i++ ) keys[i].uc[0] = (uchar)(i+1UL);
+  keys[2] = fd_sysvar_clock_id;
+  keys[3] = fd_solana_compute_budget_program_id;
+  txn->signature_cnt         = 2U;
+  txn->readonly_signed_cnt   = 1U;
+  txn->readonly_unsigned_cnt = 1U;
+  txn->instr[0].program_id   = 4U;
+  txn->instr[1].program_id   = 4U;
+  txn->instr[2].program_id   = 5U;
+
+  for( ushort cnt=10U; cnt<=MAX_TX_ACCOUNT_LOCKS; cnt++ ) {
+    int v0 = cnt<=FD_TXN_ACCT_ADDR_MAX_V0;
+    txn->transaction_version          = v0 ? FD_TXN_V0 : FD_TXN_V1;
+    txn->acct_addr_cnt                = v0 ? (ushort)(cnt-3U) : cnt;
+    txn->addr_table_adtl_cnt          = v0 ? 3U : 0U;
+    txn->addr_table_adtl_writable_cnt = v0 ? 2U : 0U;
+    for( uint loader=0U; loader<=1U; loader++ ) {
+      fd_pubkey_t saved = keys[cnt-1U];
+      if( loader ) keys[cnt-1U] = fd_solana_bpf_loader_upgradeable_program_id;
+      for( ushort n=0U; n<=3U; n++ ) {
+        txn->instr_cnt = n;
+        memset( flags, 0xa5, sizeof(flags) );
+        fd_runtime_compute_writable( txn, keys, cnt, flags );
+        for( ushort i=0U; i<cnt; i++ )
+          FD_TEST( flags[i]==fd_runtime_account_is_writable_idx_flat( i, &keys[i], txn, loader ) );
+        FD_TEST( flags[cnt]==0xa5 && flags[0] && !flags[1] && !flags[2] && !flags[3] );
+        FD_TEST( flags[4]==(loader || !n) );
+      }
+      keys[cnt-1U] = saved;
+    }
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1724,6 +1763,7 @@ main( int     argc,
   limits->accdb_acquire_acct_max = TEST_LARGE_MAX/2UL;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
+  test_compute_writable();
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );

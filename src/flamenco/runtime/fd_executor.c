@@ -247,14 +247,12 @@ get_post_exec_account_rent_state( ulong                   account_lamports,
   };
 }
 
-int
-fd_executor_check_static_account_rent_state_transition( ulong             pre_exec_balance,
-                                                        ulong             post_exec_balance,
-                                                        ulong             data_size,
-                                                        fd_rent_t const * rent,
-                                                        int               relax_post_exec_min_balance_check ) {
-  /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/rent_calculator.rs#L155 */
-  ulong rent_min_balance = fd_rent_exempt_minimum_balance( rent, data_size );
+static inline int
+check_static_rent_transition( ulong pre_exec_balance,
+                              ulong post_exec_balance,
+                              ulong data_size,
+                              ulong rent_min_balance,
+                              int   relax_post_exec_min_balance_check ) {
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/rent_calculator.rs#L156-L162 */
   fd_rent_state_t pre_state = get_pre_exec_account_rent_state(
@@ -282,6 +280,18 @@ fd_executor_check_static_account_rent_state_transition( ulong             pre_ex
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 
+int
+fd_executor_check_static_account_rent_state_transition( ulong             pre_exec_balance,
+                                                        ulong             post_exec_balance,
+                                                        ulong             data_size,
+                                                        fd_rent_t const * rent,
+                                                        int               relax_post_exec_min_balance_check ) {
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/rent_calculator.rs#L155 */
+  return check_static_rent_transition( pre_exec_balance, post_exec_balance, data_size,
+                                       fd_rent_exempt_minimum_balance( rent, data_size ),
+                                       relax_post_exec_min_balance_check );
+}
+
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L393-L446 */
 static int
 fd_validate_fee_payer( fd_acc_t *        acc,
@@ -299,13 +309,10 @@ fd_validate_fee_payer( fd_acc_t *        acc,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L414-L421 */
-  ulong min_balance = 0UL;
-  if( FD_UNLIKELY( system_account_kind==FD_SYSTEM_PROGRAM_NONCE_ACCOUNT_KIND_NONCE ) ) {
-    min_balance = fd_rent_exempt_minimum_balance( rent, FD_SYSTEM_PROGRAM_NONCE_DLEN );
-  }
+  ulong rent_min    = fd_rent_exempt_minimum_balance( rent, acc->data_len );
+  ulong min_balance = system_account_kind==FD_SYSTEM_PROGRAM_NONCE_ACCOUNT_KIND_NONCE ? rent_min : 0UL;
 
   /* All that is asked here about the balance (see fd_exec_payer.h) */
-  ulong rent_min = fd_rent_exempt_minimum_balance( rent, acc->data_len );
   fd_exec_payer_ask( acc, acc->lamports, 1UL );
   fd_exec_payer_ask( acc, acc->lamports, rent_min );
   fd_exec_payer_ask( acc, acc->lamports, fd_ulong_sat_add( min_balance, fee ) );
@@ -329,11 +336,11 @@ fd_validate_fee_payer( fd_acc_t *        acc,
   ulong post_balance = acc->lamports;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L438-L445 */
-  return fd_executor_check_static_account_rent_state_transition(
+  return check_static_rent_transition(
     pre_balance,
     post_balance,
     acc->data_len,
-    rent,
+    rent_min,
     relax_post_exec_min_balance_check
   );
 }
@@ -918,18 +925,12 @@ fd_executor_calculate_fee( fd_txn_out_t const * txn_out,
   // let signature_fee = Self::get_num_signatures_in_message(message) .saturating_mul(fee_structure.lamports_per_signature);
   ulong num_signatures = txn_descriptor->signature_cnt;
   fd_pubkey_t const * accts = fd_type_pun_const( fd_txn_get_acct_addrs( txn_descriptor, payload ) );
-  for (ushort i=0; i<txn_descriptor->instr_cnt; ++i ) {
-    fd_txn_instr_t const * txn_instr  = &txn_descriptor->instr[i];
-    fd_pubkey_t const *    program_id = &accts[txn_instr->program_id];
-    if( !memcmp(program_id->uc, fd_solana_keccak_secp_256k_program_id.key, sizeof(fd_pubkey_t)) ||
-        !memcmp(program_id->uc, fd_solana_ed25519_sig_verify_program_id.key, sizeof(fd_pubkey_t)) ||
-        !memcmp(program_id->uc, fd_solana_secp256r1_program_id.key, sizeof(fd_pubkey_t)) ) {
-      if( !txn_instr->data_sz ) {
-        continue;
-      }
-      uchar const * data = payload + txn_instr->data_off;
-      num_signatures     = fd_ulong_sat_add(num_signatures, (ulong)(data[0]));
-    }
+  for( ushort i=0U; i<txn_descriptor->instr_cnt; i++ ) {
+    fd_txn_instr_t const * ix = &txn_descriptor->instr[i];
+    if( !ix->data_sz ) continue;
+    /* Each native precompile charges for the signature count in byte zero. */
+    if( FD_UNLIKELY( fd_executor_lookup_native_precompile_program( &accts[ix->program_id] ) ) )
+      num_signatures = fd_ulong_sat_add( num_signatures, (ulong)payload[ix->data_off] );
   }
   *ret_execution_fee = FD_RUNTIME_FEE_STRUCTURE_LAMPORTS_PER_SIGNATURE * num_signatures;
   *ret_priority_fee  = fd_get_prioritization_fee( &txn_out->details.compute_budget );
@@ -1391,8 +1392,8 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
   /* The key list was resolved once up-front by
      fd_runtime_prepare_bundle_accounts.  Bind every transaction account
      to the shared pre-acquired pool. */
+  fd_runtime_compute_writable( TXN( txn_in->txn ), txn_out->accounts.keys, txn_out->accounts.cnt, txn_out->accounts.is_writable );
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx( txn_in, txn_out, i );
     txn_out->accounts.account_acquired[ i ] = 0U;
     runtime->accounts.refcnt[ i ]           = 0UL;
 
@@ -1607,9 +1608,8 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     for( uint s=0U; s<sb->cnt; s++ ) sb->acct[ s ].idx_in_txn = -1;
   }
 
-  uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
+  fd_runtime_compute_writable( txn, txn_out->accounts.keys, txn_out->accounts.cnt, txn_out->accounts.is_writable );
   for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-    txn_out->accounts.is_writable[ i ]      = (uchar)fd_runtime_account_is_writable_idx_flat( i, &txn_out->accounts.keys[ i ], txn, bpf_upgradeable );
     txn_out->accounts.account_acquired[ i ] = 0U;
     txn_out->accounts.account[ i ]          = NULL;
     runtime->accounts.refcnt[ i ]           = 0UL;
@@ -1831,11 +1831,13 @@ fd_executor_txn_check( fd_bank_t *    bank,
     ulong starting_lamports = i!=FD_FEE_PAYER_TXN_IDX ? txn_out->accounts.starting_lamports[ i ]
                                                       : txn_out->accounts.fee_payer_rollback_lamports;
 
+    ulong pre_len  = txn_out->accounts.starting_data_len[ i ];
+    ulong min_pre  = fd_rent_exempt_minimum_balance( &bank->f.rent, pre_len );
+    ulong min_post = FD_LIKELY( pre_len==acc->data_len ) ? min_pre : fd_rent_exempt_minimum_balance( &bank->f.rent, acc->data_len );
+
     /* What is asked below about the balance of any watched account, and
        that it does not end below zero (see fd_exec_payer.h) */
     if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
-      ulong min_pre  = fd_rent_exempt_minimum_balance( &bank->f.rent, txn_out->accounts.starting_data_len[ i ] );
-      ulong min_post = fd_rent_exempt_minimum_balance( &bank->f.rent, acc->data_len );
       fd_exec_payer_ask( acc, starting_lamports, 1UL      );
       fd_exec_payer_ask( acc, starting_lamports, min_pre  );
       fd_exec_payer_ask( acc, acc->lamports,     0UL      );
@@ -1865,21 +1867,21 @@ fd_executor_txn_check( fd_bank_t *    bank,
        https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L1149-L1156 */
     fd_rent_state_t pre_state = get_pre_exec_account_rent_state(
       starting_lamports,
-      txn_out->accounts.starting_data_len[ i ],
-      fd_rent_exempt_minimum_balance( &bank->f.rent, txn_out->accounts.starting_data_len[ i ] ),
+      pre_len,
+      min_pre,
       FD_FEATURE_ACTIVE_BANK( bank, relax_post_exec_min_balance_check )
     );
 
     /* Post-exec rent states
        https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/transaction_processor.rs#L1198-L1212 */
     int relax_rent_exempt_criteria = FD_FEATURE_ACTIVE_BANK( bank, relax_post_exec_min_balance_check ) &&
-                                     txn_out->accounts.starting_data_len[ i ]>=acc->data_len &&
+                                     pre_len>=acc->data_len &&
                                      pre_state.discriminant==FD_RENT_STATE_RENT_EXEMPT &&
                                      !memcmp( &txn_out->accounts.starting_owner[ i ], acc->owner, sizeof(fd_pubkey_t) );
     fd_rent_state_t post_state = get_post_exec_account_rent_state(
       acc->lamports,
       acc->data_len,
-      fd_rent_exempt_minimum_balance( &bank->f.rent, acc->data_len ),
+      min_post,
       &pre_state,
       starting_lamports,
       relax_rent_exempt_criteria

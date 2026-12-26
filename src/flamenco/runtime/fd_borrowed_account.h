@@ -146,6 +146,12 @@ int
 fd_borrowed_account_set_owner( fd_borrowed_account_t * borrowed_acct,
                                fd_pubkey_t const *     owner );
 
+/* Requires allocation from zero length with no intervening writes or
+   instruction execution.  The allocation already zeroed all data. */
+int
+fd_borrowed_account_set_owner_after_allocate( fd_borrowed_account_t * borrowed_acct,
+                                              fd_pubkey_t const *     owner );
+
 /* fd_borrowed_account_set_lamports mirrors Agave function
    solana_sdk::transaction_context::BorrowedAccount::set_lamports.
 

@@ -96,13 +96,8 @@ fd_hashes_hash_bank( fd_lthash_value_t const * lthash,
 }
 
 static void
-update_bank_lthash( fd_bank_t *               bank,
-                    fd_lthash_value_t const * lthash_prev,
-                    fd_lthash_value_t const * lthash_post ) {
-  fd_lthash_value_t delta[1];
-  fd_memcpy( delta, lthash_post, sizeof(fd_lthash_value_t) );
-  fd_lthash_sub( delta, lthash_prev );
-
+add_bank_lthash_delta( fd_bank_t *               bank,
+                       fd_lthash_value_t const * delta ) {
   fd_lthash_value_t * bank_lthash = fd_bank_lthash_locking_modify( bank );
   fd_lthash_add( bank_lthash, delta );
   fd_bank_lthash_end_locking_modify( bank );
@@ -121,7 +116,10 @@ fd_hashes_update_simple( fd_lthash_value_t *       lthash_post, /* out */
                          fd_capture_ctx_t        * capture_ctx ) {
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_hashes_account_lthash_simple( pubkey, owner, lamports, executable, data, data_len, lthash_post );
-    update_bank_lthash( bank, lthash_prev, lthash_post );
+    /* The caller retains the post-state. */
+    fd_lthash_value_t delta = *lthash_post;
+    fd_lthash_sub( &delta, lthash_prev );
+    add_bank_lthash_delta( bank, &delta );
   } else if( bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_RECORD ) {
     fd_bank_lthash_record( bank, pubkey );
   }
@@ -157,7 +155,9 @@ fd_hashes_update_pair( uchar const        pubkey[ static FD_HASH_FOOTPRINT ],
     ulong               dl [2] = { prev_data_len,   data_len   };
     fd_lthash_value_t * out[2] = { lthash_prev,     lthash_post };
     fd_hashes_account_lthash_xn( 2UL, pk, ow, la, ex, da, dl, out );
-    update_bank_lthash( bank, lthash_prev, lthash_post );
+    /* Both hashes are local.  An absent prior account contributes zero. */
+    if( prev_lamports ) fd_lthash_sub( lthash_post, lthash_prev );
+    add_bank_lthash_delta( bank, lthash_post );
   } else if( bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_RECORD ) {
     fd_bank_lthash_record( bank, pubkey );
   } else if( fd_exec_gpu_lthash_active( bank ) ) {

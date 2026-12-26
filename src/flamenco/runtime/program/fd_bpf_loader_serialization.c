@@ -343,7 +343,6 @@ fd_bpf_loader_input_deserialize_for_abiv1( fd_exec_instr_ctx_t * ctx,
                                            ulong const *         pre_lens,
                                            uchar const *         buffer ) {
   fd_instr_info_t const * instr = ctx->instr;
-  uchar                   seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
 
   uchar const * p = buffer+sizeof(ulong); /* number of accounts */
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/serialization.rs#L641-L717 */
@@ -352,11 +351,10 @@ fd_bpf_loader_input_deserialize_for_abiv1( fd_exec_instr_ctx_t * ctx,
     fd_acc_t const * acc = unborrowed_account( ctx, idx );
     if( FD_UNLIKELY( !acc ) ) return borrow_error( ctx, (ushort)i );
 
-    if( FD_UNLIKELY( seen[ idx ] ) ) {
+    if( FD_UNLIKELY( instr->is_duplicate[i] ) ) {
       p += sizeof(ulong);
       continue;
     }
-    seen[ idx ] = 1;
 
     abiv1_acc_t const * in = fd_type_pun_const( p );
     p += ABIV1_ACC_SZ;
@@ -510,19 +508,11 @@ fd_bpf_loader_input_deserialize_for_abiv0( fd_exec_instr_ctx_t * ctx,
                                            ulong const *         pre_lens,
                                            uchar *               input,
                                            ulong                 input_sz ) {
-  uchar *       input_cursor      = input;
-  uchar         acc_idx_seen[256] = {0};
-
-  input_cursor += sizeof(ulong);
+  uchar * input_cursor = input+sizeof(ulong);
 
   for( ushort i=0; i<ctx->instr->acct_cnt; i++ ) {
-    uchar acc_idx = (uchar)ctx->instr->accounts[i].index_in_transaction;
-
     input_cursor++; /* is_dup */
-    if( FD_UNLIKELY( acc_idx_seen[acc_idx] ) ) {
-      /* no-op */
-    } else {
-      acc_idx_seen[acc_idx] = 1;
+    if( FD_LIKELY( !ctx->instr->is_duplicate[i] ) ) {
       input_cursor += sizeof(uchar) +      /* is_signer */
                       sizeof(uchar) +      /* is_writable */
                       sizeof(fd_pubkey_t); /* key */

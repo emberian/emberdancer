@@ -49,6 +49,17 @@ fd_vm_syscall_sol_sha256( /**/            void *  _vm,
   uchar * hash_result = FD_VM_HADDR_QUERY_U8_SLICE( vm, result_addr, 32UL );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/syscalls/src/lib.rs#L2866 */
+  if( vals_len==1UL ) {
+    fd_vm_vec_t const * vec = FD_VM_MEM_HADDR_LD( vm, vals_addr, FD_VM_VEC_ALIGN, sizeof(fd_vm_vec_t) );
+    ulong len = vec->len;
+    void const * bytes = FD_VM_MEM_SLICE_HADDR_LD( vm, vec->addr, FD_VM_ALIGN_RUST_U8, len );
+    ulong cost = fd_ulong_max( FD_VM_MEM_OP_BASE_COST, fd_ulong_sat_mul( FD_VM_SHA256_BYTE_COST, len/2UL ) );
+    FD_VM_CU_UPDATE( vm, cost );
+    fd_sha256_hash( bytes, len, hash_result );
+    vm->reg[0] = 0UL;
+    return FD_VM_SUCCESS;
+  }
+
   fd_sha256_t sha[1];
   fd_sha256_init( sha );
 

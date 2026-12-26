@@ -28,12 +28,23 @@ fd_keccak256_append( fd_keccak256_t * sha,
   uchar const * data = (uchar const *)_data;
 
   ulong state_idx = padding_start;
-  for( ulong i = 0; i < sz; i++ ) {
-    state_bytes[state_idx] ^= data[i];
-    state_idx++;
-    if( state_idx >= FD_KECCAK256_RATE ) {
-      fd_keccak256_core(state);
-      state_idx = 0;
+  while( sz ) {
+    ulong n = fd_ulong_min( sz, FD_KECCAK256_RATE-state_idx );
+    /* Both input and state may be unaligned after a partial append. */
+    uchar * dst = state_bytes+state_idx;
+    ulong i = 0UL;
+    for( ; i+8UL<=n; i+=8UL ) {
+      ulong word = FD_LOAD( ulong, dst+i ) ^ FD_LOAD( ulong, data+i );
+      FD_STORE( ulong, dst+i, word );
+    }
+    for( ; i<n; i++ ) dst[i] ^= data[i];
+
+    data      += n;
+    sz        -= n;
+    state_idx += n;
+    if( state_idx==FD_KECCAK256_RATE ) {
+      fd_keccak256_core( state );
+      state_idx = 0UL;
     }
   }
 

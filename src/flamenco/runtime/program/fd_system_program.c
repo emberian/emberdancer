@@ -91,8 +91,9 @@ fd_system_program_transfer_verified( fd_exec_instr_ctx_t * ctx,
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_processor.rs#L238 */
 
-  err = fd_borrowed_account_checked_sub_lamports( &from, transfer_amount );
-  /* Note: this err can never happen because of the check above */
+  /* has_lamports checked the bound and recorded the payer dependency
+     under this same mutable borrow. */
+  err = fd_borrowed_account_set_lamports( &from, from.acc->lamports-transfer_amount );
   if( FD_UNLIKELY( err ) ) return err;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_processor.rs#L239 */
@@ -247,12 +248,12 @@ fd_system_program_allocate_and_assign( fd_exec_instr_ctx_t *   ctx,
                                        fd_pubkey_t const *     authority,
                                        fd_pubkey_t const *     base ) {
 
-  do {
-    int err = fd_system_program_allocate( ctx, account, space, authority, base );
-    if( FD_UNLIKELY( err ) ) return err;
-  } while(0);
-  return fd_system_program_assign( ctx, account, owner, authority, base );
+  int err = fd_system_program_allocate( ctx, account, space, authority, base );
+  if( FD_UNLIKELY( err ) ) return err;
 
+  /* allocate checked this authority and initialized the entire data region. */
+  if( fd_pubkey_eq( fd_borrowed_account_get_owner( account ), owner ) ) return FD_EXECUTOR_INSTR_SUCCESS;
+  return fd_borrowed_account_set_owner_after_allocate( account, owner );
 }
 
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/programs/system/src/system_processor.rs#L150-L182

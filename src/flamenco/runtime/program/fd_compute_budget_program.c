@@ -129,10 +129,17 @@ void
 fd_compute_budget_count_instrs( fd_bank_t const *             bank,
                                 fd_txn_in_t const *           txn_in,
                                 fd_compute_budget_details_t * details ) {
-  for( ushort i=0; i<TXN( txn_in->txn )->instr_cnt; i++ ) {
-    /* Only `FD_PROGRAM_KIND_BUILTIN` gets charged as a builtin instruction */
-    if( get_program_kind( bank, txn_in, &TXN( txn_in->txn )->instr[i] )==FD_PROGRAM_KIND_BUILTIN ) details->num_builtin_instrs++;
-    else                                                                                           details->num_non_builtin_instrs++;
+  fd_txn_t const * txn = TXN( txn_in->txn );
+  uint  last_pid = UINT_MAX;
+  ulong builtin  = 0UL;
+  for( ushort i=0U; i<txn->instr_cnt; i++ ) {
+    fd_txn_instr_t const * ix = &txn->instr[i];
+    if( ix->program_id!=last_pid ) {
+      last_pid = ix->program_id;
+      builtin  = (ulong)( get_program_kind( bank, txn_in, ix )==FD_PROGRAM_KIND_BUILTIN );
+    }
+    details->num_builtin_instrs     += builtin;
+    details->num_non_builtin_instrs += 1UL-builtin;
   }
 }
 

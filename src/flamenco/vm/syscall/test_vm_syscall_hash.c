@@ -132,6 +132,49 @@ test_hash_too_many_slices( fd_vm_t * vm, hash_test_spec_t const * spec ) {
 }
 
 static void
+test_sha256_one_slice( fd_vm_t * vm ) {
+  ulong const heap = FD_VM_MEM_MAP_HEAP_REGION_START;
+  uchar * data = vm->heap+257UL;
+  for( ulong i=0UL; i<137UL; i++ ) data[i] = (uchar)(17UL*i);
+  for( ulong len=0UL; len<=137UL; len++ ) {
+    fd_sha256_t sha[1];
+    uchar expected[32];
+    fd_sha256_fini( fd_sha256_append( fd_sha256_init( sha ), data, len ), expected );
+    fd_vm_vec_t vec = { .addr=len ? heap+257UL : ULONG_MAX, .len=len };
+    memcpy( vm->heap+128UL, &vec, sizeof(vec) );
+    vm->reg[0] = ULONG_MAX;
+    vm->cu = FD_VM_SHA256_BASE_COST + fd_ulong_max( FD_VM_MEM_OP_BASE_COST, FD_VM_SHA256_BYTE_COST*(len/2UL) );
+    FD_TEST( fd_vm_syscall_sol_sha256( vm, heap+128UL, 1UL, heap, 0UL, 0UL )==FD_VM_SUCCESS );
+    FD_TEST( !vm->reg[0] && !vm->cu && !memcmp( vm->heap, expected, sizeof(expected) ) );
+  }
+
+  /* After the base charge, translate the output, vector, then input
+     before charging the slice.  A failed charge must leave output intact. */
+  fd_vm_vec_t vec = { .addr=0UL, .len=1UL };
+  memcpy( vm->heap+128UL, &vec, sizeof(vec) );
+  memset( vm->heap, 0xa5, 32UL );
+  ulong const access_len[] = { 32UL, sizeof(fd_vm_vec_t), 1UL };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong result = i ? heap : 0UL;
+    ulong descriptor = i==2UL ? heap+128UL : 0UL;
+    vm->cu = FD_VM_SHA256_BASE_COST;
+    FD_TEST( fd_vm_syscall_sol_sha256( vm, descriptor, 1UL, result, 0UL, 0UL )==FD_VM_SYSCALL_ERR_SEGFAULT );
+    FD_TEST( !vm->cu && vm->segv_vaddr==0UL && vm->segv_access_len==access_len[i] );
+    FD_TEST( vm->segv_access_type==(i ? FD_VM_ACCESS_TYPE_LD : FD_VM_ACCESS_TYPE_ST) );
+    vm->instr_ctx->txn_out->err.exec_err      = 0;
+    vm->instr_ctx->txn_out->err.exec_err_kind = 0;
+  }
+  vec.addr = heap+257UL;
+  memcpy( vm->heap+128UL, &vec, sizeof(vec) );
+  vm->cu = FD_VM_SHA256_BASE_COST+FD_VM_MEM_OP_BASE_COST-1UL;
+  FD_TEST( fd_vm_syscall_sol_sha256( vm, heap+128UL, 1UL, heap, 0UL, 0UL )==FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED );
+  FD_TEST( !vm->cu );
+  for( ulong i=0UL; i<32UL; i++ ) FD_TEST( vm->heap[i]==0xa5 );
+  vm->instr_ctx->txn_out->err.exec_err      = 0;
+  vm->instr_ctx->txn_out->err.exec_err_kind = 0;
+}
+
+static void
 test_hash_all( fd_vm_t * vm, hash_test_spec_t const * spec ) {
   /* Reset CU budget before each hash function's test suite */
   vm->cu = FD_VM_COMPUTE_UNIT_LIMIT;
@@ -192,6 +235,7 @@ main( int     argc,
       NULL, 0U, NULL, 0,
       0, (ulong[ FD_VM_REG_CNT ]){ 0 } );
   FD_TEST( vm_ok );
+  test_sha256_one_slice( vm );
 
   /* Test specs: {name, fn, hash_sz, expected_empty, expected_abc} */
 

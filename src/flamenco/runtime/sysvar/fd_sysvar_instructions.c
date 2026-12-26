@@ -2,44 +2,16 @@
 #include "../fd_runtime.h"
 #include "../fd_system_ids.h"
 
-static ulong
-instructions_serialized_size( fd_txn_t const * txn ) {
-  ushort instr_cnt = txn->instr_cnt;
-  ulong  serialized_size = sizeof(ushort)                // num_instructions
-                           + (sizeof(ushort)*instr_cnt); // instruction offsets
-
-  for( ushort i=0; i<instr_cnt; i++ ) {
-    ushort data_sz  = txn->instr[i].data_sz;
-    ushort acct_cnt = txn->instr[i].acct_cnt;
-
-    serialized_size += sizeof(ushort); // num_accounts;
-
-    serialized_size += acct_cnt * (
-      sizeof(uchar)               // flags (is_signer, is_writeable)
-      + sizeof(fd_pubkey_t)       // pubkey
-    );
-
-    serialized_size += sizeof(fd_pubkey_t)  // program_id pubkey
-        + sizeof(ushort)                    // instr_data_len;
-        + data_sz;                          // instr_data;
-
-  }
-
-  serialized_size += sizeof(ushort); // current_instr_idx
-
-  return serialized_size;
-}
-
 /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L687-L719 */
 int
 fd_sysvar_instructions_serialize_account( fd_txn_in_t const * txn_in,
                                           fd_txn_out_t *      txn_out,
                                           ulong               txn_idx ) {
   fd_txn_t const * txn           = TXN( txn_in->txn );
-  ulong            serialized_sz = instructions_serialized_size( txn );
+  ulong            serialized_sz = fd_sysvar_instructions_serialized_size( txn );
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/svm/src/account_loader.rs#L713-L718 */
-  if( FD_UNLIKELY( fd_sysvar_instructions_offsets_overflow( txn ) ) ) {
+  if( FD_UNLIKELY( !serialized_sz ) ) {
     return FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
   }
   FD_TEST( serialized_sz<=FD_SYSVAR_INSTRUCTIONS_FOOTPRINT );

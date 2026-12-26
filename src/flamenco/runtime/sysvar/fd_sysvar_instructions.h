@@ -7,22 +7,26 @@
 
 FD_PROTOTYPES_BEGIN
 
-/* fd_sysvar_instructions_offsets_overflow returns 1 if serializing the
-   instructions sysvar for the given txn would cause the offset to
-   overflow. This is only possible for V1 transactions. This mirrors
-   Agave's semantics.
+/* Return zero if an instruction's starting offset exceeds USHORT_MAX.
+   The final instruction may end beyond that limit.  Even an empty
+   transaction encodes a count and current index.
 
    https://github.com/anza-xyz/solana-sdk/blob/instructions-sysvar%40v5.0.0/instructions-sysvar/src/lib.rs#L97-L156 */
-FD_FN_PURE static inline int
-fd_sysvar_instructions_offsets_overflow( fd_txn_t const * txn ) {
+FD_FN_PURE static inline ulong
+fd_sysvar_instructions_serialized_size( fd_txn_t const * txn ) {
   ulong off = sizeof(ushort) + (ulong)sizeof(ushort)*txn->instr_cnt;
   for( ushort i=0; i<txn->instr_cnt; i++ ) {
-    if( FD_UNLIKELY( off>(ulong)USHORT_MAX ) ) return 1;
+    if( FD_UNLIKELY( off>(ulong)USHORT_MAX ) ) return 0UL;
     off += sizeof(ushort)
          + (ulong)txn->instr[i].acct_cnt*( sizeof(uchar)+sizeof(fd_pubkey_t) )
          + sizeof(fd_pubkey_t) + sizeof(ushort) + txn->instr[i].data_sz;
   }
-  return 0;
+  return off+sizeof(ushort); /* current instruction index */
+}
+
+FD_FN_PURE static inline int
+fd_sysvar_instructions_offsets_overflow( fd_txn_t const * txn ) {
+  return !fd_sysvar_instructions_serialized_size( txn );
 }
 
 int

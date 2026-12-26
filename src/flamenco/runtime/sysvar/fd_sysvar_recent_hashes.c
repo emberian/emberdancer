@@ -29,13 +29,17 @@ encode_rbh_from_blockhash_queue( fd_bank_t * bank,
   }
 
   fd_blockhash_queues_query_fini( bhqs );
+
+  ulong used = (ulong)(enc-out_mem);
+  if( FD_UNLIKELY( used<FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ) )
+    fd_memset( enc, 0, FD_SYSVAR_RECENT_HASHES_BINCODE_SZ-used );
 }
 
 void
 fd_sysvar_recent_hashes_init( fd_bank_t *        bank,
                               fd_accdb_t *       accdb,
                               fd_capture_ctx_t * capture_ctx ) {
-  uchar enc[ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ] = {0};
+  uchar enc[ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ];
   encode_rbh_from_blockhash_queue( bank, enc );
   fd_sysvar_account_update( bank, accdb, capture_ctx, &fd_sysvar_recent_block_hashes_id, enc, FD_SYSVAR_RECENT_HASHES_BINCODE_SZ );
 }
@@ -58,7 +62,7 @@ fd_sysvar_recent_hashes_update( fd_bank_t *        bank,
                                 fd_capture_ctx_t * capture_ctx ) {
   register_blockhash( bank, &bank->f.poh );
 
-  uchar enc[ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ] = {0};
+  uchar enc[ FD_SYSVAR_RECENT_HASHES_BINCODE_SZ ];
   encode_rbh_from_blockhash_queue( bank, enc );
   fd_sysvar_account_update( bank, accdb, capture_ctx, &fd_sysvar_recent_block_hashes_id, enc, sizeof(enc) );
 }

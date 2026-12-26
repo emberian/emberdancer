@@ -850,6 +850,7 @@ int               fd_vm_pda_shared_attach   ( void * mem );
 int
 fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
                            fd_exec_instr_ctx_t *    instr_ctx,
+                           ushort const             caller_map[ MAX_TX_ACCOUNT_LOCKS ],
                            fd_pubkey_t const *      callee_program_id_pubkey,
                            fd_pubkey_t const        instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ],
                            fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ],

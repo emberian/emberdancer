@@ -3,6 +3,8 @@
 
 #include "fd_svm_mini.h"
 #include "../fd_system_ids.h"
+#include "../fd_executor.h"
+#include "../program/fd_compute_budget_program.h"
 #include "../fd_blockhashes.h"
 #include "../program/fd_system_program.h"
 #include "../../../ballet/txn/fd_compact_u16.h"
@@ -427,6 +429,39 @@ test_advance_nonce_already_advanced( fd_svm_mini_t * mini ) {
   FD_LOG_NOTICE(( "test_advance_nonce_already_advanced: PASSED" ));
 }
 
+static void
+test_program_fees( fd_svm_mini_t * mini ) {
+  struct test_env env = setup_two_fee_slots( mini );
+  fd_pubkey_t keys[] = {
+    { .uc = { 71U } }, fd_solana_ed25519_sig_verify_program_id,
+    fd_solana_keccak_secp_256k_program_id, fd_solana_secp256r1_program_id,
+    fd_solana_ed25519_sig_verify_program_id, fd_solana_system_program_id
+  };
+  keys[4].uc[31] ^= 1U; /* same table bucket as Ed25519, different key */
+  uchar programs[] = { 1U, 1U, 2U, 3U, 4U, 4U, 5U, 5U };
+  uchar counts[]   = { 2U, 0U, 3U, 5U, 11U, 13U, 17U, 19U };
+  txn_instr_t instrs[8];
+  for( ulong i=0UL; i<8UL; i++ )
+    instrs[i] = (txn_instr_t){ .program_id_idx=programs[i], .data=&counts[i], .data_sz=(ushort)(i!=1UL) };
+
+  fd_txn_p_t packet = {0};
+  txn_serialize( &packet, 1UL, 5UL, 6UL, keys, &env.genesis_hash, instrs, 8U );
+  fd_txn_t * txn = TXN( &packet );
+  FD_TEST( fd_txn_parse( packet.payload, packet.payload_sz, txn, NULL ) );
+  ulong execution_fee, priority_fee;
+  memset( &txn_out->details.compute_budget, 0, sizeof(txn_out->details.compute_budget) );
+  fd_executor_calculate_fee( txn_out, txn, packet.payload, &execution_fee, &priority_fee );
+  FD_TEST( execution_fee==(1UL+2UL+3UL+5UL)*FD_RUNTIME_FEE_STRUCTURE_LAMPORTS_PER_SIGNATURE );
+  FD_TEST( !priority_fee );
+
+  /* The two Ed25519 instructions, secp256k1 and two system instructions
+     are builtins.  The secp256r1 precompile is charged as non-builtin. */
+  fd_txn_in_t in = { .txn=&packet };
+  fd_compute_budget_details_t details = {0};
+  fd_compute_budget_count_instrs( env.bank, &in, &details );
+  FD_TEST( details.num_builtin_instrs==5UL && details.num_non_builtin_instrs==3UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -434,6 +469,7 @@ main( int     argc,
   fd_svm_mini_limits_default( limits );
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
+  test_program_fees( mini );
   test_advance_nonce_fee( mini );
   test_initialize_nonce_fee( mini );
   test_blockhash_registration_fee( mini );

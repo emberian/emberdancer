@@ -4,6 +4,18 @@
 #include "../tests/fd_svm_mini.h"
 #include "../../../disco/fd_txn_p.h"
 
+/* Count just the domain-separated derivations in this test binary. */
+static ulong nonce_hash_cnt;
+
+void * __real_fd_sha256_hash( void const *, ulong, void * );
+void * __wrap_fd_sha256_hash( void const *, ulong, void * );
+
+void *
+__wrap_fd_sha256_hash( void const * data, ulong sz, void * hash ) {
+  if( sz==45UL && !memcmp( data, "DURABLE_NONCE", 13UL ) ) nonce_hash_cnt++;
+  return __real_fd_sha256_hash( data, sz, hash );
+}
+
 /* Stop at the age check.  Account loading can fail after this point,
    leaving a fees-only transaction that never executes instruction 0. */
 static void
@@ -33,7 +45,7 @@ test_nonce_read( fd_bank_t * bank ) {
     .authority     = out.accounts.keys[0],
     .durable_nonce = { .ul = { 123UL } }
   };
-  uchar data[ FD_SYSTEM_PROGRAM_NONCE_DLEN ];
+  uchar data[ FD_SYSTEM_PROGRAM_NONCE_DLEN+7UL ];
   ulong written;
   FD_TEST( !fd_nonce_state_versions_encode( &state, data, sizeof(data), &written ) );
   fd_acc_t payer = { .lamports=100000UL };
@@ -44,6 +56,21 @@ test_nonce_read( fd_bank_t * bank ) {
   fd_exec_payer_t tracker;
   fd_exec_payer_begin( &tracker, 0 );
   fd_exec_payer_watch( &payer );
+  fd_blockhash_info_t last;
+  FD_TEST( fd_blockhash_queues_peek_last( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id, &last ) );
+  memcpy( packet.payload+txn->recent_blockhash_off, &last.hash, sizeof(fd_hash_t) );
+  nonce_hash_cnt = 0UL;
+  FD_TEST( fd_check_transaction_age( bank, &in, &out )==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( !nonce_hash_cnt );
+
+  uchar msg[45] = "DURABLE_NONCE";
+  memcpy( msg+13, &last.hash, sizeof(fd_hash_t) );
+  fd_hash_t next;
+  __real_fd_sha256_hash( msg, sizeof(msg), &next );
+  memcpy( packet.payload+txn->recent_blockhash_off, &next, sizeof(next) );
+  FD_TEST( fd_check_transaction_age( bank, &in, &out )==FD_RUNTIME_TXN_ERR_BLOCKHASH_NONCE_ALREADY_ADVANCED );
+  FD_TEST( nonce_hash_cnt==1UL );
+
   for( int valid=0; valid<=1; valid++ ) {
     fd_exec_payer_track_init( &tracker, out.accounts.cnt, out.accounts.account );
     memcpy( packet.payload+txn->recent_blockhash_off, &state.durable_nonce, sizeof(fd_hash_t) );
@@ -54,6 +81,16 @@ test_nonce_read( fd_bank_t * bank ) {
     FD_TEST( !tracker.track[0].read_chunks );
   }
   FD_TEST( out.accounts.nonce_idx_in_txn==1U && out.accounts.nonce_rollback_data_len==written );
+
+  memset( data+written, 0xa5, sizeof(data)-written );
+  nonce.data_len = sizeof(data);
+  FD_TEST( fd_check_transaction_age( bank, &in, &out )==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( out.accounts.nonce_rollback_data_len==sizeof(data) );
+  fd_nonce_state_versions_t rollback;
+  FD_TEST( !fd_nonce_state_versions_decode( &rollback, out.accounts.nonce_rollback_data, sizeof(data) ) );
+  FD_TEST( !memcmp( &rollback.durable_nonce, &next, sizeof(next) ) );
+  FD_TEST( rollback.lamports_per_signature==last.lamports_per_signature );
+  FD_TEST( !memcmp( out.accounts.nonce_rollback_data+written, data+written, sizeof(data)-written ) );
 
   /* Even a failed decode depends on the account data. */
   fd_exec_payer_track_init( &tracker, out.accounts.cnt, out.accounts.account );

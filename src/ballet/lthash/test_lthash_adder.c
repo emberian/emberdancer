@@ -189,7 +189,9 @@ test_lthash_adder_partial( void ) {
   fd_rng_t rng_[1];
   fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_, 99U, 0UL ) );
   fd_lthash_adder_t adder[1];
+  memset( adder, 0xa5, sizeof(adder) );
   fd_lthash_adder_new( adder );
+  FD_TEST( !adder->batch_cnt );
   for( ulong iter=0UL; iter<4000UL; iter++ ) {
     ulong cnt = iter%(FD_LTHASH_ADDER_PARA_MAX+1UL);
     fd_lthash_value_t sum[1], check[1], changed[1], tmp[1];

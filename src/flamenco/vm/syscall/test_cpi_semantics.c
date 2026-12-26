@@ -894,6 +894,28 @@ test_duplicate_accounts( fd_svm_mini_t * mini ) {
   run_matrix( mini, cfg, "test_duplicate_accounts", e );
 }
 
+/* Force indexed lookup through both ABI translations.  Every key has
+   the same first word, so only full-key comparison can resolve it. */
+static void
+test_indexed_accounts( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1];
+  simple_writable_cfg( cfg );
+  fd_pubkey_t keys[8];
+  cfg->n_accts = cfg->n_outer = cfg->n_infos = 8UL;
+  for( uchar i=0U; i<8U; i++ ) {
+    keys[i] = acct1_pubkey;
+    keys[i].uc[31] = i;
+    cfg->accts[i] = cfg->accts[0];
+    cfg->accts[i].pubkey = &keys[i];
+    cfg->outer[i] = (outer_acct_spec_t){ .acct_idx=i, .is_writable=1 };
+    cfg->infos[i] = (info_spec_t){ .acct_idx=i };
+    cfg->cpi_meta_writable[i] = 1;
+  }
+
+  int e[2][2]; expect_all( e, FD_VM_SUCCESS );
+  run_matrix( mini, cfg, "test_indexed_accounts", e );
+}
+
 static void
 test_executable_account( fd_svm_mini_t * mini ) {
   cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
@@ -2513,6 +2535,7 @@ main( int argc, char ** argv ) {
   /* ===== Account translation ===== */
   test_missing_account                          ( mini );
   test_duplicate_accounts                       ( mini );
+  test_indexed_accounts                        ( mini );
   test_executable_account                       ( mini );
   test_cpi_dup_writable_or_merge                ( mini );
   test_cpi_dup_signer_or_merge                  ( mini );
