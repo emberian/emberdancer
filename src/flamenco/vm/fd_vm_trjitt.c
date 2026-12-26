@@ -393,6 +393,7 @@ struct fd_vm_trjitt_open_memo {
 typedef struct fd_vm_trjitt_open_memo fd_vm_trjitt_open_memo_t;
 
 #define FD_TRJITT_OPEN_MEMO_CNT (1024UL) /* power of 2 */
+#define FD_TRJITT_KIND_MEMO_SETS (128UL) /* power of 2 */
 
 #define FD_TRJITT_DIGEST_MEMO_SETS (512U)
 #define FD_TRJITT_DIGEST_MEMO_MASK (FD_TRJITT_DIGEST_MEMO_SETS - 1U)
@@ -489,6 +490,7 @@ struct fd_vm_trjitt_tls {
   ulong                       lazy_clock;
   fd_vm_trjitt_tls_lazy_t     lazy_cache[ FD_TRJITT_TLS_LAZY_CAP ];
   fd_vm_trjitt_open_memo_t    open_memo[ FD_TRJITT_OPEN_MEMO_CNT ];
+  fd_vm_trjitt_open_memo_t    kind_memo[ FD_TRJITT_KIND_MEMO_SETS ][ 2 ]; /* checked stores only, independent of the base image */
   uchar                       memo_hand[ FD_TRJITT_DIGEST_MEMO_SETS ];
   fd_vm_trjitt_digest_memo_t  digest_memo[ FD_TRJITT_DIGEST_MEMO_SETS ][ FD_TRJITT_DIGEST_MEMO_WAYS ];
 };
@@ -3430,6 +3432,7 @@ trjitt_kind_syscall_cb( fd_vm_trjitt_inv_t * inv ) {
       ulong cap     = is_heap ? inv->kind_orig_heap_wlen : inv->kind_orig_stack_wlen;
       ulong end     = (ulong)(uint)c->fault_vaddr + (ulong)c->fault_len;
       if( FD_LIKELY( end <= cap ) ) {
+        TRJITT_COUNT( t_trjitt_tls, stat_store_extends );
         ulong next = fd_ulong_min( cap, fd_ulong_align_up( end, FD_TRJITT_STORE_STEP ) );
         if( is_heap ) {
           if( next > inv->kind_heap_reach ) inv->kind_heap_reach = next;
@@ -5286,23 +5289,35 @@ trjitt_jitspec_kind_undo( fd_vm_jitspec_t const * spec,
   return 1;
 }
 
+/* A specialization can leave its checked-store prefixes closed even
+   when its fixed-frame stores touch many lines.  Only learn a prefix
+   after an actual store fault.  For later runs use the high water
+   mark from cleaning that prefix, so a rare large reach can shrink.
+   Keep the first learned page even if a program stores only zeroes:
+   otherwise those stores fault again every other call.
+   The exported reach is always a floor and the backing size a cap. */
+static inline uint
+trjitt_kind_next( ulong reach, ulong initial, ulong used ) {
+  return (uint)fd_ulong_min( reach, trjitt_open_next( used, reach>initial ? reach : FD_TRJITT_STORE_STEP ) );
+}
+
 static void
 trjitt_jitspec_kind_clean( fd_vm_jitspec_t const *    spec,
                            fd_vm_trjitt_inv_t const * inv,
                            uchar *                    stack_ptr,
                            ulong                      stack_sz,
                            uchar *                    heap_ptr,
-                           ulong                      heap_sz ) {
+                           ulong                      heap_sz,
+                           fd_vm_trjitt_open_memo_t * memo ) {
   ulong s_reach = fd_ulong_min( stack_sz, fd_ulong_align_up( inv->kind_stack_reach, 64UL ) );
-  if( s_reach ) (void)trjitt_clean_zero_aligned( stack_ptr, s_reach );
-  if( inv->kind_stack_lo < inv->kind_stack_hi && inv->kind_stack_lo < stack_sz ) {
-    ulong lo = inv->kind_stack_lo & ~63UL;
-    ulong hi = fd_ulong_min( stack_sz, fd_ulong_align_up( inv->kind_stack_hi, 64UL ) );
-    if( hi > lo ) (void)trjitt_clean_zero_aligned( stack_ptr + lo, hi - lo );
-  }
+  ulong stack_used = trjitt_clean_zero_aligned( stack_ptr, s_reach );
+  ulong heap_used  = 0UL;
+  ulong s_lo = fd_ulong_max( s_reach, inv->kind_stack_lo & ~63UL );
+  ulong s_hi = fd_ulong_min( stack_sz, fd_ulong_align_up( inv->kind_stack_hi, 64UL ) );
+  if( s_hi > s_lo ) (void)trjitt_clean_zero_aligned( stack_ptr + s_lo, s_hi - s_lo );
   if( s_reach < stack_sz ) {
-    for( ulong i = 0UL; i < 64UL; i++ ) {
-      for( ulong l = spec->kind_lines[ i ]; l; l &= l - 1UL ) {
+    for( ulong i = s_reach>>12; i < 64UL; i++ ) {
+      for( ulong l = fd_vm_jitspec_kind_lines( spec, i, s_reach, s_lo, s_hi ); l; l &= l - 1UL ) {
         ulong off = 64UL * (64UL * i + (ulong)__builtin_ctzll( l ));
         if( off + 64UL <= stack_sz ) memset( stack_ptr + off, 0, 64UL );
       }
@@ -5310,12 +5325,21 @@ trjitt_jitspec_kind_clean( fd_vm_jitspec_t const *    spec,
   }
   if( heap_sz ) {
     ulong h_reach = fd_ulong_min( heap_sz, fd_ulong_align_up( inv->kind_heap_reach, 64UL ) );
-    if( h_reach ) (void)trjitt_clean_zero_aligned( heap_ptr, h_reach );
+    heap_used = trjitt_clean_zero_aligned( heap_ptr, h_reach );
     if( inv->kind_heap_lo < inv->kind_heap_hi && inv->kind_heap_lo < heap_sz ) {
-      ulong lo = inv->kind_heap_lo & ~63UL;
+      ulong lo = fd_ulong_max( h_reach, inv->kind_heap_lo & ~63UL );
       ulong hi = fd_ulong_min( heap_sz, fd_ulong_align_up( inv->kind_heap_hi, 64UL ) );
       if( hi > lo ) (void)trjitt_clean_zero_aligned( heap_ptr + lo, hi - lo );
     }
+  }
+
+  if( inv->kind_stack_reach>spec->kind_stack_reach || inv->kind_heap_reach>spec->kind_heap_reach ) {
+    ulong key = (ulong)spec ^ spec->shape_key;
+    ulong prev_stack = memo->key==key ? memo->stack_open : 0UL;
+    ulong prev_heap  = memo->key==key ? memo->heap_open  : 0UL;
+    memo->key        = key;
+    memo->stack_open = trjitt_kind_next( inv->kind_stack_reach, prev_stack, stack_used );
+    memo->heap_open  = trjitt_kind_next( inv->kind_heap_reach,  prev_heap,  heap_used  );
   }
 }
 
@@ -5469,13 +5493,23 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
     trjitt_fn_t   kind_fn;
     memcpy( &kind_fn, &kind_entry, sizeof(kind_fn) );
 
+    /* A recycled code address or a hash collision can only change the
+       hint.  Every byte opened here is covered by kind_clean on both
+       success and handover.  Do not evict another hint on a miss until
+       a store actually asks for more. */
+    ulong kind_key = (ulong)spec ^ spec->shape_key;
+    fd_vm_trjitt_open_memo_t * km = tls->kind_memo[ fd_ulong_hash( kind_key ) & (FD_TRJITT_KIND_MEMO_SETS-1UL) ];
+    if( km->key!=kind_key && (km->stack_open | km->heap_open) ) km++;
+    ulong stack_hint = km->key==kind_key ? km->stack_open : 0UL;
+    ulong heap_hint  = km->key==kind_key ? km->heap_open  : 0UL;
+
     inv.kind_spec            = spec;
     inv.kind_orig_stack_wlen = stack_sz;
     inv.kind_orig_heap_wlen  = heap_sz;
-    inv.kind_stack_reach     = fd_ulong_min( stack_sz, spec->kind_stack_reach );
+    inv.kind_stack_reach     = fd_ulong_min( stack_sz, fd_ulong_max( spec->kind_stack_reach, stack_hint ) );
     inv.kind_stack_lo        = ULONG_MAX;
     inv.kind_stack_hi        = 0UL;
-    inv.kind_heap_reach      = fd_ulong_min( heap_sz, spec->kind_heap_reach );
+    inv.kind_heap_reach      = fd_ulong_min( heap_sz, fd_ulong_max( spec->kind_heap_reach, heap_hint ) );
     inv.kind_heap_lo         = ULONG_MAX;
     inv.kind_heap_hi         = 0UL;
 
@@ -5501,7 +5535,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
       memcpy( &final_cu, stack_ptr + spec->kind_units_off, 8UL );
 
       long clean_t0 = fd_tickcount();
-      trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz );
+      trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz, km );
       if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
         ulong stack_at = trjitt_find_nonzero( sc->stack, 0UL, sc->stack_cap );
         ulong heap_at  = trjitt_find_nonzero( sc->heap,  0UL, sc->heap_cap  );
@@ -5534,7 +5568,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
     /* Stage 2 cold-branch miss: undo journaled 8B writes, re-zero dirty stack/heap lines,
        and hand over monotonically to Stage 1 (SlotSpecFast at resume_pc) or base_fn! */
     int undone = trjitt_jitspec_kind_undo( spec, &inv );
-    trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz );
+    trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz, km );
     if( FD_UNLIKELY( !undone ) ) FD_LOG_CRIT(( "kind journal rollback failed" ));
     TRJITT_COUNT( tls, stat_spec_kind_handovers );
 

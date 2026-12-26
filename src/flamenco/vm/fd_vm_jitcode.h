@@ -527,6 +527,27 @@ typedef struct fd_vm_jitcode_exec fd_vm_jitcode_exec_t;
 
 FD_PROTOTYPES_BEGIN
 
+/* Each KindSynth bitmap word describes 64 stack lines of 64 bytes
+   each.  Remove lines already cleaned by the checked-store prefix
+   [0,reach) or syscall output [lo,hi).  Bounds are in bytes, rounded
+   out to whole lines.  lo>=hi denotes no remaining syscall range. */
+static inline ulong
+fd_vm_jitspec_kind_lines( fd_vm_jitspec_t const * spec,
+                          ulong                   i,
+                          ulong                   reach,
+                          ulong                   lo,
+                          ulong                   hi ) {
+  ulong lines = spec->kind_lines[ i ];
+  if( !lines ) return 0UL;
+  ulong base = i*4096UL;
+  ulong end  = base+4096UL;
+  if( reach>base ) lines &= ~fd_ulong_mask_lsb( (int)((fd_ulong_min( reach, end )-base)>>6) );
+  ulong l = fd_ulong_max( lo, base );
+  ulong h = fd_ulong_min( hi, end  );
+  if( l<h ) lines = fd_ulong_clear( lines, (int)((l-base)>>6), (int)((h-base-1UL)>>6) );
+  return lines;
+}
+
 FD_FN_CONST ulong fd_vm_jitcode_align    ( void );
 FD_FN_CONST ulong fd_vm_jitcode_footprint( ulong code_sz ); /* code_sz bytes of machine code */
 void *            fd_vm_jitcode_new      ( void * mem, ulong code_sz, uint policy );

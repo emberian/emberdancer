@@ -2454,12 +2454,12 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   /* Prefix: check acct_cnt == 2 */
   VI( FD_SBPF_OP_LDXDW,     3, 1, 0,   0 );
   VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   101 );
-  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 40,  2 ); /* -> pc 43 (EXIT) */
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 44,  2 ); /* -> pc 47 (EXIT) */
   /* Check user dup_marker == 0xFF and is_signer == 1 */
   VI( FD_SBPF_OP_LDXB,      3, 1, 8,   0 );
-  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 38,  0xFF );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 42,  0xFF );
   VI( FD_SBPF_OP_LDXB,      3, 1, 9,   0 );
-  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 36,  1 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 40,  1 );
   /* Compute r6 = r1 + pool_hdr_off, r7 = r1 + pool_data_off */
   VI( FD_SBPF_OP_MOV64_REG, 6, 1, 0,   0 );
   VI( FD_SBPF_OP_ADD64_IMM, 6, 0, 0,   (uint)pool_hdr_off );
@@ -2469,19 +2469,25 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   VI( FD_SBPF_OP_LDXDW,     3, 6, 40,  0 );
   VI( FD_SBPF_OP_LDXDW,     4, 2, 24,  0 );
   VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   102 );
-  VI( FD_SBPF_OP_JNE_REG,   3, 4, 28,  0 );
+  VI( FD_SBPF_OP_JNE_REG,   3, 4, 32,  0 );
   /* Check pool data[0..8) discriminator == [r7 + 0] vs expected low32 */
   VI( FD_SBPF_OP_LDXW,      3, 7, 0,   0 );
   VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   103 );
-  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 25,  (uint)VENUE_DISC_POOL );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 29,  (uint)VENUE_DISC_POOL );
   /* Check instr_data[0..4) discriminator == [r2 + 0] */
   VI( FD_SBPF_OP_LDXW,      3, 2, 0,   0 );
   VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   104 );
-  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 22,  (uint)VENUE_DISC_INSTR );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 26,  (uint)VENUE_DISC_INSTR );
   /* Spill pool_data ptr and dynamic amount onto stack frame */
   VI( FD_SBPF_OP_STXDW,    10, 7, -8,  0 );
   VI( FD_SBPF_OP_LDXDW,     8, 2, 8,   0 );
   VI( FD_SBPF_OP_STXDW,    10, 8, -16, 0 );
+  /* Spill to an amount-dependent address in the first frame.  Unlike
+     the fixed spills this exercises a checked stack store. */
+  VI( FD_SBPF_OP_MOV64_REG, 9, 8, 0,   0 );
+  VI( FD_SBPF_OP_AND64_IMM, 9, 0, 0,   248 );
+  VI( FD_SBPF_OP_ADD64_REG, 9,10, 0,   0 );
+  VI( FD_SBPF_OP_STXDW,     9, 8,-512, 0 );
   /* Dynamic core: update pool reserve_a += amount */
   VI( FD_SBPF_OP_LDXDW,     7, 10, -8, 0 );
   VI( FD_SBPF_OP_LDXDW,     8, 10,-16, 0 );
@@ -2498,7 +2504,7 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   VI( FD_SBPF_OP_STXDW,     7, 4, 16,  0 );
   VI( FD_SBPF_OP_MOV64_IMM, 0, 0,  0,  0 );
   VI( FD_SBPF_OP_EXIT,      0, 0,  0,  0 );
-  /* Cold branch (pc 37): reserve_b += amount; [pool + 24] = 0x7777 */
+  /* Cold branch (pc 41): reserve_b += amount; [pool + 24] = 0x7777 */
   VI( FD_SBPF_OP_LDXDW,     4, 7, 16,  0 );
   VI( FD_SBPF_OP_ADD64_REG, 4, 8,  0,  0 );
   VI( FD_SBPF_OP_STXDW,     7, 4, 16,  0 );
@@ -2575,6 +2581,8 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   }
   fd_vm_trjitt_get_stats( &st1 );
   FD_TEST( st1.spec_kind_hits - st0.spec_kind_hits == 16UL );
+  /* At most the first call needs to open the page on this executor. */
+  FD_TEST( st1.store_extends-st0.store_extends<=1UL );
   FD_TEST( st1.spec_verified  - st0.spec_verified  == 16UL );
 
   /* Phase C: Planted cold-branch miss (mode_flag == 7):

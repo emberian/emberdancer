@@ -1111,10 +1111,33 @@ test_preload( void ) {
   FD_TEST( !unlink( path[ 0 ] ) && !unlink( path[ 1 ] ) && !rmdir( dir ) );
 }
 
+/* Compare the word filter with a line-by-line set difference.
+   Include bit 63, word boundaries, a full prefix and empty ranges. */
+static void
+test_kind_lines( void ) {
+  static fd_vm_jitspec_t spec;
+  ulong const bounds[] = { 0UL, 1UL, 63UL, 64UL, 65UL, 127UL, 255UL, 4095UL, 4096UL };
+  ulong const n = sizeof(bounds)/sizeof(bounds[0]);
+  for( ulong i=0UL; i<64UL; i++ ) {
+    ulong lines = i&1UL ? ULONG_MAX : 0xa50f0ff0a50f0ff1UL;
+    spec.kind_lines[ i ] = lines;
+    for( ulong p=0UL; p<n; p++ ) for( ulong l=0UL; l<n; l++ ) for( ulong h=0UL; h<n; h++ ) {
+      ulong want = lines;
+      for( ulong j=0UL; j<64UL; j++ ) {
+        ulong line = 64UL*i+j;
+        if( line<bounds[p] || (line>=bounds[l] && line<bounds[h]) ) want &= ~(1UL<<j);
+      }
+      FD_TEST( fd_vm_jitspec_kind_lines( &spec, i, 64UL*bounds[p], 64UL*bounds[l], 64UL*bounds[h] )==want );
+    }
+    FD_TEST( fd_vm_jitspec_kind_lines( &spec, i, 0UL, ULONG_MAX & ~63UL, 0UL )==lines );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
   fd_boot( &argc, &argv );
+  test_kind_lines();
   long race_ms = fd_env_strip_cmdline_long( &argc, &argv, "--race-ms", NULL, 3000L );
 
   g_data = mmap( NULL, ( PROG_MAX+1UL )*VAL_SZ, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0L );
