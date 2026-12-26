@@ -50,7 +50,9 @@
      *(u64*)(slab_data + write_bin * 64) = new_val;
      *(u64*)(receipt_data + 0) = new_val;
      slab.lamports -= lamports_move; receipt.lamports += lamports_move;
-     return 0; */
+     return 0;
+   With 8 bytes of instruction data, a u64, the slab grows by that many
+   bytes instead and nothing else happens. */
 #define SLAB_IX_SZ (33U)
 
 static uchar *
@@ -75,6 +77,17 @@ build_mvcc_slab_contract( ulong * out_sz ) {
 
   masm_emit( &a, FD_SBPF_OP_MOV64_REG, 9, 6, 0, 0 );
   masm_emit( &a, FD_SBPF_OP_ADD64_IMM, 9, 0, 0, 16U + 10336U + 8U ); /* r9 = instr_data */
+
+  /* Grow: the length the program leaves in the header is the account's */
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     1, 9, -8, 0 );
+  uint not_grow = masm_emit( &a, FD_SBPF_OP_JNE_IMM, 1, 0, 0, 8U );
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     4, 9, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_LDXDW,     1, 7, -8, 0 );
+  masm_emit( &a, FD_SBPF_OP_ADD64_REG, 1, 4, 0, 0 );
+  masm_emit( &a, FD_SBPF_OP_STXDW,     7, 1, -8, 0 );
+  masm_emit( &a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0U );
+  masm_emit( &a, FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+  masm_patch_jmp( &a, not_grow, (uint)a.insn_cnt );
 
   /* r2 = slab_data + read_bin * 64; r6 = *(u64*)r2, by load or by sol_memcpy_ to the stack */
   masm_emit( &a, FD_SBPF_OP_LDXW,      2, 9, 0,  0 );
@@ -697,6 +710,9 @@ test_end_to_end_runtime( fd_svm_mini_t * mini ) {
 #define DK_SLAB    (0) /* slab contract on the shared 4096 byte slab */
 #define DK_POOL    (1) /* pool contract on the shared 256 byte pool */
 #define DK_PRIVATE (2) /* pool contract on this transaction's own pool: touches nothing shared */
+#define DK_GROW    (3) /* slab contract: rbin instructions, each of which makes the shared slab delta bytes longer */
+
+#define DIFF_GROW_IX_MAX (32U)
 
 typedef struct {
   int   kind;
@@ -718,11 +734,16 @@ typedef struct {
   fd_pubkey_t     priv   [ DIFF_MAX_TXS ];
 } diff_env_t;
 
+/* data holds the first bytes of an account that has grown.  The rest is
+   in the bank's LtHash, which is compared too. */
 typedef struct {
   ulong lamports;
   ulong data_len;
   uchar data[ 4096 ];
 } diff_img_t;
+
+/* How long the last case left the slab */
+static ulong diff_slab_len;
 
 static void
 diff_env_init( diff_env_t *    env,
@@ -756,9 +777,8 @@ diff_snap( fd_accdb_t *        accdb,
   fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, pk->uc );
   out->lamports = ro.lamports;
   if( ro.lamports ) {
-    FD_TEST( ro.data_len <= sizeof(out->data) );
     out->data_len = ro.data_len;
-    if( ro.data_len ) memcpy( out->data, ro.data, ro.data_len );
+    if( ro.data_len ) memcpy( out->data, ro.data, fd_ulong_min( ro.data_len, sizeof(out->data) ) );
   }
   fd_accdb_unread_one( accdb, &ro );
 }
@@ -809,14 +829,14 @@ diff_run_case( diff_env_t *                env,
     ulong v = 10UL + (ulong)b;
     memcpy( init_slab + (ulong)b * 64UL, &v, 8UL );
   }
-  put_acct( accdb, root_fk, root_bank, &env->slab, &env->slab_prog, 500000000UL, 0, init_slab, sizeof(init_slab) );
+  put_acct( accdb, root_fk, root_bank, &env->slab, &env->slab_prog, 5000000000UL, 0, init_slab, sizeof(init_slab) ); /* rent for any length here */
   uchar init_pool[ 256 ] = {0};
   memcpy( init_pool, &pool_price0, 8UL );
   put_acct( accdb, root_fk, root_bank, &env->pool, &env->pool_prog, 500000000UL, 0, init_pool, sizeof(init_pool) );
 
   uchar zero16[ 16 ] = {0};
   for( uint i = 0U; i < n; i++ ) {
-    fd_pubkey_t const * owner = specs[ i ].kind == DK_SLAB ? &env->slab_prog : &env->pool_prog;
+    fd_pubkey_t const * owner = ( specs[ i ].kind == DK_SLAB || specs[ i ].kind == DK_GROW ) ? &env->slab_prog : &env->pool_prog;
     put_acct( accdb, root_fk, root_bank, &env->payers[ i ].pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
     put_acct( accdb, root_fk, root_bank, &env->receipt[ i ], owner, 50000000UL, 0, zero16, sizeof(zero16) );
     if( specs[ i ].kind == DK_PRIVATE ) {
@@ -829,7 +849,15 @@ diff_run_case( diff_env_t *                env,
   for( uint i = 0U; i < n; i++ ) {
     diff_spec_t const * sp = &specs[ i ];
     uchar aidx[ 3 ] = { 0U, 1U, 2U };
-    if( sp->kind == DK_SLAB ) {
+    if( sp->kind == DK_GROW ) {
+      test_ix_t ixs[ DIFF_GROW_IX_MAX ];
+      FD_TEST( sp->rbin && sp->rbin <= DIFF_GROW_IX_MAX );
+      for( uint k = 0U; k < sp->rbin; k++ ) {
+        ixs[ k ] = (test_ix_t){ .prog_idx = 3U, .acct_cnt = 3U, .acct_idxs = { 0U, 1U, 2U }, .data = (uchar const *)&sp->delta, .data_sz = 8U };
+      }
+      fd_pubkey_t keys[ 4 ] = { env->payers[ i ].pub, env->slab, env->receipt[ i ], env->slab_prog };
+      build_signed_legacy_txn_multi( &txns[ i ], &env->payers[ i ], 1U, 4U, keys, &bh, ixs, sp->rbin, env->sha );
+    } else if( sp->kind == DK_SLAB ) {
       uchar ix[ SLAB_IX_SZ ] = {0};
       memcpy( ix +  0, &sp->rbin,  4UL );
       memcpy( ix +  4, &sp->wbin,  4UL );
@@ -887,6 +915,7 @@ diff_run_case( diff_env_t *                env,
     }
   }
   FD_TEST( diff_snap_all( env, wave_bank, n, wave_img ) == img_cnt );
+  diff_slab_len = wave_img[ 0 ].data_len;
   for( ulong k = 0UL; k < img_cnt; k++ ) {
     if( FD_UNLIKELY( memcmp( &ref_img[ k ], &wave_img[ k ], sizeof(diff_img_t) ) ) ) {
       ulong off = 0UL;
@@ -961,6 +990,41 @@ test_unrelated_txns_in_batches( diff_env_t * env ) {
   fd_exec_conveyor_stats_t st;
   diff_run_case( env, 600UL, specs, 32U, 100UL, NULL, &st );
   FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_parallel_merged_txns > 0UL );
+}
+
+static diff_spec_t
+grow_tx( uint ix_cnt ) {
+  diff_spec_t s; memset( &s, 0, sizeof(s) );
+  s.kind = DK_GROW; s.rbin = ix_cnt; s.delta = 10240UL;
+  return s;
+}
+
+/* A batch member other than the head makes the slab longer.  It is run
+   again, alone, and so is every member after it.  What those leave is
+   not to be folded into the image of the batch, which has the length
+   the slab had before: tx 2 writes a bin of the longer slab with tx 3
+   still to come. */
+static void
+test_slab_grows_in_a_batch( diff_env_t * env ) {
+  diff_spec_t specs[ 8 ];
+  fd_exec_wave_tx_summary_t ref[ 8 ];
+  fd_exec_conveyor_stats_t  st;
+
+  for( uint i = 0U; i < 8U; i++ ) specs[ i ] = slab_tx( 40U + i, 40U + i, 5UL + i );
+  specs[ 1 ] = grow_tx( 1U );
+  diff_run_case( env, 700UL, specs, 8U, 100UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( !ref[ i ].res );
+  FD_TEST( diff_slab_len == 4096UL + 10240UL );
+  FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_conflict_retries >= 3UL ); /* tx1 and the rest of its batch */
+
+  /* Longer than a slab may be to have its lines merged: more words than
+     the line sets have */
+  specs[ 1 ] = grow_tx( 26U );
+  diff_run_case( env, 710UL, specs, 8U, 100UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( !ref[ i ].res );
+  FD_TEST( diff_slab_len == 4096UL + 26UL*10240UL );
+  FD_TEST( 4096UL + 26UL*10240UL > FD_SUBACCT_MVCC_MAX_SLAB_BYTES );
+  FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_conflict_retries >= 3UL );
 }
 
 /* Stamp( bin ) on [ slab, receipt ]: adds the clock's slot, asked for by
@@ -1293,6 +1357,8 @@ main( int     argc,
   test_syscall_read_is_tracked( env );
   FD_LOG_NOTICE(( "unrelated transactions inside conveyor batches" ));
   test_unrelated_txns_in_batches( env );
+  FD_LOG_NOTICE(( "the slab grows in the middle of a batch" ));
+  test_slab_grows_in_a_batch( env );
   FD_LOG_NOTICE(( "batch admission agrees with pairwise conflicts" ));
   test_batch_admission();
   FD_LOG_NOTICE(( "another block, another clock" ));

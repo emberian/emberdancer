@@ -2976,8 +2976,11 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
 
               /* Fold what the serial run did to the hot account into
                  the merged image and the accumulated write set, so the
-                 later slots of this batch are judged against it. */
-              if( (s + 1U) < bcnt ) {
+                 later slots of this batch are judged against it.  Once
+                 lamports, length or owner have changed every later slot
+                 is retried against accdb, and the merged image, which
+                 may be shorter than the account by now, is done with. */
+              if( (s + 1U) < bcnt && !accum_meta_written ) {
                 fd_acc_t post = fd_accdb_read_one( accdb, bank->accdb_fork_id, hot_pk.uc );
                 ulong post_lamp = post.lamports;
                 ulong post_dlen = post_lamp ? post.data_len : 0UL;
@@ -2986,13 +2989,7 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
                     post_dlen != merged_data_len   ||
                     post_exec != merged_executable ||
                     (post_lamp && memcmp( post.owner, merged_owner, 32UL ) != 0) ) {
-                  /* Every later slot is retried, each against accdb:
-                     the merged image is not consulted again. */
                   accum_meta_written = 1U;
-                  merged_lamports    = post_lamp;
-                  merged_data_len    = post_dlen;
-                  merged_executable  = post_exec;
-                  if( post_lamp ) memcpy( merged_owner, post.owner, 32UL );
                 } else if( post_dlen > 0UL && post.data ) {
                   ulong serial_dirty[ FD_SUBACCT_MVCC_BMAP_WORDS ];
                   uint  bw = (uint)((((post_dlen + 63UL) >> 6) + 63UL) >> 6);
