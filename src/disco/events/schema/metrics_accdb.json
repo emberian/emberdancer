@@ -267,7 +267,7 @@
         },
         "cache_line_reused": {
             "type": "Tuple",
-            "description": "Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class",
+            "description": "Cache lines taken from the shared list of free lines and handed to other tiles by the background preevict pass, by size class",
             "aliases": {
                 "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
             },

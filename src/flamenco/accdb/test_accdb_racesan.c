@@ -3495,10 +3495,12 @@ test_retire_vs_evict( void ) {
   FD_TEST( !evict_line( je, cls, idx ) );
   fd_accdb_debug_force_preevict( je );
   FD_TEST( line->state==FD_ACCDB_LINE_EVICTING && acc_bound( accmeta_at( ctl, used ) ) );
+  ulong listed = retired_cnt( ctl, cls );  /* what the sweep could not keep */
+  FD_TEST( !line->listed );
   async_finish( bg );
   fiber_done( &g_fiber[0] );
   FD_TEST( line->state==FD_ACCDB_LINE_FREE && !acc_bound( accmeta_at( ctl, used ) ) );
-  FD_TEST( retired_cnt( ctl, cls )==1UL );
+  FD_TEST( line->listed && retired_cnt( ctl, cls )==listed+1UL );
   FD_TEST( !fd_accdb_metrics( ctl )->write_ops && !fd_accdb_metrics( je )->write_ops );
 
   join_delete( ctl );
@@ -3922,7 +3924,7 @@ test_probe_vs_pd_commit( void ) {
 
 static void
 test_peek_vs_eviction( void ) {
-  test_shmem_new();
+  test_shmem_new_tiny();   /* every round sweeps all of the cache, several times */
   fd_accdb_t * ctl = join_new();
   fd_accdb_t * jp  = join_new();
   fd_accdb_t * jb  = join_new();

@@ -15,6 +15,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#if FD_HAS_RACESAN
+void fd_accdb_debug_force_preevict( fd_accdb_t * accdb );  /* fd_accdb.c */
+#endif
+
 #define SENTINEL ((fd_accdb_fork_id_t){ .val = USHORT_MAX })
 
 static void
@@ -198,13 +202,14 @@ test_zero_flush_names_and_read_named( void ) {
   FD_TEST( fd_wavestate_fill( db0, r0 )==1 );
   FD_TEST( fd_wavestate_fill( db0, r1 )==1 );
 
-  /* Before any child write: active fork f2 read_named hits WaveState with disjoint name */
+  /* Before any child write: active fork f2 read_named hits WaveState, and
+     the version has the name of an older fork's in the index */
   ulong name_f2_before = 0UL, lamp = 0UL, dlen = 0UL;
   int   exec = 0;
   uchar got_owner[ 32 ], got_data[ 512 ];
   FD_TEST( fd_accdb_read_named( db1, f2, k0, sizeof(got_data), &name_f2_before, &lamp, &exec, got_owner, got_data, &dlen )==1 );
   FD_TEST( lamp==1000UL && dlen==sizeof(data_parent) && !memcmp( got_owner, owner0, 32UL ) && !memcmp( got_data, data_parent, dlen ) );
-  FD_TEST( ( name_f2_before & (1UL<<31) )==0UL && ( name_f2_before & 0x7FFFFFFFUL )!=0UL );
+  FD_TEST( !(uint)name_f2_before && !fd_wavestate_is_name( name_f2_before ) && fd_wavestate_name_follows( name_f2_before ) );
 
   /* Parent fork f1 read_named sees f1's exact value */
   ulong name_f1_before = 0UL;
@@ -660,7 +665,7 @@ test_dirty_chunks_and_read_meta_tier( void ) {
   ulong nm0 = 0UL, nm1 = 0UL, nt0 = 0UL, nt1 = 0UL;
   fd_accdb_names( db, f2, 1UL, &pkm, &nm0, &own );
   fd_accdb_names( db, f2, 1UL, &pkt, &nt0, &own );
-  FD_TEST( fd_wavestate_is_name( nm0 ) && fd_wavestate_is_name( nt0 ) );
+  FD_TEST( fd_wavestate_name_follows( nm0 ) && fd_wavestate_name_follows( nt0 ) );
 
   /* Low-32-bit supply change dirties ONLY bit 9 (bytes 36..39);
      full-64-bit supply change dirties BOTH bits 9..10 (bytes 36..43). */
@@ -1315,6 +1320,301 @@ test_fold_concurrent( void ) {
   FD_LOG_NOTICE(( "pass: test_fold_concurrent (%lu dirty, %lu left to the end, early %lu out %lu in, %lu taken back)", dirty_all, left_all, sub, add, undone ));
 }
 
+/* Names of accounts that nobody writes.  NAME_KEY_CNT accounts live
+   through random operations in one thread.  Whatever is done, only a
+   commit gives an account another name on the fork, and it always does.
+   And WaveState's names of versions of older forks are the ones that a
+   join without it finds in the index, on the active fork and on its
+   parent. */
+
+#define NAME_KEY_CNT (24UL)
+
+typedef struct {
+  ulong name[ NAME_KEY_CNT ];
+  uchar own [ NAME_KEY_CNT ];
+} name_set_t;
+
+static void
+names_get( fd_accdb_t *        db,
+           fd_accdb_fork_id_t  fork,
+           fd_pubkey_t const * keys,
+           name_set_t *        out ) {
+  static uchar buf[ 65536 ];
+  fd_accdb_names( db, fork, NAME_KEY_CNT, keys, out->name, out->own );
+  for( ulong i=0UL; i<NAME_KEY_CNT; i++ ) {
+    ulong name, lam, len, dirty;
+    int   exec;
+    uchar owner[ 32 ];
+    FD_TEST( fd_accdb_read_named( db, fork, keys[ i ].uc, sizeof(buf), &name, &lam, &exec, owner, buf, &len )==1 );
+    FD_TEST( name==out->name[ i ] );
+    FD_TEST( fd_accdb_read_meta_tier( db, fork, keys[ i ].uc, name, &name, &lam, &exec, owner, &len, &dirty )==1 );
+    FD_TEST( name==out->name[ i ] );
+  }
+}
+
+static void
+names_check( env_t *             e,
+             fd_accdb_fork_id_t  fork,
+             fd_accdb_fork_id_t  parent,
+             fd_pubkey_t const * keys,
+             name_set_t const *  want,
+             ulong               but,    /* this one was written */
+             char const *        what ) {
+  name_set_t   a[ 1 ], b[ 1 ];
+  fd_accdb_t * ws = e->joins[ 1 ];
+  fd_accdb_t * db = e->joins[ 2 ]; /* without WaveState */
+  names_get( ws, fork, keys, a );
+  for( ulong i=0UL; i<NAME_KEY_CNT; i++ ) {
+    int same = a->own[ i ]==want->own[ i ] && a->name[ i ]==want->name[ i ];
+    if( FD_UNLIKELY( i==but ? !a->own[ i ] || a->name[ i ]==want->name[ i ] : !same ) )
+      FD_LOG_ERR(( "%s: account %lu (written: %ld) had the name %016lx (own %d) and has %016lx (own %d)",
+                   what, i, (long)but, want->name[ i ], want->own[ i ], a->name[ i ], a->own[ i ] ));
+  }
+  fd_accdb_names( db, fork, NAME_KEY_CNT, keys, b->name, b->own );
+  for( ulong i=0UL; i<NAME_KEY_CNT; i++ ) if( !a->own[ i ] ) FD_TEST( a->name[ i ]==b->name[ i ] );
+
+  fd_accdb_fork_id_t at[ 2 ] = { fork, parent };
+  for( ulong f=0UL; f<2UL; f++ ) {
+    ulong    names[ NAME_KEY_CNT ];
+    uchar    own  [ NAME_KEY_CNT ];
+    fd_acc_t accs [ NAME_KEY_CNT ];
+    fd_accdb_names( ws, at[ f ], NAME_KEY_CNT, keys, a->name, a->own );
+    ulong mask = fd_wavestate_stage_batch( ws, at[ f ], NAME_KEY_CNT, keys, NULL, names, own, accs, NULL, 0UL );
+    if( mask ) fd_wavestate_unstage( ws );
+    for( ulong i=0UL; i<NAME_KEY_CNT; i++ ) if( ( mask>>i )&1UL ) FD_TEST( names[ i ]==a->name[ i ] && own[ i ]==a->own[ i ] );
+  }
+}
+
+static void
+test_names_stay( void ) {
+  env_t e;
+  env_init( &e, 3UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_wavestate_attach( e.joins[ 2 ], NULL );
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 11U, 0UL ) );
+  static uchar buf[ 40000 ];
+  uchar        owner[ 32 ];
+  fd_pubkey_t  keys [ NAME_KEY_CNT ];
+  make_key( owner, 3000UL );
+  for( ulong i=0UL; i<NAME_KEY_CNT; i++ ) make_key( keys[ i ].uc, 3001UL+i );
+
+  /* Records are swept from a table that is nearly full, and used again */
+  for( ulong i=0UL; i<4096UL-NAME_KEY_CNT; i++ ) {
+    uchar k[ 32 ]; make_key( k, 10000UL+i );
+    fd_wavestate_make( e.ws, k, fd_wavestate_metrics( db ) );
+  }
+
+  static char const * const op_name[ 8 ] = { "fill", "fill", "fill", "store", "evict", "sweep", "background", "write" };
+  ulong              did[ 8 ] = {0};
+  ulong              blk      = 0UL;
+  fd_accdb_fork_id_t parent   = e.root;
+  for( ulong b=0UL; b<60UL; b++ ) {
+    fd_accdb_fork_id_t fork = fd_accdb_attach_child( db, parent );
+#   define NAME_WRITE( i ) do {                                                                 \
+      ulong _r = fd_rng_ulong( rng );                                                           \
+      ulong _l = ( _r&7UL )==0UL ? 0UL : ( _r&7UL )==1UL ? 40000UL : 1UL+( ( _r>>8 )%400UL );   \
+      fill_pattern( buf, _l, _r>>32 );                                                          \
+      if( ( _r>>3 )&3UL ) write_acct_ab( db, fork, keys[ (i) ].uc, 1UL+( _r>>40 ), owner, buf, _l, 0 ); \
+      else                write_acct_ab( db, fork, keys[ (i) ].uc, 0UL,            owner, NULL, 0UL, 0 ); \
+    } while(0)
+
+    if( b&1UL ) {
+      /* WaveState comes back to a fork that has versions of its own */
+      fd_wavestate_follow( db, SENTINEL, SENTINEL );
+      for( ulong k=0UL; k<6UL; k++ ) NAME_WRITE( fd_rng_ulong_roll( rng, NAME_KEY_CNT ) );
+      name_set_t before[ 1 ];
+      names_get( e.joins[ 1 ], fork, keys, before );
+      fd_wavestate_follow( db, fork, parent );
+      names_check( &e, fork, parent, keys, before, ULONG_MAX, "follow" );
+    } else {
+      fd_wavestate_follow( db, fork, parent );
+    }
+
+    for( ulong n=0UL; n<150UL; n++ ) {
+      name_set_t had[ 1 ];
+      names_get( e.joins[ 1 ], fork, keys, had );
+      ulong i   = fd_rng_ulong_roll( rng, NAME_KEY_CNT );
+      ulong op  = fd_rng_ulong_roll( rng, 8UL );
+      ulong but = ULONG_MAX;
+      switch( op ) {
+      case 0: case 1: case 2: {
+        uint r = fd_wavestate_make( e.ws, keys[ i ].uc, fd_wavestate_metrics( db ) );
+        did[ 0 ] += (ulong)fd_wavestate_fill( db, r );
+        break;
+      }
+      case 3: {
+        fd_acct_addr_t k; memcpy( k.b, keys[ i ].uc, 32UL );
+        fd_wavestate_store( db, fork, &k, 1UL );
+        break;
+      }
+      case 4:
+#if FD_HAS_RACESAN
+        if( !( did[ 1 ]&15UL ) ) fd_accdb_debug_force_preevict( e.joins[ 2 ] );  /* sweeps all of the cache many times */
+#endif
+        did[ 1 ]++;
+        break;
+      case 5: {
+        /* No block is open: all that nobody holds goes */
+        fd_wavestate_block_open ( e.ws, blk&7UL );
+        fd_wavestate_block_close( e.ws, blk&7UL );
+        blk++;
+        ulong was = fd_wavestate_metrics( db )->dropped;
+        for( ulong k=0UL; k<12UL; k++ ) fd_wavestate_work( db );
+        did[ 2 ] += fd_wavestate_metrics( db )->dropped-was;
+        for( ulong k=fd_wavestate_metrics( db )->dropped-was; k; k-- ) {
+          uchar x[ 32 ]; make_key( x, 100000UL+did[ 3 ]++ );
+          fd_wavestate_make( e.ws, x, fd_wavestate_metrics( db ) );
+        }
+        break;
+      }
+      case 6: {
+        int busy = 0;
+        fd_accdb_background( e.joins[ 2 ], &busy );
+        break;
+      }
+      default:
+        NAME_WRITE( i );
+        but = i;
+        did[ 4 ]++;
+      }
+      names_check( &e, fork, parent, keys, had, but, op_name[ op ] );
+    }
+
+    name_set_t had[ 1 ];
+    names_get( e.joins[ 1 ], fork, keys, had );
+    fd_wavestate_settle( db, fork );
+    names_check( &e, fork, parent, keys, had, ULONG_MAX, "settle" );
+    if( b ) {
+      fd_accdb_advance_root( db, parent );   /* tombstones on it go */
+      for( ulong k=0UL; k<16UL && fd_accdb_requests_pending( db ); k++ ) { int busy = 0; fd_accdb_background( e.joins[ 2 ], &busy ); }
+      names_check( &e, fork, parent, keys, had, ULONG_MAX, "root" );
+    }
+    parent = fork;
+  }
+# undef NAME_WRITE
+  FD_TEST( did[ 0 ] && did[ 1 ] && did[ 2 ] && did[ 4 ] );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_names_stay (%lu filled, %lu dropped, %lu written)", did[ 0 ], did[ 2 ], did[ 4 ] ));
+}
+
+/* An account whose version is only in WaveState, while its record is
+   locked for longer than anybody wants to wait.  The index has the
+   version before, and that one's name would let a result made from it
+   pass. */
+
+typedef struct {
+  fd_accdb_t *       db;
+  fd_accdb_fork_id_t f;
+  fd_pubkey_t        key;
+  ulong              name;
+  int                done;
+} name_wait_t;
+
+static void *
+name_wait_run( void * _w ) {
+  name_wait_t * w = _w;
+  uchar own;
+  fd_accdb_names( w->db, w->f, 1UL, &w->key, &w->name, &own );
+  FD_VOLATILE( w->done ) = 1;
+  return NULL;
+}
+
+static void
+test_names_wait_for_commit( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  uchar owner[ 32 ], d[ 64 ] = {0};
+  name_wait_t w[ 1 ] = {{ .db = e.joins[ 1 ] }};
+  make_key( w->key.uc, 4000UL );
+  make_key( owner,     4001UL );
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, f1, w->key.uc, 1UL, owner, d, 64UL, 0 );
+  w->f = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, w->f, f1 );
+  ulong before, after;
+  uchar own;
+  fd_accdb_names( db, w->f, 1UL, &w->key, &before, &own );
+  write_acct_ab( db, w->f, w->key.uc, 2UL, owner, d, 64UL, 0 );
+  fd_accdb_names( db, w->f, 1UL, &w->key, &after, &own );
+  FD_TEST( after!=before && own );
+
+  fd_wavestate_rec_t * rec = fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, w->key.uc ) );
+  FD_TEST( rec->flags & FD_WAVESTATE_REC_DIRTY );
+  ulong v = rec->ver;
+  FD_VOLATILE( rec->ver ) = v | FD_WAVESTATE_VER_LOCK;
+  pthread_t t;
+  FD_TEST( !pthread_create( &t, NULL, name_wait_run, w ) );
+  usleep( 20000U );
+  FD_TEST( !FD_VOLATILE_CONST( w->done ) );
+  FD_VOLATILE( rec->ver ) = v;
+  FD_TEST( !pthread_join( t, NULL ) );
+  FD_TEST( w->name==after );
+  fd_wavestate_settle( db, w->f );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_names_wait_for_commit" ));
+}
+
+/* A version of the block's own that WaveState did not see being written:
+   nobody knows which chunks that commit changed, so all may have, also
+   after the next commit. */
+
+static void
+test_dirty_chunks_unseen_commit( void ) {
+  for( int fill=0; fill<2; fill++ ) {
+    env_t e;
+    env_init( &e, 2UL );
+    fd_accdb_t * db = e.joins[ 0 ];
+    fd_pubkey_t  key;
+    uchar        owner[ 32 ], d[ 128 ];
+    make_key( key.uc, 4100UL );
+    make_key( owner,  4101UL );
+    fill_pattern( d, 128UL, 3UL );
+    fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+    write_acct_ab( db, f1, key.uc, 5UL, owner, d, 128UL, 0 );
+    fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+    ulong seen, name, lam, len, dirty;
+    int   exec;
+    uchar own, got[ 32 ];
+    fd_accdb_names( db, f2, 1UL, &key, &seen, &own );
+    d[ 0 ] ^= 1U;
+    write_acct_ab( db, f2, key.uc, 5UL, owner, d, 128UL, 0 );
+    fd_wavestate_follow( db, f2, f1 );
+    if( fill ) {
+      FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( e.ws, key.uc, fd_wavestate_metrics( db ) ) )==1 );
+      FD_TEST( fd_accdb_read_meta_tier( db, f2, key.uc, seen, &name, &lam, &exec, got, &len, &dirty )==1 );
+      FD_TEST( name!=seen && dirty==~0UL );
+    }
+    d[ 100 ] ^= 1U;
+    fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+    if( !fill ) {
+      /* No record can be had when the account is acquired, but one can when
+         it is committed */
+      fd_wavestate_block_open( e.ws, 0UL );
+      for( ulong i=0UL; !m->full; i++ ) { uchar x[ 32 ]; make_key( x, 20000UL+i ); fd_wavestate_make( e.ws, x, m ); }
+    }
+    uchar const * pk[ 1 ] = { key.uc };
+    fd_acc_t      acc[ 1 ];
+    fd_accdb_acquire( db, f2, 1UL, pk, (int[]){ 1 }, acc );
+    fd_accdb_acc_own( acc );
+    fd_memcpy( acc->data, d, 128UL );
+    acc->commit = 1;
+    if( !fill ) {
+      FD_TEST( acc->_rec==FD_WAVESTATE_REC_NULL && acc->_overwrite );
+      fd_wavestate_block_close( e.ws, 0UL );
+      FD_TEST( fd_wavestate_work( e.joins[ 1 ] )==1 );
+    }
+    fd_accdb_release( db, 1UL, acc );
+    FD_TEST( fd_wavestate_find( e.ws, key.uc )!=FD_WAVESTATE_REC_NULL );
+    FD_TEST( fd_accdb_read_meta_tier( db, f2, key.uc, seen, &name, &lam, &exec, got, &len, &dirty )==1 );
+    FD_TEST( name!=seen && dirty==~0UL );
+    fd_wavestate_settle( db, f2 );
+    env_fini( &e );
+  }
+  FD_LOG_NOTICE(( "pass: test_dirty_chunks_unseen_commit" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -1330,6 +1630,9 @@ main( int argc, char ** argv ) {
   test_cold_prefetch_and_hot_survival();
   test_guard_stamps();
   test_guard_stamps_race();
+  test_names_stay();
+  test_names_wait_for_commit();
+  test_dirty_chunks_unseen_commit();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;

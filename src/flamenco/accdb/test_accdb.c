@@ -33,6 +33,10 @@ static uchar owner3[ 32UL ] = { 3, 0 };
 #define TEST_ACQUIRE_ACCT_MAX   (1UL)
 #define TEST_CACHE_FOOTPRINT    (42UL<<20UL)
 
+#if FD_HAS_RACESAN
+void fd_accdb_debug_force_preevict( fd_accdb_t * accdb );  /* fd_accdb.c */
+#endif
+
 static fd_accdb_shmem_t * test_shmem_mem;
 static int                test_bundle_enabled;
 
@@ -3048,6 +3052,129 @@ test_retired_lines( int close_some ) {
   test_teardown( a, fd );
 }
 
+/* test_names_unchanged: an account keeps its name while it is read from
+   the file, evicted and rooted, while the tombstone that a fork sees
+   leaves the index, and while other versions are rewritten.  For the
+   last, the counter of every other accmeta is counted up. */
+
+static void
+name_expect( fd_accdb_t *       accdb,
+             fd_accdb_fork_id_t fork,
+             uchar const *      pubkey,
+             ulong              want,
+             int                want_own ) {
+  fd_pubkey_t key; memcpy( key.uc, pubkey, 32UL );
+  ulong name, lamports, data_len;
+  uchar own, owner[ 32UL ], data[ 256UL ];
+  int   exec;
+  fd_accdb_names( accdb, fork, 1UL, &key, &name, &own );
+  FD_TEST( name==want && own==want_own );
+  FD_TEST( fd_accdb_read_named( accdb, fork, pubkey, sizeof(data), &name, &lamports, &exec, owner, data, &data_len ) );
+  FD_TEST( name==want );
+}
+
+static void
+test_names_unchanged( void ) {
+  int fd;
+  ulong const  max   = 65536UL;
+  fd_accdb_t * accdb = test_setup( &fd, max, 16UL, 1024UL, 64UL, 16UL<<20 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t a    = fd_accdb_attach_child( accdb, root );
+  uchar const K[ 32UL ] = { 0x51 }, D[ 32UL ] = { 0x52 }, O[ 32UL ] = { 0x53 };
+  uchar data[ 200UL ]; memset( data, 0x5A, sizeof(data) );
+  accdb_write( accdb, root, D, 1UL, data, 200UL, owner2 );
+  accdb_write( accdb, a,    K, 7UL, data, 200UL, owner2 );
+  accdb_write( accdb, a,    D, 0UL, NULL, 0UL,   owner2 );   /* a tombstone */
+  fd_accdb_fork_id_t b    = fd_accdb_attach_child( accdb, a );
+  accdb_write( accdb, b,    O, 9UL, data, 100UL, owner3 );
+
+  fd_pubkey_t keys[ 3 ];
+  memcpy( keys[ 0 ].uc, K, 32UL ); memcpy( keys[ 1 ].uc, D, 32UL ); memcpy( keys[ 2 ].uc, O, 32UL );
+  ulong name[ 3 ]; uchar own[ 3 ];
+  fd_accdb_names( accdb, b, 3UL, keys, name, own );
+  FD_TEST( !own[ 0 ] && !own[ 1 ] && own[ 2 ] );
+  FD_TEST( name[ 0 ]!=FD_ACCDB_NAME_NONE && name[ 1 ]==FD_ACCDB_NAME_NONE && name[ 2 ]!=FD_ACCDB_NAME_NONE );
+# define SAME() do { for( ulong i=0UL; i<3UL; i++ ) name_expect( accdb, b, keys[ i ].uc, name[ i ], own[ i ] ); } while(0)
+  SAME();
+
+  /* Out of the cache, read from the file, and in again */
+#if FD_HAS_RACESAN
+  fd_accdb_debug_force_preevict( accdb );
+  ulong reads = fd_accdb_metrics( accdb )->read_ops;
+  SAME();
+  FD_TEST( fd_accdb_metrics( accdb )->read_ops>reads );
+#endif
+  FD_TEST( accdb_read( accdb, b, K, NULL, NULL, NULL, NULL ) && accdb_read( accdb, b, O, NULL, NULL, NULL, NULL ) );
+  SAME();
+
+  /* The tombstone goes when its fork is rooted */
+  ulong total = fd_accdb_shmetrics( accdb )->accounts_total;
+  fd_accdb_advance_root( accdb, a );
+  for( ulong i=0UL; i<16UL && fd_accdb_requests_pending( accdb ); i++ ) drain_background( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==total-2UL );
+  SAME();
+
+  /* The counters of all other versions, then O's own */
+  uint * cnt = (uint *)( (uchar *)test_shmem_mem + test_shmem_mem->overwrites_off );
+  ulong  o   = name[ 2 ]>>32;
+  for( ulong i=0UL; i<max; i++ ) cnt[ i ] += (uint)( i!=o );
+  SAME();
+  accdb_write( accdb, b, O, 9UL, data, 100UL, owner3 );
+  ulong now; uchar now_own;
+  fd_accdb_names( accdb, b, 1UL, &keys[ 2 ], &now, &now_own );
+  FD_TEST( now!=name[ 2 ] && now_own );
+# undef SAME
+  test_teardown( accdb, fd );
+}
+
+/* test_large_stash: b writes 40 accounts at once and is done.  Of its 40
+   staging lines it keeps a few, and the rest are for everyone: a stores
+   30 accounts over 1 MiB in a class of 48 lines and reads them back, over
+   and over, and none is ever evicted. */
+
+static void
+test_large_stash( void ) {
+  int fd;
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 560UL<<20, 16UL, 2UL, 0UL );
+  fd_accdb_t * b = test_join_writer( fd );
+  fd_accdb_set_preevict_interval( a, LONG_MAX );
+  fd_accdb_shmem_t * sh   = test_shmem_mem;
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
+  ulong const        c    = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+  FD_TEST( sh->cache_class_max[ c ]>=48UL && sh->cache_class_max[ c ]<56UL );
+
+  uchar         pks [ 40 ][ 32 ];
+  uchar const * pkp [ 40 ];
+  int           wr  [ 40 ];
+  fd_acc_t      accs[ 40 ];
+  for( ulong i=0UL; i<40UL; i++ ) { fd_memset( pks[ i ], 0, 32UL ); pks[ i ][ 0 ] = 0x3B; pks[ i ][ 1 ] = (uchar)i; pkp[ i ] = pks[ i ]; wr[ i ] = 1; }
+  memset( accs, 0, sizeof(accs) );
+  fd_accdb_acquire( b, root, 40UL, pkp, wr, accs );
+  fd_accdb_release( b, 40UL, accs );
+  ulong shared = sh->cache_retired[ c ].put-sh->cache_retired[ c ].got;
+  FD_TEST( shared>=20UL && shared<40UL );
+
+  ulong const sz  = (1UL<<20)+4096UL;
+  uchar *     big = aligned_alloc( 64UL, sz );
+  FD_TEST( big );
+  for( ulong r=0UL; r<8UL; r++ ) {
+    for( ulong i=0UL; i<30UL; i++ ) {
+      uchar pk[ 32 ] = { 0x3C, (uchar)i };
+      if( !r ) { fd_memset( big, (int)i, sz ); accdb_write( a, root, pk, 1UL+i, big, sz, owner2 ); }
+      uchar small[ 32 ] = { 0x3D, (uchar)i };   /* takes a staging line in between */
+      accdb_write( r&1UL ? a : b, root, small, 1UL+r, big, 100UL, owner3 );
+      ulong lamports, data_len;
+      FD_TEST( accdb_read( b, root, pk, &lamports, big, &data_len, NULL ) );
+      FD_TEST( lamports==1UL+i && data_len==sz && big[ 0 ]==(uchar)i && big[ sz-1UL ]==(uchar)i );
+    }
+  }
+  FD_TEST( !fd_accdb_metrics( a )->lines_reclaimed_per_class[ c ] && !fd_accdb_metrics( b )->lines_reclaimed_per_class[ c ] );
+  FD_TEST( !fd_accdb_metrics( a )->read_ops && !fd_accdb_metrics( b )->read_ops );
+  free( big );
+  free( b );
+  test_teardown( a, fd );
+}
+
 /* Free lines: a line a join frees goes to its stash and comes back to
    it next (staging lines stay warm), a free line is anyone's (another
    join takes it with no hint), data stays correct across many writable
@@ -4311,6 +4438,10 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_retired_lines ..." ));
   test_retired_lines( 0 );
   test_retired_lines( 1 );
+  FD_LOG_NOTICE(( "test_names_unchanged ..." ));
+  test_names_unchanged();
+  FD_LOG_NOTICE(( "test_large_stash ..." ));
+  test_large_stash();
   FD_LOG_NOTICE(( "test_preevict_handoff ..." ));
   test_preevict_handoff();
   FD_LOG_NOTICE(( "test_preevict_hungry_kept ..." ));

@@ -577,8 +577,9 @@ struct fd_accdb_shmem_private {
      its own cacheline to avoid false sharing between classes. */
   struct __attribute__((aligned(64))) { ulong val; } clock_hand[ FD_ACCDB_CACHE_CLASS_CNT ];
 
-  /* Per-class lists of the lines whose account version was removed from
-     the index (fd_accdb.c "Free lines"), linked through line->next.
+  /* Per-class lists of free lines for everyone, most of them lines whose
+     account version was removed from the index (fd_accdb.c "Free lines"),
+     linked through line->next.
      head has the cidx of the first line in the low 32 bits
      (FD_ACCDB_ACC_CIDX_INVAL if there is none) and a count of changes in
      the high ones, so that a CAS fails if the list changed and changed

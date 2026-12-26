@@ -457,7 +457,7 @@
         },
         "accdb_cache_line_reused": {
             "type": "Tuple",
-            "description": "Cache lines taken that had held a removed account version, by cache size class",
+            "description": "Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class",
             "aliases": {
                 "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
             },

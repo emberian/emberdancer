@@ -845,7 +845,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccdbAccountReadonlyAcquired" enum="AccdbCacheClass" summary="Readonly accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountWritableAcquired" enum="AccdbCacheClass" summary="Writable accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountEvicted" enum="AccdbCacheClass" summary="Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted" />
-    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken that had held a removed account version, by cache size class" />
+    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class" />
     <counter name="AccdbCacheLineReclaimed" enum="AccdbCacheClass" summary="Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class" />
     <counter name="AccdbCacheLineOrphaned" summary="Cache lines freed because a commit moved their account to another line" />
     <counter name="AccdbAccountNewCommitted" enum="AccdbCacheClass" summary="New account versions committed to the index, by destination cache size class" />
@@ -955,7 +955,7 @@ deliberate exception with lint-allow="<rule id>")
         <summary>Duration of one write to the account database file by compaction and writeback</summary>
     </histogram>
     <counter name="AccountVersionRemoved" summary="Account versions removed from the account database index" />
-    <counter name="CacheLineReused" enum="AccdbCacheClass" summary="Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class" />
+    <counter name="CacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken from the shared list of free lines and handed to other tiles by the background preevict pass, by size class" />
     <counter name="CacheLineReclaimed" enum="AccdbCacheClass" summary="Cache lines taken from an account by the background preevict pass, dirty or clean, by size class" />
     <counter name="CacheLineRetired" enum="AccdbCacheClass" summary="Cache lines freed because the account version they held was removed from the index, by size class" />
     <counter name="CacheLineRetiredHeld" summary="Cache lines of removed account versions that a tile was still using, left to the eviction sweep" />
@@ -1191,7 +1191,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccdbAccountReadonlyAcquired" enum="AccdbCacheClass" summary="Readonly accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountWritableAcquired" enum="AccdbCacheClass" summary="Writable accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountEvicted" enum="AccdbCacheClass" summary="Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted" />
-    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken that had held a removed account version, by cache size class" />
+    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class" />
     <counter name="AccdbCacheLineReclaimed" enum="AccdbCacheClass" summary="Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class" />
     <counter name="AccdbCacheLineOrphaned" summary="Cache lines freed because a commit moved their account to another line" />
     <counter name="AccdbAccountNewCommitted" enum="AccdbCacheClass" summary="New account versions committed to the index, by destination cache size class" />
@@ -2017,7 +2017,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="AccdbAccountReadonlyAcquired" enum="AccdbCacheClass" summary="Readonly accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountWritableAcquired" enum="AccdbCacheClass" summary="Writable accounts acquired from the account database, by cache size class of the account's current data size" />
     <counter name="AccdbAccountEvicted" enum="AccdbCacheClass" summary="Dirty accounts written back and evicted from the account database cache to make space, by cache size class; clean ones are not counted" />
-    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken that had held a removed account version, by cache size class" />
+    <counter name="AccdbCacheLineReused" enum="AccdbCacheClass" summary="Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class" />
     <counter name="AccdbCacheLineReclaimed" enum="AccdbCacheClass" summary="Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class" />
     <counter name="AccdbCacheLineOrphaned" summary="Cache lines freed because a commit moved their account to another line" />
     <counter name="AccdbAccountNewCommitted" enum="AccdbCacheClass" summary="New account versions committed to the index, by destination cache size class" />

@@ -341,7 +341,7 @@ enum {
 
 #define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_NAME "execle_accdb_cache_line_reused"
 #define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_DESC "Cache lines taken that had held a removed account version, by cache size class"
+#define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_DESC "Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class"
 #define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_EXECLE_ACCDB_CACHE_LINE_REUSED_CNT  (8UL)
 

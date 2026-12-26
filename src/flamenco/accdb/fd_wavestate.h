@@ -23,9 +23,12 @@
      2. Exact monotonic versions: rec->ver (62-bit counter in bits
         [63:2], with LOCK/REDO in bits [1:0]) increments on every fill,
         commit, and unlink and never resets or aliases across accounts.
-        WaveState names occupy a disjoint bit pattern from fd_accdb
-        index names and FD_ACCDB_NAME_NONE, so fd_accdb_names and
-        fd_accdb_read_named read WaveState directly with zero flush.
+        They name the versions that the active fork committed.  A
+        version that WaveState only took over from fd_accdb keeps the
+        name that fd_accdb has for it (fd_wavestate_origin_t), so an
+        account has the same name whether a record holds it or not.
+        fd_accdb_names and fd_accdb_read_named read WaveState directly
+        with zero flush.
 
      3. Block-delta LtHash & deferred db writeback: on the first write
         to a record in block step S, the pre-block state (and a pin on
@@ -54,7 +57,7 @@
 #include "../../ballet/lthash/fd_lthash.h"
 
 #define FD_WAVESTATE_ALIGN (128UL)
-#define FD_WAVESTATE_MAGIC (0xf17eda2ce7a7e501UL)
+#define FD_WAVESTATE_MAGIC (0xf17eda2ce7a7e502UL)
 
 #define FD_WAVESTATE_REC_NULL   (UINT_MAX)
 #define FD_WAVESTATE_REC_NOLINE (UINT_MAX)
@@ -192,6 +195,19 @@ typedef struct fd_wavestate_stamp fd_wavestate_stamp_t;
 
 FD_STATIC_ASSERT( sizeof(fd_wavestate_stamp_t)==64UL, wavestate_stamp_layout );
 
+/* Where fd_accdb has the version of a record.  Written under rec->ver
+   LOCK, read inside the rec->ver seqlock.  ws_flush writes acc without a
+   new version, but the name of a dirty record does not depend on it. */
+
+struct fd_wavestate_origin {
+  uint acc;     /* accmeta index, UINT_MAX if the account is not in the index.
+                   Not up to date while the record is dirty. */
+  uint own_cnt; /* low half of the version's fd_accdb name if the record was
+                   filled with a version of the active fork itself, 0 from
+                   the next commit on */
+};
+typedef struct fd_wavestate_origin fd_wavestate_origin_t;
+
 /* Interned record IDs for a transaction in scheduler slot txn_idx. */
 
 struct fd_wavestate_txn {
@@ -258,6 +274,7 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong stamp_off;
   ulong schema_off;
   ulong fold_off;
+  ulong origin_off;
 
   /* Replay-tile controlled active fork/era/step and block horizon */
   ulong cur __attribute__((aligned(128))); /* fd_wavestate_cur_t */
@@ -402,6 +419,12 @@ fd_wavestate_stamp( fd_wavestate_t * ws,
   return (fd_wavestate_stamp_t *)( (ulong)ws + ws->stamp_off ) + r;
 }
 
+static inline fd_wavestate_origin_t *
+fd_wavestate_origin( fd_wavestate_t * ws,
+                     uint             r ) {
+  return (fd_wavestate_origin_t *)( (ulong)ws + ws->origin_off ) + r;
+}
+
 static inline fd_wavestate_fold_sum_t *
 fd_wavestate_fold_sum( fd_wavestate_t * ws ) {
   return (fd_wavestate_fold_sum_t *)( (ulong)ws + ws->fold_off );
@@ -432,6 +455,15 @@ fd_wavestate_name_of( uint  r,
 static inline int
 fd_wavestate_is_name( ulong name ) {
   return ( (name & 0x80000000UL)==0UL ) && ( (name & 0x7FFFFFFFUL)!=0UL );
+}
+
+/* fd_wavestate_name_follows returns 1 if fd_accdb_read_meta_tier can tell
+   which chunks were written since the version with this name, once the
+   active fork has written the account: it is a version of WaveState's, or
+   one of an older fork, since which the record counts all of the block. */
+static inline int
+fd_wavestate_name_follows( ulong name ) {
+  return fd_wavestate_is_name( name ) || !(uint)name;
 }
 
 /* Lock-free hash index operations (fd_wavestate.c). */
@@ -531,6 +563,10 @@ fd_wavestate_attached( fd_accdb_t * accdb );
 
 fd_wavestate_metrics_t *
 fd_wavestate_metrics( fd_accdb_t * accdb );
+
+/* fd_wavestate_follow makes fork_id the active fork.  If it is a child of
+   the active fork, the records stay: nobody may have written to fork_id
+   before.  Else all are filled anew. */
 
 void
 fd_wavestate_follow( fd_accdb_t *       accdb,

@@ -9,7 +9,7 @@
    key and next intact until after the head count changes. */
 
 struct ws_layout {
-  ulong rec, chain, use, queued, ring, txn, block, dirty, stamp, schema, fold, footprint, chain_cnt;
+  ulong rec, chain, use, queued, ring, txn, block, dirty, stamp, schema, fold, origin, footprint, chain_cnt;
 };
 typedef struct ws_layout ws_layout_t;
 
@@ -34,6 +34,7 @@ ws_layout( ws_layout_t * out,
   PUT( stamp,  rec_max,                 fd_wavestate_stamp_t  );
   PUT( schema, FD_WAVESTATE_SCHEMA_MAX, fd_wavestate_schema_t );
   PUT( fold,   FD_WAVESTATE_JOIN_MAX,   fd_wavestate_fold_sum_t );
+  PUT( origin, rec_max,                 fd_wavestate_origin_t );
 # undef PUT
   out->footprint = l;
   return 1;
@@ -86,6 +87,7 @@ fd_wavestate_new( void * shmem,
   ws->stamp_off  = l->stamp;
   ws->schema_off = l->schema;
   ws->fold_off   = l->fold;
+  ws->origin_off = l->origin;
   ws->cur        = ( (fd_wavestate_cur_t){ .step = 0U, .era = 1U, .fork = USHORT_MAX } ).u;
   ws->free       = (ulong)FD_WAVESTATE_REC_NULL;
 
@@ -99,6 +101,7 @@ fd_wavestate_new( void * shmem,
     rec->pd         = FD_WAVESTATE_REC_NULL;
     rec->dirty_idx  = UINT_MAX;
     rec->dirty_step = 0U;
+    fd_wavestate_origin( ws, r )->acc = UINT_MAX;
   }
 
   FD_COMPILER_MFENCE();

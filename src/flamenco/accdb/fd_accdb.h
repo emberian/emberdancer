@@ -745,7 +745,9 @@ fd_accdb_read_batch_meta( fd_accdb_t *        accdb,
    If an account has the same name on the same fork later, it has the
    same contents then: lamports, owner, executable flag, data length,
    data, and what fd_accdb_probe_pd_this_fork says of it.  A name can
-   change without the contents.  An account that is not in the index has
+   change without the contents, but only by a commit that changes
+   nothing, or if WaveState leaves the fork and comes back.  Reads, cache
+   and WaveState fills, eviction, compaction and rooting change none.  An account that is not in the index has
    the name FD_ACCDB_NAME_NONE.
 
    out_own[i] is set to 1 if the version was committed on fork_id

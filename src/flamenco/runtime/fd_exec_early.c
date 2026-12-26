@@ -1543,7 +1543,7 @@ data_rooms_of( fd_exec_early_tile_t const * tile,
     ulong dlen  = acc->data_len;
     uint  shift = (uint)p->track[ i ].chunk_shift;
     ulong cmask = ( 1UL << shift ) - 1UL;
-    int   exact = ws_on && fd_wavestate_is_name( tile->name[ i ] ) &&
+    int   exact = ws_on && fd_wavestate_name_follows( tile->name[ i ] ) &&
                   dlen>0UL && dlen<=( 64UL << shift );
     ulong rooms_chunks = 0UL;
     if( exact ) {

@@ -3086,7 +3086,7 @@ message MetricsExecleAccdbCacheLineReclaimed {
   uint64 le10_mib = 8;
 }
 
-// Cache lines taken that had held a removed account version, by cache size class
+// Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
 message MetricsExecleAccdbCacheLineReused {
   // 0-128 B
   uint64 le128_b = 1;
@@ -3972,7 +3972,7 @@ message MetricsAccdbCacheLineReclaimed {
   uint64 le10_mib = 8;
 }
 
-// Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class
+// Cache lines taken from the shared list of free lines and handed to other tiles by the background preevict pass, by size class
 message MetricsAccdbCacheLineReused {
   // 0-128 B
   uint64 le128_b = 1;
@@ -4292,7 +4292,7 @@ message MetricsReplayAccdbCacheLineReclaimed {
   uint64 le10_mib = 8;
 }
 
-// Cache lines taken that had held a removed account version, by cache size class
+// Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
 message MetricsReplayAccdbCacheLineReused {
   // 0-128 B
   uint64 le128_b = 1;
@@ -6908,7 +6908,7 @@ message MetricsExecrpAccdbCacheLineReclaimed {
   uint64 le10_mib = 8;
 }
 
-// Cache lines taken that had held a removed account version, by cache size class
+// Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
 message MetricsExecrpAccdbCacheLineReused {
   // 0-128 B
   uint64 le128_b = 1;
@@ -11626,7 +11626,7 @@ message MetricsExecle {
   MetricsExecleAccdbDiskReadDurationNanos accdb_disk_read_duration_nanos = 68;
   // Duration of one write to the account database file
   MetricsExecleAccdbDiskWriteDurationNanos accdb_disk_write_duration_nanos = 69;
-  // Cache lines taken that had held a removed account version, by cache size class
+  // Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
   MetricsExecleAccdbCacheLineReused accdb_cache_line_reused = 70;
   // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
   MetricsExecleAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 71;
@@ -11836,7 +11836,7 @@ message MetricsAccdb {
   MetricsAccdbDiskReadDurationNanos disk_read_duration_nanos = 51;
   // Duration of one write to the account database file by compaction and writeback
   MetricsAccdbDiskWriteDurationNanos disk_write_duration_nanos = 52;
-  // Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class
+  // Cache lines taken from the shared list of free lines and handed to other tiles by the background preevict pass, by size class
   MetricsAccdbCacheLineReused cache_line_reused = 53;
   // Cache lines taken from an account by the background preevict pass, dirty or clean, by size class
   MetricsAccdbCacheLineReclaimed cache_line_reclaimed = 54;
@@ -12184,7 +12184,7 @@ message MetricsReplay {
   uint64 sched_txn_chained = 166;
   // Transactions offered to an execrp tile that had just finished what they wait for
   uint64 sched_txn_chain_missed = 167;
-  // Cache lines taken that had held a removed account version, by cache size class
+  // Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
   MetricsReplayAccdbCacheLineReused accdb_cache_line_reused = 168;
   // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
   MetricsReplayAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 169;
@@ -13695,7 +13695,7 @@ message MetricsExecrp {
   uint64 pda_shared = 78;
   // Program derived addresses computed, and then remembered in both tables
   uint64 pda_derived = 79;
-  // Cache lines taken that had held a removed account version, by cache size class
+  // Cache lines taken from the shared list of free lines, where the lines of removed account versions go, by cache size class
   MetricsExecrpAccdbCacheLineReused accdb_cache_line_reused = 80;
   // Cache lines taken from an account by the eviction sweep, dirty or clean, by cache size class
   MetricsExecrpAccdbCacheLineReclaimed accdb_cache_line_reclaimed = 81;

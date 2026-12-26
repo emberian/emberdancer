@@ -237,7 +237,7 @@ enum {
 
 #define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_NAME "accdb_cache_line_reused"
 #define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_DESC "Cache lines that had held a removed account version and were handed to other tiles by the background preevict pass, by size class"
+#define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_DESC "Cache lines taken from the shared list of free lines and handed to other tiles by the background preevict pass, by size class"
 #define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_ACCDB_CACHE_LINE_REUSED_CNT  (8UL)
 
