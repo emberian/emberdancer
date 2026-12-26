@@ -182,6 +182,7 @@ static char const * const jw_reported_keys[] = {
   "development.ledger_input.format",
   "development.backtest.affinity",
   "development.emberdancer.vm_mode",
+  "development.emberdancer.early_runs",
   "capture.dump_instr_program_id_filter",
 };
 
