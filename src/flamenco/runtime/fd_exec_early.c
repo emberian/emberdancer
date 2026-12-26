@@ -1040,6 +1040,13 @@ fd_exec_early_open_bank( fd_exec_early_t * early,
 }
 
 ulong
+fd_exec_early_skip_bank( fd_exec_early_t * early,
+                         ulong             bank_idx ) {
+  ulong ticks = guess_close( early );
+  return ticks+fd_exec_early_close_block_end( early, bank_idx );
+}
+
+ulong
 fd_exec_early_close_block_end( fd_exec_early_t * early,
                                ulong             bank_idx ) {
   early_block_t * b = block_query( early, bank_idx );

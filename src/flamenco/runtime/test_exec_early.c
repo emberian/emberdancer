@@ -2290,6 +2290,18 @@ test_cross_block_mispredict( void ) {
     FD_TEST( T->metrics.cross_taken==ct0 );
     same_state( child, ref_child );
     fd_exec_early_close( early, child->idx );
+
+    /* A block that starts without early runs ends the guess for it, and
+       that for another child of the same parent. */
+    for( ulong other=0UL; other<2UL; other++ ) {
+      fd_exec_early_publish( early, child->idx, 0UL, &g_txn[ 1 ], 1 );
+      fd_exec_early_guess_arm( early, g_mini->runtime->accdb, parent, child->idx, 3UL, &footer, &expected_poh );
+      FD_TEST( early->guess );
+      fd_exec_early_skip_bank( early, child->idx+other );
+      FD_TEST( !early->guess && !early->open && !!block_query( early, child->idx )==(int)other );
+      fd_exec_early_close( early, child->idx );
+      while( poll( H ) ) {}
+    }
   }
 }
 

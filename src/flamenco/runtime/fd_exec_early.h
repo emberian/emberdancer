@@ -252,6 +252,15 @@ fd_exec_early_guess_arm( fd_exec_early_t *         early,
                          fd_block_footer_t const * parent_footer,
                          fd_hash_t const *         parent_poh );
 
+/* fd_exec_early_skip_bank is for a block that starts and does not run
+   early.  It ends all guesses, as opening the block would: their parent
+   may become the root from now on, and a root cannot be run on.
+   Returns the ticks spent waiting for tiles. */
+
+ulong
+fd_exec_early_skip_bank( fd_exec_early_t * early,
+                         ulong             bank_idx );
+
 /* fd_exec_early_open_bank_idx returns the bank_idx of the currently
    open block, or ULONG_MAX if none is open. */
 

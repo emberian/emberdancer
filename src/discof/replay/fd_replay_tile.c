@@ -819,7 +819,7 @@ early_close( fd_replay_tile_t * ctx,
 static void
 maybe_arm_early_guess( fd_replay_tile_t * ctx,
                        ulong              parent_idx ) {
-  if( FD_UNLIKELY( !ctx->early || parent_idx==ULONG_MAX ) ) return;
+  if( FD_UNLIKELY( !ctx->early || parent_idx==ULONG_MAX || parent_idx==ctx->published_root_bank_idx ) ) return;
   fd_bank_t * parent_bank = fd_banks_bank_query( ctx->banks, parent_idx );
   if( FD_UNLIKELY( !parent_bank ) ) return;
   if( FD_UNLIKELY( ( parent_bank->state!=FD_BANK_STATE_REPLAYABLE && parent_bank->state!=FD_BANK_STATE_FROZEN ) ||
@@ -927,6 +927,8 @@ replay_block_start( fd_replay_tile_t * ctx,
   if( FD_LIKELY( ctx->early && !lthash_inband ) ) {
     fd_exec_early_open_bank( ctx->early, ctx->accdb, bank, is_epoch_boundary );
     maybe_arm_early_guess( ctx, bank_idx );
+  } else if( FD_UNLIKELY( ctx->early ) ) {
+    ctx->metrics.early_wait_ticks += fd_exec_early_skip_bank( ctx->early, bank_idx );
   }
 
   FD_LOG_DEBUG(( "replay_block_start: bank_idx=%lu slot=%lu parent_bank_idx=%lu", bank_idx, slot, parent_bank_idx ));
@@ -3961,6 +3963,7 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
   uchar              stake_history_data[ FD_SYSVAR_STAKE_HISTORY_BINCODE_SZ ];
   fd_stake_history_t stake_history_[1];
   fd_stake_history_t const * stake_history = fd_sysvar_stake_history_read( ctx->accdb, bank->accdb_fork_id, stake_history_data, stake_history_ );
+  early_close( ctx, advanceable_root_idx ); /* nothing runs on a root: programs are loaded on forks only */
   fd_txncache_advance_root( ctx->txncache, bank->txncache_fork_id );
   fd_progcache_advance_root( ctx->progcache, bank->progcache_fork_id );
   fd_accdb_advance_root( ctx->accdb, bank->accdb_fork_id );
