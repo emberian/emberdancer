@@ -782,10 +782,14 @@ opt_vault_flush_counters( fd_opt_vault_cohort_t * cohort,
 
 /* Takes the wave snapshot of every shared account that is still
    speculated on, and lists them in act_idx.  An account that can no
-   longer be speculated on (closed, grown past the limit) is demoted. */
-static void
+   longer be speculated on (closed, grown past the limit) is demoted.
+   Returns how many were: the wave was put together as if nothing but
+   their users' order kept those users apart, and has to be put together
+   again. */
+static uint
 opt_vault_begin_wave( fd_opt_vault_cohort_t * cohort,
                       fd_accdb_t *            accdb ) {
+  uint demoted = 0U;
   cohort->act_cnt = 0U;
   for( uint s = 0U; s < cohort->shared_cnt; s++ ) {
     fd_opt_shared_master_t * m = &cohort->shared[ s ];
@@ -794,6 +798,7 @@ opt_vault_begin_wave( fd_opt_vault_cohort_t * cohort,
     if( FD_UNLIKELY( !ro.lamports || ro.executable || ro.data_len > FD_OPT_VAULT_MAX_ACCT_BYTES ) ) {
       fd_accdb_unread_one( accdb, &ro );
       m->demoted = 1;
+      demoted++;
       continue;
     }
     m->snap_lamports   = ro.lamports;
@@ -813,6 +818,7 @@ opt_vault_begin_wave( fd_opt_vault_cohort_t * cohort,
 
     cohort->act_idx[ cohort->act_cnt++ ] = s;
   }
+  return demoted;
 }
 
 /* After a serial transaction, accdb is the truth: re-derive the state
@@ -1302,20 +1308,25 @@ fd_exec_opt_vault_try_execute_block( fd_exec_wave_pool_t *        pool,
 
   uint cursor = 0U;
   while( (ulong)cursor < txn_cnt ) {
-    uint bcnt = 0U;
-    while( bcnt < num_workers && (ulong)(cursor + bcnt) < txn_cnt ) {
-      uint cand = cursor + bcnt;
-      if( !opt_vault_can_admit_to_wave( cohort, cohort->batch_txs, bcnt, cand ) ) break;
-      cohort->batch_txs[ bcnt++ ] = cand;
-    }
+    /* Transactions of a wave may meet on shared accounts only.  Which
+       accounts those are is known once their snapshots are taken: one
+       that an earlier transaction closed or grew is an ordinary account
+       from here on, and two of its writers do not belong in one wave. */
+    uint bcnt;
+    do {
+      bcnt = 0U;
+      while( bcnt < num_workers && (ulong)(cursor + bcnt) < txn_cnt ) {
+        uint cand = cursor + bcnt;
+        if( !opt_vault_can_admit_to_wave( cohort, cohort->batch_txs, bcnt, cand ) ) break;
+        cohort->batch_txs[ bcnt++ ] = cand;
+      }
+    } while( bcnt >= 2U && opt_vault_begin_wave( cohort, accdb ) );
 
     if( bcnt < 2U ) {
       opt_vault_exec_serial_w0( cohort, cursor, &cpu_txns, &failed_arb, &vm_ticks, &has_err );
       cursor++;
       continue;
     }
-
-    opt_vault_begin_wave( cohort, accdb );
 
     if( !cohort->workers_woken ) {
       fd_exec_spec_crew_begin( &cohort->crew, opt_vault_exec_spec_slot, cohort );

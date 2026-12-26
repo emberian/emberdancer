@@ -562,7 +562,8 @@ test_validate_rule( void ) {
 #define K_FEE22    (8)  /* shared Token-2022 account, 182 bytes: ImmutableOwner, TransferFeeAmount */
 #define K_HOOK22   (9)  /* shared Token-2022 account with a TransferHookAccount extension */
 #define K_PAYER    (10) /* the transaction's fee payer */
-#define K_ROLE_CNT (11)
+#define K_BOT      (11) /* the shared wallet, in a transaction that it does not pay for */
+#define K_ROLE_CNT (12)
 
 #define FEE22_WITHHELD_OFF (174UL)
 
@@ -667,6 +668,7 @@ env_role_key( env_t const * env,
     case K_IO22:   return &env->io22;
     case K_FEE22:  return &env->fee22;
     case K_HOOK22: return &env->hook22;
+    case K_BOT:    return &env->bot.pub;
     default:       FD_LOG_ERR(( "bad role" ));
   }
 }
@@ -1282,6 +1284,33 @@ test_shared_fee_payer_depleted( env_t * env,
   FD_TEST( ref[ 23 ].res != 0 );
 }
 
+/* The wallet is empty when a wave ends, and the next transactions pay
+   into it.  It was shared when the block began; now it is an account
+   like any other, of which two transactions that write it are not to
+   run side by side, each on what it finds: the lamports of all but one
+   of them would be gone.  (tx 0..3 pay the wallet's last four fees and
+   run one after the other, as it holds less than the rent-exempt
+   minimum.  tx 4..7 would be the next wave.) */
+static void
+test_shared_wallet_empty_between_waves( env_t * env ) {
+  tx_spec_t specs[ 8 ];
+  for( uint i = 0U; i < 4U; i++ ) {
+    specs[ i ] = spec_one( OP_XFER, K_SRC, K_DST, 10UL + i );
+    specs[ i ].shared_payer = 1;
+    specs[ i ].own_auth     = 1;
+  }
+  for( uint i = 4U; i < 8U; i++ ) specs[ i ] = spec_one( OP_TIP, K_BOT, 0, 2000000UL + i );
+
+  fd_exec_wave_tx_summary_t ref[ 8 ];
+  fd_exec_opt_vault_stats_t st;
+  env->workers      = 4U;
+  env->bot_lamports = 4UL*5000UL;
+  run_case( env, 830UL, specs, 8U, 0UL, 10UL, 0UL, ref, &st );
+  for( uint i = 0U; i < 8U; i++ ) FD_TEST( ref[ i ].res == 0 );
+  FD_TEST( st.opt_blocks == 1UL && st.opt_waves == 1UL );
+  FD_TEST( st.serial_txns_run == 8UL );
+}
+
 /* Case 9: a program that is handed the shared fee recipient only to
    pass it to the System program.  It never looks at the recipient's
    lamports, so its transactions are accepted as executed.  Then:
@@ -1476,6 +1505,8 @@ main( int     argc,
   test_shared_fee_payer_named( env );
   FD_LOG_NOTICE(( "the shared wallet running dry mid-wave" ));
   test_shared_fee_payer_depleted( env, rent_min );
+  FD_LOG_NOTICE(( "the shared wallet empty between two waves" ));
+  test_shared_wallet_empty_between_waves( env );
   FD_LOG_NOTICE(( "a program forwarding a shared fee recipient to the System program" ));
   test_fee_forwarder( env );
   FD_LOG_NOTICE(( "copies of a transaction paid by the shared wallet" ));
