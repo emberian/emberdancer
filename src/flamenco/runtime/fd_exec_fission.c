@@ -372,7 +372,8 @@ fission_compiler_main( void * _f ) {
 
 /* Returns the entry of a program with this image, queueing it to be
    compiled if there is none.  NULL if the table is full of programs that
-   are waiting.  Called by several workers at once, for different
+   are waiting, or if this program's entry still waits to be compiled
+   from other bytes.  Called by several workers at once, for different
    programs, while no entry is in use for a block. */
 static fission_prog_t *
 fission_shm_prog_query( fission_t *             f,
@@ -435,6 +436,10 @@ fission_prog_query( fission_t *             f,
     p->block  = f->block;
     copy      = NULL;
     pthread_cond_broadcast( &f->cv );
+  } else {
+    /* The compiler has the bytes that this address had before.  What
+       comes of them is not this program. */
+    p = NULL;
   }
   pthread_mutex_unlock( &f->lock );
   free( copy );
