@@ -2443,6 +2443,7 @@ fd_sched_new( void *     mem,
   sched->txn_memo               = NULL;
   sched->txn_memo_seq           = 0UL;
   sched->avoid                  = NULL;
+  sched->idle                   = NULL;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   memset( sched->signer, 0, sizeof(sched->signer) );
   sched->lthash_txn_writers_max = FD_SCHED_LTHASH_TXN_WRITERS_MAX;

@@ -2691,6 +2691,31 @@ run_lthash_demote_promote_case( void ) {
   delete_sched( sched );
 }
 
+/* Reformat an old scheduler with a published idle mask.  Its first
+   task must not publish into the previous user's mask. */
+static void
+test_idle_reuse( void ) {
+  fd_sched_t * sched = new_sched( 4UL );
+  ulong old_idle = 0UL;
+  fd_sched_set_idle( sched, &old_idle );
+  FD_TEST( old_idle==fd_ulong_mask_lsb( TEST_EXEC_CNT ) );
+  void * mem = fd_sched_delete( fd_sched_leave( sched ) );
+  old_idle = ULONG_MAX;
+
+  fd_rng_t rng_mem[ 1 ];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_mem, 0U, 0UL ) );
+  ulong depth = fd_ulong_max( FD_SCHED_MIN_DEPTH, 2048UL );
+  sched = fd_sched_join( fd_sched_new( mem, rng, depth, 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, TEST_EXEC_CNT ) );
+  FD_TEST( sched );
+  fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
+  ingest_lthash_fec( sched, 2UL, 1UL, TEST_ROOT_SLOT+1UL, TEST_ROOT_SLOT, NULL, 0UL, 1, 0 );
+  fd_sched_task_t task[ 1 ];
+  FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_BLOCK_START );
+  FD_TEST( old_idle==ULONG_MAX );
+  delete_sched( sched );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 /* Out-of-band hashing is reserved per block when it commits, at its
    first drain or its BLOCK_START.  With room for one block, block 2
    takes it.  Block 3, a fork off the root, starts in band.  Its writer
@@ -6426,6 +6451,7 @@ main( int     argc,
   FD_TEST( fd_alut_slot_max( table, ULONG_MAX )==4991UL+FD_ALUT_SLOT_WINDOW );
 
   test_sched_footprint();
+  test_idle_reuse();
   run_cases();
   run_parse_dies_case( 0 );
   run_parse_dies_case( 1 );
