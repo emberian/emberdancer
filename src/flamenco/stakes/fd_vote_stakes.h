@@ -279,6 +279,27 @@ fd_vote_stakes_total_stake( fd_vote_stakes_t const * vote_stakes,
 #define FD_VOTE_STAKES_ITER_T_4           (4)
 #define FD_VOTE_STAKES_ITER_T_5           (5)
 
+/* Copy the ranked accounts owned by this reward slice to out (room for
+   FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS).  For a given seed and slice count
+   a pubkey has the same owner across snapshots, even if its rank changes.
+   Returns the number copied (possibly zero), or ULONG_MAX if the entire
+   snapshot is missing or has no ranked accounts. */
+struct fd_vote_stakes_reward {
+  fd_pubkey_t pubkey;
+  ulong       stake;
+  ushort      rank;
+};
+typedef struct fd_vote_stakes_reward fd_vote_stakes_reward_t;
+
+ulong
+fd_vote_stakes_reward_slice( fd_vote_stakes_t *        vote_stakes,
+                             ushort                    fork_id,
+                             int                       iter_kind,
+                             ulong                     seed,
+                             ulong                     slice_idx,
+                             ulong                     slice_cnt,
+                             fd_vote_stakes_reward_t * out );
+
 struct vacc_map_iter;
 typedef struct vacc_map_iter fd_vote_stakes_iter_t;
 

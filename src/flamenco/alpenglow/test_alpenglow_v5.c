@@ -171,12 +171,13 @@ test_v5_in_place( fd_svm_mini_t * mini,
    is a signer of both certs, so its own share and its signer updates
    go through the leader path. */
 
-#define SLICE_TEST_VAL_CNT (9UL)
+#define SLICE_TEST_VAL_CNT (FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS)
 
 static void
 test_rewards_slices( fd_svm_mini_t * mini,
                      fd_rng_t *      rng,
-                     int             cross_epoch ) {
+                     int             cross_epoch,
+                     int             sparse ) {
   static fd_vote_state_versioned_t v4[1], v5[1];
   static uchar                     tmp [ FD_VOTE_STATE_V4_SZ ];
   static uchar                     data[ SLICE_TEST_VAL_CNT ][ FD_VOTE_STATE_V4_SZ ];
@@ -184,6 +185,8 @@ test_rewards_slices( fd_svm_mini_t * mini,
 
   fd_svm_mini_params_t params[1];
   fd_svm_mini_params_default( params );
+  params->mock_validator_cnt = 0UL;
+  params->slots_per_epoch    = 64UL;
   if( cross_epoch ) params->root_slot += params->slots_per_epoch;
   ulong root_idx = fd_svm_mini_reset( mini, params );
 
@@ -220,8 +223,9 @@ test_rewards_slices( fd_svm_mini_t * mini,
   fd_vote_stakes_finalize( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_2 );
   if( cross_epoch ) fd_vote_stakes_finalize( vote_stakes, fork_id, FD_VOTE_STAKES_ITER_T_3 );
 
-  /* every validator signs both certs but 2 (reward) and 5 (final), and
-     7 signs neither.  3 leads */
+  /* Among participants, 2 signs only final, 5 only reward, and 7
+     neither.  3 leads.  In sparse runs only the first nine sign. */
+  ulong participants = sparse ? 9UL : SLICE_TEST_VAL_CNT;
   fd_alpenglow_rewards_plan_t plan[1];
   memset( plan, 0, sizeof(fd_alpenglow_rewards_plan_t) );
   plan->has_reward  = 1;
@@ -230,7 +234,7 @@ test_rewards_slices( fd_svm_mini_t * mini,
   plan->final_kind  = cross_epoch ? FD_VOTE_STAKES_ITER_T_3 : FD_VOTE_STAKES_ITER_T_2;
   fd_bls_set_null( plan->reward_set );
   fd_bls_set_null( plan->final_set );
-  for( ulong i=0UL; i<SLICE_TEST_VAL_CNT; i++ ) {
+  for( ulong i=0UL; i<participants; i++ ) {
     fd_vote_stakes_ele_t ele[1];
     FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, fork_id, vote+i, ele ) && ele->rank!=FD_VOTE_STAKES_ALPENGLOW_RANK_NULL );
     if( i!=2UL && i!=7UL ) fd_bls_set_insert( plan->reward_set, ele->rank );
@@ -238,7 +242,7 @@ test_rewards_slices( fd_svm_mini_t * mini,
     if( i!=5UL && i!=7UL ) fd_bls_set_insert( plan->final_set,  ele->rank );
   }
   plan->reward_slot        = 1000UL;
-  plan->max_reward         = 1000000000UL;
+  plan->max_reward         = 100000000000000UL;
   plan->slots_per_epoch    = 432000UL;
   plan->total_stake        = total_stake;
   plan->reward_ts_ns       = 1700000000L*1000000000L;
@@ -249,6 +253,30 @@ test_rewards_slices( fd_svm_mini_t * mini,
   plan->leader_vote_pubkey = vote[ 3 ];
   plan->slice_seed         = fd_rng_ulong( rng );
 
+  /* For every possible tile count the slices partition all accounts.
+     Rank order is reversed across epochs, ownership must not be. */
+  if( cross_epoch && !sparse ) {
+    for( ulong n=1UL; n<=64UL; n++ ) {
+      ulong owner[ SLICE_TEST_VAL_CNT ] = {0};
+      for( ulong pass=0UL; pass<2UL; pass++ ) {
+        int kind = pass ? plan->final_kind : plan->reward_kind;
+        for( ulong i=0UL; i<n; i++ ) {
+          fd_vote_stakes_reward_t votes[ SLICE_TEST_VAL_CNT ];
+          ulong cnt = fd_vote_stakes_reward_slice( vote_stakes, fork_id, kind, plan->slice_seed, i, n, votes );
+          FD_TEST( cnt<=SLICE_TEST_VAL_CNT );
+          for( ulong j=0UL; j<cnt; j++ ) {
+            ulong v = votes[j].pubkey.ul[0]-0x5000UL;
+            FD_TEST( v<SLICE_TEST_VAL_CNT && fd_pubkey_eq( &votes[j].pubkey, vote+v ) );
+            FD_TEST( votes[j].rank==(pass ? v : SLICE_TEST_VAL_CNT-1UL-v) );
+            FD_TEST( owner[v]==(pass ? i+1UL : 0UL) );
+            owner[v] = pass ? ULONG_MAX : i+1UL;
+          }
+        }
+      }
+      for( ulong i=0UL; i<SLICE_TEST_VAL_CNT; i++ ) FD_TEST( owner[i]==ULONG_MAX );
+    }
+  }
+
   /* one slice on the first fork */
   fd_lthash_value_t delta_a[1];
   fd_lthash_zero( delta_a );
@@ -258,28 +286,49 @@ test_rewards_slices( fd_svm_mini_t * mini,
   fd_alpenglow_rewards_apply_leader( bank_a, accdb, NULL, NULL, plan, credits_a, delta_a );
   for( ulong i=0UL; i<SLICE_TEST_VAL_CNT; i++ ) {
     fd_acc_t acc = fd_accdb_read_one( accdb, bank_a->accdb_fork_id, vote[ i ].uc );
-    FD_TEST( acc.data_len==data_sz[ i ] && fd_memeq( acc.data, data[ i ], data_sz[ i ] )==( i==7UL ) );
+    FD_TEST( acc.data_len==data_sz[ i ] && fd_memeq( acc.data, data[ i ], data_sz[ i ] )==( i==7UL || i>=participants ) );
     fd_accdb_unread_one( accdb, &acc );
   }
 
-  /* 2 to 5 slices on sibling forks.  The two-slice run has a footer
+  /* Multiple slices on sibling forks.  The two-slice run has a footer
      cache with memo use off and must leave it empty.  The three-slice
      run has memo use on and must fill a slot per signer stored. */
   static fd_footer_cache_t cache_mem[ 1 ];
   fd_footer_cache_t * cache = fd_footer_cache_join( fd_footer_cache_new( cache_mem ) );
-  for( ulong slice_cnt=2UL; slice_cnt<=5UL; slice_cnt++ ) {
+  ulong const counts[] = { 2UL, 3UL, 4UL, 8UL, 16UL };
+  for( ulong k=0UL; k<sizeof(counts)/sizeof(counts[0]); k++ ) {
+    ulong slice_cnt = counts[k];
     fd_bank_t * bank_b = fd_svm_mini_bank( mini, fd_svm_mini_attach_child( mini, root_idx, params->root_slot+slice_cnt ) );
     fd_footer_cache_t * run_cache = slice_cnt<=3UL ? cache : NULL;
     plan->use_memo = slice_cnt!=2UL;
     fd_lthash_value_t delta_b[1];
     fd_lthash_zero( delta_b );
     ulong credits_b = 0UL;
-    for( ulong i=0UL; i<slice_cnt; i++ ) FD_TEST( !fd_alpenglow_rewards_apply_slice( bank_b, accdb, NULL, run_cache, plan, i, slice_cnt, delta_b, &credits_b ) );
+    ulong visited = 0UL;
+    for( ulong i=0UL; i<slice_cnt; i++ ) {
+      fd_vote_stakes_reward_t votes[ SLICE_TEST_VAL_CNT ];
+      ulong cnt = fd_vote_stakes_reward_slice( vote_stakes, fork_id, plan->reward_kind, plan->slice_seed, i, slice_cnt, votes );
+      FD_TEST( cnt<=SLICE_TEST_VAL_CNT );
+      visited += cnt;
+      ulong expected = credits_b;
+      for( ulong j=0UL; j<cnt; j++ ) {
+        if( !fd_bls_set_test( plan->reward_set, votes[j].rank ) || fd_pubkey_eq( &votes[j].pubkey, &plan->leader_vote_pubkey ) ) continue;
+        ulong reward, share;
+        signer_reward( plan, votes[j].stake, &reward, &share );
+        expected += share;
+      }
+      FD_TEST( !fd_alpenglow_rewards_apply_slice( bank_b, accdb, NULL, run_cache, plan, i, slice_cnt, delta_b, &credits_b ) );
+      FD_TEST( credits_b==expected );
+    }
+    FD_TEST( visited==SLICE_TEST_VAL_CNT );
     FD_TEST( credits_b==credits_a );
+    fd_acc_t leader = fd_accdb_read_one( accdb, bank_b->accdb_fork_id, plan->leader_vote_pubkey.uc );
+    FD_TEST( leader.data_len==data_sz[ 3 ] && fd_memeq( leader.data, data[ 3 ], leader.data_len ) );
+    fd_accdb_unread_one( accdb, &leader );
     fd_alpenglow_rewards_apply_leader( bank_b, accdb, NULL, run_cache, plan, credits_b, delta_b );
     ulong memo_cnt = 0UL;
     for( ulong r=0UL; r<FD_VOTOR_VAT_MAX; r++ ) memo_cnt += !!cache->memo[ r ].lamports;
-    FD_TEST( memo_cnt==( slice_cnt==2UL ? 0UL : SLICE_TEST_VAL_CNT-1UL ) );
+    FD_TEST( memo_cnt==( slice_cnt==2UL ? 0UL : participants-1UL ) );
     FD_TEST( fd_lthash_eq( delta_a, delta_b ) );
     for( ulong i=0UL; i<SLICE_TEST_VAL_CNT; i++ ) {
       static uchar image_a[ FD_VOTE_STATE_V4_SZ ];
@@ -290,6 +339,13 @@ test_rewards_slices( fd_svm_mini_t * mini,
       fd_accdb_unread_one( accdb, &acc );
       acc = fd_accdb_read_one( accdb, bank_b->accdb_fork_id, vote[ i ].uc );
       FD_TEST( acc.lamports==lamports_a && acc.data_len==data_sz[ i ] && fd_memeq( acc.data, image_a, data_sz[ i ] ) );
+      if( slice_cnt==3UL && i<participants && i!=7UL ) {
+        fd_vote_stakes_ele_t ele[1];
+        FD_TEST( fd_vote_stakes_query_t_2( vote_stakes, fork_id, vote+i, ele ) );
+        fd_footer_cache_memo_t const * memo = cache->memo+ele->rank;
+        FD_TEST( fd_memeq( memo->pubkey, vote+i, 32UL ) && memo->lamports==lamports_a );
+        FD_TEST( memo->data_len==acc.data_len && fd_memeq( memo->data, image_a, acc.data_len ) );
+      }
       fd_accdb_unread_one( accdb, &acc );
     }
   }
@@ -300,6 +356,8 @@ main( int     argc,
       char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
+  limits->max_accounts      = 16384UL;
+  limits->max_vote_accounts = SLICE_TEST_VAL_CNT;
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
   FD_TEST( mini );
 
@@ -308,7 +366,7 @@ main( int     argc,
 
   test_v5_update_matches_v4( rng );
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
-  for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL) );
+  for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

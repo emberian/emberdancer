@@ -762,17 +762,18 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
     if( !rwd && !fin ) continue;
     int iter_kind = rwd ? plan->reward_kind : plan->final_kind;
 
-    int have_ranked_vote = 0;
-    fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
-    uchar __attribute__((aligned(FD_VOTE_STAKES_ITER_ALIGN))) iter_mem[ FD_VOTE_STAKES_ITER_FOOTPRINT ];
-    for( fd_vote_stakes_iter_t * iter = fd_vote_stakes_iter_init( vote_stakes, bank->vote_stakes_fork_id, iter_kind, iter_mem );
-         !fd_vote_stakes_iter_done( vote_stakes, bank->vote_stakes_fork_id, iter_kind, iter );
-         fd_vote_stakes_iter_next( vote_stakes, bank->vote_stakes_fork_id, iter_kind, iter ) ) {
-      fd_vote_stakes_ele_t ele[1];
-      fd_vote_stakes_iter_ele( vote_stakes, bank->vote_stakes_fork_id, iter_kind, iter, ele );
-      if( FD_UNLIKELY( ele->rank==FD_VOTE_STAKES_ALPENGLOW_RANK_NULL ) ) continue;
+    fd_vote_stakes_reward_t votes[ FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS ];
+    ulong cnt = fd_vote_stakes_reward_slice( fd_bank_vote_stakes( bank ), bank->vote_stakes_fork_id, iter_kind,
+                                             plan->slice_seed, slice_idx, slice_cnt, votes );
+    if( FD_UNLIKELY( cnt==ULONG_MAX ) ) {
+      if( rwd ) FD_LOG_WARNING(( "slot %lu: no ranked validators for reward slot %lu",    bank_slot, plan->reward_slot ));
+      else      FD_LOG_WARNING(( "slot %lu: no ranked validators for finalized slot %lu", bank_slot, plan->final_slot  ));
+      fd_vote_queue_fini( q );
+      return -1;
+    }
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_vote_stakes_reward_t const * ele = votes+i;
       FD_TEST( ele->rank<FD_VOTOR_VAT_MAX );
-      have_ranked_vote = 1;
       ulong r      = (ulong)ele->rank;
       int   in_rwd = rwd && fd_bls_set_test( plan->reward_set, r );
       int   in_fin = fin && fd_bls_set_test( plan->final_set,  r );
@@ -780,7 +781,6 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
       /* The leader's account takes every slice's credits, so it waits
          for all of them.  See fd_alpenglow_rewards_apply_leader(). */
       if( FD_UNLIKELY( fd_pubkey_eq( &ele->pubkey, &plan->leader_vote_pubkey ) ) ) continue;
-      if( slice_cnt>1UL && fd_ulong_hash( ele->pubkey.ul[ 0 ]^plan->slice_seed )%slice_cnt!=slice_idx ) continue;
 
       static FD_TL fd_vote_state_versioned_t vs[1];
       fd_acc_t acc;
@@ -817,12 +817,6 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
         if( m!=ULONG_MAX ) memo = cache->memo+m;
       }
       vote_account_store( bank, accdb, capture_ctx, &acc, vs, memo, q );
-    }
-    if( FD_UNLIKELY( !have_ranked_vote ) ) {
-      if( rwd ) FD_LOG_WARNING(( "slot %lu: no ranked validators for reward slot %lu",    bank_slot, plan->reward_slot ));
-      else      FD_LOG_WARNING(( "slot %lu: no ranked validators for finalized slot %lu", bank_slot, plan->final_slot  ));
-      fd_vote_queue_fini( q );
-      return -1;
     }
   }
 

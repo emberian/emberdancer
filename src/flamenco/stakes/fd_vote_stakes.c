@@ -1145,3 +1145,62 @@ fd_vote_stakes_iter_ele( fd_vote_stakes_t *      vote_stakes,
   if( iter_kind==FD_VOTE_STAKES_ITER_T_2 ) vacc_ele_valid( vote_stakes, fork_id, pool, vacc, ele_out );
   if( cache_idx!=ULONG_MAX ) t_1_unlock( vote_stakes, 0 );
 }
+
+ulong
+fd_vote_stakes_reward_slice( fd_vote_stakes_t *        vote_stakes,
+                             ushort                    fork_id,
+                             int                       iter_kind,
+                             ulong                     seed,
+                             ulong                     slice_idx,
+                             ulong                     slice_cnt,
+                             fd_vote_stakes_reward_t * out ) {
+  FD_TEST( slice_idx<slice_cnt && slice_cnt<=UINT_MAX );
+  if( iter_kind!=FD_VOTE_STAKES_ITER_T_1 ) {
+    FD_TEST( iter_kind>=FD_VOTE_STAKES_ITER_T_2 && iter_kind<=FD_VOTE_STAKES_ITER_T_5 );
+    ulong fork_epoch = (ulong)fork_ele( vote_stakes, fork_id )->epoch;
+    ulong back       = (ulong)(iter_kind-FD_VOTE_STAKES_ITER_T_2);
+    if( FD_UNLIKELY( fork_epoch<back ) ) return ULONG_MAX;
+    ulong epoch = fork_epoch-back;
+    if( FD_UNLIKELY( vote_stakes->t_2_epoch[ epoch % FD_VOTE_STAKES_EPOCH_CACHE_CNT ]!=epoch ) ) return ULONG_MAX;
+  }
+
+  /* All snapshots use the same map seed and chain count (see new).
+     Partition the chains themselves so each account is visited once
+     across all tiles.  Rotate the partition by the plan's seed, keeping
+     the original map iteration order for a single slice.  Copy out
+     before dropping the t-1 read lock: applying rewards may itself
+     look up a different snapshot. */
+  vacc_t *     pool;
+  vacc_map_t * map;
+  ulong        cache_idx = iter_set( vote_stakes, fork_id, iter_kind, &pool, &map );
+  uint const * chain     = vacc_map_private_chain_const( map );
+  ulong        chain_cnt = vacc_map_chain_cnt( map );
+  ulong        lo        = chain_cnt*slice_idx/slice_cnt;
+  ulong        hi        = chain_cnt*(slice_idx+1UL)/slice_cnt;
+  ulong        shift     = slice_cnt>1UL ? seed : 0UL;
+  ulong        cnt       = 0UL;
+  for( ulong i=hi; i>lo; i-- ) {
+    ulong c = (i-1UL+shift) & (chain_cnt-1UL);
+    for( uint j=chain[ c ]; j!=UINT_MAX; j=pool[ j ].next ) {
+      vacc_t const * v = pool+j;
+      if( FD_UNLIKELY( v->rank==FD_VOTE_STAKES_ALPENGLOW_RANK_NULL ) ) continue;
+      out[ cnt++ ] = (fd_vote_stakes_reward_t){ .pubkey=v->pubkey, .stake=v->stake, .rank=v->rank };
+    }
+  }
+
+  /* An empty slice is valid as long as some slice has a ranked vote.
+     For sparse snapshots stop at the first such vote. */
+  if( FD_UNLIKELY( !cnt ) ) {
+    cnt = ULONG_MAX;
+    for( vacc_map_iter_t it = vacc_map_iter_init( map, pool );
+         !vacc_map_iter_done( it, map, pool );
+         it = vacc_map_iter_next( it, map, pool ) ) {
+      if( vacc_map_iter_ele_const( it, map, pool )->rank!=FD_VOTE_STAKES_ALPENGLOW_RANK_NULL ) {
+        cnt = 0UL;
+        break;
+      }
+    }
+  }
+  if( cache_idx!=ULONG_MAX ) t_1_unlock( vote_stakes, 0 );
+  return cnt;
+}

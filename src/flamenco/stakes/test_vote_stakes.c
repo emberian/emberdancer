@@ -477,6 +477,33 @@ main( int argc, char ** argv ) {
   FD_TEST( epoch_rank( vote_stakes, root, FD_VOTE_STAKES_ITER_T_1, &rotated_vote_a )==1U );
   child = fd_vote_stakes_new_fork( vote_stakes, root, 2UL );
   FD_TEST( fd_vote_stakes_cnt_t_2( vote_stakes, child )==fd_vote_stakes_cnt_t_1( vote_stakes, root ) );
+  /* A vote keeps its slice when the t-1 cache rotates into t-2.
+     Most slices are empty, even though the snapshot is ranked. */
+  fd_vote_stakes_reward_t rewards[ FD_RUNTIME_MAX_VAT_VOTE_ACCOUNTS ];
+  for( ulong n=1UL; n<=16UL; n++ ) {
+    ulong seen = 0UL;
+    for( ulong i=0UL; i<n; i++ ) {
+      ulong cnt = fd_vote_stakes_reward_slice( vote_stakes, root, FD_VOTE_STAKES_ITER_T_1, 42UL, i, n, rewards );
+      FD_TEST( cnt<=2UL );
+      ulong mask = 0UL;
+      for( ulong j=0UL; j<cnt; j++ ) {
+        FD_TEST( rewards[j].rank<2U );
+        mask |= 1UL<<rewards[j].rank;
+      }
+      FD_TEST( !(seen & mask) );
+      seen |= mask;
+      FD_TEST( cnt==fd_vote_stakes_reward_slice( vote_stakes, child, FD_VOTE_STAKES_ITER_T_2, 42UL, i, n, rewards ) );
+      for( ulong j=0UL; j<cnt; j++ ) {
+        FD_TEST( rewards[j].rank<2U && (mask & (1UL<<rewards[j].rank)) );
+        FD_TEST( rewards[j].stake==(rewards[j].rank ? 100UL : 200UL) );
+        FD_TEST( fd_pubkey_eq( &rewards[j].pubkey, rewards[j].rank ? &rotated_vote_a : &rotated_vote_b ) );
+        mask &= ~(1UL<<rewards[j].rank);
+      }
+      FD_TEST( !mask );
+    }
+    FD_TEST( seen==3UL );
+  }
+  FD_TEST( fd_vote_stakes_reward_slice( vote_stakes, root, FD_VOTE_STAKES_ITER_T_5, 42UL, 0UL, 1UL, rewards )==ULONG_MAX );
   FD_TEST( fd_vote_stakes_total_stake( vote_stakes, 2UL )==300UL );
   FD_TEST( epoch_rank( vote_stakes, child, FD_VOTE_STAKES_ITER_T_2, &rotated_vote_b )==0U );
   FD_TEST( epoch_rank( vote_stakes, child, FD_VOTE_STAKES_ITER_T_2, &rotated_vote_a )==1U );
@@ -518,6 +545,7 @@ main( int argc, char ** argv ) {
   fd_vote_stakes_finalize( vote_stakes, root, FD_VOTE_STAKES_ITER_T_2 );
   FD_TEST( epoch_rank( vote_stakes, root, FD_VOTE_STAKES_ITER_T_2, &identity_vote_a )==FD_VOTE_STAKES_ALPENGLOW_RANK_NULL );
   FD_TEST( epoch_rank( vote_stakes, root, FD_VOTE_STAKES_ITER_T_2, &identity_vote_b )==FD_VOTE_STAKES_ALPENGLOW_RANK_NULL );
+  FD_TEST( fd_vote_stakes_reward_slice( vote_stakes, root, FD_VOTE_STAKES_ITER_T_2, 42UL, 1UL, 2UL, rewards )==ULONG_MAX );
   fd_vote_stakes_purge_fork( vote_stakes, root );
 
   fd_vote_stakes_reset( vote_stakes );
