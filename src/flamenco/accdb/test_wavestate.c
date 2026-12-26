@@ -337,6 +337,32 @@ test_zero_copy_stage_batch_and_cow( void ) {
   FD_LOG_NOTICE(( "pass: test_zero_copy_stage_batch_and_cow" ));
 }
 
+typedef struct {
+  env_t *                 e;
+  fd_accdb_fork_id_t      child;
+  uchar const *           key;
+  fd_accdb_cache_line_t * pending;
+} parent_race_t;
+
+static void *
+write_after_parent_check( void * arg ) {
+  parent_race_t * ctx = arg;
+  /* The database hold is published only after validating the parent
+     hold.  Complete the simulated cold load after the child commits. */
+  long deadline = fd_log_wallclock()+5000000000L;
+  while( FD_VOLATILE_CONST( ctx->e->shmem->cache_hazard[ 1 ].cnt )<2UL ) {
+    FD_TEST( fd_log_wallclock()<deadline );
+    FD_YIELD();
+  }
+  uchar owner[ 32 ], data[ 64 ];
+  make_key( owner, 255UL );
+  fill_pattern( data, sizeof(data), 33UL );
+  write_acct_ab( ctx->e->joins[ 0 ], ctx->child, ctx->key, 777UL, owner, data, sizeof(data), 1 );
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( ctx->pending->state ) = FD_ACCDB_LINE_SHARED;
+  return NULL;
+}
+
 /* Two WaveState hits around one account too large for WaveState. */
 static void
 test_mixed_hazards( void ) {
@@ -398,11 +424,76 @@ test_mixed_hazards( void ) {
     FD_TEST( !memcmp( acc[ i ].data, data, acc[ i ].data_len ) );
     FD_TEST( hz[ 0 ]==acc[ i ]._cidx || hz[ 1 ]==acc[ i ]._cidx || hz[ 2 ]==acc[ i ]._cidx );
   }
+  fd_accdb_cache_line_t * pending = (fd_accdb_cache_line_t *)acc[ 1 ].data-1;
+  uint parent_line = acc[ 2 ]._cidx;
   fd_accdb_release_ab( reader, 3UL, acc, 0UL, NULL );
+  FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
+
+  /* Pause on the large account before constructing the second output.
+     The other hold protects the validated parent line, even if the
+     live record now names a different owner, line and payload. */
+  FD_TEST( pending->state==FD_ACCDB_LINE_SHARED );
+  pending->state = FD_ACCDB_LINE_OWNED;
+  parent_race_t ctx = { &e, child, pk[ 2 ], pending };
+  pthread_t t;
+  FD_TEST( !pthread_create( &t, NULL, write_after_parent_check, &ctx ) );
+  fd_accdb_acquire( reader, parent, 2UL, pk+1, wr, acc );
+  FD_TEST( !pthread_join( t, NULL ) );
+  FD_TEST( acc[ 1 ]._rec!=FD_WAVESTATE_REC_NULL && acc[ 1 ]._cidx==parent_line && hz[ 0 ]==parent_line );
+  FD_TEST( acc[ 1 ].lamports==102UL && !acc[ 1 ].executable && acc[ 1 ].data_len==128UL );
+  FD_TEST( !memcmp( acc[ 1 ].owner, owner, 32UL ) && !memcmp( acc[ 1 ].prior_owner, owner, 32UL ) );
+  FD_TEST( acc[ 1 ].data==acc[ 1 ].prior_data && !memcmp( acc[ 1 ].data, data, 128UL ) );
+  fd_accdb_release( reader, 2UL, acc );
   FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
   fd_wavestate_settle( writer, child );
   env_fini( &e );
   FD_LOG_NOTICE(( "pass: test_mixed_hazards" ));
+}
+
+/* Even with no payload lines to hold, recheck the versions of both a
+   live empty account and a tombstone between find and acquire. */
+static void
+test_empty_parent( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_t * rd = e.joins[ 1 ];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  uchar keys[ 2 ][ 32 ], owner[ 32 ];
+  uchar const * pk[ 2 ] = { keys[ 0 ], keys[ 1 ] };
+  make_key( owner, 270UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    make_key( keys[ i ], 271UL+i );
+    write_acct_ab( db, parent, pk[ i ], i ? 0UL : 11UL, owner, NULL, 0UL, !i );
+  }
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, child, parent );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    uint r = fd_wavestate_make( e.ws, pk[ i ], fd_wavestate_metrics( db ) );
+    FD_TEST( fd_wavestate_fill( db, r ) );
+  }
+
+  for( int change=0; change<=1; change++ ) {
+    fd_accdb_found_t found[ 2 ];
+    fd_acc_t acc[ 2 ];
+    fd_accdb_find( rd, parent, 2UL, pk, found );
+    FD_TEST( found[ 0 ]._rec!=FD_WAVESTATE_REC_NULL && found[ 1 ]._rec!=FD_WAVESTATE_REC_NULL );
+    if( change ) {
+      write_acct_ab( db, child, pk[ 0 ], 0UL, owner, NULL, 0UL, 0 );
+      write_acct_ab( db, child, pk[ 1 ], 9UL, owner, NULL, 0UL, 1 );
+    }
+    fd_accdb_acquire_ab( rd, parent, 2UL, pk, (int[]){ 0, 0 }, found, acc, 0UL, NULL, NULL, NULL );
+    for( ulong i=0UL; i<2UL; i++ ) FD_TEST( acc[ i ]._rec==( change ? FD_WAVESTATE_REC_NULL : found[ i ]._rec ) );
+    FD_TEST( acc[ 0 ].lamports==11UL && acc[ 0 ].executable && !acc[ 0 ].data_len && acc[ 0 ].data );
+    FD_TEST( !memcmp( acc[ 0 ].owner, owner, 32UL ) && !memcmp( acc[ 0 ].prior_owner, owner, 32UL ) );
+    FD_TEST( !acc[ 1 ].lamports && !acc[ 1 ].executable && !acc[ 1 ].data_len && !acc[ 1 ].data );
+    FD_TEST( e.shmem->cache_hazard[ 1 ].cnt==(ulong)change );
+    fd_accdb_release_ab( rd, 2UL, acc, 0UL, NULL );
+    FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
+  }
+  fd_wavestate_settle( db, child );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_empty_parent" ));
 }
 
 /* Exhaust a real class pin budget.  The next write has to give its
@@ -717,6 +808,67 @@ test_concurrent_stress( void ) {
 
   env_fini( &e );
   FD_LOG_NOTICE(( "pass: test_concurrent_stress (%lu staged, %lu named)", s.staged, s.named ));
+}
+
+/* Versions next to each other have different names, also where the low
+   31 bits of the version start over. */
+static void
+test_name_wrap( void ) {
+  uint const recs[ 3 ] = { 0U, 7U, (1U<<30)-1U };
+  for( ulong i=0UL; i<3UL; i++ ) for( ulong hi=1UL; hi<=3UL; hi++ ) {
+    ulong name[ 5 ];
+    for( ulong j=0UL; j<5UL; j++ ) {
+      name[ j ] = fd_wavestate_name_of( recs[ i ], ( (hi<<31)-2UL+j )<<2 );
+      FD_TEST( fd_wavestate_is_name( name[ j ] ) && fd_wavestate_name_follows( name[ j ] ) );
+      FD_TEST( fd_wavestate_name_rec( name[ j ] )==recs[ i ] && name[ j ]!=FD_ACCDB_NAME_NONE );
+      for( ulong k=0UL; k<j; k++ ) FD_TEST( name[ k ]!=name[ j ] );
+    }
+  }
+  FD_LOG_NOTICE(( "pass: test_name_wrap" ));
+}
+
+/* A version too large to pin stays on the direct database path.
+   First inherit it unchanged, then overwrite one chunk in place. */
+static void
+test_dirty_in_place( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  uchar key[ 32 ], owner[ 32 ], data[ 65536 ];
+  make_key( key, 910UL );
+  make_key( owner, 911UL );
+  fill_pattern( data, sizeof(data), 7UL );
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, parent, key, 7UL, owner, data, sizeof(data), 0 );
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, child, parent );
+  write_acct_ab( db, child, key, 7UL, owner, data, sizeof(data), 0 );
+
+  uint r = fd_wavestate_find( e.ws, key );
+  FD_TEST( r!=FD_WAVESTATE_REC_NULL );
+  fd_wavestate_rec_t const *   rec = fd_wavestate_rec( e.ws, r );
+  fd_wavestate_stamp_t const * st  = fd_wavestate_stamp( e.ws, r );
+  FD_TEST( !rec->dirty_chunks && st->base_ver && !st->base_dirty );
+
+  fd_acc_t acc[ 1 ];
+  uchar const * pk = key;
+  fd_accdb_acquire( db, child, 1UL, &pk, (int[]){ 1 }, acc );
+  FD_TEST( acc->_rec==FD_WAVESTATE_REC_NULL && acc->_overwrite && acc->data_len==sizeof(data) );
+  uint line = acc->_cidx;
+  fd_accdb_acc_own( acc );
+  FD_TEST( !acc->_dirty_shift && acc->data!=acc->prior_data );
+  acc->data[ 43009 ] ^= 1U; /* chunk 42 */
+  acc->commit = 1;
+  fd_accdb_release( db, 1UL, acc );
+
+  fd_acc_t ro = fd_accdb_read_one( db, child, key );
+  FD_TEST( ro._cidx==line && ro.data[ 43009 ]==(data[ 43009 ]^1U) );
+  fd_accdb_unread_one( db, &ro );
+  FD_TEST( rec->last_dirty_chunks==(1UL<<42) );
+  FD_TEST( rec->dirty_chunks==(1UL<<42) && st->base_dirty==(1UL<<42) );
+  fd_wavestate_settle( db, child );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_dirty_in_place" ));
 }
 
 static void
@@ -1750,10 +1902,13 @@ test_dirty_chunks_unseen_commit( void ) {
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
+  test_name_wrap();
+  test_dirty_in_place();
   test_index_and_blocks();
   test_zero_flush_names_and_read_named();
   test_zero_copy_stage_batch_and_cow();
   test_mixed_hazards();
+  test_empty_parent();
   test_pin_limit();
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();

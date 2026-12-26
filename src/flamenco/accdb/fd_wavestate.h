@@ -444,12 +444,21 @@ fd_wavestate_cur( fd_wavestate_t const * ws ) {
    Every fd_accdb index name has either (low32 == 0) [inherited] or
    (bit 31 == 1) [own]; FD_ACCDB_NAME_NONE has all bits 1 (bit 31 == 1).
    WaveState names set bit 31 == 0 and low 31 bits in [1, 2^31-1], so
-   they can never collide with any fd_accdb name or FD_ACCDB_NAME_NONE. */
+   they can never collide with any fd_accdb name or FD_ACCDB_NAME_NONE.
+   Where the low 31 bits of the version are 0, they are 1 in the name and
+   bit 63 is set, which no record index reaches (r<2^30): the next
+   version has another name. */
 static inline ulong
 fd_wavestate_name_of( uint  r,
                       ulong ver ) {
-  uint v = (uint)( (ver>>2) & 0x7FFFFFFFUL );
-  return ( (ulong)r<<32 ) | (ulong)( v ? v : 1U );
+  ulong v = (ver>>2) & 0x7FFFFFFFUL;
+  return ( (ulong)r<<32 ) | ( v ? v : ( (1UL<<63) | 1UL ) );
+}
+
+/* fd_wavestate_name_rec returns the record of a WaveState name. */
+static inline uint
+fd_wavestate_name_rec( ulong name ) {
+  return (uint)( (name>>32) & 0x3FFFFFFFUL );
 }
 
 static inline int
