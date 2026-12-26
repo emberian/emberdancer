@@ -6395,13 +6395,11 @@ trjitt_exec_shared( fd_vm_t *                  v,
   if( FD_UNLIKELY( !entry ) ) {
     fd_vm_jitcode_leave( jc );
     TRJITT_COUNT( tls, stat_tier0_interp_calls );
-    if( !tls->run_busy && fd_vm_jitcode_want_noted( jc, idx ) ) {
-      err = trjitt_exec_noted( v, tls );
-      fd_vm_jitcode_want_run( jc, rec, idx, tls->run );
-    } else {
-      err = fd_vm_exec_notrace_interp( v );
-    }
-    fd_vm_jitcode_interpreted( jc, rec, idx, trjitt_own_cu( v, tls, cu0, outer ) );
+    int const   noted = !tls->run_busy && fd_vm_jitcode_want_noted( jc, idx );
+    err               = noted ? trjitt_exec_noted( v, tls ) : fd_vm_exec_notrace_interp( v );
+    ulong const own   = trjitt_own_cu( v, tls, cu0, outer );
+    if( noted ) fd_vm_jitcode_want_run( jc, rec, idx, own, tls->run );
+    fd_vm_jitcode_interpreted( jc, rec, idx, own );
     return err;
   }
   if( FD_UNLIKELY( fd_vm_jitcode_sample( jc, idx ) && !tls->run_busy ) ) {

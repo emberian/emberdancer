@@ -54,6 +54,14 @@
    until there are LAYOUT_RUNS of them.  The blocks are hints: code
    compiled from any of them does the same.
 
+   The calls behind a layout may all have been small ones, of a program
+   that does its work in others.  A call of HEAVY_GAIN times the units
+   of the largest call the layout was made from, and of HEAVY_CU at
+   least, is one the layout knows nothing about.  Once such calls have
+   run LAYOUT_CU units per instruction, what a second compile has to run
+   up too, the program is sampled and compiled again, RELAYOUT_MAX times
+   at most while it stays in the directory.
+
    Reclamation: executors bracket every lookup and the native call it
    leads to with fd_vm_jitcode_enter / leave.  A compiler that evicts an
    entry or replaces its code first makes it unreachable (new generation
@@ -97,6 +105,13 @@
 #define FD_VM_JITCODE_LAYOUT_RUNS_MIN (16U) /* a layout by this many calls is kept */
 #define FD_VM_JITCODE_LAYOUT_RUNS     (32U) /* calls sampled for a second compile  */
 #define FD_VM_JITCODE_SAMPLE_DEFAULT  (16U)
+
+/* When a layout is made again (see above).  Of 577 programs in 192
+   slots of mainnet one does: its first 78 calls are of 764 units or
+   less, and nearly all it runs later is in calls of 16 to 70 thousand. */
+#define FD_VM_JITCODE_HEAVY_GAIN   (8UL)
+#define FD_VM_JITCODE_HEAVY_CU     (16384UL)
+#define FD_VM_JITCODE_RELAYOUT_MAX (2U)
 
 /* Blocks beyond the first RUN_BLOCK_MAX of a call are not noted and stay
    in the tail of the layout.  A call of a large program enters 2 to 7
@@ -388,6 +403,7 @@ struct fd_vm_jitcode_run {
   ulong prev;         /* pos of the program's run before this one, ULONG_MAX: none */
   uint  native;       /* the record's native word when the call was made */
   uint  kind;         /* first byte of the instruction data, 256 without data */
+  uint  cu;           /* of this call, without those of the programs it called */
   uint  cnt;
   uint  start[ FD_VM_JITCODE_RUN_BLOCK_MAX ]; /* the first cnt are stored */
 };
@@ -410,7 +426,8 @@ struct fd_vm_jitcode_need {
   uint  runs;         /* noted, or about to be */
   uint  prewarm;      /* 1: low-priority lookahead compile request when jit tiles are idle */
   ulong run_head;     /* pos of the last one, ULONG_MAX: none */
-  ulong cu;           /* interpreted while waiting, or run natively since the first compile */
+  ulong cu;           /* interpreted while waiting, or run natively since the first compile,
+                         or once the layout is settled, in calls it knows nothing about */
 };
 typedef struct fd_vm_jitcode_need fd_vm_jitcode_need_t;
 
@@ -422,17 +439,18 @@ typedef struct fd_vm_jitcode_want fd_vm_jitcode_want_t;
 struct __attribute__((aligned(64))) fd_vm_jitcode_heat {
   fd_vm_jitcode_need_t need;    /* of a second compile */
   uint                 ref;     /* used since the eviction clock last passed */
-  uint                 settled; /* no second compile will come */
+  uint                 settled; /* no second compile will come, unless for heavy calls */
   uint                 sample;  /* interpret one call in so many, 0: none */
   uint                 sampled; /* calls counted for sample */
   ulong                total_cu;
   ulong                total_calls;
   uint                 spec_armed;
-  uint                 _pad_h;
+  uint                 heavy;   /* a call of so many units is one the settled layout knows nothing about, UINT_MAX: none is */
   ulong                spec_key  [ FD_VM_JITSPEC_WAYS ];
   uint                 spec_state[ FD_VM_JITSPEC_WAYS ];
   uint                 spec_qslot[ FD_VM_JITSPEC_WAYS ];
   uint                 spec_tries[ FD_VM_JITSPEC_WAYS ];
+  uint                 relaid;  /* times that heavy calls had the program sampled again */
 };
 typedef struct fd_vm_jitcode_heat fd_vm_jitcode_heat_t;
 
@@ -613,14 +631,16 @@ fd_vm_jitcode_sample( fd_vm_jitcode_exec_t * exec,
 }
 
 /* fd_vm_jitcode_want_run leaves run, with kind, cnt and start filled in,
-   with the waiting program at place want.  fd_vm_jitcode_sampled does so
-   with the program at directory index idx, for a call of cu units that
-   fd_vm_jitcode_sample picked, and asks for the second compile once
-   there are enough. */
+   of a call of cu units, with the waiting program at place want.
+   fd_vm_jitcode_sampled does so with the program at directory index idx,
+   for a call that fd_vm_jitcode_sample picked, and asks for the second
+   compile once there are enough.  Units are without those of the
+   programs it called. */
 void
 fd_vm_jitcode_want_run( fd_vm_jitcode_exec_t *     exec,
                         fd_progcache_rec_t const * rec,
                         ulong                      want,
+                        ulong                      cu,
                         fd_vm_jitcode_run_t *      run );
 
 void

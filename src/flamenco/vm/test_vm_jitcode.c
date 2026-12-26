@@ -398,7 +398,7 @@ race_noted( fd_vm_jitcode_exec_t * exec,
   ulong idx;
   fd_vm_jitcode_enter( exec );
   if( !fd_vm_jitcode_lookup( exec, rec, i, 7U, &idx ) ) {
-    if( fd_vm_jitcode_want_noted( exec, idx ) ) fd_vm_jitcode_want_run( exec, rec, idx, run );
+    if( fd_vm_jitcode_want_noted( exec, idx ) ) fd_vm_jitcode_want_run( exec, rec, idx, 100UL, run );
     fd_vm_jitcode_interpreted( exec, rec, idx, 100UL );
   } else if( fd_vm_jitcode_sample( exec, idx ) ) {
     fd_vm_jitcode_sampled( exec, rec, i, 7U, idx, 100UL, run );
@@ -425,7 +425,7 @@ race_reader( void * _seed ) {
       }
     }
     pthread_rwlock_rdlock( &g_race_lock[ i ] );
-    if( fd_rng_uint_roll( rng, 4U ) ) native += !!lookup_check( exec, &g_pc->rec.ele[ i ], g_race_id[ i ], 100UL );
+    if( fd_rng_uint_roll( rng, 4U ) ) native += !!lookup_check( exec, &g_pc->rec.ele[ i ], g_race_id[ i ], fd_rng_uint_roll( rng, 32U ) ? 100UL : 2UL*FD_VM_JITCODE_HEAVY_CU );
     else                              race_noted( exec, i, 1U+fd_rng_uint_roll( rng, 8U ) );
     total++;
     pthread_rwlock_unlock( &g_race_lock[ i ] );
@@ -460,18 +460,20 @@ test_race( long dur_ns ) {
   /* On a busy machine it takes longer until all of what is asked for below
      has happened */
   fd_vm_jitcode_stats_t const * st = &svc2->code->stats;
+  ulong relaid = 0UL; /* programs that heavy calls had sampled again, of those there when looked at */
   for( ulong i=0UL; i<20UL; i++ ) {
     fd_log_sleep( dur_ns );
-    if( FD_LIKELY( FD_VOLATILE_CONST( st->layouts ) && FD_VOLATILE_CONST( st->laid_first ) && FD_VOLATILE_CONST( st->evictions )>100UL && FD_VOLATILE_CONST( st->stale_requests ) ) ) break;
+    for( ulong j=0UL; j<FD_VM_JITCODE_ENTRY_MAX; j++ ) relaid += !!FD_VOLATILE_CONST( svc2->ctl->heat[ j ].relaid );
+    if( FD_LIKELY( relaid && FD_VOLATILE_CONST( st->layouts ) && FD_VOLATILE_CONST( st->laid_first ) && FD_VOLATILE_CONST( st->evictions )>100UL && FD_VOLATILE_CONST( st->stale_requests ) ) ) break;
   }
   __atomic_store_n( &g_race_stop, 1, __ATOMIC_RELAXED );
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !pthread_join( r[ i ], NULL ) );
   for( ulong i=0UL; i<2UL; i++ ) FD_TEST( !pthread_join( c[ i ], NULL ) );
 
-  FD_LOG_NOTICE(( "race: %lu lookups, %lu native; %lu compiled first, %lu of them laid out, %lu again, %lu evictions, %lu shared, %lu superseded",
-                  g_race_total, g_race_native, st->quick_compiles-st->layouts, st->laid_first, st->layouts, st->evictions, st->shared_hits, st->stale_requests ));
+  FD_LOG_NOTICE(( "race: %lu lookups, %lu native; %lu compiled first, %lu of them laid out, %lu again, %lu evictions, %lu shared, %lu superseded, %lu sampled again",
+                  g_race_total, g_race_native, st->quick_compiles-st->layouts, st->laid_first, st->layouts, st->evictions, st->shared_hits, st->stale_requests, relaid ));
   /* It only says something if all of this happened */
-  FD_TEST( g_race_native>10000UL && st->layouts && st->laid_first && st->evictions>100UL && st->stale_requests );
+  FD_TEST( g_race_native>10000UL && st->layouts && st->laid_first && st->evictions>100UL && st->stale_requests && relaid );
 
   /* Every page is accounted for */
   ulong pages = 0UL, bytes = 0UL, cnt = 0UL;
@@ -543,24 +545,28 @@ test_store( void ) {
 }
 
 /* Calls the program in rec cnt times for cu units each, noting the blocks
-   of the calls that are to be noted, and serves what comes of it.
-   Returns how many calls were noted. */
+   of the calls that are to be noted, and with serve, serves what comes of
+   it.  Each enters blocks blocks.  Returns how many calls were noted. */
 static ulong
-call_noted( env_t *              env,
-            fd_progcache_rec_t * rec,
-            ulong                cnt,
-            ulong                cu,
-            uint                 kind ) {
+call_blocks( env_t *              env,
+             fd_progcache_rec_t * rec,
+             ulong                cnt,
+             ulong                cu,
+             uint                 kind,
+             uint                 blocks,
+             int                  serve ) {
   static fd_vm_jitcode_run_t run[1];
   ulong rec_idx = (ulong)( rec-g_pc->rec.ele ), noted = 0UL;
   for( ulong i=0UL; i<cnt; i++ ) {
     ulong idx;
-    run->kind = kind; run->cnt = 3U; run->start[ 0 ] = 9U; run->start[ 1 ] = 4U; run->start[ 2 ] = kind;
+    run->kind = kind; run->cnt = blocks;
+    if( blocks==3U ) { run->start[ 0 ] = 9U; run->start[ 1 ] = 4U; run->start[ 2 ] = kind; }
+    else for( uint j=0U; j<blocks; j++ ) run->start[ j ] = 7U*j;
     fd_vm_jitcode_enter( env->exec );
     if( !fd_vm_jitcode_lookup( env->exec, rec, rec_idx, 7U, &idx ) ) {
       if( fd_vm_jitcode_want_noted( env->exec, idx ) ) {
         noted++;
-        fd_vm_jitcode_want_run( env->exec, rec, idx, run );
+        fd_vm_jitcode_want_run( env->exec, rec, idx, cu, run );
       }
       fd_vm_jitcode_interpreted( env->exec, rec, idx, cu );
     } else if( fd_vm_jitcode_sample( env->exec, idx ) ) {
@@ -570,9 +576,18 @@ call_noted( env_t *              env,
       fd_vm_jitcode_ran( env->exec, idx, cu );
     }
     fd_vm_jitcode_leave( env->exec );
-    serve_all( env->svc );
+    if( serve ) serve_all( env->svc );
   }
   return noted;
+}
+
+static ulong
+call_noted( env_t *              env,
+            fd_progcache_rec_t * rec,
+            ulong                cnt,
+            ulong                cu,
+            uint                 kind ) {
+  return call_blocks( env, rec, cnt, cu, kind, 3U, 1 );
 }
 
 /* A store that is full says so, and makes room at the next start by
@@ -639,6 +654,8 @@ test_layout( void ) {
   FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/store", dir ) );
   uchar id1[ 32 ] = { 1 }, id2[ 32 ] = { 2 };
   ulong const often = FD_VM_JITCODE_SAMPLE_DEFAULT, min = FD_VM_JITCODE_LAYOUT_RUNS_MIN, runs = FD_VM_JITCODE_LAYOUT_RUNS;
+  ulong const light = FD_VM_JITCODE_HEAVY_CU-1UL; /* many of these pay for a compile, but do not ask for one */
+  FD_TEST( 4UL*often*runs*light>PAY_AGAIN );
 
   /* No blocks are noted for a compiler without profiles, a policy that
      compiles once, or with sampling off */
@@ -671,7 +688,7 @@ test_layout( void ) {
   rec = rec_load( 5UL, 77UL );
   FD_TEST( call_noted( env, rec, min, PAY/min+1UL, 3U )==min && g_compile_cnt==c0+1UL );
   FD_TEST( g_order_cnt==3UL && g_order[ 0 ]==9U && g_order[ 1 ]==4U && g_order[ 2 ]==3U && st->laid_first==1UL );
-  FD_TEST( !call_noted( env, rec, 4UL*often*runs, PAY_AGAIN, 1U ) && g_compile_cnt==c0+1UL );
+  FD_TEST( !call_noted( env, rec, 4UL*often*runs, light, 1U ) && g_compile_cnt==c0+1UL );
   rec_unload( rec );
 
   /* A program that waits long: only so many calls are noted */
@@ -693,7 +710,7 @@ test_layout( void ) {
   FD_TEST( call_noted( env, rec, often*( runs-1UL ), 1UL, 6U )==runs-1UL && g_compile_cnt==c0+2UL );
   FD_TEST( call_noted( env, rec, 1UL, 1UL, 7U )==1UL && g_compile_cnt==c0+3UL );
   FD_TEST( g_order_cnt==3UL && g_order[ 2 ]==6U && st->layouts==1UL && st->laid_first==2UL ); /* the oldest sampled one is added last */
-  FD_TEST( !call_noted( env, rec, 4UL*often*runs, PAY_AGAIN, 1U ) && g_compile_cnt==c0+3UL );
+  FD_TEST( !call_noted( env, rec, 4UL*often*runs, light, 1U ) && g_compile_cnt==c0+3UL );
   FD_TEST( lookup_check( env->exec, rec, 79UL, 1UL )==FD_VM_JITCODE_TIER_QUICK );
   FD_TEST( env->svc->ctl->sampled_calls==runs && !env->svc->ctl->layout_cnt );
   rec_unload( rec );
@@ -733,7 +750,7 @@ test_layout( void ) {
     for( ulong p=77UL; p<=79UL; p+=2UL ) {
       rec = rec_load( 5UL, p );
       FD_TEST( !lookup_check( env->exec, rec, p, 1UL ) && !serve_all( env->svc ) );
-      FD_TEST( !call_noted( env, rec, 4UL*often*runs, PAY_AGAIN, 1U ) && g_compile_cnt==c1 );
+      FD_TEST( !call_noted( env, rec, 4UL*often*runs, light, 1U ) && g_compile_cnt==c1 );
       rec_unload( rec );
     }
     env_delete( env );
@@ -747,10 +764,80 @@ test_layout( void ) {
   rec = rec_load( 5UL, 77UL );
   g_order_cnt = 0UL;
   FD_TEST( !lookup_check( env->exec, rec, 77UL, PAY ) && serve_all( env->svc )==1UL );
-  FD_TEST( g_order_cnt==3UL && g_order[ 2 ]==3U && !call_noted( env, rec, 4UL*often*runs, PAY_AGAIN, 1U ) );
+  FD_TEST( g_order_cnt==3UL && g_order[ 2 ]==3U && !call_noted( env, rec, 4UL*often*runs, light, 1U ) );
   rec_unload( rec );
   env_delete( env );
   fd_vm_jitcode_store_close( store );
+  FD_TEST( !unlink( path ) && !rmdir( dir ) );
+}
+
+/* A layout made from small calls is made again when the program turns out
+   to do its work in others, once they have run enough to pay for it, and
+   no more than twice.  With a store, what the layout was made from is
+   known after a restart as well. */
+static void
+test_bimodal_layout( void ) {
+  char dir[] = "/tmp/test_vm_jitcode.XXXXXX";
+  FD_TEST( mkdtemp( dir ) );
+  char path[ 64 ];
+  FD_TEST( fd_cstr_printf_check( path, sizeof(path), NULL, "%s/store", dir ) );
+  uchar const id[ 32 ] = { 1 };
+  ulong const often = FD_VM_JITCODE_SAMPLE_DEFAULT, runs = FD_VM_JITCODE_LAYOUT_RUNS;
+  ulong const least = FD_VM_JITCODE_HEAVY_CU, big = 200000UL, gain = FD_VM_JITCODE_HEAVY_GAIN;
+
+  for( int k=0; k<2; k++ ) {
+    fd_vm_jitcode_store_t * store = k ? fd_vm_jitcode_store_open( path, id, 1UL<<24 ) : NULL;
+    FD_TEST( !k || store );
+    env_t env[1]; env_new_with( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, store, &g_profiler );
+    fd_progcache_rec_t * rec = rec_load( 0UL, 700UL );
+    ulong c0 = g_compile_cnt;
+    FD_TEST( call_blocks( env, rec, 20UL, 500UL, 1U, 4U, 0 )==20UL && serve_all( env->svc )==1UL && g_run_cnt==4U );
+    if( k ) {
+      rec_unload( rec );
+      env_delete( env );
+      fd_vm_jitcode_store_close( store );
+      FD_TEST( (store = fd_vm_jitcode_store_open( path, id, 1UL<<24 )) );
+      env_new_with( env, 1024UL, FD_VM_JITCODE_POLICY_TIERED, store, &g_profiler );
+      rec = rec_load( 0UL, 700UL );
+      FD_TEST( !lookup_check( env->exec, rec, 700UL, 1UL ) && !serve_all( env->svc ) );
+    }
+    fd_vm_jitcode_heat_t const * h = &env->svc->ctl->heat[ rec->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ];
+    FD_TEST( h->settled && h->heavy==least );
+
+    /* Not for any number of calls that are not heavy, nor for heavy ones
+       that do not pay for it */
+    FD_TEST( !call_blocks( env, rec, 1000UL, least-1UL, 1U, 500U, 1 ) && h->settled && !h->need.cu );
+    FD_TEST( !call_blocks( env, rec, 1UL, PAY_AGAIN-least-1UL, 1U, 500U, 1 ) && !call_blocks( env, rec, 1UL, least, 1U, 500U, 1 ) );
+    FD_TEST( h->settled && !h->sample && h->need.cu==PAY_AGAIN-1UL );
+
+    /* The next one does.  Sampled, compiled once, with all their blocks */
+    FD_TEST( !call_blocks( env, rec, 1UL, big, 1U, 500U, 1 ) && !h->settled && h->sample==often && h->relaid==1U );
+    FD_TEST( call_blocks( env, rec, often*( runs-1UL )+1UL, big, 1U, 500U, 1 )==runs && g_compile_cnt==c0+2UL );
+    FD_TEST( g_run_cnt==500U && g_order_cnt==8UL && g_order[ 7 ]==49U );
+    FD_TEST( h->settled && !h->sample && h->heavy==gain*big && !env->svc->ctl->layout_cnt );
+    FD_TEST( !call_blocks( env, rec, 4UL*often*runs, big, 1U, 500U, 1 ) && g_compile_cnt==c0+2UL );
+    FD_TEST( lookup_check( env->exec, rec, 700UL, 1UL )==FD_VM_JITCODE_TIER_QUICK );
+
+    /* Once more for calls as much heavier again, and then no more.  The
+       calls sampled before still count: from the store, or without one,
+       from the pool, where they are the older ones and added last. */
+    FD_TEST( call_blocks( env, rec, 1UL+often*runs, gain*big, 1U, 600U, 1 )==runs && g_compile_cnt==c0+3UL && g_run_cnt==( k ? 600U : 500U ) );
+    FD_TEST( h->settled && h->relaid==FD_VM_JITCODE_RELAYOUT_MAX && h->heavy==UINT_MAX );
+    FD_TEST( !call_blocks( env, rec, 4UL*often*runs, gain*gain*big, 1U, 700U, 1 ) && g_compile_cnt==c0+3UL );
+    FD_TEST( env->svc->code->stats.layouts==2UL );
+    rec_unload( rec );
+
+    /* A program that is sampled for its second compile settles by the
+       calls sampled */
+    rec = rec_load( 0UL, 701UL );
+    FD_TEST( call_blocks( env, rec, 1UL, PAY, 1U, 4U, 1 )==1UL && !call_blocks( env, rec, 1UL, PAY_AGAIN, 1U, 4U, 1 ) );
+    FD_TEST( call_blocks( env, rec, often*runs, 3200UL, 1U, 4U, 1 )==runs );
+    h = &env->svc->ctl->heat[ rec->native & ( FD_VM_JITCODE_ENTRY_MAX-1UL ) ];
+    FD_TEST( h->settled && !h->relaid && h->heavy==gain*3200UL );
+    rec_unload( rec );
+    env_delete( env );
+    if( k ) fd_vm_jitcode_store_close( store );
+  }
   FD_TEST( !unlink( path ) && !rmdir( dir ) );
 }
 
@@ -838,7 +925,7 @@ test_run_long( void ) {
     for( uint j=0U; j<run->cnt; j++ ) run->start[ j ] = 7U*j;
     fd_vm_jitcode_enter( env->exec );
     FD_TEST( !fd_vm_jitcode_lookup( env->exec, rec, 0UL, 7U, &idx ) && fd_vm_jitcode_want_noted( env->exec, idx ) );
-    fd_vm_jitcode_want_run( env->exec, rec, idx, run );
+    fd_vm_jitcode_want_run( env->exec, rec, idx, 1UL, run );
     fd_vm_jitcode_leave( env->exec );
   }
   g_run_cnt = 0U;
@@ -934,6 +1021,7 @@ main( int     argc,
   test_store_full();
   test_preload();
   test_layout();
+  test_bimodal_layout();
   test_prices();
   test_runs_overwritten();
   test_run_long();

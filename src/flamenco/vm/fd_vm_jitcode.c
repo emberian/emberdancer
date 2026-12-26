@@ -324,6 +324,23 @@ ran_add( fd_vm_jitcode_t const *       code,
   }
 }
 
+/* Accounts a call that the settled layout at idx knows nothing about.
+   The one that crosses the line has the program sampled again. */
+static void
+ran_heavy( fd_vm_jitcode_exec_t * exec,
+           ulong                  idx,
+           ulong                  cu ) {
+  fd_vm_jitcode_ctl_t *  ctl  = exec->ctl;
+  fd_vm_jitcode_heat_t * h    = &ctl->heat[ idx ];
+  ulong                  line = FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( exec->code->entry[ idx ].text_cnt );
+  ulong                  tot  = __atomic_add_fetch( &h->need.cu, cu, __ATOMIC_RELAXED );
+  if( FD_LIKELY( tot<line || tot-cu>=line ) ) return;
+  __atomic_store_n( &h->heavy, UINT_MAX, __ATOMIC_RELAXED );
+  __atomic_fetch_add( &h->relaid, 1U, __ATOMIC_RELAXED );
+  __atomic_store_n( &h->settled, 0U, __ATOMIC_RELAXED );
+  __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELEASE );
+}
+
 void
 fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
                    ulong                  idx,
@@ -333,6 +350,7 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
   if( FD_UNLIKELY( !__atomic_load_n( &h->ref, __ATOMIC_RELAXED ) ) ) __atomic_store_n( &h->ref, 1U, __ATOMIC_RELAXED );
   int const settled    = !!__atomic_load_n( &h->settled,    __ATOMIC_RELAXED );
   int const spec_done  = !!__atomic_load_n( &h->spec_armed, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( cu>=(ulong)__atomic_load_n( &h->heavy, __ATOMIC_RELAXED ) ) ) ran_heavy( exec, idx, cu );
   if( FD_LIKELY( ( settled && spec_done ) || ( !cu && settled ) ) ) return;
 
   fd_vm_jitcode_entry_t const * e    = &exec->code->entry[ idx ];
@@ -417,6 +435,7 @@ static void
 run_put( fd_vm_jitcode_ctl_t *  ctl,
          fd_vm_jitcode_need_t * need,
          uint                   native,
+         ulong                  cu,
          fd_vm_jitcode_run_t *  run ) {
   ulong sz = fd_ulong_align_up( offsetof(fd_vm_jitcode_run_t, start)+(ulong)run->cnt*sizeof(uint), 64UL );
   ulong pos, at;
@@ -427,6 +446,7 @@ run_put( fd_vm_jitcode_ctl_t *  ctl,
   fd_vm_jitcode_run_t * r = (fd_vm_jitcode_run_t *)( ctl->run_pool+at );
   run->pos    = pos;
   run->native = native;
+  run->cu     = (uint)fd_ulong_min( cu, UINT_MAX );
   run->prev   = __atomic_load_n( &need->run_head, __ATOMIC_RELAXED );
   memcpy( r, run, offsetof(fd_vm_jitcode_run_t, start)+(ulong)run->cnt*sizeof(uint) );
   while( !__atomic_compare_exchange_n( &need->run_head, &run->prev, pos, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) r->prev = run->prev;
@@ -436,11 +456,12 @@ void
 fd_vm_jitcode_want_run( fd_vm_jitcode_exec_t *     exec,
                         fd_progcache_rec_t const * rec,
                         ulong                      want,
+                        ulong                      cu,
                         fd_vm_jitcode_run_t *      run ) {
   fd_vm_jitcode_need_t * need   = &exec->ctl->want[ want ].need;
   uint                   native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
   if( FD_UNLIKELY( !run->cnt || __atomic_load_n( &need->native, __ATOMIC_RELAXED )!=native ) ) return;
-  run_put( exec->ctl, need, native, run );
+  run_put( exec->ctl, need, native, cu, run );
 }
 
 void
@@ -458,7 +479,7 @@ fd_vm_jitcode_sampled( fd_vm_jitcode_exec_t *     exec,
   __atomic_fetch_add( &ctl->sampled_cu,    cu,  __ATOMIC_RELAXED );
   uint native = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
   if( FD_UNLIKELY( !run->cnt || ( native & IDX_MASK )!=(uint)idx ) ) return;
-  run_put( ctl, need, native, run );
+  run_put( ctl, need, native, cu, run );
   if( FD_LIKELY( __atomic_add_fetch( &need->runs, 1U, __ATOMIC_ACQ_REL )<FD_VM_JITCODE_LAYOUT_RUNS ) ) return;
   __atomic_store_n( &h->sample, 0U, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( !need_cas( need, FD_VM_JITCODE_NEED_FREE, FD_VM_JITCODE_NEED_FILLING ) ) ) return;
@@ -804,6 +825,41 @@ dir_query( fd_vm_jitcode_t * code,
   return NULL;
 }
 
+/* What is known of a layout, in one word as it is in the store: the
+   number of calls behind it and the units of the largest of them, in
+   steps of LAID_STEP rounded up, 0 if they were not recorded. */
+#define LAID_STEP (64UL)
+
+static inline uint
+laid_pack( ulong runs,
+           ulong max_cu ) {
+  return (uint)( fd_ulong_min( runs, USHORT_MAX ) | ( fd_ulong_min( ( max_cu+LAID_STEP-1UL )/LAID_STEP, USHORT_MAX )<<16 ) );
+}
+
+static inline ulong laid_runs  ( uint laid ) { return (ulong)( laid & USHORT_MAX );     }
+static inline ulong laid_max_cu( uint laid ) { return (ulong)( laid>>16 )*LAID_STEP; }
+
+/* Whether code laid out by laid stays as it is. */
+static inline int
+is_settled( fd_vm_jitcode_ctl_t const * ctl,
+            uint                        laid ) {
+  return !ctl->learn || laid_runs( laid )>=FD_VM_JITCODE_LAYOUT_RUNS_MIN;
+}
+
+/* The program of h has code laid out by laid that stays, unless calls
+   turn up that are far heavier than those behind it. */
+static void
+heat_settle( fd_vm_jitcode_ctl_t const * ctl,
+             fd_vm_jitcode_heat_t *      h,
+             uint                        laid ) {
+  ulong max_cu = laid_max_cu( laid );
+  uint  heavy  = !ctl->learn || !max_cu || __atomic_load_n( &h->relaid, __ATOMIC_RELAXED )>=FD_VM_JITCODE_RELAYOUT_MAX ? UINT_MAX :
+                 (uint)fd_ulong_max( FD_VM_JITCODE_HEAVY_GAIN*max_cu, FD_VM_JITCODE_HEAVY_CU );
+  __atomic_store_n( &h->need.cu, 0UL,   __ATOMIC_RELAXED );
+  __atomic_store_n( &h->settled, 1U,    __ATOMIC_RELEASE );
+  __atomic_store_n( &h->heavy,   heavy, __ATOMIC_RELEASE );
+}
+
 /* Publishes code for a new program.  Returns its directory entry, or
    NULL if it is larger than the whole region.  Caller holds the lock. */
 static fd_vm_jitcode_entry_t *
@@ -812,7 +868,7 @@ dir_insert( fd_vm_jitcode_t *            code,
             fd_vm_jitcode_prog_t const * prog,
             uchar const                  key[ static 32 ],
             uint                         tier,
-            int                          settled,
+            uint                         laid,
             uchar const *                src,
             ulong                        sz ) {
   ulong page0, page_cnt;
@@ -848,8 +904,9 @@ dir_insert( fd_vm_jitcode_t *            code,
   }
   memset( &ctl->heat[ idx ], 0, sizeof(fd_vm_jitcode_heat_t) );
   ctl->heat[ idx ].ref           = 1U;
-  ctl->heat[ idx ].settled       = (uint)settled;
+  ctl->heat[ idx ].heavy         = UINT_MAX;
   ctl->heat[ idx ].need.run_head = ULONG_MAX;
+  if( is_settled( ctl, laid ) ) heat_settle( ctl, &ctl->heat[ idx ], laid );
   memcpy( e->key, key, 32UL );
   e->text_cnt     = (uint)( prog->text_sz/8UL );
   e->text_off     = (uint)prog->text_off;
@@ -892,13 +949,6 @@ policy_tier( fd_vm_jitcode_t const * code ) {
   return code->policy==FD_VM_JITCODE_POLICY_FULL ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
 }
 
-/* Whether code laid out by laid calls stays as it is. */
-static inline int
-is_settled( fd_vm_jitcode_ctl_t const * ctl,
-            uint                        laid ) {
-  return !ctl->learn || laid>=FD_VM_JITCODE_LAYOUT_RUNS_MIN;
-}
-
 /* Copies the run at pos of the pool to svc->run.  Returns 0 if it was
    overwritten. */
 static int
@@ -920,24 +970,26 @@ run_get( fd_vm_jitcode_svc_t * svc,
 
 /* What is known about the blocks of the program with this key: what the
    store has and the calls noted for need, whose native word was native.
-   NULL if nothing is.  *out_runs is the number of calls behind it. */
+   NULL if nothing is.  *out_laid tells of the calls behind it. */
 static void *
 profile_make( fd_vm_jitcode_svc_t *        svc,
               fd_vm_jitcode_prog_t const * prog,
               uchar const                  key[ static 32 ],
               fd_vm_jitcode_need_t const * need,
               uint                         native,
-              uint *                       out_runs ) {
-  *out_runs = 0U;
+              uint *                       out_laid ) {
+  *out_laid = 0U;
   if( !svc->run ) return NULL;
   fd_vm_jitcode_compiler_t const * c = svc->compiler;
   void *        profile = NULL;
   uchar const * src;
   ulong         sz;
   uint          laid;
+  ulong         max_cu = 0UL;
   if( store_get( svc, key, FD_VM_JITCODE_PROFILE, &src, &sz, &laid ) ) {
     /* A record's code starts 104 bytes into an aligned buffer */
     profile = c->profile_read( (uint const *)fd_type_pun_const( src ), sz/sizeof(uint) );
+    if( FD_LIKELY( profile ) ) max_cu = laid_max_cu( laid );
   }
   if( !profile ) profile = c->profile_new();
   if( FD_UNLIKELY( !profile ) ) return NULL;
@@ -954,12 +1006,16 @@ profile_make( fd_vm_jitcode_svc_t *        svc,
     }
     if( FD_UNLIKELY( svc->run->native!=native ) ) break; /* left by a program that had this place before */
     if( FD_UNLIKELY( c->profile_add_run( profile, svc->run->kind, svc->run->start, svc->run->cnt ) ) ) break;
+    max_cu = fd_ulong_max( max_cu, (ulong)svc->run->cu );
     /* Older ones only: a chain read while it changes must not go round */
     if( FD_UNLIKELY( svc->run->prev!=ULONG_MAX && svc->run->prev>=pos ) ) break;
     pos = svc->run->prev;
   }
-  *out_runs = c->profile_runs( profile );
-  if( FD_LIKELY( *out_runs ) ) return profile;
+  ulong runs = (ulong)c->profile_runs( profile );
+  if( FD_LIKELY( runs ) ) {
+    *out_laid = laid_pack( runs, max_cu );
+    return profile;
+  }
   c->profile_free( profile );
   return NULL;
 }
@@ -991,12 +1047,13 @@ static void
 profile_put( fd_vm_jitcode_svc_t *        svc,
              fd_vm_jitcode_prog_t const * prog,
              uchar const                  key[ static 32 ],
-             void const *                 profile ) {
+             void const *                 profile,
+             uint                         laid ) {
   ulong  cnt  = svc->compiler->profile_write( profile, NULL, 0UL );
   uint * blob = malloc( cnt*sizeof(uint) );
   if( FD_UNLIKELY( !blob ) ) return;
   svc->compiler->profile_write( profile, blob, cnt );
-  store_put( svc, prog, key, FD_VM_JITCODE_PROFILE, blob, cnt*sizeof(uint), 0U );
+  store_put( svc, prog, key, FD_VM_JITCODE_PROFILE, blob, cnt*sizeof(uint), laid );
   free( blob );
 }
 
@@ -1019,7 +1076,7 @@ compile( fd_vm_jitcode_svc_t *        svc,
     __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );
     if( svc->store ) {
       store_put( svc, prog, key, tier, *out_code, *out_sz, *out_laid );
-      if( profile ) profile_put( svc, prog, key, profile );
+      if( profile ) profile_put( svc, prog, key, profile, *out_laid );
     }
   }
   if( profile ) svc->compiler->profile_free( profile );
@@ -1083,7 +1140,7 @@ publish( fd_vm_jitcode_svc_t *        svc,
     answer_shared( svc, need, e );
     return;
   }
-  e = dir_insert( code, svc->ctl, prog, key, policy_tier( code ), is_settled( svc->ctl, laid ), src, sz );
+  e = dir_insert( code, svc->ctl, prog, key, policy_tier( code ), laid, src, sz );
   uint native = e ? native_ready( (ulong)( e-code->entry ), e->gen ) : FD_VM_JITCODE_NATIVE_REJECTED;
   fd_rwlock_unwrite( &code->lock );
   answer( svc, need, native );
@@ -1142,8 +1199,7 @@ serve_first( fd_vm_jitcode_svc_t *  svc,
   want_free( svc->ctl, need );
 }
 
-/* Compiles the program at idx a second time, laid out by its sampled
-   calls. */
+/* Compiles the program at idx again, laid out by its sampled calls. */
 static void
 serve_layout( fd_vm_jitcode_svc_t * svc,
               ulong                 idx ) {
@@ -1187,7 +1243,13 @@ serve_layout( fd_vm_jitcode_svc_t * svc,
         code->stats.layouts++;
         dir_replace( code, svc->ctl, e, src, sz );
       }
-      __atomic_store_n( &h->settled, 1U, __ATOMIC_RELEASE );
+      /* Ready for heavy calls to have it sampled again.  The calls behind
+         this layout come back with the stored profile then.  Without a
+         store they are left here, for as long as the pool has them. */
+      if( svc->store ) __atomic_store_n( &h->need.run_head, ULONG_MAX, __ATOMIC_RELEASE );
+      __atomic_store_n( &h->need.runs,  0U,                      __ATOMIC_RELEASE );
+      __atomic_store_n( &h->need.state, FD_VM_JITCODE_NEED_FREE, __ATOMIC_RELEASE );
+      heat_settle( svc->ctl, h, handle ? laid : 0U );
     }
   }
   fd_rwlock_unwrite( &code->lock );
@@ -1408,7 +1470,7 @@ struct store_rec {
   uint  entry_pc;
   uint  sbpf_version;
   uint  syscall_set;
-  uint  laid;     /* calls behind the layout of the code */
+  uint  laid;     /* the calls behind the layout: see laid_pack */
   uchar hash[ 32 ]; /* SHA-256 of the 72 bytes above, then the code */
 };
 
@@ -1749,14 +1811,14 @@ fd_vm_jitcode_svc_preload( fd_vm_jitcode_svc_t * svc ) {
     if( code->page_used+page_cnt<=code->page_cnt-code->page_cnt/4UL && code->stats.entry_cnt<FD_VM_JITCODE_ENTRY_MAX/2UL ) {
       fd_vm_jitcode_entry_t * e = dir_query( code, i->key );
       if( !e ) {
-        e = dir_insert( code, svc->ctl, prog, i->key, i->tier, is_settled( svc->ctl, i->laid ), src, sz );
+        e = dir_insert( code, svc->ctl, prog, i->key, i->tier, i->laid, src, sz );
         if( FD_LIKELY( e ) ) {
           svc->ctl->heat[ e-code->entry ].ref = 0U; /* not used yet: evict it before what is */
           cnt++;
         }
       } else if( !svc->ctl->heat[ e-code->entry ].settled && is_settled( svc->ctl, i->laid ) ) { /* from another tile's store */
         dir_replace( code, svc->ctl, e, src, sz );
-        svc->ctl->heat[ e-code->entry ].settled = 1U;
+        heat_settle( svc->ctl, &svc->ctl->heat[ e-code->entry ], i->laid );
         cnt++;
       }
     }
