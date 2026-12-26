@@ -337,6 +337,107 @@ test_zero_copy_stage_batch_and_cow( void ) {
   FD_LOG_NOTICE(( "pass: test_zero_copy_stage_batch_and_cow" ));
 }
 
+/* Two WaveState hits around one account too large for WaveState. */
+static void
+test_mixed_hazards( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * writer = e.joins[ 0 ];
+  fd_accdb_t * reader = e.joins[ 1 ];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( writer, e.root );
+  fd_pubkey_t keys[ 3 ];
+  uchar const * pk[ 3 ];
+  uchar owner[ 32 ], data[ FD_WAVESTATE_STORE_MAX+1UL ];
+  make_key( owner, 250UL );
+  fill_pattern( data, sizeof(data), 42UL );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    make_key( keys[ i ].uc, 251UL+i );
+    pk[ i ] = keys[ i ].uc;
+    write_acct_ab( writer, parent, pk[ i ], 100UL+i, owner, data, i==1UL ? sizeof(data) : 128UL, 0 );
+  }
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( writer, parent );
+  fd_wavestate_follow( writer, child, parent );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    uint r = fd_wavestate_make( e.ws, pk[ i ], fd_wavestate_metrics( writer ) );
+    FD_TEST( fd_wavestate_fill( writer, r ) );
+  }
+
+  fd_acc_t         acc[ 3 ], staged[ 3 ];
+  fd_accdb_found_t found[ 3 ];
+  int              wr[ 3 ] = { 0 };
+  uint const *     hz = e.shmem->cache_hazard[ 1 ].cidx;
+  for( int stage=0; stage<=1; stage++ ) {
+    /* A speculative bracket already holds both zero-copy pointers.
+       The acquire must preserve that prefix and append just one hold. */
+    if( stage ) {
+      FD_TEST( fd_wavestate_stage_batch( reader, child, 3UL, keys, NULL, NULL, NULL, staged, NULL, 0UL )==5UL );
+      FD_TEST( e.shmem->cache_hazard[ 1 ].cnt==2UL );
+    }
+    fd_accdb_find( reader, child, 3UL, pk, found );
+    fd_accdb_acquire_ab( reader, child, 3UL, pk, wr, found, acc, 0UL, NULL, NULL, NULL );
+    FD_TEST( acc[ 0 ]._rec!=FD_WAVESTATE_REC_NULL && acc[ 2 ]._rec!=FD_WAVESTATE_REC_NULL );
+    FD_TEST( acc[ 1 ]._rec==FD_WAVESTATE_REC_NULL && acc[ 1 ].data_len==sizeof(data) );
+    FD_TEST( !memcmp( acc[ 1 ].data, data, sizeof(data) ) );
+    ulong base = stage ? 2UL : 0UL;
+    FD_TEST( e.shmem->cache_hazard[ 1 ].cnt==base+1UL && hz[ base ]==acc[ 1 ]._cidx );
+    if( stage ) FD_TEST( hz[ 0 ]==staged[ 0 ]._cidx && hz[ 1 ]==staged[ 2 ]._cidx );
+    fd_accdb_release_ab( reader, 3UL, acc, 0UL, NULL );
+    FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
+  }
+
+  /* Invalidate one parent lookup before acquire.  Its fallback must
+     hold the parent's original line, alongside the other two holds. */
+  fd_accdb_find( reader, parent, 3UL, pk, found );
+  FD_TEST( found[ 0 ]._rec!=FD_WAVESTATE_REC_NULL );
+  write_acct_ab( writer, child, pk[ 0 ], 999UL, owner, data+1UL, 128UL, 0 );
+  fd_accdb_acquire_ab( reader, parent, 3UL, pk, wr, found, acc, 0UL, NULL, NULL, NULL );
+  FD_TEST( acc[ 0 ]._rec==FD_WAVESTATE_REC_NULL && acc[ 2 ]._rec!=FD_WAVESTATE_REC_NULL );
+  FD_TEST( e.shmem->cache_hazard[ 1 ].cnt==3UL );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    FD_TEST( acc[ i ].lamports==100UL+i && acc[ i ].data_len==( i==1UL ? sizeof(data) : 128UL ) );
+    FD_TEST( !memcmp( acc[ i ].data, data, acc[ i ].data_len ) );
+    FD_TEST( hz[ 0 ]==acc[ i ]._cidx || hz[ 1 ]==acc[ i ]._cidx || hz[ 2 ]==acc[ i ]._cidx );
+  }
+  fd_accdb_release_ab( reader, 3UL, acc, 0UL, NULL );
+  FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
+  fd_wavestate_settle( writer, child );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_mixed_hazards" ));
+}
+
+/* Exhaust a real class pin budget.  The next write has to give its
+   private line back and commit the payload through the database. */
+static void
+test_pin_limit( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, f, e.root );
+
+  uchar key[ 32 ], owner[ 32 ], data[ FD_WAVESTATE_STORE_MAX ];
+  make_key( owner, 260UL );
+  fill_pattern( data, sizeof(data), 17UL );
+  ulong c   = fd_accdb_cache_class( sizeof(data) );
+  ulong max = e.shmem->cache_class_max[ c ]/2UL;
+  FD_TEST( max && max<e.ws->rec_max );
+  for( ulong i=0UL; i<=max; i++ ) {
+    make_key( key, 3000UL+i );
+    FD_STORE( ulong, data, i );
+    write_acct_ab( db, f, key, 1UL+i, owner, data, sizeof(data), 0 );
+  }
+  FD_TEST( e.ws->pin[ c ].val==max && fd_wavestate_metrics( db )->commit_db==1UL );
+  uint r = fd_wavestate_find( e.ws, key );
+  FD_TEST( r!=FD_WAVESTATE_REC_NULL && fd_wavestate_rec( e.ws, r )->line==FD_WAVESTATE_REC_NOLINE );
+  fd_acc_t ro = fd_accdb_read_one( db, f, key );
+  FD_TEST( ro.lamports==1UL+max && ro.data_len==sizeof(data) );
+  FD_TEST( !memcmp( ro.owner, owner, 32UL ) && !memcmp( ro.data, data, sizeof(data) ) );
+  fd_accdb_unread_one( db, &ro );
+  fd_wavestate_settle( db, f );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_pin_limit" ));
+}
+
 static void
 test_block_delta_dirty_list( void ) {
   env_t e;
@@ -472,14 +573,24 @@ typedef struct {
   env_t *            e;
   fd_accdb_fork_id_t f1;
   fd_pubkey_t        keys[ 16 ];
-  volatile int       stop;
+  pthread_barrier_t  ready;
+  int                stop;
+  ulong              staged;
+  ulong              named;
 } stress_t;
+
+static void
+stress_ready( stress_t * s ) {
+  int rc = pthread_barrier_wait( &s->ready );
+  FD_TEST( !rc || rc==PTHREAD_BARRIER_SERIAL_THREAD );
+}
 
 static void *
 stress_filler( void * arg ) {
   stress_t *   s  = (stress_t *)arg;
   fd_accdb_t * db = s->e->joins[ 1 ];
-  while( !FD_VOLATILE_CONST( s->stop ) ) {
+  stress_ready( s );
+  while( !__atomic_load_n( &s->stop, __ATOMIC_ACQUIRE ) ) {
     if( !fd_wavestate_work( db ) ) FD_SPIN_PAUSE();
   }
   return NULL;
@@ -492,7 +603,9 @@ stress_reader( void * arg ) {
   uchar own_buf[ 16 ][ 256 ];
   uchar tmp[ 256 ];
   uchar got_owner[ 32 ];
-  while( !FD_VOLATILE_CONST( s->stop ) ) {
+  ulong staged = 0UL, named = 0UL;
+  stress_ready( s );
+  while( !__atomic_load_n( &s->stop, __ATOMIC_ACQUIRE ) ) {
     ulong    names[ 16 ];
     uchar    own  [ 16 ];
     fd_acc_t accs [ 16 ];
@@ -504,6 +617,7 @@ stress_reader( void * arg ) {
         uchar expected = (uchar)( accs[ i ].lamports & 0xFFUL );
         FD_TEST( accs[ i ].data_len==128UL );
         for( ulong b=0UL; b<128UL; b++ ) FD_TEST( accs[ i ].data[ b ]==expected );
+        staged++;
       }
     }
     fd_wavestate_unstage( db );
@@ -515,8 +629,11 @@ stress_reader( void * arg ) {
         uchar expected = (uchar)( lamp & 0xFFUL );
         FD_TEST( dlen==128UL );
         for( ulong b=0UL; b<128UL; b++ ) FD_TEST( tmp[ b ]==expected );
+        named++;
       }
     }
+    __atomic_store_n( &s->staged, staged, __ATOMIC_RELEASE );
+    __atomic_store_n( &s->named,  named,  __ATOMIC_RELEASE );
   }
   return NULL;
 }
@@ -527,7 +644,8 @@ stress_flusher( void * arg ) {
   fd_accdb_t * db = s->e->joins[ 3 ];
   fd_acct_addr_t addrs[ 16 ];
   for( ulong i=0UL; i<16UL; i++ ) fd_memcpy( addrs[ i ].b, s->keys[ i ].uc, 32UL );
-  while( !FD_VOLATILE_CONST( s->stop ) ) {
+  stress_ready( s );
+  while( !__atomic_load_n( &s->stop, __ATOMIC_ACQUIRE ) ) {
     fd_wavestate_store( db, s->f1, addrs, 16UL );
   }
   return NULL;
@@ -552,22 +670,36 @@ test_concurrent_stress( void ) {
     fd_wavestate_make( e.ws, s.keys[ i ].uc, fd_wavestate_metrics( db0 ) );
   }
 
+  FD_TEST( !pthread_barrier_init( &s.ready, NULL, 4U ) );
   pthread_t t_fill, t_read, t_flush;
   FD_TEST( pthread_create( &t_fill,  NULL, stress_filler,  &s )==0 );
   FD_TEST( pthread_create( &t_read,  NULL, stress_reader,  &s )==0 );
   FD_TEST( pthread_create( &t_flush, NULL, stress_flusher, &s )==0 );
+  stress_ready( &s );
 
   uchar buf[ 128 ];
   for( ulong iter=1UL; iter<=1000UL; iter++ ) {
     ulong i = iter & 15UL;
     memset( buf, (int)( iter & 0xFFUL ), sizeof(buf) );
     write_acct_ab( db0, s.f1, s.keys[ i ].uc, iter, owner, buf, sizeof(buf), 0 );
+
+    /* Require both read paths to have checked populated accounts
+       while the writer still has half the updates to make. */
+    if( iter==500UL ) {
+      long deadline = fd_log_wallclock()+5000000000L;
+      while( !__atomic_load_n( &s.staged, __ATOMIC_ACQUIRE ) || !__atomic_load_n( &s.named, __ATOMIC_ACQUIRE ) ) {
+        FD_TEST( fd_log_wallclock()<deadline );
+        FD_YIELD();
+      }
+    }
   }
 
-  FD_VOLATILE( s.stop ) = 1;
+  __atomic_store_n( &s.stop, 1, __ATOMIC_RELEASE );
   FD_TEST( pthread_join( t_fill,  NULL )==0 );
   FD_TEST( pthread_join( t_read,  NULL )==0 );
   FD_TEST( pthread_join( t_flush, NULL )==0 );
+  FD_TEST( !pthread_barrier_destroy( &s.ready ) );
+  FD_TEST( s.staged && s.named );
 
   fd_wavestate_settle( db0, s.f1 );
 
@@ -584,7 +716,7 @@ test_concurrent_stress( void ) {
   }
 
   env_fini( &e );
-  FD_LOG_NOTICE(( "pass: test_concurrent_stress" ));
+  FD_LOG_NOTICE(( "pass: test_concurrent_stress (%lu staged, %lu named)", s.staged, s.named ));
 }
 
 static void
@@ -1621,6 +1753,8 @@ main( int argc, char ** argv ) {
   test_index_and_blocks();
   test_zero_flush_names_and_read_named();
   test_zero_copy_stage_batch_and_cow();
+  test_mixed_hazards();
+  test_pin_limit();
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();

@@ -590,8 +590,9 @@ struct fd_accdb_shmem_private {
   fd_accdb_ring_t cache_ring[ FD_ACCDB_MAX_JOINERS ][ FD_ACCDB_CACHE_CLASS_CNT ];
 
   /* Per-join hazard lists: the cidx of every line join j holds for its
-     current acquire bracket, one entry per acquired account (account i
-     of an acquire is entry i, programdata last).
+     current acquire bracket (staged WaveState holds, parent-fork holds,
+     and database holds packed densely in [0,cnt), with no 1-to-1
+     correspondence to acquire request index i).
      FD_ACCDB_ACC_CIDX_INVAL marks none.  Entries [0,cnt), emptied when
      the bracket closes; 16 entries of padding past the end, so a scan
      can read whole vectors. */

@@ -114,6 +114,24 @@ fd_accdb_acc_own_range( fd_acc_t * acc,
   for( ulong c=off>>shift; c<=( off+sz-1UL )>>shift; c++ ) acc->_dirty[ c>>6 ] |= 1UL<<( c&63UL );
 }
 
+/* Find the first chunk with the requested dirty bit in [c,cnt).
+   Ignore padding bits in the last word. */
+
+static inline ulong
+fd_accdb_acc_dirty_find( fd_acc_t const * acc,
+                         ulong            c,
+                         ulong            cnt,
+                         int              want ) {
+  while( c<cnt ) {
+    ulong base = c & ~63UL;
+    ulong word = want ? acc->_dirty[ c>>6 ] : ~acc->_dirty[ c>>6 ];
+    word &= ~0UL << ( c&63UL );
+    if( word ) return fd_ulong_min( cnt, base+(ulong)fd_ulong_find_lsb( word ) );
+    c = base+64UL;
+  }
+  return cnt;
+}
+
 /* fd_accdb_acc_dirty_next finds the next run of data that may differ
    from prior_data in an account with _dirty_shift not 0, at or after
    *hi.  Sets [*lo,*hi) to it and returns 1, or returns 0 if there is
@@ -127,15 +145,10 @@ fd_accdb_acc_dirty_next( fd_acc_t const * acc,
   uint  shift = acc->_dirty_shift;
   ulong mask  = ( 1UL<<shift )-1UL;
   ulong cnt   = ( acc->prior_data_len+mask )>>shift;
-  ulong c     = ( *hi+mask )>>shift;
-  while( c<cnt ) {
-    ulong w = acc->_dirty[ c>>6 ]>>( c&63UL );
-    if( w ) { c += (ulong)fd_ulong_find_lsb( w ); break; }
-    c = ( c|63UL )+1UL;
-  }
-  if( c>=cnt ) return 0;
+  ulong c     = fd_accdb_acc_dirty_find( acc, ( *hi+mask )>>shift, cnt, 1 );
+  if( c==cnt ) return 0;
   *lo = c<<shift;
-  while( c<cnt && ( ( acc->_dirty[ c>>6 ]>>( c&63UL ) )&1UL ) ) c++;
+  c = fd_accdb_acc_dirty_find( acc, c, cnt, 0 );
   *hi = fd_ulong_min( c<<shift, acc->prior_data_len );
   return 1;
 }

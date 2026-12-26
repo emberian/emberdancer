@@ -64,6 +64,11 @@ test_setup_ex( int * out_fd,
                           max_account_writes_per_slot, partition_cnt,
                           partition_sz, cache_fp, acquire_acct_max, test_bundle_enabled, 42UL, joiner_cnt, max_incremental_accounts ) );
   FD_TEST( shmem );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    uchar * region = (uchar *)shmem + shmem->cache_region_off[ c ];
+    FD_TEST( fd_ulong_is_aligned( (ulong)region, 64UL ) );
+    FD_TEST( fd_ulong_is_aligned( fd_accdb_cache_slot_sz[ c ], 64UL ) );
+  }
   test_shmem_mem = shmem_mem;
 
   ulong accdb_fp = fd_accdb_footprint( max_live_slots, 1 );
@@ -3152,7 +3157,7 @@ test_large_stash( void ) {
   fd_accdb_acquire( b, root, 40UL, pkp, wr, accs );
   fd_accdb_release( b, 40UL, accs );
   ulong shared = sh->cache_retired[ c ].put-sh->cache_retired[ c ].got;
-  FD_TEST( shared>=20UL && shared<40UL );
+  FD_TEST( shared==37UL ); /* 48..55 slots, two joins: three kept per join */
 
   ulong const sz  = (1UL<<20)+4096UL;
   uchar *     big = aligned_alloc( 64UL, sz );
@@ -3727,7 +3732,8 @@ resident_cache_fp( ulong acct_max ) {
 static void
 test_resident_staging( void ) {
   int fd;
-  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  /* As in test_large_stash, 48 staging slots let each join keep three. */
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 11UL<<20UL, 560UL<<20, 16UL, 2UL, 0UL );
   fd_accdb_t * b = test_join_writer( fd );
   fd_accdb_fork_id_t root = fd_accdb_attach_child( a, SENTINEL );
   fd_accdb_fork_id_t f    = fd_accdb_attach_child( a, root );
@@ -4108,6 +4114,57 @@ test_lazy_acquire( void ) {
 # undef N
 }
 
+/* Compare one iterator call with a bit-at-a-time scan.  The cursor
+   and results are byte offsets, even for a partial final chunk. */
+
+static void
+check_dirty_next( fd_acc_t const * acc,
+                  ulong            cursor ) {
+  ulong chunk = 1UL<<acc->_dirty_shift;
+  ulong cnt   = ( acc->prior_data_len+chunk-1UL )/chunk;
+  ulong bit   = ( cursor+chunk-1UL )/chunk;
+  while( bit<cnt && !( ( acc->_dirty[ bit>>6 ]>>( bit&63UL ) )&1UL ) ) bit++;
+  ulong lo = ULONG_MAX, hi = cursor;
+  int found = fd_accdb_acc_dirty_next( acc, &lo, &hi );
+  FD_TEST( found==( bit<cnt ) );
+  if( !found ) return;
+  FD_TEST( lo==bit*chunk );
+  while( bit<cnt && ( ( acc->_dirty[ bit>>6 ]>>( bit&63UL ) )&1UL ) ) bit++;
+  FD_TEST( hi==fd_ulong_min( bit*chunk, acc->prior_data_len ) );
+}
+
+static void
+test_dirty_next( void ) {
+  fd_acc_t acc[ 1 ] = {{ ._dirty_shift = 12U }};
+  ulong const chunk = 1UL<<acc->_dirty_shift;
+  ulong const bits  = 8UL*sizeof(acc->_dirty);
+  ulong const pattern[] = { 0UL, ~0UL, 0x5555555555555555UL, 0xAAAAAAAAAAAAAAAAUL };
+  for( ulong p=0UL; p<4UL; p++ ) {
+    for( ulong w=0UL; w<bits/64UL; w++ ) acc->_dirty[ w ] = pattern[ p ];
+    for( ulong n=0UL; n<=bits; n++ ) {
+      acc->prior_data_len = n*chunk;
+      for( ulong bit=0UL; bit<=bits; bit++ ) check_dirty_next( acc, bit*chunk );
+      if( n ) {
+        acc->prior_data_len--;
+        for( ulong bit=0UL; bit<=n; bit++ ) check_dirty_next( acc, bit*chunk+1UL );
+      }
+    }
+    check_dirty_next( acc, 32895UL*chunk );
+    check_dirty_next( acc, 32896UL*chunk );
+  }
+
+  /* One dirty island or one clean hole at every possible position. */
+  acc->prior_data_len = bits*chunk-1UL;
+  for( ulong p=0UL; p<2UL; p++ ) {
+    for( ulong w=0UL; w<bits/64UL; w++ ) acc->_dirty[ w ] = pattern[ p ];
+    for( ulong i=0UL; i<bits; i++ ) {
+      acc->_dirty[ i>>6 ] ^= 1UL<<( i&63UL );
+      for( ulong bit=0UL; bit<=bits; bit++ ) check_dirty_next( acc, bit*chunk );
+      acc->_dirty[ i>>6 ] ^= 1UL<<( i&63UL );
+    }
+  }
+}
+
 /* What a transaction that writes the cursor and a record of a large
    ring costs: the chunks they are in, whether it commits or fails.  If
    it fails, neither the account nor what the next writer finds has
@@ -4261,6 +4318,19 @@ test_tracked_acquire( void ) {
       fd_accdb_unread_one( j[ 1 ], &ro );
     }
     if( !( r&63UL ) ) drain_background( j[ 0 ] );
+  }
+  /* The last update to a key may have no later writer to check it. */
+  for( ulong t=0UL; t<2UL; t++ ) {
+    for( ulong i=0UL; i<N; i++ ) {
+      fd_acc_t ro = fd_accdb_read_one( j[ t ], f, keys[ i ] );
+      FD_TEST( ro.lamports==1UL && ro.data_len==now_sz[ i ] && !memcmp( ro.data, now[ i ], now_sz[ i ] ) );
+      fd_accdb_unread_one( j[ t ], &ro );
+
+      ro = fd_accdb_read_one( j[ t ], parent, keys[ i ] );
+      FD_TEST( ro.lamports==!!old_sz[ i ] && ro.data_len==old_sz[ i ] );
+      FD_TEST( !old_sz[ i ] || !memcmp( ro.data, old[ i ], old_sz[ i ] ) );
+      fd_accdb_unread_one( j[ t ], &ro );
+    }
   }
   FD_TEST( tracked>1000UL && undone>500UL );
   FD_LOG_NOTICE(( "%lu transactions wrote parts of an account, %lu did not commit", tracked, undone ));
@@ -4427,6 +4497,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_lazy_acquire... ok" ));
 
   test_find();
+  FD_LOG_NOTICE(( "test_dirty_next ..." ));
+  test_dirty_next();
   FD_LOG_NOTICE(( "test_tracked_copies ..." ));
   test_tracked_copies(  516UL<<10 );
   test_tracked_copies( 1622064UL  );

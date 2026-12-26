@@ -92,11 +92,9 @@ typedef struct fd_accdb_fork fd_accdb_fork_t;
    for at most that one write. */
 #define RECLAIM_LARGE_SZ (128UL<<10)
 
-/* STASH_LARGE: most free lines of such a class that a join keeps to
-   itself.  A class has a few hundred of them, and every writable account
-   takes one of the largest as staging: joins that kept as many as their
-   largest transaction once needed would hold most of the class, and live
-   accounts would be evicted beside hundreds of free lines. */
+/* Keep at most an eighth of a large class in private stashes across
+   all joins, subject to a minimum of one line per join.  Every writer
+   needs a staging line from the largest class. */
 #define STASH_LARGE (16UL)
 
 /* HUNGRY_LARGE: lines of such a class that pre-eviction frees for a join
@@ -224,6 +222,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   fd_accdb_ring_t * ring     [ FD_ACCDB_CACHE_CLASS_CNT ];
   uint              stash    [ FD_ACCDB_CACHE_CLASS_CNT ][ STASH_MAX ];
   ulong             stash_cnt[ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong             stash_max[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   resident_t resident[ RESIDENT_MAX ];
   ulong      resident_next;       /* entry to replace next */
@@ -467,6 +466,8 @@ fd_accdb_new( void *              ljoin,
     accdb->res_held [ c ] = 0UL;
     accdb->ring     [ c ] = &shmem->cache_ring[ epoch_idx ][ c ];
     accdb->stash_cnt[ c ] = 0UL;
+    accdb->stash_max[ c ] = fd_accdb_cache_slot_sz[ c ]<RECLAIM_LARGE_SZ ? STASH_MAX :
+                            fd_ulong_min( STASH_LARGE, fd_ulong_max( 1UL, shmem->cache_class_max[ c ]/( 8UL*shmem->joiner_cnt_max ) ) );
   }
 
   for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
@@ -1712,9 +1713,8 @@ line_reclaim( fd_accdb_t * accdb,
 static inline void
 line_free( fd_accdb_t * accdb,
            uint         cidx ) {
-  ulong c    = FD_ACCDB_ACC_CIDX_CLASS( cidx );
-  ulong keep = fd_accdb_cache_slot_sz[ c ]<RECLAIM_LARGE_SZ ? STASH_MAX : STASH_LARGE;
-  if( FD_UNLIKELY( accdb->stash_cnt[ c ]>=keep ) ) { retired_put( accdb, cidx ); return; }  /* for everyone */
+  ulong c = FD_ACCDB_ACC_CIDX_CLASS( cidx );
+  if( FD_UNLIKELY( accdb->stash_cnt[ c ]>=accdb->stash_max[ c ] ) ) { retired_put( accdb, cidx ); return; }  /* for everyone */
   FD_COMPILER_MFENCE();  /* our use of the line before it is free */
   FD_VOLATILE( line_at( accdb, cidx )->state ) = FD_ACCDB_LINE_FREE;
   accdb->stash[ c ][ accdb->stash_cnt[ c ]++ ] = cidx;
@@ -3627,7 +3627,7 @@ acquire_inner( fd_accdb_t *             accdb,
 
   uint         rec     [ ACQUIRE_MAX ];
   ulong        rec_ver [ ACQUIRE_MAX ];
-  uint         rec_line[ ACQUIRE_MAX ];
+  uint         hz_slot [ ACQUIRE_MAX ]; /* fixed across all hold/verify rounds */
   int          writable[ ACQUIRE_MAX ];  /* only for accounts falling back to db */
   ulong        stage_cnt = 0UL;
   ulong        db_cnt    = 0UL;
@@ -3637,8 +3637,7 @@ acquire_inner( fd_accdb_t *             accdb,
   uint         map_idx [ ACQUIRE_MAX ];
   uint         known   [ ACQUIRE_MAX ];
   uint *       hz        = accdb->shmem->cache_hazard[ accdb->join_idx ].cidx;
-  ulong        ws_hz_cnt = 0UL;
-  ulong        ws_hz_base = accdb->hazard_cnt;
+  ulong        hz_cnt    = accdb->hazard_cnt;
 
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
     fd_accdb_found_t f[1];
@@ -3657,7 +3656,7 @@ acquire_inner( fd_accdb_t *             accdb,
       map_idx[ i ] = UINT_MAX;
       known  [ i ] = hit ? 0U : FD_WAVESTATE_REC_NULL;
     }
-    rec_line[ i ] = FD_WAVESTATE_REC_NOLINE;
+    if( mode==2 ) hz_slot[ i ] = UINT_MAX;
     writable[ i ] = want_writable[ i ];
     if( FD_LIKELY( rec[ i ]!=FD_WAVESTATE_REC_NULL ) ) {
       fd_wavestate_rec_t const * r = fd_wavestate_rec( accdb->ws, rec[ i ] );
@@ -3668,10 +3667,10 @@ acquire_inner( fd_accdb_t *             accdb,
       } else {
         if( mode==2 ) {
           uint ln = r->line;
-          rec_line[ i ] = ln;
           if( ln!=FD_WAVESTATE_REC_NOLINE ) {
-            FD_TEST( ws_hz_base+ws_hz_cnt<FD_ACCDB_HAZARD_MAX );
-            hz[ ws_hz_base+ws_hz_cnt++ ] = ln;
+            FD_TEST( hz_cnt<FD_ACCDB_HAZARD_MAX );
+            hz_slot[ i ] = (uint)hz_cnt;
+            hz[ hz_cnt++ ] = ln;
           }
         }
         stage_cnt    += (ulong)!!writable[ i ];
@@ -3684,8 +3683,8 @@ acquire_inner( fd_accdb_t *             accdb,
   /* Parent-fork WaveState records: publish hazard entries, fence once,
      and re-verify rec->ver so concurrent cur.fork writes cannot unpin
      and evict a line under us.  Any record that moved falls back to db. */
-  if( FD_UNLIKELY( mode==2 && ws_hz_cnt ) ) {
-    accdb->hazard_cnt = ws_hz_base + ws_hz_cnt;
+  if( FD_UNLIKELY( mode==2 && hz_cnt>accdb->hazard_cnt ) ) {
+    accdb->hazard_cnt = hz_cnt;
     FD_COMPILER_MFENCE();
     FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = accdb->hazard_cnt;
     FD_HW_MFENCE();
@@ -3694,6 +3693,8 @@ acquire_inner( fd_accdb_t *             accdb,
       if( rec[ i ]==FD_WAVESTATE_REC_NULL ) continue;
       fd_wavestate_rec_t const * r = fd_wavestate_rec( accdb->ws, rec[ i ] );
       if( FD_UNLIKELY( !cur_same || FD_VOLATILE_CONST( r->ver )!=rec_ver[ i ] ) ) {
+        /* Reuse this slot for the fallback, starting without a hold. */
+        if( hz_slot[ i ]!=UINT_MAX ) FD_VOLATILE( hz[ hz_slot[ i ] ] ) = FD_ACCDB_ACC_CIDX_INVAL;
         rec     [ i ] = FD_WAVESTATE_REC_NULL;
         known   [ i ] = FD_WAVESTATE_REC_NULL;
         writable[ i ] = want_writable[ i ];
@@ -3707,39 +3708,40 @@ acquire_inner( fd_accdb_t *             accdb,
   //   Find each remaining account's visible version, unless already found.
 
   fd_accdb_fork_t * fork = &accdb->fork_pool[ fork_id.val ];
+  uint               staging [ ACQUIRE_MAX ];
+  resident_t const * resident[ ACQUIRE_MAX ];
+  if( FD_LIKELY( !db_cnt ) ) goto out;
+
   if( look ) index_find_some( accdb, fork_id, pubkeys_cnt, pubkeys, known, acc, map_idx );
 #if FD_TMPL_USE_HANDHOLDING
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) if( acc[ i ]!=UINT_MAX ) FD_TEST( !memcmp( pubkeys[ i ], accdb->acc_pool[ acc[ i ] ].key.pubkey, 32UL ) );
 #endif
-
-  uint               staging [ ACQUIRE_MAX ];
-  resident_t const * resident[ ACQUIRE_MAX ];
-  ulong              base = accdb->hazard_cnt;
-  if( FD_LIKELY( !db_cnt ) ) goto out;
-
-  uchar cls[ ACQUIRE_MAX ];
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    if( rec[ i ]!=FD_WAVESTATE_REC_NULL ) { cls[ i ] = 0; continue; }
-    /* A read-only tombstone is not found (it is never loaded) */
-    if( FD_UNLIKELY( acc[ i ]!=UINT_MAX && !writable[ i ] && !accdb->acc_pool[ acc[ i ] ].lamports ) ) acc[ i ] = UINT_MAX;
-    cls[ i ] = (uchar)( acc[ i ]!=UINT_MAX ? fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) ) : 0UL );
-    if( FD_LIKELY( writable[ i ] ) ) accdb->metrics->writable_accounts_acquired_per_class[ cls[ i ] ]++;
-    else                             accdb->metrics->accounts_acquired_per_class[ cls[ i ] ]++;
-  }
 
   // PHASE 2.
   //   Reserve a line per found account and a staging line per writer,
   //   all at once: whoever waited for a second reservation while holding
   //   a first could wait for another that does the same.
 
-  /* Count what each class needs */
+  /* Only found database versions need new hazards.  WaveState hits
+     already have their pins and any necessary parent-fork holds. */
+  uint  todo[ ACQUIRE_MAX ];
+  ulong todo_cnt = 0UL;
   ulong need[ FD_ACCDB_CACHE_CLASS_CNT ] = {0};
-  ulong largest_class                    = FD_ACCDB_CACHE_CLASS_CNT-1UL;
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+    if( rec[ i ]!=FD_WAVESTATE_REC_NULL ) continue;
+    /* A read-only tombstone is not found (it is never loaded) */
+    if( FD_UNLIKELY( acc[ i ]!=UINT_MAX && !writable[ i ] && !accdb->acc_pool[ acc[ i ] ].lamports ) ) acc[ i ] = UINT_MAX;
+    ulong cls = 0UL;
     if( FD_LIKELY( acc[ i ]!=UINT_MAX ) ) {
-      need[ cls[ i ] ]++;
+      cls = fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size ) );
+      need[ cls ]++;
+      if( mode!=2 || hz_slot[ i ]==UINT_MAX ) hz_slot[ i ] = (uint)hz_cnt++;
+      todo[ todo_cnt++ ] = (uint)i;
     }
-    need[ largest_class ] += (ulong)!!writable[ i ];
+    if( FD_LIKELY( writable[ i ] ) ) {
+      accdb->metrics->writable_accounts_acquired_per_class[ cls ]++;
+      need[ FD_ACCDB_CACHE_CLASS_CNT-1UL ]++;
+    } else accdb->metrics->accounts_acquired_per_class[ cls ]++;
   }
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) need[ c ] = fd_ulong_if( res_tracked( accdb, c ), need[ c ], 0UL );
 
@@ -3768,9 +3770,10 @@ acquire_inner( fd_accdb_t *             accdb,
   }
   /* Resident lines first, before line_alloc hands them to another account */
   for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
+    if( !writable[ i ] ) continue;
     staging [ i ] = FD_ACCDB_ACC_CIDX_INVAL;
     resident[ i ] = NULL;
-    if( FD_UNLIKELY( writable[ i ] && acc[ i ]!=UINT_MAX &&
+    if( FD_UNLIKELY( acc[ i ]!=UINT_MAX &&
                      FD_ACCDB_SIZE_DATA( accdb->acc_pool[ acc[ i ] ].executable_size )>=RESIDENT_SZ_MIN ) ) {
       staging[ i ] = resident_take( accdb, acc[ i ], &resident[ i ] );
     }
@@ -3780,32 +3783,28 @@ acquire_inner( fd_accdb_t *             accdb,
   }
 
   // PHASE 4.
-  //   Hold a line per found account (hazard entry base+i), in rounds:
+  //   Hold a line per found database account in rounds:
   //   point each entry at the account's line, fence once, then verify.
   //   Unbound accounts are bound to a line of ours for a cold load.
 
-  /* Publish empty entries */
-  FD_TEST( base+pubkeys_cnt<=FD_ACCDB_HAZARD_MAX );
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) hz[ base+i ] = FD_ACCDB_ACC_CIDX_INVAL;
-  accdb->hazard_cnt = base+pubkeys_cnt;
-  FD_COMPILER_MFENCE();  /* the empty entries before cnt */
-  FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = accdb->hazard_cnt;
+  /* Append empty entries without disturbing any holds already published. */
+  if( hz_cnt>accdb->hazard_cnt ) {
+    FD_TEST( hz_cnt<=FD_ACCDB_HAZARD_MAX );
+    for( ulong h=accdb->hazard_cnt; h<hz_cnt; h++ ) hz[ h ] = FD_ACCDB_ACC_CIDX_INVAL;
+    accdb->hazard_cnt = hz_cnt;
+    FD_COMPILER_MFENCE();  /* the empty entries before cnt */
+    FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = hz_cnt;
+  }
 
   /* Resolve entries until every found account is held */
-  uint  todo[ ACQUIRE_MAX ];
   uint  cold[ ACQUIRE_MAX ];
-  ulong todo_cnt = 0UL;
   ulong cold_cnt = 0UL;
-  for( ulong i=0UL; i<pubkeys_cnt; i++ ) {
-    todo[ todo_cnt ] = (uint)i;
-    todo_cnt += acc[ i ]!=UINT_MAX;
-  }
   while( todo_cnt ) {
     ulong left = 0UL;
     for( ulong t=0UL; t<todo_cnt; t++ ) {
       ulong                i = todo[ t ];
       fd_accdb_accmeta_t * m = &accdb->acc_pool[ acc[ i ] ];
-      uint                 h = hz[ base+i ];
+      uint                 h = hz[ hz_slot[ i ] ];
       if( h!=FD_ACCDB_ACC_CIDX_INVAL ) {
         /* Wait out an evictor: it ends the line SHARED or unbound */
         fd_accdb_cache_line_t * l = line_at( accdb, h );
@@ -3824,18 +3823,18 @@ acquire_inner( fd_accdb_t *             accdb,
           fd_racesan_hook( "accdb_acquire:held" );
           continue;
         }
-        FD_VOLATILE( hz[ base+i ] ) = FD_ACCDB_DATA_CIDX( d ); /* changed: try verify new line after fence */
+        FD_VOLATILE( hz[ hz_slot[ i ] ] ) = FD_ACCDB_DATA_CIDX( d ); /* changed: try verify new line after fence */
         __builtin_prefetch( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), 0, 3 );
         todo[ left++ ] = (uint)i;
         continue;
       }
 
       /* Unbound: bind it to a line of ours, or retry if someone beat us */
-      FD_VOLATILE( hz[ base+i ] ) = FD_ACCDB_ACC_CIDX_INVAL;  /* no stale hold while we allocate */
+      FD_VOLATILE( hz[ hz_slot[ i ] ] ) = FD_ACCDB_ACC_CIDX_INVAL;  /* no stale hold while we allocate */
       uint L = line_alloc( accdb, fd_accdb_cache_class( FD_ACCDB_SIZE_DATA( es ) ) );
       fd_racesan_hook( "accdb_acquire:pre_publish" );
       if( FD_LIKELY( FD_ATOMIC_CAS( &m->data, d, FD_ACCDB_DATA( L, es | FD_ACCDB_SIZE_CACHE_VALID_BIT ) )==d ) ) {
-        hz[ base+i ] = L;   /* OWNED until phase 5 publishes it: no claim can see it */
+        hz[ hz_slot[ i ] ] = L;   /* OWNED until phase 5 publishes it: no claim can see it */
         cold[ cold_cnt++ ] = (uint)i;
         continue;
       }
@@ -3864,7 +3863,10 @@ acquire_inner( fd_accdb_t *             accdb,
       }
     }
   }
-  for( ulong k=0UL; k<cold_cnt; k++ ) cold_load( accdb, acc[ cold[ k ] ], hz[ base+cold[ k ] ] );
+  for( ulong k=0UL; k<cold_cnt; k++ ) {
+    uint i = cold[ k ];
+    cold_load( accdb, acc[ i ], hz[ hz_slot[ i ] ] );
+  }
 
   // PHASE 6.
   //   Fill the outputs from each held line, or WaveState record.
@@ -3916,7 +3918,7 @@ out:
 
     /* Wait for another join's cold load of our line */
     fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc[ i ] ];
-    uint                       c = hz[ base+i ];
+    uint                       c = hz[ hz_slot[ i ] ];
     fd_accdb_cache_line_t *    l = line_at( accdb, c );
     if( FD_UNLIKELY( FD_VOLATILE_CONST( l->state )==FD_ACCDB_LINE_OWNED ) ) {
       accdb->metrics->accounts_waited++;
@@ -4804,12 +4806,14 @@ ws_write( fd_accdb_t * accdb,
       ulong c = fd_accdb_cache_class( a->data_len );
       uint  L = line_alloc_try( accdb, c );
       if( FD_LIKELY( L!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
-        fd_accdb_cache_line_t * l = line_at( accdb, L );
-        fd_memcpy( l->owner, a->owner, 32UL );
-        fd_memcpy( l+1UL,    a->data,  a->data_len );
-        l->acc_idx = UINT_MAX;
-        line_seq_close( l );
+        /* Reserve the pin while the line is still private.  If the
+           class is full, only db_put needs to copy the payload. */
         if( FD_LIKELY( ws_pin_add( accdb, L ) ) ) {
+          fd_accdb_cache_line_t * l = line_at( accdb, L );
+          fd_memcpy( l->owner, a->owner, 32UL );
+          fd_memcpy( l+1UL,    a->data,  a->data_len );
+          l->acc_idx = UINT_MAX;
+          line_seq_close( l );
           line_publish( l );
           new_line = L;
         } else {
@@ -5066,11 +5070,7 @@ release_inner( fd_accdb_t * accdb,
 static void
 release_end( fd_accdb_t * accdb ) {
   fd_racesan_hook( "accdb_release:pre_drop" );
-  FD_COMPILER_MFENCE();  /* our uses of the held lines before the drop */
-  FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = 0UL;
-  accdb->hazard_cnt = 0UL;
-  ws_exit( accdb );
-  if( FD_UNLIKELY( accdb->orphan_cnt ) ) orphans_free( accdb );
+  fd_wavestate_unstage( accdb ); /* drop the whole bracket's hazards before freeing orphans */
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     res_give( accdb, c, accdb->res_held[ c ] );
     accdb->res_held [ c ] = 0UL;
@@ -7570,7 +7570,7 @@ fd_wavestate_stage_batch( fd_accdb_t *               accdb,
 void
 fd_wavestate_unstage( fd_accdb_t * accdb ) {
   if( accdb->hazard_cnt ) {
-    FD_COMPILER_MFENCE();
+    FD_COMPILER_MFENCE();  /* our uses of the held lines before the drop */
     FD_VOLATILE( accdb->shmem->cache_hazard[ accdb->join_idx ].cnt ) = 0UL;
     accdb->hazard_cnt = 0UL;
   }
