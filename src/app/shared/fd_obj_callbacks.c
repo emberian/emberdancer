@@ -14,6 +14,7 @@
 #include "../../disco/wait_info/fd_wait_info.h"
 #include "../../discof/poh/fd_poh.h"
 #include "../../discof/replay/fd_execrp.h"
+#include "../../flamenco/runtime/fd_txn_memo.h"
 
 #define VAL(name) (__extension__({                                                             \
   ulong __x = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.%s", obj->id, name );      \
@@ -310,6 +311,33 @@ fd_topo_obj_callbacks_t fd_obj_cb_execrp_chain = {
   .name      = "execrp_chain",
   .footprint = execrp_chain_footprint,
   .align     = execrp_chain_align,
+};
+
+static ulong
+txn_memo_footprint( fd_topo_t const *     topo,
+                    fd_topo_obj_t const * obj ) {
+  return VAL("txn_max")*sizeof(fd_txn_memo_t);
+}
+
+static ulong
+txn_memo_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return alignof(fd_txn_memo_t);
+}
+
+static void
+txn_memo_new( fd_topo_t const *     topo,
+              fd_topo_obj_t const * obj ) {
+  fd_txn_memo_t * memo = fd_topo_obj_laddr( topo, obj->id );
+  ulong           cnt  = VAL("txn_max");
+  for( ulong i=0UL; i<cnt; i++ ) memset( memo+i, 0, offsetof(fd_txn_memo_t, alt) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_txn_memo = {
+  .name      = "txn_memo",
+  .footprint = txn_memo_footprint,
+  .align     = txn_memo_align,
+  .new       = txn_memo_new,
 };
 
 fd_topo_run_tile_t

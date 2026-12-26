@@ -338,22 +338,84 @@ fd_validate_fee_payer( fd_acc_t *        acc,
   );
 }
 
-/* https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/versions/mod.rs#L197-L205 */
+static int fd_executor_verify_memo;
+
 void
+fd_executor_set_verify_memo( int verify ) {
+  fd_executor_verify_memo = verify;
+}
+
+/* https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/versions/mod.rs#L197-L205 */
+#define MSG_HASH_PREFIX    "solana-tx-message-v1"
+#define MSG_HASH_PREFIX_SZ (20UL)
+#define MSG_HASH_BATCH_MAX (8UL)
+FD_STATIC_ASSERT( sizeof(MSG_HASH_PREFIX)-1UL==MSG_HASH_PREFIX_SZ, msg_hash_prefix );
+
+void
+fd_executor_txn_msg_hash_batch( fd_txn_p_t const * const * txns,
+                                ulong                      cnt,
+                                fd_hash_t *                out ) {
+  uchar        buf [ MSG_HASH_BATCH_MAX ][ MSG_HASH_PREFIX_SZ+FD_TXN_MTU ];
+  void const * data[ MSG_HASH_BATCH_MAX ];
+  ulong        sz  [ MSG_HASH_BATCH_MAX ];
+  void *       hash[ MSG_HASH_BATCH_MAX ];
+  for( ulong off=0UL; off<cnt; off+=MSG_HASH_BATCH_MAX ) {
+    ulong n = fd_ulong_min( cnt-off, MSG_HASH_BATCH_MAX );
+    for( ulong i=0UL; i<n; i++ ) {
+      fd_txn_p_t const * txn_p  = txns[ off+i ];
+      fd_txn_t const *   txn    = TXN( txn_p );
+      ulong              msg_sz = fd_txn_msg_sz( txn, (ulong)txn_p->payload_sz );
+      FD_TEST( msg_sz<=FD_TXN_MTU );
+      memcpy( buf[ i ], MSG_HASH_PREFIX, MSG_HASH_PREFIX_SZ );
+      memcpy( buf[ i ]+MSG_HASH_PREFIX_SZ, txn_p->payload+txn->message_off, msg_sz );
+      data[ i ] = buf[ i ];
+      sz  [ i ] = MSG_HASH_PREFIX_SZ+msg_sz;
+      hash[ i ] = out+off+i;
+    }
+    fd_blake3_hash_batch( n, data, sz, hash );
+  }
+}
+
+int
 fd_executor_txn_msg_hash( fd_txn_in_t const * txn_in,
                           fd_hash_t *         out ) {
-  fd_blake3_t b3[1];
-  fd_blake3_init( b3 );
-  fd_blake3_append( b3, "solana-tx-message-v1", 20UL );
-  fd_blake3_append( b3, ((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->message_off), fd_txn_msg_sz( TXN( txn_in->txn ), (ulong)txn_in->txn->payload_sz ) );
-  fd_blake3_fini( b3, out );
+  int known = fd_txn_memo_hash_get( txn_in->memo, out );
+  if( FD_UNLIKELY( known && fd_executor_verify_memo ) ) {
+    fd_hash_t computed[ 1 ];
+    fd_executor_txn_msg_hash_batch( &txn_in->txn, 1UL, computed );
+    if( FD_UNLIKELY( !fd_hash_eq( computed, out ) ) ) FD_LOG_CRIT(( "transaction %lu of its block: the message hash in its memo is wrong", txn_in->index_in_slot ));
+  }
+  if( FD_UNLIKELY( !known ) ) fd_executor_txn_msg_hash_batch( &txn_in->txn, 1UL, out );
+  return known;
+}
+
+void
+fd_executor_txn_memo_hash( fd_txn_p_t const * const * txns,
+                           fd_txn_memo_ref_t const *  memos,
+                           ulong                      cnt ) {
+  for( ulong off=0UL; off<cnt; off+=MSG_HASH_BATCH_MAX ) {
+    fd_txn_p_t const * todo_txn [ MSG_HASH_BATCH_MAX ];
+    fd_txn_memo_ref_t  todo_memo[ MSG_HASH_BATCH_MAX ];
+    fd_hash_t          hash     [ MSG_HASH_BATCH_MAX ];
+    ulong              todo_cnt = 0UL;
+    for( ulong i=off; i<fd_ulong_min( cnt, off+MSG_HASH_BATCH_MAX ); i++ ) {
+      if( FD_UNLIKELY( !fd_txn_memo_hash_wanted( memos[ i ] ) ) ) continue;
+      todo_txn [ todo_cnt ] = txns [ i ];
+      todo_memo[ todo_cnt ] = memos[ i ];
+      todo_cnt++;
+    }
+    if( FD_UNLIKELY( !todo_cnt ) ) continue;
+    fd_executor_txn_msg_hash_batch( todo_txn, todo_cnt, hash );
+    for( ulong i=0UL; i<todo_cnt; i++ ) fd_txn_memo_hash_put( todo_memo[ i ], hash+i );
+  }
 }
 
 static int
-fd_executor_check_status_cache( fd_txncache_t *     status_cache,
+fd_executor_check_status_cache( fd_runtime_t *      runtime,
                                 fd_bank_t *         bank,
                                 fd_txn_in_t const * txn_in,
                                 fd_txn_out_t *      txn_out ) {
+  fd_txncache_t * status_cache = runtime->status_cache;
   if( FD_UNLIKELY( !status_cache ) ) {
     return FD_RUNTIME_EXECUTE_SUCCESS;
   }
@@ -367,7 +429,9 @@ fd_executor_check_status_cache( fd_txncache_t *     status_cache,
     return FD_RUNTIME_EXECUTE_SUCCESS;
   }
 
-  fd_executor_txn_msg_hash( txn_in, &txn_out->details.blake_txn_msg_hash );
+  int known = fd_executor_txn_msg_hash( txn_in, &txn_out->details.blake_txn_msg_hash );
+  runtime->metrics.msg_hash_known_cnt    += (ulong) known;
+  runtime->metrics.msg_hash_computed_cnt += (ulong)!known;
 
   fd_hash_t * blockhash = (fd_hash_t *)((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->recent_blockhash_off);
   int found = fd_txncache_query( status_cache, bank->txncache_fork_id, blockhash->uc, txn_out->details.blake_txn_msg_hash.uc );
@@ -415,7 +479,7 @@ fd_executor_check_transactions( fd_runtime_t *      runtime,
   }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/check_transactions.rs#L165 */
-  err = fd_executor_check_status_cache( runtime->status_cache, bank, txn_in, txn_out );
+  err = fd_executor_check_status_cache( runtime, bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
     return err;
   }
@@ -894,6 +958,63 @@ fd_executor_validate_transaction_fee_payer( fd_bank_t *         bank,
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 
+int
+fd_executor_resolve_aluts( fd_runtime_t *      runtime,
+                           fd_bank_t *         bank,
+                           fd_txn_in_t const * txn_in,
+                           fd_acct_addr_t *    alt ) {
+  fd_txn_t const * txn = TXN( txn_in->txn );
+  if( FD_UNLIKELY( txn->transaction_version!=FD_TXN_V0 ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
+
+  /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/address_lookup_table.rs#L45-L49 */
+  fd_slot_hashes_t slot_hashes_view[1];
+  if( FD_UNLIKELY( !fd_sysvar_cache_slot_hashes_view( runtime->sysvar_cache, slot_hashes_view ) ) ) {
+    FD_LOG_DEBUG(( "fd_executor_resolve_aluts(): failed to get slot hashes" ));
+    return FD_RUNTIME_TXN_ERR_ACCOUNT_NOT_FOUND;
+  }
+
+  /* The scheduler resolves the tables as of its root.  If that worked,
+     it gives the same as here for some time, and the memo says for how
+     long (fd_alut_slot_max).  If it did not work, there is nothing in
+     the memo: which error it is, if it still is one, comes from here. */
+  int known = fd_txn_memo_alt_get( txn_in->memo, bank->f.slot, txn->addr_table_adtl_cnt, alt );
+  if( FD_LIKELY( known && !fd_executor_verify_memo ) ) {
+    runtime->metrics.alut_known_cnt++;
+    return FD_RUNTIME_EXECUTE_SUCCESS;
+  }
+
+  /* Resolve the ALT against the parent.  This is because the
+     scheduler does not treat the ALT itself as a dependency, so a
+     transaction resolving/reading a table can be scheduled
+     concurrently with one extending/writing it.  This would violate
+     the accdb acquire contract if they both used the same fork_id.
+     Similar to the case of implied loader v3 ProgramData reads, we
+     acquire from the parent.
+
+     Only the fork_id changes.  The slot stays this bank's slot, which
+     is always larger than the parent's last_extended_slot, and thus
+     revealing every address as of the end of the parent slot.  The
+     slot hashes sysvar also stays this bank's, since the deactivation
+     window is relative to the executing slot.
+
+     Unlike with implied loader v3 ProgramData, no special handling is
+     needed here for loaded account data size on the ALT.  ALT size
+     accounting is stateless. */
+  FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
+  fd_acct_addr_t   resolved[ FD_TXN_ALT_ADDR_MAX ];
+  fd_acct_addr_t * to = known ? resolved : alt;
+  int err = fd_runtime_load_txn_address_lookup_tables( txn, txn_in->txn->payload, runtime->accdb, bank->parent_accdb_fork_id, bank->f.slot, slot_hashes_view, to );
+  if( FD_UNLIKELY( known ) ) {
+    if( FD_UNLIKELY( err || memcmp( resolved, alt, txn->addr_table_adtl_cnt*sizeof(fd_acct_addr_t) ) ) ) {
+      FD_LOG_CRIT(( "slot %lu transaction %lu: the lookup table addresses in its memo are wrong (error %d)", bank->f.slot, txn_in->index_in_slot, err ));
+    }
+    runtime->metrics.alut_known_cnt++;
+    return FD_RUNTIME_EXECUTE_SUCCESS;
+  }
+  runtime->metrics.alut_resolved_cnt += (ulong)!!txn->addr_table_lookup_cnt;
+  return err;
+}
+
 /* Resolves any address lookup tables referenced in the transaction and
    adds them to the transaction's account keys.  Returns 0 on success or
    if the transaction is a legacy transaction, and an
@@ -904,48 +1025,15 @@ fd_executor_setup_txn_alut_account_keys( fd_runtime_t *      runtime,
                                          fd_txn_in_t const * txn_in,
                                          fd_txn_out_t *      txn_out ) {
   if( FD_LIKELY( TXN( txn_in->txn )->transaction_version==FD_TXN_V0 ) ) {
+    ulong         adtl_cnt = TXN( txn_in->txn )->addr_table_adtl_cnt;
+    fd_pubkey_t * alt      = &txn_out->accounts.keys[ txn_out->accounts.cnt ];
     if( txn_in->resolved_alt ) {
-      ulong adtl_cnt = TXN( txn_in->txn )->addr_table_adtl_cnt;
-      memcpy( &txn_out->accounts.keys[ txn_out->accounts.cnt ], txn_in->resolved_alt, adtl_cnt*sizeof(fd_pubkey_t) );
-      txn_out->accounts.cnt += (uchar)adtl_cnt;
-      return FD_RUNTIME_EXECUTE_SUCCESS;
+      memcpy( alt, txn_in->resolved_alt, adtl_cnt*sizeof(fd_pubkey_t) );
+    } else {
+      int err = fd_executor_resolve_aluts( runtime, bank, txn_in, fd_type_pun( alt ) );
+      if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
     }
-
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/runtime/src/bank/address_lookup_table.rs#L45-L49 */
-    fd_slot_hashes_t slot_hashes_view[1];
-    if( FD_UNLIKELY( !fd_sysvar_cache_slot_hashes_view( runtime->sysvar_cache, slot_hashes_view ) ) ) {
-      FD_LOG_DEBUG(( "fd_executor_setup_txn_alut_account_keys(): failed to get slot hashes" ));
-      return FD_RUNTIME_TXN_ERR_ACCOUNT_NOT_FOUND;
-    }
-    /* Resolve the ALT against the parent.  This is because the
-       scheduler does not treat the ALT itself as a dependency, so a
-       transaction resolving/reading a table can be scheduled
-       concurrently with one extending/writing it.  This would violate
-       the accdb acquire contract if they both used the same fork_id.
-       Similar to the case of implied loader v3 ProgramData reads, we
-       acquire from the parent.
-
-       Only the fork_id changes.  The slot stays this bank's slot, which
-       is always larger than the parent's last_extended_slot, and thus
-       revealing every address as of the end of the parent slot.  The
-       slot hashes sysvar also stays this bank's, since the deactivation
-       window is relative to the executing slot.
-
-       Unlike with implied loader v3 ProgramData, no special handling is
-       needed here for loaded account data size on the ALT.  ALT size
-       accounting is stateless. */
-    FD_TEST( bank->parent_accdb_fork_id.val!=USHORT_MAX );
-    fd_acct_addr_t * accts_alt = fd_type_pun( &txn_out->accounts.keys[txn_out->accounts.cnt] );
-    int err = fd_runtime_load_txn_address_lookup_tables( TXN( txn_in->txn ),
-                                                         txn_in->txn->payload,
-                                                         runtime->accdb,
-                                                         bank->parent_accdb_fork_id,
-                                                         bank->f.slot,
-                                                         slot_hashes_view,
-                                                         accts_alt );
-    if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
-    txn_out->accounts.cnt += TXN( txn_in->txn )->addr_table_adtl_cnt;
-
+    txn_out->accounts.cnt += (uchar)adtl_cnt;
   }
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }

@@ -307,6 +307,7 @@ struct fd_replay_tile {
   fd_bank_lthash_rec_t lthash_rec[ 1 ];
   fd_execrp_result_t * execrp_result; /* One entry per exec tile. */
   fd_execrp_chain_t *  execrp_chain;  /* same */
+  fd_txn_memo_t *      txn_memo;      /* indexed by the scheduler's txn_idx, NULL if the topology has none */
 
   /* Signing payload of each exec tile's footer cert verify task */
   uchar cert_payload   [ FD_SCHED_MAX_EXEC_TILE_CNT ][ FD_ALPENGLOW_CERT_PAYLOAD_MAX ];

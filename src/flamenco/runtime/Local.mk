@@ -94,7 +94,7 @@ $(call make-unit-test,test_txncache,test_txncache,fd_flamenco fd_ballet fd_util)
 $(call make-fuzz-test,fuzz_txncache_fork_graph,fuzz_txncache_fork_graph,fd_flamenco fd_ballet fd_util)
 endif
 
-$(call add-hdrs,fd_emberdancer_cfg.h fd_runtime.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_par_dag.h fd_exec_conveyor.h trjitt_token.h trjitt_token_kernel.h trjitt_early.h fd_exec_payer.h fd_exec_opt_vault.h fd_exec_fission.h fd_exec_fission_lib.h fd_exec_call.h fd_exec_credit.h fd_exec_early.h fd_exec_census.h fd_exec_workload.h fd_fork_journal.h fd_zk_sidecar.h)
+$(call add-hdrs,fd_emberdancer_cfg.h fd_runtime.h fd_txn_memo.h fd_runtime_err.h fd_runtime_const.h fd_runtime_stack.h fd_runtime_stack_tmpl.h fd_runtime_helpers.h fd_exec_gpu.h fd_exec_wave.h fd_exec_par_dag.h fd_exec_conveyor.h trjitt_token.h trjitt_token_kernel.h trjitt_early.h fd_exec_payer.h fd_exec_opt_vault.h fd_exec_fission.h fd_exec_fission_lib.h fd_exec_call.h fd_exec_credit.h fd_exec_early.h fd_exec_census.h fd_exec_workload.h fd_fork_journal.h fd_zk_sidecar.h)
 $(call add-objs,fd_runtime fd_exec_payer fd_exec_gpu fd_exec_wave fd_exec_par_dag fd_exec_conveyor fd_exec_opt_vault fd_exec_fission fd_exec_fission_lib fd_exec_call fd_exec_credit fd_exec_early fd_exec_census fd_exec_workload fd_fork_journal fd_zk_sidecar,fd_flamenco)
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_exec_wave,test_exec_wave,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
@@ -117,6 +117,8 @@ $(call make-unit-test,test_exec_call,test_exec_call,fd_flamenco_test fd_flamenco
 $(call run-unit-test,test_exec_call)
 $(call make-unit-test,test_exec_early,test_exec_early,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_early)
+$(call make-unit-test,test_txn_memo,test_txn_memo,fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_txn_memo)
 $(call make-unit-test,test_opt_vault,test_opt_vault,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_opt_vault)
 $(call make-unit-test,test_lamports_per_byte_feature_gates,test_lamports_per_byte_feature_gates,fd_flamenco_test fd_flamenco fd_ballet fd_util)

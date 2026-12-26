@@ -748,6 +748,9 @@ struct fd_sched {
   fd_wavestate_t *       ws;
   fd_wavestate_metrics_t ws_metrics[ 1 ];
 
+  fd_txn_memo_t * txn_memo;     /* see fd_sched_set_txn_memo */
+  ulong           txn_memo_seq; /* of the last use of any of them */
+
   /* Rooted SlotHashes + direct-mapped ALT cache: alut_ctx always queries
      the immutable published_root fork, so caching across transactions of
      the same rooted slot avoids per-txn 20 KiB SlotHashes copies and
@@ -2423,6 +2426,8 @@ fd_sched_new( void *     mem,
   memset( sched->chain, 0, sizeof(sched->chain) );
   sched->parsed                 = NULL;
   sched->parsed_ctx             = NULL;
+  sched->txn_memo               = NULL;
+  sched->txn_memo_seq           = 0UL;
   sched->avoid                  = NULL;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   memset( sched->signer, 0, sizeof(sched->signer) );
@@ -4314,6 +4319,13 @@ fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws ) {
   sched->ws = ws;
 }
 
+void
+fd_sched_set_txn_memo( fd_sched_t * sched, fd_txn_memo_t * memo, ulong cnt ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( !memo || cnt>=sched->depth );
+  sched->txn_memo = memo;
+}
+
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
@@ -4992,13 +5004,17 @@ get_acct( fd_txn_t const * txn, fd_acct_addr_t const * imms, fd_acct_addr_t cons
   return alts+(idx-txn->acct_addr_cnt);
 }
 
+/* Resolves the lookup tables of a transaction as of the root.  On
+   success, slot_max is the last slot for which that holds. */
 static int
 sched_load_aluts( fd_sched_t *                sched,
                   fd_txn_t const *            txn,
                   uchar const *               payload,
                   fd_sched_alut_ctx_t const * alut_ctx,
                   fd_slot_hashes_t const *    hashes,
-                  fd_acct_addr_t *            out_accts_alt ) {
+                  fd_acct_addr_t *            out_accts_alt,
+                  ulong *                     slot_max ) {
+  *slot_max = ULONG_MAX;
   if( FD_LIKELY( txn->transaction_version!=FD_TXN_V0 ) ) return FD_RUNTIME_EXECUTE_SUCCESS;
 
   fd_alut_interp_t interp[1];
@@ -5049,6 +5065,7 @@ sched_load_aluts( fd_sched_t *                sched,
 
     int err = fd_alut_interp_next( interp, &addr_lut_acc, fd_solana_address_lookup_table_program_id.key, ent->data, ent->data_len );
     if( FD_UNLIKELY( err ) ) return err;
+    *slot_max = fd_ulong_min( *slot_max, fd_alut_slot_max( ent->data, alut_ctx->els ) );
   }
 
   return FD_RUNTIME_EXECUTE_SUCCESS;
@@ -5084,6 +5101,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
     ulong info_lo = fd_ulong_align_dn( (ulong)(sched->txn_info_pool+next_idx     ), 64UL );
     ulong info_hi = fd_ulong_align_up( (ulong)(sched->txn_info_pool+next_idx+1UL ), 64UL );
     for( ulong line=info_lo; line<info_hi; line+=64UL ) __builtin_prefetch( (void const *)line, 1, 3 );
+    if( FD_LIKELY( sched->txn_memo ) ) __builtin_prefetch( sched->txn_memo+next_idx, 1, 3 );
   }
 
   if( FD_UNLIKELY( block->txn_parsed_cnt>=sched->max_txn_per_slot ) ) {
@@ -5101,7 +5119,8 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   ulong alt_cnt = fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_ALT );
 
   /* Try to expand ALUTs using the rooted SlotHashes + ALT cache. */
-  int serializing = 0;
+  int   serializing  = 0;
+  ulong alt_slot_max = 0UL;
   if( alt_cnt>0UL ) {
     if( FD_UNLIKELY( sched->bypass_alut_resolution ) ) {
       /* test/fuzz: no accdb to query, so treat ALUT txns as serializing. */
@@ -5132,7 +5151,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
       fd_slot_hashes_t slot_hashes_view[1];
       if( FD_LIKELY( sched->have_slot_hashes &&
                      fd_sysvar_slot_hashes_view( slot_hashes_view, sched->slot_hashes_buf, sched->slot_hashes_sz ) ) ) {
-        serializing = !!sched_load_aluts( sched, txn, payload, alut_ctx, slot_hashes_view, sched->aluts );
+        serializing = !!sched_load_aluts( sched, txn, payload, alut_ctx, slot_hashes_view, sched->aluts, &alt_slot_max );
         sched->metrics->alut_success_cnt += (uint)!serializing;
       } else {
         serializing = 1;
@@ -5162,6 +5181,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   fd_rdisp_neww_t neww[ fd_rdisp_neww_word_cnt ];
   ulong txn_idx  = fd_rdisp_add_txn( sched->rdisp, bank_idx, txn, payload, alts, serializing, ( block->lthash_inband || sched->ws ) ? NULL : neww );
   FD_TEST( txn_idx && txn_idx<sched->depth );
+  if( FD_LIKELY( sched->txn_memo ) ) fd_txn_memo_begin( sched->txn_memo+txn_idx, ++sched->txn_memo_seq, alts, alt_cnt, alt_slot_max );
   if( FD_LIKELY( sched->ws && txn_idx<sched->ws->txn_max ) ) {
     fd_pubkey_t cold_keys[ MAX_TX_ACCOUNT_LOCKS ];
     ulong       cold_cnt = fd_wavestate_intern_txn_cold( sched->ws, txn_idx, imms, imm_cnt, alts, alt_cnt, sched->ws_metrics,
@@ -5225,7 +5245,7 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
   fd_memcpy( txn_p->payload, payload, pay_sz );
   fd_memcpy( TXN(txn_p),     txn,     txn_sz );
-  if( FD_LIKELY( sched->parsed ) ) sched->parsed( sched->parsed_ctx, bank_idx, block->txn_parsed_cnt, txn_p, !serializing );
+  if( FD_LIKELY( sched->parsed ) ) sched->parsed( sched->parsed_ctx, bank_idx, block->txn_parsed_cnt, txn_idx, txn_p, !serializing );
   sigverify_queue_push( sched, block, (uint)txn_idx );
   txn_bitset_remove( sched->exec_done_set, txn_idx );
   txn_bitset_remove( sched->sigverify_done_set, txn_idx );

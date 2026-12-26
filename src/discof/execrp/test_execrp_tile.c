@@ -9,8 +9,11 @@
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/runtime/tests/fd_svm_mini.h"
 #include "../../flamenco/runtime/fd_alut.h"
+#include "../replay/fd_sched.h"
+#include "../../flamenco/alpenglow/fd_block_marker_serde.h"
 #include "../../flamenco/runtime/fd_hashes.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_slot_hashes.h"
 #include "../../flamenco/runtime/fd_system_ids_pp.h"
 #include "../../flamenco/runtime/program/fd_system_program.h"
 #include "../../flamenco/stakes/fd_vote_stakes.h"
@@ -558,7 +561,8 @@ test_execrp_run_alts( test_env_t * env,
   fd_execrp_txn_exec_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
   in_msg->bank_idx = env->bank_idx;
   fd_execrp_chain_t * chain = env->execrp->chain;
-  chain->ele[ 0 ] = (fd_execrp_chain_txn_t){ .txn_idx=txn_idx, .capture_txn_idx=txn_idx, .want_alts=want_alts };
+  ulong memo_seq = env->execrp->txn_memo && txn_idx<env->execrp->txn_memo_cnt ? env->execrp->txn_memo[ txn_idx ].seq : 0UL;
+  chain->ele[ 0 ] = (fd_execrp_chain_txn_t){ .txn_idx=txn_idx, .capture_txn_idx=txn_idx, .want_alts=want_alts, .memo_seq=memo_seq };
   chain->txn[ 0 ] = *txn;
   fd_execrp_chain_open( chain, 1UL );
   test_poison_out( env );
@@ -1468,6 +1472,285 @@ FD_UNIT_TEST( execrp_want_alts_two_tables ) {
   FD_TEST( fd_pubkey_eq( &alt_writable[ 0 ], &addrs[ 0 ][ 0 ] ) );
   FD_TEST( fd_pubkey_eq( &alt_writable[ 1 ], &addrs[ 1 ][ 1 ] ) );
 
+  test_env_destroy( env );
+}
+
+#define TEST_MEMO_CNT (64UL)
+
+/* Gives the tile memos for TEST_MEMO_CNT transaction indices */
+static fd_txn_memo_t *
+test_memos( test_env_t * env ) {
+  static fd_txn_memo_t memo[ TEST_MEMO_CNT ];
+  memset( memo, 0, sizeof(memo) );
+  env->execrp->txn_memo     = memo;
+  env->execrp->txn_memo_cnt = TEST_MEMO_CNT;
+  return memo;
+}
+
+static void
+test_sigverify_run( test_env_t *       env,
+                    fd_txn_p_t const * txn,
+                    ulong              cnt,
+                    ulong const *      txn_idx,
+                    ulong const *      memo_seq ) {
+  ulong in_chunk = env->execrp->replay_in->chunk0;
+  fd_execrp_txn_sigverify_msg_t * in_msg = fd_chunk_to_laddr( env->execrp->replay_in->mem, in_chunk );
+  in_msg->bank_idx = env->bank_idx;
+  in_msg->cnt      = cnt;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    in_msg->txn_idx [ i ] = txn_idx [ i ];
+    in_msg->memo_seq[ i ] = memo_seq[ i ];
+    in_msg->txn     [ i ] = txn[ i ];
+  }
+  fd_stem_context_t stem[1];
+  FD_TEST( !returnable_frag( env->execrp, env->execrp->replay_in->idx, 0UL, (FD_EXECRP_TT_TXN_SIGVERIFY<<32) | env->execrp->tile_idx, in_chunk,
+                             offsetof( fd_execrp_txn_sigverify_msg_t, txn )+cnt*sizeof(fd_txn_p_t), 0UL, 0UL, 0UL, test_stem( env->execrp, stem ) ) );
+}
+
+/* The status cache must know a transaction by the same hash whether it
+   comes from the tile that checked the signatures or from the turn.  So
+   each of the two is executed first once, and then again the other way,
+   which has to be found out as a copy. */
+FD_UNIT_TEST( execrp_memo_hash ) {
+  test_env_t *    env  = test_env_create();
+  fd_bank_t *     bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_txn_memo_t * memo = test_memos( env );
+  __typeof__(env->execrp->runtime->metrics) const * m = &env->execrp->runtime->metrics;
+
+  fd_pubkey_t from = { .ul = { 0xD1D1UL } };
+  fd_pubkey_t to   = { .ul = { 0xD2D2UL } };
+  test_fund_account( env, &from, 10000000000UL );
+  test_fund_account( env, &to,   10000000000UL );
+  fd_txn_p_t txn[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) test_build_system_transfer_txn( txn+i, bank, from, to, 1000UL+i );
+
+  /* 1 and 2 are the first executions, 3 and 4 the copies */
+  ulong idx[ 5 ] = { 0UL, 1UL, 2UL, 3UL, 4UL };
+  ulong seq[ 5 ] = { 0UL, 11UL, 12UL, 13UL, 14UL };
+  for( ulong i=1UL; i<5UL; i++ ) fd_txn_memo_begin( memo+i, seq[ i ], NULL, 0UL, 0UL );
+
+  /* The signatures are wrong, which is nothing to the hash */
+  test_sigverify_run( env, txn, 1UL, idx+1, seq+1 );
+  FD_TEST( !fd_txn_memo_hash_wanted( (fd_txn_memo_ref_t){ .memo=memo+1, .seq=seq[ 1 ] } ) );
+
+  fd_execrp_task_done_msg_t const * out = test_execrp_run( env, txn, 1UL );
+  FD_TEST( out->txn_exec->is_committable && !out->txn_exec->txn_err );
+  FD_TEST( m->msg_hash_known_cnt==1UL && !m->msg_hash_computed_cnt );
+  out = test_execrp_run( env, txn+1, 2UL ); /* nobody has checked its signatures yet */
+  FD_TEST( out->txn_exec->is_committable && !out->txn_exec->txn_err );
+  FD_TEST( m->msg_hash_known_cnt==1UL && m->msg_hash_computed_cnt==1UL );
+
+  test_sigverify_run( env, txn+1, 1UL, idx+4, seq+4 );
+  out = test_execrp_run( env, txn, 3UL );
+  FD_TEST( out->txn_exec->txn_err==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
+  FD_TEST( m->msg_hash_known_cnt==1UL && m->msg_hash_computed_cnt==2UL );
+  out = test_execrp_run( env, txn+1, 4UL );
+  FD_TEST( out->txn_exec->txn_err==FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED );
+  FD_TEST( m->msg_hash_known_cnt==2UL && m->msg_hash_computed_cnt==2UL );
+
+  /* A message about an earlier use of the index changes nothing */
+  fd_txn_memo_begin( memo+1, 21UL, NULL, 0UL, 0UL );
+  test_sigverify_run( env, txn, 1UL, idx+1, seq+1 );
+  FD_TEST( fd_txn_memo_hash_wanted( (fd_txn_memo_ref_t){ .memo=memo+1, .seq=21UL } ) );
+
+  test_env_destroy( env );
+}
+
+struct test_parsed {
+  ulong cnt;
+  ulong txn_idx [ 32 ];
+  int   resolved[ 32 ];
+};
+typedef struct test_parsed test_parsed_t;
+
+static void
+test_on_parsed( void *             ctx,
+                ulong              bank_idx,
+                ulong              index_in_slot,
+                ulong              txn_idx,
+                fd_txn_p_t const * txn FD_PARAM_UNUSED,
+                int                resolved ) {
+  test_parsed_t * p = ctx;
+  FD_TEST( bank_idx==2UL && index_in_slot==p->cnt && p->cnt<32UL );
+  p->txn_idx [ p->cnt ] = txn_idx;
+  p->resolved[ p->cnt ] = resolved;
+  p->cnt++;
+}
+
+/* Lookup tables in all states, parsed by a real scheduler as of its
+   root.  What it leaves in the memos has to be what the runtime
+   resolves, and the outcome of the transaction the same as without. */
+
+#define ALT_ROOT_SLOT (5000UL)
+#define ALT_CASES     (9UL)
+
+FD_UNIT_TEST( execrp_memo_alts ) {
+  test_env_t *    env   = test_env_create();
+  fd_bank_t *     bank  = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_txn_memo_t * memo  = test_memos( env );
+  fd_runtime_t *  rt    = env->execrp->runtime;
+  fd_accdb_t *    accdb = env->mini->runtime->accdb;
+  fd_accdb_fork_id_t root = bank->parent_accdb_fork_id;
+
+  /* The root's slot hashes: all slots before it that are not a multiple
+     of 100 */
+  static uchar hashes[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ];
+  fd_slot_hash_t * h = (fd_slot_hash_t *)( hashes+8UL );
+  FD_STORE( ulong, hashes, FD_SYSVAR_SLOT_HASHES_CAP );
+  ulong oldest = 0UL;
+  for( ulong i=0UL, s=ALT_ROOT_SLOT-1UL; i<FD_SYSVAR_SLOT_HASHES_CAP; s-- ) if( s%100UL ) { h[ i ].slot = oldest = s; i++; }
+  test_put_account( env, root, &fd_sysvar_slot_hashes_id, &fd_sysvar_owner_id, 1000000000UL, 0, hashes, sizeof(hashes) );
+  fd_slot_hashes_t view[ 1 ];
+  FD_TEST( fd_sysvar_slot_hashes_view( view, hashes, sizeof(hashes) ) );
+
+  struct { ulong deactivated; ulong extended; ulong start; ulong addr_cnt; int owner_ok; int exists; int err; ulong slot_max; } const c[ ALT_CASES ] = {
+    { ULONG_MAX,         0UL,               0UL, 3UL, 1, 1, 0,                                                   ALT_ROOT_SLOT+512UL },
+    { ALT_ROOT_SLOT,     0UL,               0UL, 3UL, 1, 1, 0,                                                   ALT_ROOT_SLOT+512UL },
+    { oldest,            0UL,               0UL, 3UL, 1, 1, 0,                                                   oldest+512UL        },
+    { ALT_ROOT_SLOT-9UL, ALT_ROOT_SLOT-1UL, 0UL, 3UL, 1, 1, 0,                                                   ALT_ROOT_SLOT+503UL },
+    { oldest-1UL,        0UL,               0UL, 3UL, 1, 1, FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND,     0UL },
+    { ULONG_MAX,         0UL,               0UL, 2UL, 1, 1, FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_INDEX, 0UL },
+    { ULONG_MAX,         ALT_ROOT_SLOT,     2UL, 3UL, 1, 1, FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_INDEX, 0UL }, /* extended in the root's slot */
+    { ULONG_MAX,         0UL,               0UL, 3UL, 0, 1, FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER, 0UL },
+    { ULONG_MAX,         0UL,               0UL, 3UL, 1, 0, FD_RUNTIME_TXN_ERR_ADDRESS_LOOKUP_TABLE_NOT_FOUND,     0UL },
+  };
+
+  fd_pubkey_t addrs[ 3 ] = { { .ul = { 0xC4C4UL } }, { .ul = { 0xC5C5UL } }, { .ul = { 0xC6C6UL } } };
+  test_fund_account( env, &addrs[ 0 ], 1000000000UL );
+  test_fund_account( env, &addrs[ 1 ], 1000000000UL );
+  static fd_txn_p_t txn[ ALT_CASES ];
+  for( ulong i=0UL; i<ALT_CASES; i++ ) {
+    fd_pubkey_t from = { .ul = { 0xC100UL+i } };
+    fd_pubkey_t alt  = { .ul = { 0xC200UL+i } };
+    test_fund_account( env, &from, 1000000000UL );
+    test_build_alt_transfer_txn( txn+i, bank, from, alt, addrs, 5UL );
+    if( !c[ i ].exists ) continue;
+    uchar data[ FD_LOOKUP_TABLE_META_SIZE+3UL*32UL ];
+    fd_alut_meta_t meta = { .discriminant=FD_ALUT_STATE_DISC_LOOKUP_TABLE, .deactivation_slot=c[ i ].deactivated, .last_extended_slot=c[ i ].extended, .last_extended_slot_start_index=(uchar)c[ i ].start };
+    FD_TEST( !fd_alut_state_encode( &meta, data, FD_LOOKUP_TABLE_META_SIZE ) );
+    memcpy( data+FD_LOOKUP_TABLE_META_SIZE, addrs, sizeof(addrs) );
+    test_put_account( env, root, &alt, c[ i ].owner_ok ? &fd_solana_address_lookup_table_program_id : &fd_solana_system_program_id, 1000000000UL, 0, data, FD_LOOKUP_TABLE_META_SIZE+c[ i ].addr_cnt*32UL );
+  }
+
+  /* One batch of one entry with all of them */
+  static uchar batch[ 16384 ];
+  ulong sz = 0UL;
+  FD_STORE( ulong, batch, 1UL ); sz += 8UL;
+  fd_microblock_hdr_t hdr = { .hash_cnt=1UL, .txn_cnt=ALT_CASES };
+  memcpy( batch+sz, &hdr, sizeof(hdr) ); sz += sizeof(hdr);
+  for( ulong i=0UL; i<ALT_CASES; i++ ) { memcpy( batch+sz, txn[ i ].payload, txn[ i ].payload_sz ); sz += txn[ i ].payload_sz; }
+  FD_TEST( sz<=sizeof(batch) );
+
+  static fd_rng_t rng[ 1 ]; fd_rng_join( fd_rng_new( rng, 0U, 0UL ) );
+  void * sched_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_sched_align(), fd_sched_footprint( FD_SCHED_MIN_DEPTH, 8UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT ), TOPO_TAG );
+  FD_TEST( sched_mem );
+  fd_sched_t * sched = fd_sched_join( fd_sched_new( sched_mem, rng, FD_SCHED_MIN_DEPTH, 8UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, 4UL ) );
+  FD_TEST( sched );
+  fd_txn_memo_t * sched_memo = fd_wksp_alloc_laddr( env->mini->wksp, alignof(fd_txn_memo_t), FD_SCHED_MIN_DEPTH*sizeof(fd_txn_memo_t), TOPO_TAG );
+  FD_TEST( sched_memo );
+  memset( sched_memo, 0, FD_SCHED_MIN_DEPTH*sizeof(fd_txn_memo_t) );
+  fd_sched_set_txn_memo( sched, sched_memo, FD_SCHED_MIN_DEPTH );
+  static test_parsed_t parsed[ 1 ];
+  fd_sched_set_parsed( sched, test_on_parsed, parsed );
+  fd_sched_block_add_done( sched, 1UL, ULONG_MAX, ALT_ROOT_SLOT );
+
+  /* The block's header, and then the batch */
+  static uchar header[ FD_BLOCK_MARKER_SER_MAX ] __attribute__((aligned(64)));
+  fd_block_marker_t marker[ 1 ]; memset( marker, 0, sizeof(marker) );
+  marker->kind               = FD_BLOCK_MARKER_KIND_HEADER;
+  marker->header.parent_slot = ALT_ROOT_SLOT;
+  ulong header_sz = fd_block_marker_ser( marker, header );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    static fd_store_fec_t store_fec[ 1 ]; memset( store_fec, 0, sizeof(store_fec) );
+    store_fec->data_sz       = (uint  )( i ? sz : header_sz );
+    store_fec->shred_sz[ 0 ] = (ushort)( i ? sz : header_sz );
+    fd_sched_fec_t fec[ 1 ] = {{
+      .bank_idx          = 2UL,
+      .parent_bank_idx   = 1UL,
+      .slot              = ALT_ROOT_SLOT+6UL,
+      .parent_slot       = ALT_ROOT_SLOT,
+      .fec               = store_fec,
+      .data              = i ? batch : header,
+      .shred_cnt         = 1U,
+      .is_last_in_batch  = 1U,
+      .is_first_in_block = !i,
+    }};
+    fec->alut_ctx->accdb   = accdb;
+    fec->alut_ctx->fork_id = root;
+    fec->alut_ctx->els     = ALT_ROOT_SLOT;
+    FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
+    FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+    while( fd_sched_fec_pending( sched )!=ULONG_MAX ) FD_TEST( fd_sched_fec_parse( sched, fec->alut_ctx ) );
+  }
+  FD_TEST( parsed->cnt==ALT_CASES );
+
+  for( ulong i=0UL; i<ALT_CASES; i++ ) {
+    fd_txn_memo_t const * sm  = sched_memo+parsed->txn_idx[ i ];
+    fd_txn_memo_ref_t     ref = { .memo=(fd_txn_memo_t *)sm, .seq=sm->seq };
+    ulong                 n   = TXN( txn+i )->addr_table_adtl_cnt;
+    FD_TEST( n==3UL && sm->seq==i+1UL );
+    FD_TEST( parsed->resolved[ i ]==!c[ i ].err );
+
+    fd_acct_addr_t want[ FD_TXN_ALT_ADDR_MAX ], got[ FD_TXN_ALT_ADDR_MAX ];
+    int err = fd_runtime_load_txn_address_lookup_tables( TXN( txn+i ), txn[ i ].payload, accdb, root, ALT_ROOT_SLOT, view, want );
+    FD_TEST( err==c[ i ].err );
+    FD_TEST( fd_txn_memo_alt_get( ref, fd_ulong_max( c[ i ].slot_max, 1UL ), n, got )==!err );
+    if( err ) continue;
+    FD_TEST( sm->alt_slot_max==c[ i ].slot_max );
+    FD_TEST( !memcmp( got, want, n*sizeof(fd_acct_addr_t) ) );
+    FD_TEST( !fd_txn_memo_alt_get( ref, c[ i ].slot_max+1UL, n, got ) );
+  }
+
+  /* The block that the tile executes.  Where there is something in the
+     memo the runtime takes it, also when it verifies, and where there is
+     not, or not for this slot, it comes to its own result.  The slot of
+     the test bank is low, so what counts is that it is not above
+     alt_slot_max.  Tables that are not found out there are told apart. */
+  FD_TEST( bank->f.slot<ALT_ROOT_SLOT );
+  fd_runtime_sysvar_cache_refresh( rt, bank );
+  for( ulong i=0UL; i<ALT_CASES; i++ ) {
+    fd_txn_memo_t const * sm = sched_memo+parsed->txn_idx[ i ];
+    fd_txn_in_t plain = { .txn=txn+i };
+    fd_txn_in_t known = { .txn=txn+i, .memo={ .memo=(fd_txn_memo_t *)sm, .seq=sm->seq } };
+    fd_acct_addr_t want[ FD_TXN_ALT_ADDR_MAX ], got[ FD_TXN_ALT_ADDR_MAX ];
+    int err = fd_executor_resolve_aluts( rt, bank, &plain, want );
+    ulong known0 = rt->metrics.alut_known_cnt, resolved0 = rt->metrics.alut_resolved_cnt;
+    if( c[ i ].err ) {
+      FD_TEST( fd_executor_resolve_aluts( rt, bank, &known, got )==err );
+      FD_TEST( rt->metrics.alut_known_cnt==known0 && rt->metrics.alut_resolved_cnt==resolved0+1UL );
+    } else {
+      for( int verify=0; verify<2; verify++ ) {
+        if( verify && err ) continue; /* deactivated, and none of its slots is in this bank's slot hashes */
+        fd_executor_set_verify_memo( verify );
+        memset( got, 0, sizeof(got) );
+        FD_TEST( !fd_executor_resolve_aluts( rt, bank, &known, got ) );
+        if( !err ) FD_TEST( !memcmp( got, want, 3UL*sizeof(fd_acct_addr_t) ) );
+        for( ulong j=0UL; j<2UL; j++ ) FD_TEST( !memcmp( got[ j ].b, addrs[ txn[ i ].payload[ fd_txn_get_address_tables_const( TXN( txn+i ) )->writable_off+j ] ].uc, 32UL ) );
+      }
+      fd_executor_set_verify_memo( 0 );
+      FD_TEST( rt->metrics.alut_known_cnt==known0+( err ? 1UL : 2UL ) && rt->metrics.alut_resolved_cnt==resolved0 );
+    }
+  }
+
+  /* And through the tile: executed from the memo (0), refused with the
+     same error although a memo is there (5, 7, 8), and resolved again
+     when the memo does not reach that far (0 again, another amount) */
+  for( ulong i=0UL; i<ALT_CASES; i++ ) {
+    memo[ i ] = sched_memo[ parsed->txn_idx[ i ] ];
+    if( i && i!=5UL && i!=7UL && i!=8UL ) continue;
+    ulong known0 = rt->metrics.alut_known_cnt;
+    fd_execrp_task_done_msg_t const * out = test_execrp_run_alts( env, txn+i, i, 1, c[ i ].err ? 0UL : 2UL );
+    FD_TEST( out->txn_exec->txn_err==c[ i ].err && out->txn_exec->is_committable==!c[ i ].err );
+    FD_TEST( rt->metrics.alut_known_cnt==known0+(ulong)!c[ i ].err );
+  }
+  test_build_alt_transfer_txn( txn, bank, (fd_pubkey_t){ .ul = { 0xC100UL } }, (fd_pubkey_t){ .ul = { 0xC200UL } }, addrs, 6UL );
+  memo[ 0 ].alt_slot_max = bank->f.slot-1UL;
+  ulong known0 = rt->metrics.alut_known_cnt;
+  fd_execrp_task_done_msg_t const * out = test_execrp_run_alts( env, txn, 0UL, 1, 2UL );
+  FD_TEST( out->txn_exec->is_committable && !out->txn_exec->txn_err && rt->metrics.alut_known_cnt==known0 );
+
+  fd_wksp_free_laddr( sched_memo );
+  fd_wksp_free_laddr( fd_sched_delete( fd_sched_leave( sched ) ) );
   test_env_destroy( env );
 }
 

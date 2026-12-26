@@ -892,9 +892,12 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
   task->txn_exec->exec_idx = 0UL;
   static fd_execrp_chain_t chain[ 1 ];
   ctx->execrp_chain = chain;
+  static fd_txn_memo_t txn_memo[ 38 ];
+  ctx->txn_memo = txn_memo;
   for( ulong i=0UL; i<2UL; i++ ) {
     mock_sched_txn_info.flags         = i==0UL ? FD_SCHED_TXN_ALT_UNRESOLVED : 0UL;
     mock_sched_txn_info.index_in_slot = 7UL+i;
+    txn_memo[ mock_sched_txn_idx ].seq = 70UL+i;
     chunk = ctx->exec_out[ 0 ].chunk;
     dispatch_task( ctx, test_stem, task );
     fd_execrp_txn_exec_msg_t const * exec_req = fd_chunk_to_laddr_const( wksp, chunk );
@@ -902,6 +905,7 @@ test_lthash_oob_routing( fd_wksp_t * wksp ) {
     FD_TEST( chain->state==1UL );
     FD_TEST( chain->ele[ 0 ].txn_idx==mock_sched_txn_idx );
     FD_TEST( chain->ele[ 0 ].index_in_slot==7UL+i );
+    FD_TEST( chain->ele[ 0 ].memo_seq==70UL+i );
     FD_TEST( chain->ele[ 0 ].want_alts==(i==0UL) );
     FD_TEST( !chain->ele[ 0 ].on_path );
     FD_TEST( chain->txn[ 0 ].payload_sz==mock_sched_txn.payload_sz );

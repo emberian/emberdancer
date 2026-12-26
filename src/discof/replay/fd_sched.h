@@ -7,6 +7,7 @@
 #include "../../disco/store/fd_store.h" /* for fd_store_fec_t */
 #include "../../flamenco/accdb/fd_accdb.h"
 #include "../../flamenco/accdb/fd_wavestate.h"
+#include "../../flamenco/runtime/fd_txn_memo.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../ballet/lthash/fd_lthash.h"
 #include "../../ballet/ed25519/fd_ed25519_verifier.h"
@@ -807,7 +808,7 @@ fd_sched_set_idle( fd_sched_t * sched,
 /* fd_sched_set_parsed makes the scheduler tell of every transaction as
    it is parsed, in the order of the block.  resolved is 0 if its lookup
    tables did not resolve (yet).  NULL, the default, for not at all. */
-typedef void (* fd_sched_parsed_fn_t)( void * ctx, ulong bank_idx, ulong index_in_slot, fd_txn_p_t const * txn, int resolved );
+typedef void (* fd_sched_parsed_fn_t)( void * ctx, ulong bank_idx, ulong index_in_slot, ulong txn_idx, fd_txn_p_t const * txn, int resolved );
 void
 fd_sched_set_parsed( fd_sched_t *         sched,
                      fd_sched_parsed_fn_t parsed,
@@ -851,6 +852,14 @@ fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_ma
    WaveState block-delta settlement at BLOCK_END. */
 void
 fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws );
+
+/* fd_sched_set_txn_memo makes the scheduler begin a new use of
+   memo[ txn_idx ] (fd_txn_memo.h) for every transaction that it parses,
+   before the function of fd_sched_set_parsed is called, and leave there
+   what the lookup tables resolved to.  cnt must be at least the
+   scheduler's depth.  NULL, the default, for not at all. */
+void
+fd_sched_set_txn_memo( fd_sched_t * sched, fd_txn_memo_t * memo, ulong cnt );
 
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx );

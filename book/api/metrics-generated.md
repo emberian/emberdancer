@@ -1441,6 +1441,10 @@
 | <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;early_&#8203;hashed</span> | counter | Of the accounts hashed out of band, those that an idle tile hashed while their block still executed |
 | <span class="metrics-name">execrp_&#8203;oob_&#8203;lthash_&#8203;account_&#8203;early_&#8203;undone</span> | counter | Accounts hashed early and then written again, so that the early hash was taken back |
 | <span class="metrics-name">execrp_&#8203;bank_&#8203;switched</span> | counter | Cache invalidations due to transaction execution from a different block |
+| <span class="metrics-name">execrp_&#8203;txn_&#8203;message_&#8203;hash_&#8203;remembered</span> | counter | Transactions whose message hash another tile had computed before their turn |
+| <span class="metrics-name">execrp_&#8203;txn_&#8203;message_&#8203;hash_&#8203;computed</span> | counter | Transactions whose message hash was computed at their turn |
+| <span class="metrics-name">execrp_&#8203;txn_&#8203;lut_&#8203;remembered</span> | counter | Transactions whose lookup tables were not resolved again at their turn, since the scheduler had |
+| <span class="metrics-name">execrp_&#8203;txn_&#8203;lut_&#8203;resolved</span> | counter | Transactions whose lookup tables were resolved at their turn |
 | <span class="metrics-name">execrp_&#8203;early_&#8203;run_&#8203;completed</span><br/>{early_&#8203;run_&#8203;result="<span class="metrics-enum">kept</span>"} | counter | Runs of transactions before their turn, by what became of them (A result was kept for the turn) |
 | <span class="metrics-name">execrp_&#8203;early_&#8203;run_&#8203;completed</span><br/>{early_&#8203;run_&#8203;result="<span class="metrics-enum">late</span>"} | counter | Runs of transactions before their turn, by what became of them (The turn came before the run was over) |
 | <span class="metrics-name">execrp_&#8203;early_&#8203;run_&#8203;completed</span><br/>{early_&#8203;run_&#8203;result="<span class="metrics-enum">loader</span>"} | counter | Runs of transactions before their turn, by what became of them (Names a program loader, or a program that this block changed) |

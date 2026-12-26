@@ -613,6 +613,34 @@ diffs and protobuf dumps get their transactions one by one.
 `SchedTxnChained` and `SchedTxnChainMissed` count what a tile took and what
 came too late.
 
+### What is known of a transaction before its turn
+
+Two things that a transaction needs at its turn do not depend on the
+transactions before it: the BLAKE3 hash of its message, by which the
+status cache knows it, and the addresses in its lookup tables, which the
+scheduler resolves anyway when it parses the transaction. Both are left in
+shared memory, one `fd_txn_memo_t` (`src/flamenco/runtime/fd_txn_memo.h`)
+for each of the scheduler's transaction indices.
+
+- **The hash** comes from the tile that checks the signatures, for its
+  whole group side by side and before the signatures, or from an early
+  run. Nobody waits for it: a turn that finds none computes it.
+- **The addresses** are those as of the root, while the runtime resolves
+  as of the parent block. Tables only grow, and one that was deactivated
+  stays usable, and cannot be closed, until that slot has left the slot
+  hashes. So they are the same for 512 slots after the root, or after the
+  deactivation if that was earlier (`fd_alut_slot_max`). After that, or
+  if the scheduler could not resolve them, the runtime does, and any
+  error comes from there.
+- **Indices are used again.** Each use has a number, which goes to the
+  tiles with the index. A tile that is late finds another number, and
+  what it writes is not read.
+
+`TxnMessageHashRemembered`, `TxnMessageHashComputed`, `TxnLutRemembered`
+and `TxnLutResolved` count what turns found. The memory is 2 KiB for each
+of `max_transaction_lookahead_buffer_size` transactions. `--verify` in the
+test works everything out again and compares.
+
 ### Chains on kept paths in the tiles
 
 `kept_paths = true` in `[development.emberdancer]` brings

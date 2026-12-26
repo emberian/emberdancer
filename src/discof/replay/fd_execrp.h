@@ -46,6 +46,10 @@ struct fd_execrp_chain_txn {
   /* 0-indexed position of this transaction within its block. */
   ulong index_in_slot;
 
+  /* The use of memo txn_idx (fd_txn_memo.h) that is about this
+     transaction, 0 for none */
+  ulong memo_seq;
+
   /* Used currently by solcap to maintain ordering of messages
      this will change to using txn sigs eventually */
   ulong capture_txn_idx;
@@ -80,6 +84,7 @@ struct fd_execrp_txn_sigverify_msg {
   ulong      bank_idx;
   ulong      cnt;
   ulong      txn_idx[ FD_EXECRP_SIGVERIFY_SIG_PARA ];
+  ulong      memo_seq[ FD_EXECRP_SIGVERIFY_SIG_PARA ]; /* as in fd_execrp_chain_txn_t.  The tile leaves the message hashes there. */
   fd_txn_p_t txn    [ FD_EXECRP_SIGVERIFY_SIG_PARA ];
 };
 typedef struct fd_execrp_txn_sigverify_msg fd_execrp_txn_sigverify_msg_t;

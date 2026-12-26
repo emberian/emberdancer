@@ -239,6 +239,21 @@ setup_topo_exec_early( fd_topo_t *         topo,
   return obj;
 }
 
+/* What the scheduler and the execrp tiles know of transactions before
+   their turn (fd_txn_memo.h), one for each index of the scheduler. */
+fd_topo_obj_t *
+setup_topo_txn_memo( fd_topo_t *         topo,
+                     fd_config_t const * config ) {
+  ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
+  fd_topob_wksp( topo, "txn_memo" );
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "txn_memo", "txn_memo" );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, config->tiles.replay.max_transaction_lookahead_buffer_size, "obj.%lu.txn_max", obj->id ) );
+  FD_TEST( fd_pod_insert_ulong ( topo->props, "txn_memo", obj->id ) );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  for( ulong i=0UL; i<execrp_cnt; i++ ) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  return obj;
+}
+
 fd_topo_obj_t *
 setup_topo_wavestate( fd_topo_t *         topo,
                       fd_config_t const * config ) {
@@ -1313,6 +1328,7 @@ fd_topo_initialize( config_t * config ) {
   setup_topo_footer_cache( topo, "banks" );
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_execrp_chain( topo, execrp_tile_cnt );
+  setup_topo_txn_memo( topo, config );
   setup_topo_exec_early( topo, config );
   setup_topo_wavestate( topo, config );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );

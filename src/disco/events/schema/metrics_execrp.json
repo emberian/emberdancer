@@ -573,6 +573,10 @@
         "early_payer_run_repeated":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Early runs made twice because native code touched the fee payer's balance" },
         "early_result_rechecked":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Results of early runs looked at again because something they read was changed" },
         "oob_lthash_account_early_hashed": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Of the accounts hashed out of band, those that an idle tile hashed while their block still executed" },
-        "oob_lthash_account_early_undone": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts hashed early and then written again, so that the early hash was taken back" }
+        "oob_lthash_account_early_undone": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts hashed early and then written again, so that the early hash was taken back" },
+        "txn_message_hash_remembered":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions whose message hash another tile had computed before their turn", "field_number": 436161883 },
+        "txn_message_hash_computed":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions whose message hash was computed at their turn", "field_number": 397082532 },
+        "txn_lut_remembered":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions whose lookup tables were not resolved again at their turn, since the scheduler had", "field_number": 387531568 },
+        "txn_lut_resolved":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions whose lookup tables were resolved at their turn", "field_number": 320366722 }
     }
 }

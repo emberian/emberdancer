@@ -245,6 +245,30 @@ fd_alut_active_addresses_len( fd_alut_meta_t const *   self,
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 
+/* Blocks after which a deactivated table can be closed, at the earliest */
+#define FD_ALUT_SLOT_WINDOW (FD_SYSVAR_SLOT_HASHES_CAP)
+
+/* fd_alut_slot_max is for a table that addresses were just resolved from
+   without an error, as of the end of block slot.  It returns the last
+   slot at which any block that descends from that one resolves the same
+   addresses from it, also without an error.  alut_data is the table's
+   account data in block slot.
+
+   The addresses of a table are only ever appended to, so what can go
+   wrong later is that the table is not active any more, or is closed.
+   Both wait until the slot in which it was deactivated has left the slot
+   hashes.  These are the last 512 blocks before the one at hand.  The
+   table was deactivated in one of the block's own ancestors, at D say
+   (D<=slot, or later than slot if it is still active there), so in all
+   blocks up to D+512 D is among them.  A table that is closed cannot be
+   made again at the same address, for the same reason. */
+FD_FN_UNUSED static ulong
+fd_alut_slot_max( uchar const * alut_data,
+                  ulong         slot ) {
+  ulong deactivation_slot = FD_LOAD( ulong, alut_data+4UL );
+  return fd_ulong_min( deactivation_slot, slot )+FD_ALUT_SLOT_WINDOW;
+}
+
 /* fd_alut_interp_new creates a new ALUT interpreter.
    Will write indirectly referenced addresses to out_addrs.
    txn_payload points to a valid serialized transaction, txn points to

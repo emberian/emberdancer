@@ -194,6 +194,8 @@ typedef struct early_block early_block_t;
 
 /* A packed transaction: this, the payload, the parsed transaction */
 struct early_txn {
+  ulong  memo_idx; /* see fd_exec_early_publish_memo */
+  ulong  memo_seq;
   ushort payload_sz;
   ushort desc_sz;
   uchar  meta[ offsetof(fd_txn_p_t, _)-offsetof(fd_txn_p_t, payload_sz) ];
@@ -390,6 +392,8 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   fd_exec_early_t *  early;
   early_tile_shm_t * shm;
   ulong              tile_idx;
+  fd_txn_memo_t *    memo;     /* see fd_exec_early_tile_set_memo */
+  ulong              memo_cnt;
 
   /* Results [ tail, head ) are KEPT or TAKEN, or FREE and not collected.
      Their memory is [ mem_tail, mem_head ) modulo RES_MEM_SZ. */
@@ -650,6 +654,17 @@ fd_exec_early_publish( fd_exec_early_t *  early,
                        ulong              index_in_slot,
                        fd_txn_p_t const * txn,
                        int                able ) {
+  fd_exec_early_publish_memo( early, bank_idx, index_in_slot, txn, able, 0UL, 0UL );
+}
+
+void
+fd_exec_early_publish_memo( fd_exec_early_t *  early,
+                            ulong              bank_idx,
+                            ulong              index_in_slot,
+                            fd_txn_p_t const * txn,
+                            int                able,
+                            ulong              memo_idx,
+                            ulong              memo_seq ) {
   early_block_t * b = block_query( early, bank_idx );
   if( FD_UNLIKELY( !b ) ) {
     if( FD_UNLIKELY( index_in_slot ) ) return; /* there was no room when it began */
@@ -671,6 +686,8 @@ fd_exec_early_publish( fd_exec_early_t *  early,
   }
 
   early_txn_t * p = (early_txn_t *)( b->mem+b->mem_used );
+  p->memo_idx   = memo_idx;
+  p->memo_seq   = memo_seq;
   p->payload_sz = txn->payload_sz;
   p->desc_sz    = (ushort)desc_sz;
   memcpy( p->meta, &txn->payload_sz, sizeof(p->meta) );
@@ -1103,6 +1120,14 @@ fd_exec_early_tile_new( fd_exec_early_t * early,
   tile->own         = tile->copy+COPY_SZ;
   tile->quiet_ticks = (long)( (double)early->quiet_ns*fd_tempo_tick_per_ns( NULL ) );
   return tile;
+}
+
+void
+fd_exec_early_tile_set_memo( fd_exec_early_tile_t * tile,
+                             fd_txn_memo_t *        memo,
+                             ulong                  memo_cnt ) {
+  tile->memo     = memo;
+  tile->memo_cnt = memo_cnt;
 }
 
 fd_exec_early_metrics_t const *
@@ -1894,10 +1919,10 @@ early_run_once( fd_exec_early_tile_t * tile,
   memcpy( tile->key, in->txn->payload+txn->acct_addr_off, cnt*sizeof(fd_pubkey_t) );
   fd_txn_in_t in2 = *in;
   if( txn->addr_table_adtl_cnt ) {
-    fd_slot_hashes_t slot_hashes[ 1 ];
-    if( FD_UNLIKELY( !fd_sysvar_cache_slot_hashes_view( rt->sysvar_cache, slot_hashes ) ||
-                     fd_runtime_load_txn_address_lookup_tables( txn, in->txn->payload, rt->accdb, bank->parent_accdb_fork_id, bank->f.slot, slot_hashes,
-                                                                fd_type_pun( tile->key+cnt ) )!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return ULONG_MAX;
+    __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
+    int err = fd_executor_resolve_aluts( rt, bank, in, fd_type_pun( tile->key+cnt ) );
+    rt->metrics = metrics;
+    if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return ULONG_MAX;
     in2.resolved_alt = tile->key+cnt;
     cnt += txn->addr_table_adtl_cnt;
   }
@@ -2042,6 +2067,9 @@ early_run_once( fd_exec_early_tile_t * tile,
   if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; goto stage_fail; }
   tile->metrics.copied_bytes += used;
 
+  /* The turn needs it even if this result does not hold */
+  fd_executor_txn_memo_hash( &in->txn, &in->memo, 1UL );
+
   __typeof__(rt->metrics) metrics = rt->metrics; /* these count transactions */
   fd_txncache_t * saved_status_cache = rt->status_cache;
   if( FD_UNLIKELY( is_guess ) ) rt->status_cache = NULL; /* re-queried on child fork at fd_exec_early_execute */
@@ -2141,6 +2169,8 @@ txn_unpack( fd_exec_early_tile_t * tile,
   memcpy( TXN( &tile->txn ),     (uchar const *)p+desc_at, p->desc_sz     );
   tile->txn_in.txn           = &tile->txn;
   tile->txn_in.index_in_slot = index_in_slot;
+  tile->txn_in.memo          = (fd_txn_memo_ref_t){0};
+  if( FD_LIKELY( p->memo_seq && p->memo_idx<tile->memo_cnt ) ) tile->txn_in.memo = (fd_txn_memo_ref_t){ .memo=tile->memo+p->memo_idx, .seq=p->memo_seq };
 }
 
 /* Exact byte-for-byte comparison of overlay witness ov against either

@@ -66,6 +66,10 @@ setup_topo_exec_early( fd_topo_t *         topo,
                        fd_config_t const * config );
 
 fd_topo_obj_t *
+setup_topo_txn_memo( fd_topo_t *         topo,
+                     fd_config_t const * config );
+
+fd_topo_obj_t *
 setup_topo_wavestate( fd_topo_t *         topo,
                       fd_config_t const * config );
 

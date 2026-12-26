@@ -436,6 +436,7 @@ backtest_topo( config_t * config ) {
   setup_topo_footer_cache( topo, "banks" );
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_execrp_chain( topo, execrp_tile_cnt );
+  setup_topo_txn_memo( topo, config );
   setup_topo_exec_early( topo, config );
   setup_topo_wavestate( topo, config );
   if( FD_LIKELY( !disable_snap_loader ) ) {

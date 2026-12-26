@@ -13725,6 +13725,14 @@ message MetricsExecrp {
   uint64 oob_lthash_account_early_hashed = 93;
   // Accounts hashed early and then written again, so that the early hash was taken back
   uint64 oob_lthash_account_early_undone = 94;
+  // Transactions whose message hash another tile had computed before their turn
+  uint64 txn_message_hash_remembered = 436161883;
+  // Transactions whose message hash was computed at their turn
+  uint64 txn_message_hash_computed = 397082532;
+  // Transactions whose lookup tables were not resolved again at their turn, since the scheduler had
+  uint64 txn_lut_remembered = 387531568;
+  // Transactions whose lookup tables were resolved at their turn
+  uint64 txn_lut_resolved = 320366722;
 }
 
 // Metrics of one votor tile instance, one row per sweep

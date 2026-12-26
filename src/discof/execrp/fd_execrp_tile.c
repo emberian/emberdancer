@@ -89,6 +89,10 @@ struct fd_execrp_tile {
   ulong dispatch_time_comp;
   int   want_alts;
 
+  fd_txn_memo_t *      txn_memo;   /* indexed by txn_idx, NULL if the topology has none */
+  ulong                txn_memo_cnt;
+  fd_txn_memo_ref_t    chain_memo[ FD_EXECRP_CHAIN_MAX ];
+
   fd_execrp_result_t * result;
   fd_execrp_chain_t *  chain;      /* the transactions to execute */
   ulong                chain_done; /* how many of them are executed */
@@ -224,6 +228,10 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY_HASHED,      ctx->metrics.lthash_early_cnt      );
   FD_MCNT_SET( EXECRP, OOB_LTHASH_ACCOUNT_EARLY_UNDONE, fd_wavestate_metrics( ctx->accdb )->fold_undone );
   FD_MCNT_SET( EXECRP, BANK_SWITCHED, runtime->metrics.bank_switch_cnt );
+  FD_MCNT_SET( EXECRP, TXN_MESSAGE_HASH_REMEMBERED, runtime->metrics.msg_hash_known_cnt    );
+  FD_MCNT_SET( EXECRP, TXN_MESSAGE_HASH_COMPUTED,   runtime->metrics.msg_hash_computed_cnt );
+  FD_MCNT_SET( EXECRP, TXN_LUT_REMEMBERED,          runtime->metrics.alut_known_cnt        );
+  FD_MCNT_SET( EXECRP, TXN_LUT_RESOLVED,            runtime->metrics.alut_resolved_cnt     );
 
   fd_txncache_join_metrics_t const * txncache = fd_txncache_join_metrics( ctx->txncache );
   FD_MCNT_SET  ( EXECRP, TXNCACHE_QUERY_MISS,             txncache->query_miss_cnt  );
@@ -247,6 +255,14 @@ metrics_write( fd_execrp_tile_t * ctx ) {
     FD_MCNT_SET( EXECRP, EARLY_COPIED_BYTES,         early->copied_bytes );
     FD_MCNT_SET( EXECRP, EARLY_RETAINED_BYTES,       early->kept_bytes   );
   }
+}
+
+static inline fd_txn_memo_ref_t
+txn_memo_ref( fd_execrp_tile_t const * ctx,
+              ulong                    txn_idx,
+              ulong                    memo_seq ) {
+  if( FD_UNLIKELY( !ctx->txn_memo || !memo_seq || txn_idx>=ctx->txn_memo_cnt ) ) return (fd_txn_memo_ref_t){0};
+  return (fd_txn_memo_ref_t){ .memo=ctx->txn_memo+txn_idx, .seq=memo_seq };
 }
 
 /* Reports a transaction.  Replay may give this tile the next task as soon
@@ -421,9 +437,13 @@ execute_chain( fd_execrp_tile_t *  ctx,
     FD_CHECK_CRIT( i<FD_EXECRP_CHAIN_MAX, "invalid chain" );
     if( FD_UNLIKELY( chain->ele[ i ].on_path ) ) {
       FD_CHECK_CRIT( ctx->fission && i<cnt, "invalid chain" );
-      if( i>=end ) { begin = i; for( end=i+1UL; end<cnt && chain->ele[ end ].on_path; end++ ); }
+      if( i>=end ) {
+        begin = i;
+        for( end=i+1UL; end<cnt && chain->ele[ end ].on_path; end++ );
+        for( ulong j=begin; j<end; j++ ) ctx->chain_memo[ j ] = txn_memo_ref( ctx, chain->ele[ j ].txn_idx, chain->ele[ j ].memo_seq );
+      }
       long start = fd_tickcount();
-      ulong next = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, chain->txn, begin, i, end, ctx->chain_result );
+      ulong next = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, chain->txn, ctx->chain_memo, begin, i, end, ctx->chain_result );
       if( next>i ) ctx->metrics.txn_exec_cum_ticks += (ulong)( fd_tickcount()-start );
       for( ; i<next; i++ ) {
         ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->chain_result[ i ].txn_err ) ]++;
@@ -435,6 +455,7 @@ execute_chain( fd_execrp_tile_t *  ctx,
     fd_execrp_chain_txn_t const * ele = &chain->ele[ i ];
     ctx->txn_in.txn           = &chain->txn[ i ];
     ctx->txn_in.index_in_slot = ele->index_in_slot;
+    ctx->txn_in.memo          = txn_memo_ref( ctx, ele->txn_idx, ele->memo_seq );
     ctx->want_alts            = ele->want_alts;
     memcpy( ctx->txn_in.fec_merkle_root, ele->fec_merkle_root, 32UL );
     /* So that account updates during commit are recorded with the
@@ -721,11 +742,13 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         fd_execrp_txn_sigverify_msg_t * msg = fd_chunk_to_laddr( ctx->replay_in->mem, chunk );
         FD_CHECK_CRIT( msg->cnt && msg->cnt<=FD_EXECRP_SIGVERIFY_SIG_PARA, "invalid sigverify batch" );
 
-        fd_txn_p_t const * txns[ FD_EXECRP_SIGVERIFY_SIG_PARA ];
+        fd_txn_p_t const * txns [ FD_EXECRP_SIGVERIFY_SIG_PARA ];
+        fd_txn_memo_ref_t  memos[ FD_EXECRP_SIGVERIFY_SIG_PARA ];
         fd_execrp_task_done_msg_t * out_msg = fd_chunk_to_laddr( ctx->execrp_replay_out->mem, ctx->execrp_replay_out->chunk );
         ulong sig_cnt = 0UL;
         for( ulong i=0UL; i<msg->cnt; i++ ) {
-          txns[ i ] = msg->txn+i;
+          txns [ i ] = msg->txn+i;
+          memos[ i ] = txn_memo_ref( ctx, msg->txn_idx[ i ], msg->memo_seq[ i ] );
           sig_cnt += TXN( txns[ i ] )->signature_cnt;
           out_msg->txn_sigverify->txn_idx[ i ] = msg->txn_idx[ i ];
         }
@@ -733,6 +756,9 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         ctx->metrics.sigverify_cnt += sig_cnt;
         out_msg->bank_idx           = msg->bank_idx;
         out_msg->txn_sigverify->cnt = msg->cnt;
+        /* First, since it is soon done, and the turn of these may come
+           while their signatures are checked */
+        fd_executor_txn_memo_hash( txns, memos, msg->cnt );
         out_msg->txn_sigverify->err = fd_executor_txn_verify( ctx->verifier, txns, msg->cnt )!=FD_RUNTIME_EXECUTE_SUCCESS;
         fd_stem_publish( stem, ctx->execrp_replay_out->idx, (FD_EXECRP_TT_TXN_SIGVERIFY<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*out_msg), 0UL, 0UL, 0UL );
         ctx->execrp_replay_out->chunk = fd_dcache_compact_next( ctx->execrp_replay_out->chunk, sizeof(*out_msg), ctx->execrp_replay_out->chunk0, ctx->execrp_replay_out->wmark );
@@ -847,6 +873,7 @@ privileged_init( fd_topo_t const *      topo,
     fd_vm_pda_cache_set_verify( 1 );
     fd_vm_trjitt_set_verify_region_mem( 1 );
     fd_vm_trjitt_set_verify_specialize( 1 );
+    fd_executor_set_verify_memo( 1 );
   }
 
   ctx->early = NULL;
@@ -913,6 +940,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->txn_in.bundle.is_bundle = 0;
   ctx->txn_in.resolved_alt     = NULL;
+  ctx->txn_in.memo             = (fd_txn_memo_ref_t){0};
   ctx->tile_idx = tile->kind_id;
 
   ulong banks_obj_id = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "banks" );
@@ -928,6 +956,16 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong chain_obj_id = fd_pod_query_ulong( topo->props, "execrp_chain", ULONG_MAX );
   FD_TEST( chain_obj_id!=ULONG_MAX );
   ctx->chain = (fd_execrp_chain_t *)fd_topo_obj_laddr( topo, chain_obj_id )+tile->kind_id;
+
+  ctx->txn_memo     = NULL;
+  ctx->txn_memo_cnt = 0UL;
+  ulong txn_memo_obj_id = fd_pod_query_ulong( topo->props, "txn_memo", ULONG_MAX );
+  if( FD_LIKELY( txn_memo_obj_id!=ULONG_MAX ) ) {
+    ctx->txn_memo     = fd_topo_obj_laddr( topo, txn_memo_obj_id );
+    ctx->txn_memo_cnt = fd_pod_queryf_ulong( topo->props, 0UL, "obj.%lu.txn_max", txn_memo_obj_id );
+    FD_TEST( ctx->txn_memo_cnt );
+    if( FD_LIKELY( ctx->early ) ) fd_exec_early_tile_set_memo( ctx->early, ctx->txn_memo, ctx->txn_memo_cnt );
+  }
 
   ulong signer_cache_obj_id = fd_pod_query_ulong( topo->props, "signer_cache", ULONG_MAX );
   if( FD_LIKELY( signer_cache_obj_id!=ULONG_MAX ) ) FD_TEST( fd_ed25519_verifier_attach_lanes( ctx->verifier, fd_topo_obj_laddr( topo, signer_cache_obj_id ) ) );

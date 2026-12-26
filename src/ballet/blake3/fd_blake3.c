@@ -884,6 +884,58 @@ fd_blake3_hash( void const * data,
   return hash;
 }
 
+/* Runs op_cnt operations that do not depend on each other */
+static void
+fd_blake3_ops_run( fd_blake3_op_t const * ops,
+                   ulong                  op_cnt ) {
+  for( ulong off=0UL; off<op_cnt; off+=FD_BLAKE3_PARA_MAX ) {
+    fd_blake3_batch_hash( ops+off, fd_ulong_min( op_cnt-off, FD_BLAKE3_PARA_MAX ) );
+  }
+}
+
+void
+fd_blake3_hash_batch( ulong                n,
+                      void const * const * data,
+                      ulong const *        sz,
+                      void * const *       hash ) {
+# define BATCH_MAX (16UL)
+  while( n ) {
+    ulong m = fd_ulong_min( n, BATCH_MAX );
+
+    /* cv[ i ] is the root of message i if that is one chunk, or else the
+       chaining values of its two chunks, which are the message of its
+       root. */
+    uchar          cv    [ BATCH_MAX ][ 2UL*FD_BLAKE3_OUTCHAIN_SZ ] __attribute__((aligned(64)));
+    uchar          root  [ BATCH_MAX ][     FD_BLAKE3_OUTCHAIN_SZ ] __attribute__((aligned(32)));
+    fd_blake3_op_t leaf  [ 2UL*BATCH_MAX ];
+    fd_blake3_op_t parent[     BATCH_MAX ];
+    ulong          leaf_cnt   = 0UL;
+    ulong          parent_cnt = 0UL;
+
+    for( ulong i=0UL; i<m; i++ ) {
+      uchar const * msg = data[ i ];
+      if( FD_LIKELY( sz[ i ]<=FD_BLAKE3_CHUNK_SZ ) ) {
+        leaf[ leaf_cnt++ ] = (fd_blake3_op_t){ .msg=msg, .out=cv[ i ], .counter=0UL, .sz=(ushort)sz[ i ], .flags=FD_BLAKE3_FLAG_ROOT };
+      } else if( FD_LIKELY( sz[ i ]<=2UL*FD_BLAKE3_CHUNK_SZ ) ) {
+        leaf[ leaf_cnt++ ] = (fd_blake3_op_t){ .msg=msg,                    .out=cv[ i ],                       .counter=0UL, .sz=(ushort)FD_BLAKE3_CHUNK_SZ };
+        leaf[ leaf_cnt++ ] = (fd_blake3_op_t){ .msg=msg+FD_BLAKE3_CHUNK_SZ, .out=cv[ i ]+FD_BLAKE3_OUTCHAIN_SZ, .counter=1UL, .sz=(ushort)( sz[ i ]-FD_BLAKE3_CHUNK_SZ ) };
+        parent[ parent_cnt++ ] = (fd_blake3_op_t){ .msg=cv[ i ], .out=root[ i ], .counter=0UL, .sz=(ushort)( 2UL*FD_BLAKE3_OUTCHAIN_SZ ), .flags=FD_BLAKE3_FLAG_PARENT|FD_BLAKE3_FLAG_ROOT };
+      }
+    }
+    if( FD_LIKELY( leaf_cnt   ) ) fd_blake3_ops_run( leaf,   leaf_cnt   );
+    if(            parent_cnt   ) fd_blake3_ops_run( parent, parent_cnt );
+
+    for( ulong i=0UL; i<m; i++ ) {
+      if(      FD_LIKELY( sz[ i ]<=    FD_BLAKE3_CHUNK_SZ ) ) memcpy( hash[ i ], cv  [ i ], FD_BLAKE3_OUTCHAIN_SZ );
+      else if( FD_LIKELY( sz[ i ]<=2UL*FD_BLAKE3_CHUNK_SZ ) ) memcpy( hash[ i ], root[ i ], FD_BLAKE3_OUTCHAIN_SZ );
+      else                                                    fd_blake3_hash( data[ i ], sz[ i ], hash[ i ] );
+    }
+
+    n -= m; data += m; sz += m; hash += m;
+  }
+# undef BATCH_MAX
+}
+
 #if FD_HAS_AVX
 
 void

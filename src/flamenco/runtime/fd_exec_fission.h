@@ -321,7 +321,8 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
    for the ordinary executor, and those after it can be handed in again
    with the same begin and end, the first time with first==begin.
    result[ i ] is filled in for those it executed.  txn_out is
-   overwritten. */
+   overwritten.  memos[ i ] is what is known of txns[ i ] already
+   (fd_txn_in_t.memo), memos may be NULL. */
 
 ulong
 fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
@@ -329,6 +330,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
                           fd_txn_p_t const *             txns,
+                          fd_txn_memo_ref_t const *      memos,
                           ulong                          begin,
                           ulong                          first,
                           ulong                          end,

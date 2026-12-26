@@ -375,6 +375,17 @@ fd_blake3_hash( void const * data,
                 ulong        sz,
                 void *       hash );
 
+/* fd_blake3_hash_batch is equivalent to fd_blake3_hash( data[i], sz[i],
+   hash[i] ) for i in [0,n), for any n.  Messages of up to two chunks
+   (2048 bytes) are hashed side by side.  No hash[i] may overlap another
+   or a message. */
+
+void
+fd_blake3_hash_batch( ulong                n,
+                      void const * const * data,   /* ele_align=1 */
+                      ulong const *        sz,
+                      void * const *       hash ); /* ele_align=1 */
+
 /* fd_blake3_lthash_batch{n} calculate a batch of n independent BLAKE3
    hash operations with 2048 byte XOF output, and up to 1024 byte input.
    The outputs are reduced down to a single value using 'LtHash'

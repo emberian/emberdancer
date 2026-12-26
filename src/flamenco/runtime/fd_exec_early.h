@@ -191,6 +191,21 @@ fd_exec_early_publish( fd_exec_early_t *  early,
                        fd_txn_p_t const * txn,
                        int                able );
 
+/* fd_exec_early_publish_memo is the same for a transaction that has a
+   memo (fd_txn_memo.h): use memo_seq of the one at index memo_idx, if
+   memo_seq is not 0.  Early runs take from it what is there and leave
+   the message hash, so that the turn has it even if the result does not
+   hold. */
+
+void
+fd_exec_early_publish_memo( fd_exec_early_t *  early,
+                            ulong              bank_idx,
+                            ulong              index_in_slot,
+                            fd_txn_p_t const * txn,
+                            int                able,
+                            ulong              memo_idx,
+                            ulong              memo_seq );
+
 /* fd_exec_early_dispatched notes that transaction index_in_slot of the
    bank's block has been dispatched for its turn, so idle tiles do not
    begin a new early run on it, while any result already kept stays
@@ -299,6 +314,14 @@ fd_exec_early_stop( fd_exec_early_t * early,
 fd_exec_early_tile_t *
 fd_exec_early_tile_new( fd_exec_early_t * early,
                         ulong             tile_idx );
+
+/* fd_exec_early_tile_set_memo tells the tile where the memos are that
+   fd_exec_early_publish_memo is about. */
+
+void
+fd_exec_early_tile_set_memo( fd_exec_early_tile_t * tile,
+                             fd_txn_memo_t *        memo,
+                             ulong                  memo_cnt );
 
 /* fd_exec_early_poll does one piece of work for a transaction whose
    turn has not come, if there is one, and returns whether there was.

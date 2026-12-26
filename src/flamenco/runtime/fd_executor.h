@@ -1,6 +1,7 @@
 #ifndef HEADER_fd_src_flamenco_runtime_fd_executor_h
 #define HEADER_fd_src_flamenco_runtime_fd_executor_h
 
+#include "fd_txn_memo.h"
 #include "info/fd_instr_info.h"
 #include "../../util/spad/fd_spad.h"
 #include "../../disco/fd_txn_p.h"
@@ -37,11 +38,34 @@ uchar
 fd_executor_pubkey_is_bpf_loader( fd_pubkey_t const * pubkey );
 
 /* fd_executor_txn_msg_hash is the hash by which the status cache knows
-   a transaction. */
+   a transaction.  Returns 1 if it was in txn_in->memo and 0 if it had to
+   be computed. */
 
-void
+int
 fd_executor_txn_msg_hash( fd_txn_in_t const * txn_in,
                           fd_hash_t *         out );
+
+/* fd_executor_txn_msg_hash_batch computes the same for cnt transactions
+   side by side. */
+
+void
+fd_executor_txn_msg_hash_batch( fd_txn_p_t const * const * txns,
+                                ulong                      cnt,
+                                fd_hash_t *                out );
+
+/* fd_executor_txn_memo_hash leaves the hashes of cnt transactions in
+   their memos, those that are not there yet. */
+
+void
+fd_executor_txn_memo_hash( fd_txn_p_t const * const * txns,
+                           fd_txn_memo_ref_t const *  memos,
+                           ulong                      cnt );
+
+/* fd_executor_set_verify_memo makes the runtime work out everything
+   that it finds in a memo as well, and stop at a difference. */
+
+void
+fd_executor_set_verify_memo( int verify );
 
 int
 fd_executor_sanitize_txn_v1_config( fd_txn_in_t const * txn_in,
@@ -135,6 +159,18 @@ void
 fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
                                            fd_txn_in_t const * txn_in,
                                            fd_txn_out_t *      txn_out );
+
+/* fd_executor_resolve_aluts writes the addr_table_adtl_cnt addresses to
+   alt that the transaction's lookup tables resolve to in the bank's
+   block, writable ones first.  They come from txn_in->memo if it has
+   them.  Returns 0 on success, also if the transaction has no lookup
+   tables, and an FD_RUNTIME_TXN_ERR_* on failure. */
+
+int
+fd_executor_resolve_aluts( fd_runtime_t *      runtime,
+                           fd_bank_t *         bank,
+                           fd_txn_in_t const * txn_in,
+                           fd_acct_addr_t *    alt );
 
 int
 fd_executor_setup_txn_alut_account_keys( fd_runtime_t *      runtime,

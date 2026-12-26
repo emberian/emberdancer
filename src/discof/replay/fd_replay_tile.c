@@ -33,7 +33,7 @@
 #include "../../disco/keyguard/fd_keyload.h"
 #include "../../disco/genesis/fd_genesis_cluster.h"
 #include "../../discof/genesis/genesis_hash.h"
-#include "../../util/pod/fd_pod.h"
+#include "../../util/pod/fd_pod_format.h"
 #include "../../flamenco/rewards/fd_rewards.h"
 #include "../../flamenco/leaders/fd_multi_epoch_leaders.h"
 #include "../../flamenco/stakes/fd_stakes.h"
@@ -784,14 +784,23 @@ task_timing_done( fd_replay_tile_t * ctx,
   ctx->task_rec[ tslot*FD_REPLAY_TASK_TIMING_MAX+pending->task_idx ].done_ticks = fd_tickcount();
 }
 
+/* The use of a transaction's memo that is about it, for messages */
+static inline ulong
+txn_memo_seq( fd_replay_tile_t const * ctx,
+              ulong                    txn_idx ) {
+  return FD_LIKELY( ctx->txn_memo ) ? ctx->txn_memo[ txn_idx ].seq : 0UL;
+}
+
 /* Leaves a transaction for early runs, as fd_sched_set_parsed's function */
 static void
-early_parsed( void *             early,
+early_parsed( void *             _ctx,
               ulong              bank_idx,
               ulong              index_in_slot,
+              ulong              txn_idx,
               fd_txn_p_t const * txn,
               int                resolved ) {
-  fd_exec_early_publish( early, bank_idx, index_in_slot, txn, resolved );
+  fd_replay_tile_t * ctx = _ctx;
+  fd_exec_early_publish_memo( ctx->early, bank_idx, index_in_slot, txn, resolved, txn_idx, txn_memo_seq( ctx, txn_idx ) );
 }
 
 /* Ends early runs of the bank's block: it changes or goes away now */
@@ -3241,6 +3250,7 @@ chain_fill( fd_replay_tile_t * ctx,
   fd_sched_txn_info_t const * txn_info = fd_sched_get_txn_info( ctx->sched, txn_idx );
   ele->txn_idx         = txn_idx;
   ele->index_in_slot   = txn_info->index_in_slot;
+  ele->memo_seq        = txn_memo_seq( ctx, txn_idx );
   ele->capture_txn_idx = 0UL;
   ele->want_alts       = !!(txn_info->flags & FD_SCHED_TXN_ALT_UNRESOLVED);
   ele->on_path         = on_path;
@@ -3350,7 +3360,8 @@ dispatch_task( fd_replay_tile_t *  ctx,
       exec_msg->cnt      = task->txn_sigverify->cnt;
       for( ulong i=0UL; i<task->txn_sigverify->cnt; i++ ) {
         ulong txn_idx = task->txn_sigverify->txn_idx[ i ];
-        exec_msg->txn_idx[ i ] = txn_idx;
+        exec_msg->txn_idx [ i ] = txn_idx;
+        exec_msg->memo_seq[ i ] = txn_memo_seq( ctx, txn_idx );
         fd_txn_p_copy( exec_msg->txn+i, fd_sched_get_txn( ctx->sched, txn_idx ) );
       }
       ulong exec_msg_sz = offsetof( fd_execrp_txn_sigverify_msg_t, txn )+task->txn_sigverify->cnt*sizeof(fd_txn_p_t);
@@ -5499,6 +5510,12 @@ unprivileged_init( fd_topo_t const *      topo,
   ulong execrp_chain_obj_id = fd_pod_query_ulong( topo->props, "execrp_chain", ULONG_MAX );
   FD_TEST( execrp_chain_obj_id!=ULONG_MAX );
   ctx->execrp_chain = fd_topo_obj_laddr( topo, execrp_chain_obj_id );
+  ulong txn_memo_obj_id = fd_pod_query_ulong( topo->props, "txn_memo", ULONG_MAX );
+  ctx->txn_memo = NULL;
+  if( FD_LIKELY( txn_memo_obj_id!=ULONG_MAX ) ) {
+    ctx->txn_memo = fd_topo_obj_laddr( topo, txn_memo_obj_id );
+    fd_sched_set_txn_memo( ctx->sched, ctx->txn_memo, fd_pod_queryf_ulong( topo->props, 0UL, "obj.%lu.txn_max", txn_memo_obj_id ) );
+  }
 
   ctx->in_cnt          = tile->in_cnt;
   ctx->execrp_idle_cnt = 0UL;
@@ -5705,7 +5722,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->early = NULL;
   if( FD_LIKELY( early_obj_id!=ULONG_MAX && !ctx->capture_ctx && !ctx->report_runtime_diffs && !ctx->dump_proto_ctx ) ) {
     FD_TEST( (ctx->early = fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) )) );
-    fd_sched_set_parsed( ctx->sched, early_parsed, ctx->early );
+    fd_sched_set_parsed( ctx->sched, early_parsed, ctx );
     fd_sched_set_avoid ( ctx->sched, fd_exec_early_running( ctx->early ) );
     fd_sched_set_idle  ( ctx->sched, fd_exec_early_idle   ( ctx->early ) );
   }

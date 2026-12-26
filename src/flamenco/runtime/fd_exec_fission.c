@@ -222,6 +222,7 @@ struct fission {
   /* The block at hand */
   fd_bank_t *                bank;
   fd_txn_p_t const *         txns;
+  fd_txn_memo_ref_t const *  memos;  /* per transaction, or NULL.  Only in a tile. */
   fd_exec_wave_txn_t const * meta;
   ulong                      txn_cnt;
   ulong                      cursor;
@@ -732,6 +733,7 @@ fission_prepare_txn( fission_t *        f,
   if( FD_UNLIKELY( m->is_barrier || !m->is_writable[ 0 ] || !sig || cnt>SIM_MAX_TX_ACCOUNTS ) ) return 0;
 
   fd_txn_in_t txn_in = { .txn = tp, .index_in_slot = t };
+  if( FD_LIKELY( f->memos ) ) txn_in.memo = f->memos[ t ];
   uchar full = 0;
   if( FD_UNLIKELY( txn->transaction_version==FD_TXN_V1 && !host_rules ) ) full = 1;
   if( FD_UNLIKELY( fission_txn_static( f->bank, &txn_in, out ) ) ) full = 1;
@@ -3849,11 +3851,10 @@ fission_tile_resolve( fission_t *          f,
   m->credit_cnt        = 0U;
   memcpy( m->keys, tp->payload+txn->acct_addr_off, (ulong)txn->acct_addr_cnt*sizeof(fd_pubkey_t) );
   if( txn->addr_table_adtl_cnt ) { /* as fd_executor_setup_txn_alut_account_keys does it */
-    fd_runtime_t *   rt = f->tile_runtime;
-    fd_slot_hashes_t slot_hashes[ 1 ];
-    if( FD_UNLIKELY( f->bank->parent_accdb_fork_id.val==USHORT_MAX || !fd_sysvar_cache_slot_hashes_view( rt->sysvar_cache, slot_hashes ) ||
-                     fd_runtime_load_txn_address_lookup_tables( txn, tp->payload, rt->accdb, f->bank->parent_accdb_fork_id, f->bank->f.slot, slot_hashes,
-                                                                fd_type_pun( &m->keys[ txn->acct_addr_cnt ] ) )!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return 0;
+    fd_txn_in_t in = { .txn = tp, .index_in_slot = i };
+    if( FD_LIKELY( f->memos ) ) in.memo = f->memos[ i ];
+    if( FD_UNLIKELY( f->bank->parent_accdb_fork_id.val==USHORT_MAX ||
+                     fd_executor_resolve_aluts( f->tile_runtime, f->bank, &in, fd_type_pun( &m->keys[ txn->acct_addr_cnt ] ) )!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return 0;
     m->acct_cnt = (ushort)( txn->acct_addr_cnt+txn->addr_table_adtl_cnt );
   }
   uint bpf_upg = fd_txn_account_has_bpf_loader_upgradeable( m->keys, m->acct_cnt );
@@ -3873,6 +3874,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
                           fd_txn_out_t *                 txn_out,
                           fd_bank_t *                    bank,
                           fd_txn_p_t const *             txns,
+                          fd_txn_memo_ref_t const *      memos,
                           ulong                          begin,
                           ulong                          first,
                           ulong                          end,
@@ -3885,6 +3887,7 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
 
   f->bank         = bank;
   f->txns         = txns;
+  f->memos        = memos;
   f->meta         = tile->meta;
   f->txn_cnt      = end;
   f->block        = bank->f.slot;

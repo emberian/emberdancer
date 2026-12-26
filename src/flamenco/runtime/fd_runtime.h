@@ -7,6 +7,7 @@
 #include "fd_compute_budget_details.h"
 #include "fd_runtime_helpers.h"
 #include "fd_txncache.h"
+#include "fd_txn_memo.h"
 #include "program/vote/fd_vote_codec.h"
 #include "program/fd_system_program.h"
 #include "context/fd_exec_instr_ctx.h"
@@ -205,6 +206,13 @@ struct fd_runtime {
     ulong lthash_unchanged_cnt;
 
     ulong bank_switch_cnt;
+
+    /* Message hashes and lookup table resolutions found in txn_in.memo,
+       and those worked out here */
+    ulong msg_hash_known_cnt;
+    ulong msg_hash_computed_cnt;
+    ulong alut_known_cnt;
+    ulong alut_resolved_cnt;
   } metrics;
 
   struct {
@@ -229,6 +237,11 @@ struct fd_txn_in {
      fork, slot and slot hashes of the bank the transaction executes in.
      For schedulers that had to resolve them already. */
   fd_pubkey_t const * resolved_alt;
+
+  /* What other tiles have worked out about the transaction already, all
+     zero for nothing.  Where there is no answer in it, or not for this
+     bank, the runtime works it out itself. */
+  fd_txn_memo_ref_t memo;
 
   struct {
     int            is_bundle;

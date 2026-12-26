@@ -609,6 +609,30 @@ bench_incremental_xof_2048( void ) {
   fd_blake3_delete( fd_blake3_leave( blake ) );
 }
 
+/* Any number of messages of any size at any address, against one by one */
+static void
+test_hash_batch( void ) {
+  static ulong const edge[] = { 0UL, 1UL, 63UL, 64UL, 65UL, 128UL, 1023UL, 1024UL, 1025UL, 1088UL, 1089UL, 2047UL, 2048UL, 2049UL, 3072UL, 5000UL };
+  for( ulong round=0UL; round<3000UL; round++ ) {
+    ulong        n = fd_rng_ulong_roll( rng, 41UL );
+    void const * data[ 40 ];
+    ulong        sz  [ 40 ];
+    void *       hash[ 40 ];
+    uchar        out [ 40 ][ 33 ];
+    for( ulong i=0UL; i<n; i++ ) {
+      sz  [ i ] = fd_rng_uint_roll( rng, 2U ) ? edge[ fd_rng_ulong_roll( rng, sizeof(edge)/sizeof(edge[0]) ) ] : fd_rng_ulong_roll( rng, 2300UL );
+      data[ i ] = rand_buf+fd_rng_ulong_roll( rng, 1000UL );
+      hash[ i ] = out[ i ]+( i&1UL );
+    }
+    fd_blake3_hash_batch( n, data, sz, hash );
+    for( ulong i=0UL; i<n; i++ ) {
+      uchar expected[ 32 ];
+      fd_blake3_hash( data[ i ], sz[ i ], expected );
+      FD_TEST( !memcmp( hash[ i ], expected, 32UL ) );
+    }
+  }
+}
+
 static void
 bench_streamlined( void ) {
   FD_LOG_NOTICE(( "Benchmarking streamlined" ));
@@ -1075,6 +1099,8 @@ static struct test_fn const tests[] = {
   { "test avx_compress8_xof2048_para", test_avx_compress8_xof2048_para },
   { "test avx_compress8_xof2048_seq",  test_avx_compress8_xof2048_seq },
 #endif
+
+  { "test hash_batch",              test_hash_batch },
 
   { "bench incremental",            bench_incremental },
   { "bench streamlined",            bench_streamlined },
