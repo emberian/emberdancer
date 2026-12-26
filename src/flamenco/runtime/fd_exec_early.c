@@ -74,6 +74,21 @@ FD_STATIC_ASSERT( TRACK_SHIFT_MIN>=FD_EXEC_PAYER_VM_SHIFT_MIN, track );
    wrote*2 > runs with exponential halving at 256 observations). */
 #define WPROB_CNT             (4096UL)
 
+/* An early run is not free: it takes cache and memory bandwidth from the
+   tiles that execute transactions at their turn.  Where nearly all of a
+   block's transactions change what the next ones read, most results are
+   stale and most runs still under way when their turn comes.  So once
+   the turns of at least BRAKE_MIN transactions that were begun early are
+   known, and fewer than one in BRAKE_LEAST took a result, twice in a row,
+   the next BRAKE_BLOCKS blocks do without, also without guesses for the
+   block after them: what these read is no more likely to stay.  (Once
+   may be chance: on mainnet, where three in four are taken, it happened
+   in one of five runs of 200 blocks.)  Then a block tries again, and if
+   it is no better, once is enough. */
+#define BRAKE_MIN    (256UL)
+#define BRAKE_LEAST  (4UL)
+#define BRAKE_BLOCKS (15UL)
+
 /* Tag bit distinguishing cross-block guess handles in tile->shm->on */
 #define ON_GUESS_BIT          (1UL<<63)
 #define GUESS_BANK_SEQ_BASE   (1UL<<62)
@@ -353,6 +368,8 @@ typedef struct early_store early_store_t;
 
 struct __attribute__((aligned(4096))) early_tile_shm {
   ulong                   on __attribute__((aligned(128))); /* what the tile found in open/guess and works on, or 0 */
+  ulong                   took __attribute__((aligned(128))); /* turns that took a result of a run for their own block */
+  ulong                   lost;                               /* turns for which one was begun, for nothing */
   uint                    stop __attribute__((aligned(128))); /* set to end a run, see fd_exec_early_stop.  The tile clears it before each. */
   fd_exec_early_metrics_t shm_metrics __attribute__((aligned(128)));
   early_res_t             res[ RES_MAX ] __attribute__((aligned(128)));
@@ -370,6 +387,7 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
      finds the same again after a fence.  Who closes the block clears
      open, and waits after a fence until no tile has it in on. */
   ulong open __attribute__((aligned(128)));
+  ulong brake; /* blocks left without early runs, this one included, see BRAKE_MIN */
 
   /* Armed cross-block guess: (guess_seq<<8) | (child_block_slot + 1),
      or 0.  Tiles tag t->on with ON_GUESS_BIT when running under guess. */
@@ -377,6 +395,10 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
   ulong next_guess_seq;
   ulong guess_mispredict_cnt;
   ulong dropped_cnt; /* see fd_exec_early_metrics_t */
+  ulong braked_cnt;
+  ulong took0;       /* sums of early_tile_shm.took and lost when they were last judged */
+  ulong lost0;
+  ulong was_bad;     /* too few results were taken when last judged */
 
   ulong idle    __attribute__((aligned(128))); /* see fd_exec_early_idle */
   ulong running __attribute__((aligned(128))); /* see fd_exec_early_running */
@@ -528,6 +550,11 @@ fd_exec_early_new( void * mem,
   early->next_guess_seq       = 0UL;
   early->guess_mispredict_cnt = 0UL;
   early->dropped_cnt          = 0UL;
+  early->brake                = 0UL;
+  early->braked_cnt           = 0UL;
+  early->took0                = 0UL;
+  early->lost0                = 0UL;
+  early->was_bad              = 0UL;
   early->idle                 = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
   early->running              = 0UL;
   early->frontier_cnt         = tile_cnt>=6UL ? 2UL : tile_cnt>=4UL ? 1UL : 0UL;
@@ -551,6 +578,8 @@ fd_exec_early_new( void * mem,
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     early_tile_shm_t * t = tile_shm( early, i );
     t->on   = 0UL;
+    t->took = 0UL;
+    t->lost = 0UL;
     t->stop = 0U;
     memset( &t->shm_metrics, 0, sizeof(t->shm_metrics) );
     memset( t->res, 0, sizeof(t->res) );
@@ -1004,6 +1033,34 @@ fd_exec_early_guess_arm( fd_exec_early_t *         early,
   FD_VOLATILE( early->guess ) = ( gseq<<8 ) | ( (ulong)( b_child-early->block )+1UL );
 }
 
+/* brake_next decides whether the block that is about to open runs its
+   transactions early, see BRAKE_MIN */
+static void
+brake_next( fd_exec_early_t * early ) {
+  if( FD_UNLIKELY( early->mode!=FD_EXEC_EARLY_ON ) ) return;
+  ulong took = 0UL;
+  ulong lost = 0UL;
+  for( ulong t=0UL; t<early->tile_cnt; t++ ) {
+    early_tile_shm_t const * shm = tile_shm( early, t );
+    took += FD_VOLATILE_CONST( shm->took );
+    lost += FD_VOLATILE_CONST( shm->lost );
+  }
+  ulong brake = early->brake;
+  ulong t     = took-early->took0;
+  ulong n     = t+lost-early->lost0;
+  if( brake ) brake--; /* what comes from blocks that were braked is not judged */
+  else if( n<BRAKE_MIN ) return;
+  else {
+    ulong bad = (ulong)( t*BRAKE_LEAST<n );
+    if( bad & early->was_bad ) brake = BRAKE_BLOCKS;
+    early->was_bad = bad;
+  }
+  early->took0       = took;
+  early->lost0       = lost;
+  early->braked_cnt += (ulong)!!brake;
+  FD_VOLATILE( early->brake ) = brake;
+}
+
 void
 fd_exec_early_open( fd_exec_early_t * early,
                     ulong             bank_idx,
@@ -1023,6 +1080,7 @@ fd_exec_early_open( fd_exec_early_t * early,
     block_reset_guesses( b );
     b->guess_seq = 0UL;
   }
+  brake_next( early );
   FD_COMPILER_MFENCE();  /* the bank before open */
   FD_VOLATILE( early->open ) = ( bank_seq<<8 ) | ( (ulong)( b-early->block )+1UL );
 }
@@ -1077,6 +1135,7 @@ fd_exec_early_open_bank( fd_exec_early_t * early,
       b->guess_seq = 0UL;
     }
   }
+  brake_next( early );
   FD_COMPILER_MFENCE();  /* the bank & verification before open */
   FD_VOLATILE( early->open ) = ( bank->bank_seq<<8 ) | ( (ulong)( b-early->block )+1UL );
 }
@@ -1222,6 +1281,7 @@ fd_exec_early_stats_sum( fd_exec_early_t const *   early,
   }
   out->cross_mispredict = FD_VOLATILE_CONST( early->guess_mispredict_cnt );
   out->dropped          = FD_VOLATILE_CONST( early->dropped_cnt );
+  out->braked           = FD_VOLATILE_CONST( early->braked_cnt );
 }
 
 /* res_reserve returns memory for a result of sz bytes, after it has
@@ -2861,6 +2921,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
     if( rt->progcache ) fd_progcache_unhold( rt->progcache );
   }
   if( FD_LIKELY( (!open && !guess) || early->mode==FD_EXEC_EARLY_SELF ) ) return 0;
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( early->brake ) ) ) return 0;
   if( FD_LIKELY( fd_tickcount()<tile->quiet_until ) ) return 0;
 
   /* Reserve our slot in early->running (and clear stop before publishing
@@ -3349,6 +3410,10 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     }
   }
   tile->metrics.turn[ turn ]++;
+  if( FD_LIKELY( !( r && r->is_guess ) ) ) { /* the worth of a guess says nothing about the runs for the block itself */
+    if(      turn_takes( turn )                                                       ) FD_VOLATILE( tile->shm->took ) = tile->shm->took+1UL;
+    else if( ENT_ST( word )==ENT_RUN || ENT_ST( word )==ENT_DONE ) FD_VOLATILE( tile->shm->lost ) = tile->shm->lost+1UL;
+  }
 
   if( FD_LIKELY( turn_takes( turn ) && r ) ) {
     if( r->ov_in_cnt )   tile->metrics.overlay_taken++;

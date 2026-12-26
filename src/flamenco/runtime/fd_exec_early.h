@@ -17,7 +17,9 @@
 
    An early run changes nothing but its own memory: not the bank, not
    the accounts database, not the order in which the scheduler hands out
-   transactions.  A wrong or late one costs idle time.
+   transactions.  A wrong or late one costs idle time, and cache and
+   memory bandwidth that tiles with a turn could use.  So while too few
+   results are taken, blocks do without (BRAKE_MIN in the source).
 
    What an execution reads, and why its result holds at the turn:
 
@@ -157,6 +159,7 @@ struct fd_exec_early_metrics {
   ulong merged_taken;     /* results of which only the chunks they stored to were put into an account that others had written */
   ulong pull_ahead;       /* runs begun before those of transactions with an earlier turn */
   ulong dropped;          /* transactions there was no room for, see FD_EXEC_EARLY_TXN_MAX */
+  ulong braked;           /* blocks without early runs, because too few results of those before were taken */
 };
 typedef struct fd_exec_early_metrics fd_exec_early_metrics_t;
 

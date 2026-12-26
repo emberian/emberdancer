@@ -231,7 +231,24 @@ reset( void ) {
   ulong root_idx = fd_svm_mini_reset( g_mini, params );
   for( ulong i=0UL; i<ACCTS; i++ ) { fd_pubkey_t k = key_of( i ); fd_svm_mini_add_lamports_rooted( g_mini, &k, FUNDS ); }
   g_mini->runtime->status_cache = NULL;
+  for( ulong i=0UL; i<3UL; i++ ) if( g_early[ i ] ) {
+    g_early[ i ]->brake = 0UL; /* one test does not hold back the next one */
+    for( ulong t=0UL; t<2UL; t++ ) tile_shm( g_early[ i ], t )->took = tile_shm( g_early[ i ], t )->lost = 0UL;
+    g_early[ i ]->took0 = g_early[ i ]->lost0 = g_early[ i ]->was_bad = 0UL;
+  }
   return root_idx;
+}
+
+/* reset, but for what brake_next goes by */
+static ulong
+reset_keep_counts( void ) {
+  fd_exec_early_t * early = g_early[ FD_EXEC_EARLY_ON ];
+  ulong brake = early->brake, bad = early->was_bad, took0 = early->took0, lost0 = early->lost0, took[ 2 ], lost[ 2 ];
+  for( ulong t=0UL; t<2UL; t++ ) { took[ t ] = tile_shm( early, t )->took; lost[ t ] = tile_shm( early, t )->lost; }
+  ulong root = reset();
+  for( ulong t=0UL; t<2UL; t++ ) { tile_shm( early, t )->took = took[ t ]; tile_shm( early, t )->lost = lost[ t ]; }
+  early->brake = brake; early->was_bad = bad; early->took0 = took0; early->lost0 = lost0;
+  return root;
 }
 
 /* The turn of transaction i, with or without early runs.  Returns
@@ -2890,6 +2907,89 @@ test_overlay_chain( int mode ) {
   fd_exec_early_close( early, bank->idx );
 }
 
+/* Opens and closes a block with one transfer.  Returns whether it was run
+   early, and with do_turn whether the turn took the result. */
+static int
+brake_block( ulong root,
+             ulong slot,
+             int   do_turn ) {
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, slot, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open_bank( early, NULL, bank, 0 ); /* as the replay tile does */
+  T->quiet_until = H->quiet_until = 0L;
+  ulong runs = H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ];
+  while( poll( H ) ) {}
+  int ran = H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ]!=runs;
+  if( do_turn ) FD_TEST( turn( T, bank, 0UL )==ran );
+  fd_exec_early_close( early, bank->idx );
+  return ran;
+}
+
+/* Blocks do without early runs for a while after too few were of use */
+static void
+test_brake( void ) {
+  ulong              root  = reset();
+  fd_exec_early_t *  early = g_early[ FD_EXEC_EARLY_ON ];
+  early_tile_shm_t * a     = tile_shm( early, 0UL );
+  early_tile_shm_t * b     = tile_shm( early, 1UL );
+  ulong braked = early->braked_cnt;
+
+  /* A turn counts on the tile that has it */
+  FD_TEST( brake_block( root, 2UL, 1 ) && a->took==1UL && !a->lost && !b->took && !b->lost );
+
+  /* and one that finds the run under way is for nothing */
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open_bank( early, NULL, bank, 0 );
+  FD_TEST( !find_new( g_tile[ FD_EXEC_EARLY_ON ][ 1 ], early, block_query( early, bank->idx ) ) );
+  FD_TEST( !turn( g_tile[ FD_EXEC_EARLY_ON ][ 0 ], bank, 0UL ) );
+  fd_exec_early_close( early, bank->idx );
+  FD_TEST( a->took==1UL && a->lost==1UL && !b->took && !b->lost );
+
+  /* Too few to judge, although all are for nothing: they add up */
+  b->lost = BRAKE_MIN-3UL;
+  FD_TEST( brake_block( root, 2UL, 0 ) && !early->took0 && !early->lost0 );
+  /* One in BRAKE_LEAST is enough, one less is not */
+  a->lost = 0UL; a->took = BRAKE_MIN/BRAKE_LEAST; b->lost = BRAKE_MIN-BRAKE_MIN/BRAKE_LEAST;
+  FD_TEST( brake_block( root, 2UL, 0 ) && early->lost0==b->lost );
+  a->took += BRAKE_MIN/BRAKE_LEAST-1UL; b->lost += BRAKE_MIN-BRAKE_MIN/BRAKE_LEAST+1UL;
+  root = reset_keep_counts();
+  FD_TEST( brake_block( root, 2UL, 0 ) && !early->brake ); /* once may be chance */
+  b->lost += BRAKE_MIN;
+  for( ulong i=0UL; i<BRAKE_BLOCKS; i++ ) {
+    FD_TEST( !brake_block( root, 2UL, 0 ) );
+    b->lost++; /* what was under way when the brake was set is not judged */
+    if( i%4UL==3UL ) root = reset_keep_counts();
+  }
+  FD_TEST( early->braked_cnt-braked==BRAKE_BLOCKS );
+  root = reset_keep_counts();
+  FD_TEST( brake_block( root, 2UL, 1 ) ); /* tries again */
+  b->lost += BRAKE_MIN;
+  FD_TEST( !brake_block( root, 2UL, 1 ) ); /* to no avail */
+  early->brake = 1UL;
+  FD_TEST( brake_block( root, 2UL, 0 ) );
+  a->took += BRAKE_MIN;
+  FD_TEST( brake_block( root, 2UL, 0 ) && !early->brake );
+  b->lost += BRAKE_MIN;
+  FD_TEST( brake_block( root, 2UL, 0 ) && !early->brake ); /* from the start again */
+
+  /* The mode that compares is never held back: it would compare less */
+  fd_exec_early_t * check = g_early[ FD_EXEC_EARLY_VERIFY ];
+  tile_shm( check, 0UL )->lost += 2UL*BRAKE_MIN;
+  brake_next( check );
+  tile_shm( check, 0UL )->lost += 2UL*BRAKE_MIN;
+  brake_next( check );
+  FD_TEST( !check->brake );
+  reset();
+}
+
 /* Write-probability gating defers behind in-flight high-mutation writers
    while running false-writable (non-mutating) chains immediately, and
    unblocks as soon as the hot writer publishes ENT_DONE. */
@@ -3220,6 +3320,7 @@ main( int     argc,
   test_overlay_chain( FD_EXEC_EARLY_ON     );
   test_overlay_chain( FD_EXEC_EARLY_VERIFY );
   test_wprob_gating();
+  test_brake();
   test_cross_block_guess( FD_EXEC_EARLY_ON     );
   test_cross_block_guess( FD_EXEC_EARLY_VERIFY );
   test_cross_block_mispredict();
