@@ -713,7 +713,7 @@ test_tracked_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
       trk_world_init( &w[ 1 ], 1 );
       struct mem_result want = trk_run( instr_ctx, &w[ 0 ], prog[ i ], cnt[ i ], i, 0 );
       struct mem_result got  = trk_run( instr_ctx, &w[ 1 ], prog[ i ], cnt[ i ], i, round>0UL );
-      int same = want.err==got.err && want.exec_err==got.exec_err && ( want.err || ( want.r0==got.r0 && want.cu==got.cu ) );
+      int same = want.err==got.err && want.exec_err==got.exec_err && want.cu==got.cu && ( want.err || want.r0==got.r0 );
       if( FD_UNLIKELY( !same ) ) {
         FD_LOG_ERR(( "program %lu round %lu: err %d and %d (%d and %d), r0 %lx and %lx, left %lu and %lu", i, round,
                      want.err, got.err, want.exec_err, got.exec_err, want.r0, got.r0, want.cu, got.cu ));
@@ -1866,7 +1866,7 @@ opn_warm( fd_exec_instr_ctx_t * instr_ctx,
 static int
 opn_same( struct mem_result const * a,
           struct mem_result const * b ) {
-  return a->err==b->err && a->exec_err==b->exec_err && ( a->err || ( a->r0==b->r0 && a->cu==b->cu ) );
+  return a->err==b->err && a->exec_err==b->exec_err && a->cu==b->cu && ( a->err || a->r0==b->r0 );
 }
 
 static void
@@ -2685,18 +2685,25 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
   }
 
   /* Phase E: WaveState CoW (FD_ACCDB_LAZY_UNOWN pool account) + fd_exec_payer_tls
-     LAZY_READ & watched fee-payer balance hole parity! */
+     LAZY_READ & watched fee-payer balance hole parity!  In passes 3 and 4
+     the chunks stored to are tracked, as in accounts that fd_accdb hands
+     out: stores trap for as long as that is so, owned or not. */
   {
-    for( uint pass = 0U; pass < 3U; pass++ ) {
-      ulong const mode = (pass == 1U) ? 7UL : 0UL;
+    for( uint pass = 0U; pass < 5U; pass++ ) {
+      ulong const mode  = (pass & 1U) ? 7UL : 0UL;
+      int   const early = pass == 1U || pass == 2U;
+      int   const track = pass >= 3U;
       venue_fixture_t fx, fx_ref;
       venue_fixture_setup( &fx,     instr_ctx, 888UL + pass, 999999UL, VENUE_DISC_POOL, 3000UL, 4000UL, VENUE_DISC_INSTR, 200UL, mode, 1 /* pool_cow_unown! */, 0U, 0UL );
       venue_fixture_setup( &fx_ref, instr_ctx, 888UL + pass, 999999UL, VENUE_DISC_POOL, 3000UL, 4000UL, VENUE_DISC_INSTR, 200UL, mode, 0,                       0U, 0UL );
       uchar pristine_pool[ VENUE_POOL_DSZ ];
       memcpy( pristine_pool, fx.pool_shared, VENUE_POOL_DSZ );
+      if( track ) fx.acc[ 1 ]._dirty_shift = FD_EXEC_PAYER_VM_SHIFT_MIN;
+      fd_vm_trjitt_stats_t e0s, e1s;
+      fd_vm_trjitt_get_stats( &e0s );
 
       fd_exec_payer_t payer[ 1 ];
-      if( pass >= 1U ) {
+      if( early ) {
         fd_exec_payer_begin( payer, 0 );
         if( pass == 2U ) fd_exec_payer_watch( &fx.acc[ 0 ] );
       }
@@ -2706,9 +2713,9 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
                            (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
                            0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
-      if( pass >= 1U ) fd_exec_payer_vm_enter( payer, vm );
+      if( early ) fd_exec_payer_vm_enter( payer, vm );
       int e1 = fd_vm_exec_cached( vm, &vrec );
-      if( pass >= 1U ) {
+      if( early ) {
         fd_exec_payer_vm_leave( payer );
         fd_exec_payer_end();
       }
@@ -2727,6 +2734,28 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
       FD_TEST( vm->cu == ref->cu && vm->reg[ 0 ] == ref->reg[ 0 ] );
       if( pass == 2U ) FD_TEST( !payer->fault && !payer->seen );
+      fd_vm_trjitt_get_stats( &e1s );
+      FD_TEST( e1s.spec_verified - e0s.spec_verified == (ulong)!early );
+      if( track ) {
+        /* Stores at 8 and 16, and at 24 in mode 7 */
+        FD_TEST( fx.acc[ 1 ]._dirty_shift == FD_EXEC_PAYER_VM_SHIFT_MIN && fx.acc[ 1 ]._dirty[ 0 ] == 3UL );
+        fd_vm_acc_region_meta_t const * meta = &fx.metas[ 1 ];
+        fd_vm_input_region_t const *    r    = NULL;
+        for( ulong j = 0UL; j < 5UL; j++ ) if( fx.regions[ j ].haddr == (ulong)fx.pool_own ) r = &fx.regions[ j ];
+        FD_TEST( r && meta->acc == &fx.acc[ 1 ] );
+        FD_TEST( fd_vm_acc_stores_noted( meta, r, pristine_pool ) );
+        fx.acc[ 1 ]._dirty[ 0 ] = 1UL;
+        FD_TEST( !fd_vm_acc_stores_noted( meta, r, pristine_pool ) ); /* 16 is not marked */
+        fx.acc[ 1 ]._dirty[ 0 ] = 2UL;
+        FD_TEST( !fd_vm_acc_stores_noted( meta, r, pristine_pool ) ); /* 8 is not marked */
+        fx.acc[ 1 ]._dirty[ 0 ] = 3UL;
+        fx.acc[ 1 ]._lazy = FD_ACCDB_LAZY_UNOWN;
+        FD_TEST( !fd_vm_acc_stores_noted( meta, r, pristine_pool ) );
+        fx.acc[ 1 ]._lazy = FD_ACCDB_LAZY_OWN;
+        fx.touched[ 1 ] = 0U;
+        FD_TEST( !fd_vm_acc_stores_noted( meta, r, pristine_pool ) );
+        fx.touched[ 1 ] = 1U;
+      }
     }
   }
 

@@ -359,6 +359,30 @@ fd_vm_acc_store_traps( fd_vm_acc_region_meta_t const * meta ) {
   return meta->touched && ( !*meta->touched || ( acc && ( acc->_dirty_shift || acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) );
 }
 
+/* fd_vm_acc_stores_noted returns 1 if the host was told of the stores
+   that changed region r from pre: the account is marked as touched, its
+   data is the transaction's own and, if chunks are tracked, those that
+   changed are marked.  fd_vm_acc_store_traps cannot tell: stores to a
+   tracked account trap for as long as it is tracked. */
+static inline int
+fd_vm_acc_stores_noted( fd_vm_acc_region_meta_t const * meta,
+                        fd_vm_input_region_t const *    r,
+                        uchar const *                   pre ) {
+  fd_acc_t const * acc = meta->acc;
+  if( FD_UNLIKELY( meta->touched && !*meta->touched ) ) return 0;
+  if( FD_UNLIKELY( !acc ) ) return 1;
+  if( FD_UNLIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) return 0;
+  if( FD_LIKELY( !acc->_dirty_shift ) ) return 1;
+  uchar const * now = (uchar const *)r->haddr;
+  ulong         sz  = (ulong)r->region_sz;
+  ulong         at  = 0UL;
+  for( ulong lo, hi=0UL; at<sz && fd_accdb_acc_dirty_next( acc, &lo, &hi ); at=hi ) {
+    lo = fd_ulong_min( lo, sz );
+    if( FD_UNLIKELY( memcmp( now+at, pre+at, lo-at ) ) ) return 0;
+  }
+  return at>=sz || !memcmp( now+at, pre+at, sz-at );
+}
+
 /* If the region is an account, handle the resizing logic. This logic
    corresponds to
    solana_transaction_context::TransactionContext::access_violation_handler

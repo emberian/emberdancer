@@ -493,6 +493,12 @@ struct fd_vm_trjitt_tls {
   fd_vm_trjitt_open_memo_t    kind_memo[ FD_TRJITT_KIND_MEMO_SETS ][ 2 ]; /* checked stores only, independent of the base image */
   uchar                       memo_hand[ FD_TRJITT_DIGEST_MEMO_SETS ];
   fd_vm_trjitt_digest_memo_t  digest_memo[ FD_TRJITT_DIGEST_MEMO_SETS ][ FD_TRJITT_DIGEST_MEMO_WAYS ];
+  /* What trjitt_try_jitspec compares under --verify: writable regions
+     before and after, and the log.  Here because a tile in its sandbox
+     cannot grow the heap.  Not touched without --verify. */
+  uchar                       verify_pre[ FD_VM_JITSPEC_SAMPLE_BYTES ];
+  uchar                       verify_post[ FD_VM_JITSPEC_SAMPLE_BYTES ];
+  uchar                       verify_log[ FD_LOG_COLLECTOR_MAX+FD_LOG_COLLECTOR_EXTRA ];
 };
 typedef struct fd_vm_trjitt_tls fd_vm_trjitt_tls_t;
 
@@ -4327,6 +4333,10 @@ trjitt_compute_shape_key( fd_vm_t const * v ) {
   return h ? h : 1UL;
 }
 
+/* Input bytes that Stage 1 copies aside, on the stack: a tile in its
+   sandbox cannot grow the heap.  A prefix that needs more is not made. */
+#define FD_TRJITT_STAGE_MAX (4096UL)
+
 /* Check before claiming either sample.  An oversized invocation must
    leave the way available for a later, smaller one. */
 static inline int
@@ -4893,7 +4903,7 @@ trjitt_build_jitspec( fd_vm_jitcode_prog_t const * prog,
             TrjittFastMemPatch const * mp = &mem_patches[ i ];
             if( trjitt_patch_needs_stage( mp->kind, mp->dst_tag ) ) stage_bytes += mp->len;
           }
-          hdr.has_fast_prefix = (uint)(stage_bytes<=UINT_MAX);
+          hdr.has_fast_prefix = (uint)(stage_bytes<=FD_TRJITT_STAGE_MAX);
           hdr.stage_bytes     = (uint)stage_bytes;
           hdr.skipped_steps   = fp_info.skipped_steps;
           hdr.resume_pc       = fp_info.resume_pc;
@@ -5603,12 +5613,8 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
       regs[ rps[ i ].reg ] = (regs[ rps[ i ].reg ] & ~(0xFFUL << sh)) | ((uint64_t)(*sp) << sh);
     }
 
-    uchar   inline_stage[ 4096 ];
-    uchar * stage = inline_stage;
-    if( patch_ok && spec->stage_bytes>sizeof(inline_stage) ) {
-      stage = malloc( spec->stage_bytes );
-      if( FD_UNLIKELY( !stage ) ) patch_ok = 0;
-    }
+    uchar stage[ FD_TRJITT_STAGE_MAX ];
+    if( FD_UNLIKELY( spec->stage_bytes>sizeof(stage) ) ) patch_ok = 0;
 
     /* Validate destinations and save input-to-input copies from the
        initial memory image before applying any patch. */
@@ -5705,7 +5711,6 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
       memcpy( &run_fn, &resume_entry, sizeof(run_fn) );
       TRJITT_COUNT( tls, stat_spec_fast_hits );
     }
-    if( FD_UNLIKELY( stage!=inline_stage ) ) free( stage );
   }
 
   uint const answer_mem_ok = !inv.lazy_read || !!(has_lazy_read & FD_TRJITT_LAZY_READ_ANSWER_MEM);
@@ -5847,12 +5852,9 @@ trjitt_try_jitspec( fd_vm_t *                 v,
   for( uint j = 0U; j < rcnt; j++ ) {
     if( v->input_mem_regions[ j ].is_writable ) w_sz += (ulong)v->input_mem_regions[ j ].region_sz;
   }
-  uchar * snap = (uchar *)malloc( 2UL * w_sz + 16UL );
-  if( FD_UNLIKELY( !snap ) ) {
-    return trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, out_err );
-  }
-  uchar * pre_w  = snap;
-  uchar * spec_w = snap + w_sz;
+  FD_TEST( w_sz <= FD_VM_JITSPEC_SAMPLE_BYTES ); /* the regions are those of a sample */
+  uchar * pre_w  = tls->verify_pre;
+  uchar * spec_w = tls->verify_post;
 
   ulong saved_regs[ FD_VM_REG_CNT ];
   memcpy( saved_regs, v->reg, sizeof(saved_regs) );
@@ -5860,9 +5862,12 @@ trjitt_try_jitspec( fd_vm_t *                 v,
   ulong const saved_pc = v->pc;
   ulong const saved_callee_cu = tls->callee_cu;
 
+  ulong pre_haddr[ FD_VM_JITSPEC_REGION_MAX ];
+  FD_TEST( rcnt <= FD_VM_JITSPEC_REGION_MAX );
   ulong w_off = 0UL;
   for( uint j = 0U; j < rcnt; j++ ) {
     fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    pre_haddr[ j ] = r->haddr;
     if( r->is_writable && r->region_sz ) {
       memcpy( pre_w + w_off, (uchar const *)r->haddr, r->region_sz );
       w_off += (ulong)r->region_sz;
@@ -5888,7 +5893,6 @@ trjitt_try_jitspec( fd_vm_t *                 v,
   int ran = trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, &spec_err );
   if( !ran ) {
     tls->in_spec_verify = 0U;
-    free( snap );
     return 0;
   }
 
@@ -5897,7 +5901,6 @@ trjitt_try_jitspec( fd_vm_t *                 v,
   if( post_cpi != pre_cpi || post_resize != pre_resize ) {
     /* Call executed child CPIs or resized accounts: transaction-level --early 2 verifies it */
     tls->in_spec_verify = 0U;
-    free( snap );
     *out_err = spec_err;
     return 1;
   }
@@ -5909,9 +5912,14 @@ trjitt_try_jitspec( fd_vm_t *                 v,
     fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
     if( r->is_writable && r->region_sz ) {
       memcpy( spec_w + w_off, (uchar const *)r->haddr, r->region_sz );
+      /* If the region moved to a copy of its own, others may be reading
+         what it was copied from (see fd_accdb_acc_own) */
+      if( FD_UNLIKELY( r->haddr != pre_haddr[ j ] && memcmp( (uchar const *)pre_haddr[ j ], pre_w + w_off, r->region_sz ) ) ) {
+        FD_LOG_CRIT(( "online venue specialization wrote to the shared version of region %u (shape=%016lx)", j, spec->shape_key ));
+      }
       if( memcmp( (uchar const *)r->haddr, pre_w + w_off, r->region_sz ) != 0 ) {
         if( FD_UNLIKELY( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX &&
-                         fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) ) {
+                         !fd_vm_acc_stores_noted( &v->acc_region_metas[ r->acc_region_meta_idx ], r, pre_w + w_off ) ) ) {
           FD_LOG_CRIT(( "online venue specialization mutated unowned CoW region %u (shape=%016lx)", j, spec->shape_key ));
         }
         memcpy( (uchar *)r->haddr, pre_w + w_off, r->region_sz );
@@ -5926,8 +5934,9 @@ trjitt_try_jitspec( fd_vm_t *                 v,
   uchar *      spec_log_delta  = NULL;
   ulong const  log_delta_len   = (logc && spec_log_buf_sz >= pre_log_buf_sz) ? (ulong)(spec_log_buf_sz - pre_log_buf_sz) : 0UL;
   if( log_delta_len ) {
-    spec_log_delta = (uchar *)malloc( (size_t)log_delta_len );
-    if( spec_log_delta ) memcpy( spec_log_delta, logc->buf + pre_log_buf_sz, (size_t)log_delta_len );
+    FD_TEST( log_delta_len <= sizeof(tls->verify_log) );
+    spec_log_delta = tls->verify_log;
+    memcpy( spec_log_delta, logc->buf + pre_log_buf_sz, (size_t)log_delta_len );
   }
   if( logc ) {
     logc->buf_sz = pre_log_buf_sz;
@@ -5993,8 +6002,6 @@ trjitt_try_jitspec( fd_vm_t *                 v,
     }
   }
 
-  free( spec_log_delta );
-  free( snap );
   TRJITT_COUNT( tls, stat_spec_verified );
   *out_err = base_err;
   return 1;
