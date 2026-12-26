@@ -292,6 +292,14 @@ test_block( fd_svm_mini_t * mini,
     FD_TEST( !memcmp( &ref->lthash, &got->lthash, sizeof(fd_lthash_value_t) ) );
     FD_TEST( s1->contradicted==s0->contradicted );
     if( taken ) {
+      /* All messages here use the root blockhash, none a durable nonce.
+         Check what commit inserted, including on reuse of the engine. */
+      for( ulong t=0UL; t<BLK_CNT; t++ ) {
+        fd_txn_in_t in = { .txn=&world.txns[ t ] };
+        fd_hash_t   hash[ 1 ];
+        fd_executor_txn_msg_hash( &in, hash );
+        FD_TEST( fd_txncache_query( mini->txncache, bank->txncache_fork_id, bh.uc, hash->uc ) );
+      }
       FD_TEST( s1->path_txns>s0->path_txns );
       if( odd_pct ) FD_TEST( s1->full_txns>s0->full_txns );
       if( mode==FD_EXEC_FISSION_VERIFY ) FD_TEST( s1->confirmed-s0->confirmed>=s1->path_txns-s0->path_txns );

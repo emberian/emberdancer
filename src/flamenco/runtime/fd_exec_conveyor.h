@@ -181,7 +181,35 @@ struct fd_exec_conveyor_stats {
 };
 typedef struct fd_exec_conveyor_stats fd_exec_conveyor_stats_t;
 
+/* One conflict table per cohort.  Only entries from gen belong to
+   the current batch.  Keys point into the block's wave metadata. */
+#define FD_CONVEYOR_MAX_WORKERS (16U)
+#define FD_CONVEYOR_BATCH_CAP   (4096U)
+
+struct fd_conveyor_batch {
+  uint gen;
+  uint cnt;
+  struct {
+    fd_pubkey_t const * key;
+    uint                gen;
+    uchar               txn;
+    uchar               writable;
+  } tab[ FD_CONVEYOR_BATCH_CAP ];
+};
+typedef struct fd_conveyor_batch fd_conveyor_batch_t;
+
 FD_PROTOTYPES_BEGIN
+
+/* Start a new prefix (zero-initialize batch before its first use).
+   Admit returns 1 on success, 0 with the prefix unchanged otherwise.
+   Admitted metadata must remain live until the next begin. */
+void
+fd_conveyor_batch_begin( fd_conveyor_batch_t * batch );
+
+int
+fd_conveyor_batch_admit( fd_conveyor_batch_t *      batch,
+                         fd_exec_wave_txn_t const * cand,
+                         fd_pubkey_t const *        hot );
 
 /* Active speculative account override (NULL on normal execution paths). */
 extern FD_TL fd_exec_spec_bind_t * fd_exec_spec_tls_bind;

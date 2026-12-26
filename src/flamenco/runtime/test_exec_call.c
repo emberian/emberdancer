@@ -420,6 +420,12 @@ test_mode( fd_svm_mini_t * mini,
 int
 main( int     argc,
       char ** argv ) {
+  /* The mini runtime puts the stake spill file at a fixed high fd. */
+  struct rlimit rl;
+  if( getrlimit( RLIMIT_NOFILE, &rl )==0 && rl.rlim_cur<262144UL ) {
+    rl.rlim_cur = rl.rlim_max<262144UL ? rl.rlim_max : 262144UL;
+    (void)setrlimit( RLIMIT_NOFILE, &rl );
+  }
   fd_svm_mini_limits_t limits[ 1 ];
   fd_svm_mini_limits_default( limits );
   limits->max_accounts     = 65536UL;

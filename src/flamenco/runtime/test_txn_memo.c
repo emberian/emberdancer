@@ -140,6 +140,27 @@ test_uses( fd_rng_t * rng ) {
   ref[ 0 ].seq = 22UL;
   fd_txn_memo_hash_put( ref[ 0 ], &h[ 2 ] );
   FD_TEST( fd_txn_memo_hash_get( ref[ 0 ], g ) && fd_hash_eq( g, &h[ 2 ] ) );
+
+  /* ULONG_MAX would have the same tag as the last valid generation. */
+  fd_txn_memo_ref_t last  = { memo, FD_TXN_MEMO_SEQ_MAX };
+  fd_txn_memo_ref_t alias = { memo, ULONG_MAX };
+  fd_txn_memo_begin( memo, last.seq, alt, 1UL, 5UL );
+  FD_TEST( fd_txn_memo_hash_wanted( last ) && !fd_txn_memo_hash_wanted( alias ) );
+  fd_txn_memo_hash_put( alias, h+1 );
+  FD_TEST( fd_txn_memo_hash_wanted( last ) );
+  fd_txn_memo_hash_put( last, h );
+  FD_TEST( fd_txn_memo_hash_get( last, g ) && fd_hash_eq( g, h ) );
+  FD_TEST( !fd_txn_memo_hash_get( alias, g ) );
+  FD_TEST( fd_txn_memo_alt_get( last, 5UL, 1UL, got ) && !memcmp( got, alt, sizeof(*alt) ) );
+  memo->alt_cnt = FD_TXN_ALT_ADDR_MAX+1UL;
+  FD_TEST( !fd_txn_memo_alt_get( last, 5UL, memo->alt_cnt, got ) );
+  memo->alt_cnt = 1UL;
+  memo->seq     = alias.seq;
+  FD_TEST( !fd_txn_memo_alt_get( alias, 5UL, 1UL, got ) );
+  fd_txn_memo_begin( memo, FD_TXN_MEMO_SEQ_MAX+1UL, alt, 1UL, 5UL );
+  FD_TEST( !memo->seq && !fd_txn_memo_hash_get( last, g ) );
+  fd_txn_memo_begin( memo, alias.seq, alt, 1UL, 5UL );
+  FD_TEST( !memo->seq && !fd_txn_memo_hash_wanted( last ) );
 }
 
 /* One thread uses a memo again and again, and the others put and get for
@@ -158,7 +179,7 @@ static void *
 race_thread( void * arg ) {
   (void)arg;
   ulong hash_cnt = 0UL, alt_cnt = 0UL;
-  while( !FD_VOLATILE_CONST( race_stop ) ) {
+  while( !__atomic_load_n( &race_stop, __ATOMIC_RELAXED ) ) {
     ulong seq = __atomic_load_n( &race_seq, __ATOMIC_ACQUIRE );
     if( FD_UNLIKELY( !seq ) ) continue;
     fd_txn_memo_ref_t ref = { .memo=race_memo, .seq=seq };
@@ -172,9 +193,9 @@ race_thread( void * arg ) {
         fd_txn_memo_hash_put( ref, h );
       }
       fd_acct_addr_t a[ 8 ];
-      if( fd_txn_memo_alt_get( ref, seq, 8UL, a ) ) {
-        ulong const * w = fd_type_pun_const( a );
-        for( ulong i=0UL; i<32UL; i++ ) FD_TEST( w[ i ]==race_word( seq, 8UL+i ) );
+      ulong cnt = 1UL+(seq&7UL);
+      if( fd_txn_memo_alt_get( ref, seq, cnt, a ) ) {
+        for( ulong i=0UL; i<4UL*cnt; i++ ) FD_TEST( FD_LOAD( ulong, (uchar const *)a+8UL*i )==race_word( seq, 8UL+i ) );
         alt_cnt++;
       }
     }
@@ -194,12 +215,12 @@ test_race( fd_rng_t * rng ) {
     seq++;
     ulong w[ 32 ];
     for( ulong i=0UL; i<32UL; i++ ) w[ i ] = race_word( seq, 8UL+i );
-    fd_txn_memo_begin( race_memo, seq, fd_type_pun( w ), 8UL, seq );
+    fd_txn_memo_begin( race_memo, seq, fd_type_pun( w ), 1UL+(seq&7UL), seq );
     given_up += (ulong)( __atomic_load_n( &race_memo->hash_tag, __ATOMIC_RELAXED )>>2!=seq );
     __atomic_store_n( &race_seq, seq, __ATOMIC_RELEASE );
     for( ulong n=fd_rng_ulong_roll( rng, 300UL ); n; n-- ) FD_SPIN_PAUSE();
   }
-  FD_VOLATILE( race_stop ) = 1;
+  __atomic_store_n( &race_stop, 1, __ATOMIC_RELAXED );
   for( ulong t=0UL; t<RACE_THREADS; t++ ) FD_TEST( !pthread_join( thread[ t ], NULL ) );
   FD_LOG_NOTICE(( "%lu uses, %lu without a hash because of a late tile; %lu hashes and %lu times addresses read", seq, given_up, race_hash_cnt, race_alt_cnt ));
   FD_TEST( seq>1000UL && race_hash_cnt>1000UL && race_alt_cnt>1000UL );

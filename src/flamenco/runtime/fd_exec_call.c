@@ -699,7 +699,6 @@ call_execute_and_record( fd_exec_instr_ctx_t *      ctx,
     j->post[ i ]         = mem+one+56UL;
     FD_STORE( ulong, mem+56UL, acc->lamports );
     if( acc->data_len ) memcpy( mem+64UL, acc->data, acc->data_len );
-    memcpy( mem+one, mem, 64UL+acc->data_len );
     mem += 2UL*one;
   }
   fd_rent_t const *           rent  = &ctx->bank->f.rent;
@@ -720,10 +719,16 @@ call_execute_and_record( fd_exec_instr_ctx_t *      ctx,
   j->units  = meter-out->details.compute_budget.compute_meter;
   j->custom = err==FD_EXECUTOR_INSTR_ERR_CUSTOM_ERR;
   int good  = ( ns>=CALL_WORTH_NS || g_call.sync ) && ( err==FD_EXECUTOR_INSTR_SUCCESS || j->custom );
-  if( j->custom ) j->custom_err = out->err.custom_err;
-  else for( uint i=0U; i<m->cnt && good; i++ ) {
+  if( j->custom ) {
+    j->custom_err = out->err.custom_err;
+    /* A failed call leaves the accounts as they were. */
+    if( good ) for( uint i=0U; i<m->cnt; i++ )
+      memcpy( j->post[ i ], j->m.acct[ i ].lamports, 8UL+j->m.acct[ i ].data_len );
+  } else for( uint i=0U; i<m->cnt && good; i++ ) {
     fd_acc_t const * acc = out->accounts.account[ m->idx[ i ] ];
-    good = acc->data_len==m->acct[ i ].data_len && !acc->lamports==!FD_LOAD( ulong, j->post[ i ] ) && !memcmp( acc->owner, j->owner[ i ], 32UL );
+    good = acc->data_len==j->m.acct[ i ].data_len &&
+           (acc->lamports!=0UL)==(*j->m.acct[ i ].lamports!=0UL) &&
+           !memcmp( acc->owner, j->owner[ i ], 32UL );
     if( FD_UNLIKELY( !good ) ) break; /* created, closed or resized */
     FD_STORE( ulong, j->post[ i ], acc->lamports );
     if( acc->data_len ) memcpy( j->post[ i ]+8UL, acc->data, acc->data_len );

@@ -351,6 +351,28 @@ fd_executor_set_verify_memo( int verify ) {
 #define MSG_HASH_BATCH_MAX (8UL)
 FD_STATIC_ASSERT( sizeof(MSG_HASH_PREFIX)-1UL==MSG_HASH_PREFIX_SZ, msg_hash_prefix );
 
+static inline ulong
+txn_msg_stage( fd_txn_p_t const * p,
+               uchar *            buf ) {
+  fd_txn_t const * txn    = TXN( p );
+  ulong            msg_sz = fd_txn_msg_sz( txn, (ulong)p->payload_sz );
+  FD_TEST( msg_sz<=FD_TXN_MTU );
+  memcpy( buf, MSG_HASH_PREFIX, MSG_HASH_PREFIX_SZ );
+  memcpy( buf+MSG_HASH_PREFIX_SZ, p->payload+txn->message_off, msg_sz );
+  return MSG_HASH_PREFIX_SZ+msg_sz;
+}
+
+/* Keep the batch staging frame off the singleton (and memo hit) path. */
+static __attribute__((noinline)) void
+txn_msg_hash_one( fd_txn_p_t const * p,
+                  fd_hash_t *        out ) {
+  uchar        buf[ MSG_HASH_PREFIX_SZ+FD_TXN_MTU ];
+  void const * data = buf;
+  ulong        sz   = txn_msg_stage( p, buf );
+  void *       hash = out;
+  fd_blake3_hash_batch( 1UL, &data, &sz, &hash );
+}
+
 void
 fd_executor_txn_msg_hash_batch( fd_txn_p_t const * const * txns,
                                 ulong                      cnt,
@@ -362,14 +384,8 @@ fd_executor_txn_msg_hash_batch( fd_txn_p_t const * const * txns,
   for( ulong off=0UL; off<cnt; off+=MSG_HASH_BATCH_MAX ) {
     ulong n = fd_ulong_min( cnt-off, MSG_HASH_BATCH_MAX );
     for( ulong i=0UL; i<n; i++ ) {
-      fd_txn_p_t const * txn_p  = txns[ off+i ];
-      fd_txn_t const *   txn    = TXN( txn_p );
-      ulong              msg_sz = fd_txn_msg_sz( txn, (ulong)txn_p->payload_sz );
-      FD_TEST( msg_sz<=FD_TXN_MTU );
-      memcpy( buf[ i ], MSG_HASH_PREFIX, MSG_HASH_PREFIX_SZ );
-      memcpy( buf[ i ]+MSG_HASH_PREFIX_SZ, txn_p->payload+txn->message_off, msg_sz );
       data[ i ] = buf[ i ];
-      sz  [ i ] = MSG_HASH_PREFIX_SZ+msg_sz;
+      sz  [ i ] = txn_msg_stage( txns[ off+i ], buf[ i ] );
       hash[ i ] = out+off+i;
     }
     fd_blake3_hash_batch( n, data, sz, hash );
@@ -382,10 +398,10 @@ fd_executor_txn_msg_hash( fd_txn_in_t const * txn_in,
   int known = fd_txn_memo_hash_get( txn_in->memo, out );
   if( FD_UNLIKELY( known && fd_executor_verify_memo ) ) {
     fd_hash_t computed[ 1 ];
-    fd_executor_txn_msg_hash_batch( &txn_in->txn, 1UL, computed );
+    txn_msg_hash_one( txn_in->txn, computed );
     if( FD_UNLIKELY( !fd_hash_eq( computed, out ) ) ) FD_LOG_CRIT(( "transaction %lu of its block: the message hash in its memo is wrong", txn_in->index_in_slot ));
   }
-  if( FD_UNLIKELY( !known ) ) fd_executor_txn_msg_hash_batch( &txn_in->txn, 1UL, out );
+  if( FD_UNLIKELY( !known ) ) txn_msg_hash_one( txn_in->txn, out );
   return known;
 }
 
@@ -1453,7 +1469,7 @@ fd_executor_setup_accounts_for_txn_bundle( fd_runtime_t *      runtime,
 /* fd_executor_txn_will_fail returns 1 if account metadata shows the
    transaction will fail fee payer validation or exceed its loaded
    accounts data size limit.  It does not load any account data.
-   found is what the index has of the transaction's accounts.
+   found holds index metadata or the prior state of a staged account.
    *out_loaded_sz is set to a lower bound of the loaded accounts data
    size excluding programdata, or 0 if the fee payer is invalid. */
 
@@ -1465,29 +1481,9 @@ fd_executor_txn_will_fail( fd_bank_t *              bank,
                            ulong *                  out_loaded_sz ) {
   *out_loaded_sz = 0UL;
 
-  ulong lamports[ MAX_TX_ACCOUNT_LOCKS ];
-  ulong data_len[ MAX_TX_ACCOUNT_LOCKS ];
-  for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
-    lamports[ i ] = found[ i ].lamports;
-    data_len[ i ] = found[ i ].data_len;
-  }
-  fd_exec_spec_bind_t const * spec_ro = fd_exec_spec_tls_bind;
-  if( FD_UNLIKELY( spec_ro ) ) {
-    for( ushort i=0; i<txn_out->accounts.cnt; i++ ) {
-      for( uint s=0U; s<spec_ro->cnt; s++ ) {
-        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &spec_ro->acct[ s ].key ) ) {
-          fd_acc_t const * staged = spec_ro->acct[ s ].staged;
-          lamports[ i ] = staged->prior_lamports;
-          data_len[ i ] = staged->prior_lamports ? staged->prior_data_len : 0UL;
-          break;
-        }
-      }
-    }
-  }
-
   /* First, validate the fee payer */
-  ulong fee_payer_lamp = lamports[ FD_FEE_PAYER_TXN_IDX ];
-  ulong fee_payer_dlen = data_len[ FD_FEE_PAYER_TXN_IDX ];
+  ulong fee_payer_lamp = found[ FD_FEE_PAYER_TXN_IDX ].lamports;
+  ulong fee_payer_dlen = found[ FD_FEE_PAYER_TXN_IDX ].data_len;
   ulong min_balance    = fee_payer_dlen ? fd_rent_exempt_minimum_balance( &bank->f.rent, FD_SYSTEM_PROGRAM_NONCE_DLEN ) : 0UL;
   ulong fee            = fd_ulong_sat_add( txn_out->details.execution_fee, txn_out->details.priority_fee );
   if( (fee_payer_dlen && fee_payer_dlen!=FD_SYSTEM_PROGRAM_NONCE_DLEN) ||
@@ -1501,7 +1497,7 @@ fd_executor_txn_will_fail( fd_bank_t *              bank,
   ulong loaded_sz = fee_payer_dlen;
   for( ushort i=1; i<txn_out->accounts.cnt; i++ ) {
     if( FD_LIKELY( !fd_pubkey_eq( &txn_out->accounts.keys[ i ], &fd_sysvar_instructions_id ) ) ) {
-      loaded_sz += data_len[ i ];
+      loaded_sz += found[ i ].data_len;
     }
   }
   *out_loaded_sz = loaded_sz;
@@ -1556,21 +1552,35 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
      transaction will fail, and the acquire below starts from it. */
   uchar const *    pubkeys[ MAX_TX_ACCOUNT_LOCKS ];
   fd_accdb_found_t found  [ MAX_TX_ACCOUNT_LOCKS ];
-  fd_accdb_fork_id_t fork_id = fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->use_fork ? fd_exec_spec_tls_bind->fork_id : bank->accdb_fork_id;
-  if( FD_UNLIKELY( fd_exec_spec_tls_bind && fd_exec_spec_tls_bind->cnt ) ) {
+  FD_STATIC_ASSERT( FD_EXEC_SPEC_BIND_MAX<=UCHAR_MAX, spec_bind_idx_fits );
+  uchar                 bind_of[ MAX_TX_ACCOUNT_LOCKS ];
+  fd_exec_spec_bind_t * sb      = fd_exec_spec_tls_bind;
+  fd_accdb_fork_id_t    fork_id = sb && sb->use_fork ? sb->fork_id : bank->accdb_fork_id;
+  if( FD_UNLIKELY( sb && sb->cnt ) ) {
     uchar const *    need_pk [ MAX_TX_ACCOUNT_LOCKS ];
     ulong            need_idx[ MAX_TX_ACCOUNT_LOCKS ];
     fd_accdb_found_t need_fnd[ MAX_TX_ACCOUNT_LOCKS ];
     ulong            need_cnt = 0UL;
-    fd_exec_spec_bind_t const * sb = fd_exec_spec_tls_bind;
-    for( ulong i=0UL; i<txn_out->accounts.cnt; i++ ) {
-      pubkeys[ i ] = txn_out->accounts.keys[ i ].uc;
-      int bound = 0;
-      for( uint s=0U; s<sb->cnt; s++ ) {
-        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &sb->acct[ s ].key ) ) { bound = 1; break; }
-      }
-      if( bound ) {
-        found[ i ] = (fd_accdb_found_t){ ._acc = UINT_MAX, ._map_idx = UINT_MAX, ._rec = FD_WAVESTATE_REC_NULL };
+    uint             prefix   = 0U;
+    for( uint i=0U; i<txn_out->accounts.cnt; i++ ) {
+      fd_pubkey_t const * key = &txn_out->accounts.keys[ i ];
+      pubkeys[ i ] = key->uc;
+
+      /* Transaction keys passed duplicate validation.  An in-order
+         prefix therefore cannot match any later key.  Once out of
+         order, search the remaining overrides in first-match order,
+         even when a later override is back at its usual index. */
+      uint s = prefix;
+      if( FD_LIKELY( i==prefix && i<sb->cnt && fd_pubkey_eq( key, &sb->acct[ i ].key ) ) ) prefix++;
+      else while( s<sb->cnt && !fd_pubkey_eq( key, &sb->acct[ s ].key ) ) s++;
+
+      bind_of[ i ] = s<sb->cnt ? (uchar)s : UCHAR_MAX;
+      if( s<sb->cnt ) {
+        fd_acc_t const * a = sb->acct[ s ].staged;
+        found[ i ] = (fd_accdb_found_t){
+          ._acc = UINT_MAX, ._map_idx = UINT_MAX, ._rec = FD_WAVESTATE_REC_NULL,
+          .lamports = a->prior_lamports, .data_len = a->prior_lamports ? a->prior_data_len : 0UL
+        };
       } else {
         need_pk [ need_cnt ] = pubkeys[ i ];
         need_idx[ need_cnt ] = i;
@@ -1592,10 +1602,9 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   ulong            nonce_idx = (txn->instr_cnt && txn->instr[ 0 ].acct_cnt) ? fd_txn_get_instr_accts( &txn->instr[ 0 ], txn_in->txn->payload )[ 0 ] : 0UL;
 
   /* Resolve all transaction accounts and queue them for acquisition. */
-  fd_exec_spec_bind_t * spec_bind = fd_exec_spec_tls_bind;
-  if( FD_UNLIKELY( spec_bind ) ) {
-    spec_bind->bound_cnt = 0U;
-    for( uint s=0U; s<spec_bind->cnt; s++ ) spec_bind->acct[ s ].idx_in_txn = -1;
+  if( FD_UNLIKELY( sb ) ) {
+    sb->bound_cnt = 0U;
+    for( uint s=0U; s<sb->cnt; s++ ) sb->acct[ s ].idx_in_txn = -1;
   }
 
   uint bpf_upgradeable = fd_txn_account_has_bpf_loader_upgradeable( txn_out->accounts.keys, txn_out->accounts.cnt );
@@ -1606,22 +1615,16 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
     runtime->accounts.refcnt[ i ]           = 0UL;
     if( FD_UNLIKELY( will_fail && i!=FD_FEE_PAYER_TXN_IDX && i!=nonce_idx ) ) continue;
 
-    if( FD_UNLIKELY( spec_bind ) ) {
-      uint s = 0U;
-      for( ; s<spec_bind->cnt; s++ ) {
-        if( fd_pubkey_eq( &txn_out->accounts.keys[ i ], &spec_bind->acct[ s ].key ) ) break;
-      }
-      if( s<spec_bind->cnt ) {
-        fd_acc_t * staged = spec_bind->acct[ s ].staged;
-        spec_bind->acct[ s ].idx_in_txn          = (int)i;
-        spec_bind->bound_cnt++;
-        txn_out->accounts.account[ i ]           = staged;
-        txn_out->accounts.account_acquired[ i ]  = 0U;
-        txn_out->accounts.starting_lamports[ i ] = staged->prior_lamports;
-        txn_out->accounts.starting_data_len[ i ] = staged->prior_data_len;
-        memcpy( &txn_out->accounts.starting_owner[ i ], staged->prior_owner, sizeof(fd_pubkey_t) );
-        continue;
-      }
+    if( FD_UNLIKELY( sb && sb->cnt && bind_of[ i ]!=UCHAR_MAX ) ) {
+      fd_exec_spec_acct_t * binding = &sb->acct[ bind_of[ i ] ];
+      fd_acc_t *            staged  = binding->staged;
+      binding->idx_in_txn = (int)i;
+      sb->bound_cnt++;
+      txn_out->accounts.account[ i ]           = staged;
+      txn_out->accounts.starting_lamports[ i ] = staged->prior_lamports;
+      txn_out->accounts.starting_data_len[ i ] = staged->prior_data_len;
+      memcpy( &txn_out->accounts.starting_owner[ i ], staged->prior_owner, sizeof(fd_pubkey_t) );
+      continue;
     }
 
     FD_TEST( runtime->accounts.account_cnt+acquire_cnt<FD_PACK_MAX_TXN_PER_BUNDLE*MAX_TX_ACCOUNT_LOCKS );

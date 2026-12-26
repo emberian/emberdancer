@@ -297,6 +297,46 @@ test_subacct_mvcc_unit_and_negative( void ) {
  * End-to-End Differential Runtime Tests (4-Worker Conveyor/MVCC vs 1T Stock)
  * ============================================================================ */
 
+/* The slab fixture has four keys and names the payer first in its
+   instruction.  Override all four so that even the failure path has
+   to open and release an empty accdb acquisition. */
+static void
+test_spec_bindings( fd_runtime_t *     rt,
+                    fd_bank_t *        bank,
+                    fd_txn_p_t const * tp ) {
+  static fd_txn_out_t out[ 1 ];
+  fd_txn_in_t         in        = { .txn=tp };
+  fd_exec_spec_bind_t bind      = { .cnt=5U };
+  fd_acc_t            staged[ 5 ] = {0};
+  /* Receipt appears twice.  The first override must win even though
+     the second one is at the receipt's own transaction index. */
+  uint const order[ 5 ] = { 0U, 2U, 2U, 1U, 3U };
+  for( uint s=0U; s<5U; s++ ) {
+    memcpy( bind.acct[ s ].key.uc, tp->payload+TXN( tp )->acct_addr_off+32U*order[ s ], 32UL );
+    bind.acct[ s ].staged = &staged[ s ];
+  }
+  staged[ 0 ].prior_lamports = 10000000UL;
+  staged[ 1 ].prior_data_len = 128UL; /* contributes only if live */
+  out->details.execution_fee = 5000UL;
+  out->details.compute_budget.loaded_accounts_data_size_limit = 64UL;
+  for( uint live=0U; live<2U; live++ ) {
+    staged[ 1 ].prior_lamports = live;
+    fd_exec_spec_tls_bind = &bind;
+    FD_TEST( !fd_executor_setup_accounts_for_txn( rt, bank, &in, out ) );
+    fd_exec_spec_tls_bind = NULL;
+    FD_TEST( !rt->accounts.account_cnt && !rt->accounts.executable_cnt );
+    FD_TEST( bind.bound_cnt==(live ? 1U : 4U) && bind.acct[ 0 ].idx_in_txn==0 );
+    FD_TEST( bind.acct[ 2 ].idx_in_txn==-1 );
+    if( live ) {
+      for( uint s=1U; s<5U; s++ ) FD_TEST( bind.acct[ s ].idx_in_txn==-1 );
+    } else {
+      FD_TEST( bind.acct[ 1 ].idx_in_txn==2 && out->accounts.account[ 2 ]==&staged[ 1 ] );
+      FD_TEST( bind.acct[ 3 ].idx_in_txn==1 && bind.acct[ 4 ].idx_in_txn==3 );
+    }
+    fd_runtime_cancel_txn( rt, bank, &in, out );
+  }
+}
+
 static void
 test_end_to_end_runtime( fd_svm_mini_t * mini ) {
   fd_sha512_t _sha[ 1 ];
@@ -389,6 +429,7 @@ test_end_to_end_runtime( fd_svm_mini_t * mini ) {
     fd_bank_t * ref_bank = fd_svm_mini_bank( mini, ref_idx );
     fd_exec_wave_tx_summary_t ref_sums [ N_TEST_TXS ];
     fd_exec_wave_tx_summary_t wave_sums[ N_TEST_TXS ];
+    test_spec_bindings( mini->runtime, ref_bank, txns );
     run_sequential_reference( mini->runtime, ref_bank, txns, N_TEST_TXS, ref_sums );
 
     uchar             ref_slab_copy[ 4096 ];
@@ -950,6 +991,65 @@ build_clock_contract( ulong * out_sz ) {
   return build_test_sbpf_elf( &a, out_sz );
 }
 
+/* The original pairwise rule, independent of table probes and tags. */
+static int
+batch_admit_ref( fd_exec_wave_txn_t const * const * prior,
+                 uint                               cnt,
+                 fd_exec_wave_txn_t const *         cand,
+                 fd_pubkey_t const *                hot ) {
+  if( cand->is_barrier || !cand->acct_cnt || fd_pubkey_eq( &cand->keys[ 0 ], hot ) ) return 0;
+  for( uint i=0U; i<cnt; i++ ) {
+    fd_exec_wave_txn_t const * m = prior[ i ];
+    for( ushort j=0U; j<cand->acct_cnt; j++ ) {
+      if( fd_pubkey_eq( &cand->keys[ j ], hot ) ) continue;
+      for( ushort k=0U; k<m->acct_cnt; k++ )
+        if( (!j || !k || cand->is_writable[ j ] || m->is_writable[ k ]) &&
+            fd_pubkey_eq( &cand->keys[ j ], &m->keys[ k ] ) ) return 0;
+    }
+  }
+  return 1;
+}
+
+static void
+test_batch_admission( void ) {
+  static fd_conveyor_batch_t batch;
+  static fd_exec_wave_txn_t  meta[ FD_CONVEYOR_MAX_WORKERS ];
+  fd_exec_wave_txn_t const * prior[ FD_CONVEYOR_MAX_WORKERS ];
+  fd_pubkey_t hot = {0};
+  fd_rng_t _rng[ 1 ];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 68U, 0UL ) );
+  for( uint r=0U; r<2048U; r++ ) {
+    if( r==1U ) batch.gen = UINT_MAX; /* old generation 1 must disappear */
+    fd_conveyor_batch_begin( &batch );
+    uint cnt = 0U;
+    for( uint i=0U; i<FD_CONVEYOR_MAX_WORKERS; i++ ) {
+      fd_exec_wave_txn_t * m = &meta[ i ];
+      /* First two rounds fill the table to maximum load with keys
+         differing only in the last word.  Others mix shared readers,
+         writers, fee payers, repeated keys and exclusions. */
+      m->is_barrier = (uchar)( r>=2U && !fd_rng_uint_roll( rng, 32U ) );
+      m->acct_cnt   = (ushort)( r<2U ? FD_TXN_ACCT_ADDR_MAX : fd_rng_uint_roll( rng, 17U ) );
+      for( ushort j=0U; j<m->acct_cnt; j++ ) {
+        uint  group = r==1U ? FD_CONVEYOR_MAX_WORKERS-1U-i : i;
+        ulong id    = 1UL+group*FD_TXN_ACCT_ADDR_MAX+j;
+        if( r>=2U ) {
+          uint choice = fd_rng_uint_roll( rng, 8U );
+          if( choice==0U ) id = 0UL; /* hot */
+          else if( choice<4U ) id = 1UL+fd_rng_ulong_roll( rng, 32UL );
+        }
+        m->keys[ j ].ul[ 3 ] = id;
+        m->is_writable[ j ] = (uchar)fd_rng_uint_roll( rng, 2U );
+      }
+      int want = batch_admit_ref( prior, cnt, m, &hot );
+      FD_TEST( fd_conveyor_batch_admit( &batch, m, &hot )==want );
+      /* Keep trying after rejection to detect leaked entries. */
+      if( want ) prior[ cnt++ ] = m;
+      FD_TEST( batch.cnt==cnt );
+    }
+  }
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 /* One pool executes blocks of banks that carry the same sequence number,
    as happens after fd_banks_clear, with another clock each.  Whatever a
    worker remembers of the sysvars must not outlast the block. */
@@ -1004,8 +1104,16 @@ test_sysvars_do_not_outlast_the_block( diff_env_t * env ) {
 
     fd_exec_conveyor_stats_t  st;
     fd_exec_wave_tx_summary_t sums[ DIFF_MAX_TXS ];
+    ulong switches[ 4 ];
+    for( uint w=0U; w<4U; w++ ) switches[ w ] = fd_exec_wave_pool_worker_runtime( pool, w )->metrics.bank_switch_cnt;
     fd_exec_conveyor_reset_stats();
     FD_TEST( fd_exec_wave_execute_block( pool, bank, txns, n, sums, NULL ) == 1 );
+    /* All four workers participate.  Worker zero also refreshed the
+       clock once before admission to resolve the block's DAG. */
+    for( uint w=0U; w<4U; w++ ) {
+      ulong delta = fd_exec_wave_pool_worker_runtime( pool, w )->metrics.bank_switch_cnt - switches[ w ];
+      FD_TEST( delta==1UL+(ulong)(w==0U) );
+    }
     fd_exec_conveyor_get_stats( &st );
     FD_TEST( st.conveyor_blocks == 1UL && st.mvcc_batches > 0UL );
     static diff_img_t img;
@@ -1185,6 +1293,8 @@ main( int     argc,
   test_syscall_read_is_tracked( env );
   FD_LOG_NOTICE(( "unrelated transactions inside conveyor batches" ));
   test_unrelated_txns_in_batches( env );
+  FD_LOG_NOTICE(( "batch admission agrees with pairwise conflicts" ));
+  test_batch_admission();
   FD_LOG_NOTICE(( "another block, another clock" ));
   test_sysvars_do_not_outlast_the_block( env );
   FD_LOG_NOTICE(( "random blocks" ));

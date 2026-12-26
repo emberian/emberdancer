@@ -2049,7 +2049,6 @@ fd_exec_spec_crew_stop( fd_exec_spec_crew_t * crew ) {
  * Pillars 1A, 2 & 3: L1-Pinned Conveyor + Speculative Revert + MVCC Cohort Engine
  * ============================================================================ */
 
-#define FD_CONVEYOR_MAX_WORKERS (16U)
 #define FD_CONVEYOR_PRIV_CAP    (FD_SUBACCT_MVCC_MAX_SLAB_BYTES + MAX_PERMITTED_DATA_INCREASE + 4096UL)
 #define FD_CONVEYOR_LA48_LIMIT  (1UL << 47)
 
@@ -2088,8 +2087,8 @@ struct __attribute__((aligned(64))) fd_exec_conveyor_cohort {
   uchar *                      merged_buf;
   ulong                        merged_cap;
 
-  uint                         batch_cnt;
-  uint                         batch_txs[ FD_CONVEYOR_MAX_WORKERS ];
+  fd_conveyor_batch_t          batch;
+  uint                         batch_first;
   fd_exec_spec_crew_t          crew;
 
   fd_conveyor_spec_ctx_t       spec_ctxs[ FD_CONVEYOR_MAX_WORKERS ];
@@ -2189,7 +2188,6 @@ conveyor_prepare_worker_rt( fd_runtime_t *       rt,
   rt->log.txn_dump_ctx       = NULL;
   rt->fuzz.enabled           = 1;
   rt->fuzz.reclaim_accounts  = 1;
-  rt->sysvar_bank_seq        = 0UL; /* a worker still holds the previous block's sysvars */
 }
 
 /* Returns 1 if an instruction of the transaction just executed on rt
@@ -2221,7 +2219,7 @@ static void
 conveyor_exec_spec_slot( void * _cohort,
                          uint   w_idx ) {
   fd_exec_conveyor_cohort_t * cohort = (fd_exec_conveyor_cohort_t *)_cohort;
-  uint const             tx_idx = cohort->batch_txs[ w_idx ];
+  uint const             tx_idx = cohort->batch_first + w_idx;
   fd_runtime_t *         rt     = fd_exec_wave_pool_worker_runtime( cohort->pool, w_idx );
   fd_txn_out_t *         out    = fd_exec_wave_pool_worker_txn_out( cohort->pool, w_idx );
   fd_log_collector_t *   log    = fd_exec_wave_pool_worker_log    ( cohort->pool, w_idx );
@@ -2521,43 +2519,53 @@ conveyor_exec_serial_w0( fd_exec_wave_pool_t *       pool,
   if( out_committable ) *out_committable = committable;
 }
 
-/* Can cand_tx join the speculative batch batch[0..cur_k)?  It must not
-   be a barrier, must not pay fees from the hot account, and must have
-   no read/write conflict on any account other than the hot one with a
-   transaction already in the batch.  Transactions that do not reference
-   the hot account at all are welcome: they simply execute in parallel. */
-static int
-conveyor_can_admit_to_batch( fd_exec_wave_txn_t const * txn_meta,
-                             uint const *               batch,
-                             uint                       cur_k,
-                             uint                       cand_tx,
-                             fd_pubkey_t const *        hot_pubkey ) {
-  fd_exec_wave_txn_t const * cm = &txn_meta[ cand_tx ];
-  if( FD_UNLIKELY( cm->is_barrier || cm->acct_cnt == 0U ) ) return 0;
-  if( FD_UNLIKELY( fd_pubkey_eq( &cm->keys[ 0 ], hot_pubkey ) ) ) return 0; /* hot key is fee payer */
+/* Even a full batch of disjoint accounts leaves the probe table at
+   most half full.  No allocation or clearing on the ordinary path. */
+FD_STATIC_ASSERT( !(FD_CONVEYOR_BATCH_CAP & (FD_CONVEYOR_BATCH_CAP-1U)), batch_cap_pow2 );
+FD_STATIC_ASSERT( FD_CONVEYOR_BATCH_CAP>=2UL*FD_CONVEYOR_MAX_WORKERS*FD_TXN_ACCT_ADDR_MAX, batch_cap );
+FD_STATIC_ASSERT( FD_CONVEYOR_BATCH_CAP<=USHORT_MAX && FD_CONVEYOR_MAX_WORKERS<=UCHAR_MAX, batch_index );
 
-  ulong c_w0[ FD_TXN_ACCT_ADDR_MAX ];
-  for( ushort j = 0U; j < cm->acct_cnt; j++ ) {
-    memcpy( &c_w0[ j ], cm->keys[ j ].uc, 8UL );
+void
+fd_conveyor_batch_begin( fd_conveyor_batch_t * batch ) {
+  batch->cnt = 0U;
+  if( FD_UNLIKELY( !++batch->gen ) ) {
+    memset( batch->tab, 0, sizeof(batch->tab) );
+    batch->gen = 1U;
   }
+}
 
-  for( uint b = 0U; b < cur_k; b++ ) {
-    fd_exec_wave_txn_t const * bm = &txn_meta[ batch[ b ] ];
-    for( ushort j = 0U; j < cm->acct_cnt; j++ ) {
-      if( fd_pubkey_eq( &cm->keys[ j ], hot_pubkey ) ) continue;
-      int c_wr = (j == 0U) || (cm->is_writable[ j ] != 0U);
-      ulong cw = c_w0[ j ];
-      for( ushort m = 0U; m < bm->acct_cnt; m++ ) {
-        ulong bw = 0UL;
-        memcpy( &bw, bm->keys[ m ].uc, 8UL );
-        if( cw != bw ) continue;
-        int b_wr = (m == 0U) || (bm->is_writable[ m ] != 0U);
-        if( (c_wr || b_wr) && fd_pubkey_eq( &cm->keys[ j ], &bm->keys[ m ] ) ) {
-          return 0; /* true non-hot dependency -> stop batch before cand_tx */
-        }
-      }
+int
+fd_conveyor_batch_admit( fd_conveyor_batch_t *      batch,
+                         fd_exec_wave_txn_t const * cand,
+                         fd_pubkey_t const *        hot ) {
+  if( FD_UNLIKELY( cand->is_barrier || !cand->acct_cnt || cand->acct_cnt>FD_TXN_ACCT_ADDR_MAX ||
+                   batch->cnt>=FD_CONVEYOR_MAX_WORKERS || fd_pubkey_eq( &cand->keys[ 0 ], hot ) ) ) return 0;
+
+  ushort inserted[ FD_TXN_ACCT_ADDR_MAX ];
+  uint   n = 0U;
+  for( ushort j=0U; j<cand->acct_cnt; j++ ) {
+    fd_pubkey_t const * key = &cand->keys[ j ];
+    if( fd_pubkey_eq( key, hot ) ) continue;
+    uchar wr = (uchar)( !j || cand->is_writable[ j ] );
+    uint  s  = (uint)fd_hash( 0UL, key, sizeof(fd_pubkey_t) ) & (FD_CONVEYOR_BATCH_CAP-1U);
+    while( batch->tab[ s ].gen==batch->gen && !fd_pubkey_eq( batch->tab[ s ].key, key ) )
+      s = (s+1U) & (FD_CONVEYOR_BATCH_CAP-1U);
+
+    if( batch->tab[ s ].gen!=batch->gen ) {
+      inserted[ n++ ] = (ushort)s;
+      batch->tab[ s ].key      = key;
+      batch->tab[ s ].gen      = batch->gen;
+      batch->tab[ s ].txn      = (uchar)batch->cnt;
+      batch->tab[ s ].writable = wr;
+    } else if( batch->tab[ s ].txn==batch->cnt ) {
+      batch->tab[ s ].writable |= wr; /* repeats within cand are not inter-transaction conflicts */
+    } else if( wr || batch->tab[ s ].writable ) {
+      /* Only slots empty before this candidate were modified. */
+      while( n ) batch->tab[ inserted[ --n ] ].gen = 0U;
+      return 0;
     }
   }
+  batch->cnt++;
   return 1;
 }
 
@@ -2670,6 +2678,9 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
   cohort->track_mvcc    = is_mvcc_slab;
   cohort->hot_pubkey    = hot_pk;
   memset( cohort->worker_vm_ticks, 0, sizeof(cohort->worker_vm_ticks) );
+  /* A bank sequence can recur after a reset.  Refresh lazily at each
+     worker's first attempt, then reuse the sysvars for this block. */
+  for( uint w=0U; w<num_workers; w++ ) fd_exec_wave_pool_worker_runtime( pool, w )->sysvar_bank_seq = 0UL;
 
   __atomic_fetch_add( &g_conveyor_stats.conveyor_blocks, 1UL, __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_conveyor_stats.conveyor_chains, 1UL, __ATOMIC_RELAXED );
@@ -2698,14 +2709,12 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
 
     if( want_parallel ) {
       /* Build conflict-free (other than on the hot account) prefix batch [cursor .. cursor + K - 1] */
-      uint bcnt = 0U;
-      while( bcnt < num_workers && (ulong)(cursor + bcnt) < txn_cnt ) {
-        uint cand = cursor + bcnt;
-        if( !conveyor_can_admit_to_batch( txn_meta, cohort->batch_txs, bcnt, cand, &hot_pk ) ) {
-          break;
-        }
-        cohort->batch_txs[ bcnt++ ] = cand;
+      fd_conveyor_batch_begin( &cohort->batch );
+      while( cohort->batch.cnt<num_workers && (ulong)cursor+cohort->batch.cnt<txn_cnt ) {
+        uint cand = cursor + cohort->batch.cnt;
+        if( !fd_conveyor_batch_admit( &cohort->batch, &txn_meta[ cand ], &hot_pk ) ) break;
       }
+      uint bcnt = cohort->batch.cnt;
 
       if( bcnt >= 2U && conveyor_refresh_hot_snapshot( cohort, accdb ) && conveyor_ensure_priv_bufs( cohort ) ) {
         if( !cohort->workers_woken ) {
@@ -2714,7 +2723,7 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
           cohort->workers_woken = 1;
         }
 
-        cohort->batch_cnt = bcnt;
+        cohort->batch_first = cursor;
         fd_exec_spec_crew_dispatch( &cohort->crew, bcnt );
 
         if( !is_mvcc_slab ) {
@@ -2727,7 +2736,7 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
           int  hot_mutated      = 0;
 
           for( uint s = 0U; s < bcnt; s++ ) {
-            uint                   tidx = cohort->batch_txs[ s ];
+            uint                   tidx = cohort->batch_first + s;
             fd_runtime_t *         wrt  = fd_exec_wave_pool_worker_runtime( pool, s );
             fd_txn_out_t *         wout = fd_exec_wave_pool_worker_txn_out( pool, s );
             fd_conveyor_spec_ctx_t * sc = &cohort->spec_ctxs[ s ];
@@ -2856,7 +2865,7 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
           int merged_unflushed = 0;
 
           for( uint s = 0U; s < bcnt; s++ ) {
-            uint                   tidx = cohort->batch_txs[ s ];
+            uint                   tidx = cohort->batch_first + s;
             fd_runtime_t *         wrt  = fd_exec_wave_pool_worker_runtime( pool, s );
             fd_txn_out_t *         wout = fd_exec_wave_pool_worker_txn_out( pool, s );
             fd_conveyor_spec_ctx_t * sc = &cohort->spec_ctxs[ s ];

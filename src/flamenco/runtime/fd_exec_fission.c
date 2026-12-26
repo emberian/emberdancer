@@ -135,6 +135,7 @@ struct fission_txn {
   uint  loaded_limit;
   ulong named_sz;       /* as in fission_outcome_t */
   int   nonce;          /* no recent blockhash: it has a durable nonce, or it is not valid */
+  int   msg_hash_valid;
   fd_hash_t msg_hash;   /* as the status cache has it, if that was asked */
 };
 typedef struct fission_txn fission_txn_t;
@@ -730,6 +731,7 @@ fission_prepare_txn( fission_t *        f,
   ulong const                cnt = m->acct_cnt;
   ulong const                sig = txn->signature_cnt;
 
+  x->msg_hash_valid = 0;
   if( FD_UNLIKELY( m->is_barrier || !m->is_writable[ 0 ] || !sig || cnt>SIM_MAX_TX_ACCOUNTS ) ) return 0;
 
   fd_txn_in_t txn_in = { .txn = tp, .index_in_slot = t };
@@ -745,7 +747,8 @@ fission_prepare_txn( fission_t *        f,
     fd_hash_t const * bh = (fd_hash_t const *)( tp->payload+txn->recent_blockhash_off );
     fd_executor_txn_msg_hash( &txn_in, &out->details.blake_txn_msg_hash );
     if( FD_UNLIKELY( fd_txncache_query( txncache, f->bank->txncache_fork_id, bh->uc, out->details.blake_txn_msg_hash.uc ) ) ) return 0;
-    x->msg_hash = out->details.blake_txn_msg_hash;
+    x->msg_hash       = out->details.blake_txn_msg_hash;
+    x->msg_hash_valid = 1;
   }
 
   fd_compute_budget_details_t const * cb = &out->details.compute_budget;
@@ -782,8 +785,10 @@ fission_prepare_txn( fission_t *        f,
   uchar *    idx = fission_alloc( &k->arena, 1UL, acct_refs );
   if( FD_UNLIKELY( !ix || !idx ) ) { k->failed = 1; return 0; }
 
-  ulong family  = fd_hash( cnt, &(uchar[4]){ (uchar)sig, (uchar)ro_sig, (uchar)ro_non, (uchar)txn->instr_cnt }, 4UL );
-  ulong non_cb  = 0UL;
+  /* Only whole-block admission compares transaction families. */
+  ulong family = 0UL;
+  ulong non_cb = 0UL;
+  if( !host_rules ) family = fd_hash( cnt, &(uchar[4]){ (uchar)sig, (uchar)ro_sig, (uchar)ro_non, (uchar)txn->instr_cnt }, 4UL );
   for( ulong i=0UL; i<txn->instr_cnt; i++ ) {
     fd_txn_instr_t const * in  = &txn->instr[ i ];
     uchar const *          acc = tp->payload+in->acct_off;
@@ -794,13 +799,15 @@ fission_prepare_txn( fission_t *        f,
     }
     ix[ i ] = (sim_ix_t){ .program_id_index = pos[ in->program_id ], .accounts = idx, .accounts_len = in->acct_cnt,
                           .data = tp->payload+in->data_off, .data_len = in->data_sz };
-    fd_pubkey_t const * prog  = &m->keys[ in->program_id ];
-    int                 is_cb = fd_pubkey_eq( prog, &fd_solana_compute_budget_program_id );
-    non_cb += (ulong)!is_cb;
-    family  = fd_hash( family, prog, sizeof(fd_pubkey_t) );
-    family  = fd_hash( family, idx, in->acct_cnt );
-    family  = fd_hash( family^in->data_sz, ix[ i ].data, is_cb ? in->data_sz : fd_ulong_min( in->data_sz, 1UL ) );
-    idx    += in->acct_cnt;
+    if( !host_rules ) {
+      fd_pubkey_t const * prog  = &m->keys[ in->program_id ];
+      int                 is_cb = fd_pubkey_eq( prog, &fd_solana_compute_budget_program_id );
+      non_cb += (ulong)!is_cb;
+      family  = fd_hash( family, prog, sizeof(fd_pubkey_t) );
+      family  = fd_hash( family, idx, in->acct_cnt );
+      family  = fd_hash( family^in->data_sz, ix[ i ].data, is_cb ? in->data_sz : fd_ulong_min( in->data_sz, 1UL ) );
+    }
+    idx += in->acct_cnt;
   }
   x->family = family;
 
@@ -1463,12 +1470,18 @@ fission_commit_work( fission_t * f,
     for( ulong i=at; i<fd_ulong_min( at+FISSION_TX_CHUNK, total ); i++ ) {
       if( FD_UNLIKELY( i>=f->changed_cnt ) ) {
         /* Like the runtime, which leaves out those with a nonce */
-        ulong       t  = i-f->changed_cnt;
-        fd_txn_in_t in = { .txn = &f->txns[ t ], .index_in_slot = t };
-        fd_hash_t   msg_hash;
+        ulong t = i-f->changed_cnt;
         if( FD_UNLIKELY( f->outcome[ f->result[ t ].tag ].has_nonce ) ) continue;
-        fd_executor_txn_msg_hash( &in, &msg_hash );
-        fd_txncache_insert( rt->status_cache, f->bank->txncache_fork_id, in.txn->payload+TXN( in.txn )->recent_blockhash_off, msg_hash.uc );
+        fd_txn_p_t const *    tp = &f->txns[ t ];
+        fission_txn_t const * x  = &f->tx[ t ];
+        fd_hash_t             computed;
+        fd_hash_t const *     msg_hash = &x->msg_hash;
+        if( FD_UNLIKELY( !x->msg_hash_valid ) ) {
+          fd_txn_in_t in = { .txn = tp, .index_in_slot = t };
+          fd_executor_txn_msg_hash( &in, &computed );
+          msg_hash = &computed;
+        }
+        fd_txncache_insert( rt->status_cache, f->bank->txncache_fork_id, tp->payload+TXN( tp )->recent_blockhash_off, msg_hash->uc );
         continue;
       }
       sim_acct_t const * a   = &f->changed[ i ];
@@ -1818,6 +1831,7 @@ decline:
 
 #define CHAIN_ACCT_MAX   (2048UL)  /* accounts of a chain */
 #define CHAIN_TAB_SZ     (8192UL)  /* a power of two */
+FD_STATIC_ASSERT( CHAIN_TAB_SZ-1UL<=USHORT_MAX, chain_slot_fits );
 #define CHAIN_KIND_CNT   (4096UL)  /* a power of two */
 #define CHAIN_JOB_CNT    (4UL)
 #define CHAIN_MEMO_CNT   (64U)     /* entries of 8 KiB, one for each path and pool */
@@ -2002,6 +2016,7 @@ struct fission_chains {
   chain_acct_t      acct[ CHAIN_ACCT_MAX ];
   ulong             acct_cnt;
   ushort            tab[ CHAIN_TAB_SZ ];   /* index in acct + 1 */
+  ushort            used_slot[ CHAIN_ACCT_MAX ]; /* inverse of tab, for rollback and sparse reset */
   sim_clock_t       clock;
   fission_run_t     run;
   uchar             post_unchanged[ SIM_MAX_TX_ACCOUNTS ];
@@ -2651,7 +2666,6 @@ chain_load( fission_t *        f,
   uchar const *   pk        [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
   int             wr        [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
   uchar           fresh     [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
-  ulong           fresh_slot[ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
   fission_image_t image     [ FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ];
   ulong           base_acct_cnt = c->acct_cnt;
   ulong           cnt           = 0UL;
@@ -2667,6 +2681,7 @@ chain_load( fission_t *        f,
       continue;
     }
     if( FD_UNLIKELY( c->acct_cnt==CHAIN_ACCT_MAX || cnt==FD_ACCDB_MAX_TX_ACCOUNT_LOCKS ) ) goto rollback;
+    c->used_slot[ c->acct_cnt ] = (ushort)s;
     r = &c->acct[ c->acct_cnt++ ];
     c->tab[ s ] = (ushort)c->acct_cnt;
     r->key      = m->keys[ j ];
@@ -2684,7 +2699,6 @@ chain_load( fission_t *        f,
     pk        [ cnt ] = r->key.uc;
     wr        [ cnt ] = 0;
     fresh     [ cnt ] = 1;
-    fresh_slot[ cnt ] = s;
     cnt++;
   }
   if( !cnt ) return 1;
@@ -2763,11 +2777,8 @@ chain_load( fission_t *        f,
   return 1;
 
 rollback:
-  for( ulong i=0UL; i<cnt; i++ ) {
-    if( fresh[ i ] ) c->tab[ fresh_slot[ i ] ] = 0U;
-    else             hold->rec[ i ]->a.data    = NULL;
-  }
-  c->acct_cnt = base_acct_cnt;
+  for( ulong i=0UL; i<cnt; i++ ) if( !fresh[ i ] ) hold->rec[ i ]->a.data = NULL;
+  while( c->acct_cnt>base_acct_cnt ) c->tab[ c->used_slot[ --c->acct_cnt ] ] = 0U;
   return 0;
 }
 
@@ -3285,7 +3296,9 @@ chain_run( fission_t * f,
   memset( &k->totals, 0, sizeof(k->totals) );
   k->block_cost = k->allocated_sz = k->tips = 0UL;
   k->tip_delta  = 0L;
-  memset( c->tab, 0, sizeof(c->tab) );
+  if( FD_LIKELY( c->acct_cnt<=512UL ) ) {
+    for( ulong i=0UL; i<c->acct_cnt; i++ ) c->tab[ c->used_slot[ i ] ] = 0U;
+  } else memset( c->tab, 0, sizeof(c->tab) );
   c->acct_cnt = 0UL;
   c->pending  = 0;
   c->not_worth = 0;
@@ -3797,7 +3810,7 @@ fd_exec_fission_tile_new( fd_exec_fission_shm_t * shm,
   a->chunk_sz[ 0 ] = FISSION_TILE_ARENA;
   a->chunk_cnt     = a->chunk_cap = 1UL;
   a->fixed         = 1;
-  f->msg_cap       = 8UL*FD_EXEC_FISSION_CHAIN_MAX; /* cleared for every chain */
+  FD_TEST( f->msg_cap>=8UL*FD_EXEC_FISSION_CHAIN_MAX );
   if( FD_UNLIKELY( !(f->worker->priv = fission_priv_new( tile_idx )) ) ) return NULL;
 
   fission_chains_t * c = f->chains;
@@ -3883,6 +3896,10 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   fission_chains_t *      c     = f->chains;
   fd_exec_fission_shm_t * shm   = f->shm;
 
+  /* If the first attempt declines before setup (e.g. while paths
+     renew), a retry of the suffix must not inherit the last chain's
+     mask, messages or resolved accounts. */
+  if( first==begin ) f->ruled_out = 1;
   if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) || fd_bank_report_runtime_diffs( bank ) || runtime->log.enable_log_collector || runtime->log.capture_ctx ) ) return first;
 
   f->bank         = bank;
@@ -3907,6 +3924,9 @@ fd_exec_fission_tile_run( fd_exec_fission_tile_t *       tile,
   }
 
   if( first==begin ) {
+    /* Keep the same mask and entries when resuming this chain. */
+    f->msg_cap = fd_ulong_max( 8UL, fd_ulong_pow2_up( 4UL*(end-begin) ) );
+    FD_TEST( f->msg_cap<=8UL*FD_EXEC_FISSION_CHAIN_MAX );
     memset( f->msg_tab, 0, f->msg_cap*sizeof(ulong) );
     f->ruled_out = 0;
     c->quit[ begin ] = 0;
