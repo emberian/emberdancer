@@ -28,8 +28,7 @@
 
 static void
 fd_solfuzz_txn_ctx_destroy( fd_solfuzz_runner_t * runner ) {
-  fd_progcache_unhold( runner->progcache );
-  fd_progcache_reset( runner->progcache->join );
+  fd_solfuzz_progcache_reset( runner );
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot
      is released back for reuse.  Without this, repeated harness
@@ -420,8 +419,7 @@ fd_solfuzz_pb_txn_run( fd_solfuzz_runner_t * runner,
     fd_txn_out_t *       txn_out = fd_spad_alloc( runner->spad, alignof(fd_txn_out_t), sizeof(fd_txn_out_t) );
     fd_log_collector_t * log     = fd_spad_alloc( runner->spad, alignof(fd_log_collector_t), sizeof(fd_log_collector_t) );
     runtime->log.log_collector = log;
-    txn_in->txn = txn;
-    txn_in->bundle.is_bundle = 0;
+    *txn_in = (fd_txn_in_t){ .txn = txn };
     fd_solfuzz_txn_ctx_exec( runner, runtime, txn_in, &exec_res, txn_out, 0 );
 
     /* Build result directly into the caller-owned output_buf */

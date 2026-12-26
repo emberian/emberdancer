@@ -10,6 +10,12 @@
 
 FD_PROTOTYPES_BEGIN
 
+/* fd_solfuzz_progcache_reset removes all programs from the cache, once
+   no compiler thread of the runner reads one. */
+
+void
+fd_solfuzz_progcache_reset( fd_solfuzz_runner_t * runner );
+
 static inline ulong
 fd_solfuzz_hash( void const * data,
                  ulong        data_sz ) {

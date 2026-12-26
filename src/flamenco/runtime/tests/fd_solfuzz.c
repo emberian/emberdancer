@@ -10,6 +10,7 @@
 #include "../fd_exec_wave.h"
 #include "../../vm/fd_vm_trjitt.h"
 #include "fd_jit_harness.h"
+#include "fd_solfuzz_private.h"
 #include "../../progcache/fd_progcache_admin.h"
 #include <errno.h>
 #include <stdio.h>
@@ -103,6 +104,13 @@ jit_setup( fd_progcache_join_t const * progcache ) {
                                              fd_ed_env_cstr( "EMBERDANCER_JIT_CPUS" ), fd_ed_env_cstr( "EMBERDANCER_JIT_STORE" ) );
   if( FD_UNLIKELY( !h ) ) FD_LOG_ERR(( "setting up native code from %s failed", lib ));
   return h;
+}
+
+void
+fd_solfuzz_progcache_reset( fd_solfuzz_runner_t * runner ) {
+  fd_progcache_unhold( runner->progcache );
+  if( runner->jit ) fd_jit_harness_wait_idle( runner->jit );
+  fd_progcache_reset( runner->progcache->join );
 }
 
 fd_solfuzz_runner_t *

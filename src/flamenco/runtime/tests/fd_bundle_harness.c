@@ -18,8 +18,7 @@ static void
 fd_solfuzz_bundle_ctx_destroy( fd_solfuzz_runner_t * runner ) {
   fd_banks_stake_delegations_evict_bank_fork( runner->banks, runner->bank );
 
-  fd_progcache_unhold( runner->progcache );
-  fd_progcache_reset( runner->progcache->join );
+  fd_solfuzz_progcache_reset( runner );
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot
      is released back for reuse.  Without this, repeated harness

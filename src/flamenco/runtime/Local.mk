@@ -133,6 +133,8 @@ $(call make-unit-test,test_define_ltds_fee_only_semantics,test_define_ltds_fee_o
 $(call run-unit-test,test_define_ltds_fee_only_semantics)
 $(call make-unit-test,test_accounts_resize_delta,tests/test_accounts_resize_delta,fd_flamenco_test fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_accounts_resize_delta)
+$(call make-unit-test,test_account_reuse,tests/test_account_reuse,fd_flamenco_test fd_flamenco fd_ballet fd_util)
+$(call run-unit-test,test_account_reuse)
 $(call make-unit-test,test_fee_reward,tests/test_fee_reward,fd_flamenco_test fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_fee_reward)
 ifdef FD_HAS_DOUBLE

@@ -113,7 +113,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   txn_out->err.exec_err_kind  = FD_EXECUTOR_ERR_KIND_NONE;
   runtime->instr.current_idx  = 0;
 
-  txn_in->txn                                        = txn;
+  *txn_in                                            = (fd_txn_in_t){ .txn = txn };
   txn_out->details.compute_budget.compute_unit_limit = test_ctx->cu_avail;
   txn_out->details.compute_budget.compute_meter      = test_ctx->cu_avail;
   runtime->log.enable_vm_tracing                     = runner->enable_vm_tracing;
@@ -365,8 +365,7 @@ fd_solfuzz_pb_instr_ctx_destroy( fd_solfuzz_runner_t * runner,
                                  fd_exec_instr_ctx_t * ctx ) {
   if( !ctx ) return;
 
-  fd_progcache_unhold( runner->progcache );
-  fd_progcache_reset( runner->progcache->join );
+  fd_solfuzz_progcache_reset( runner );
 
   /* Purge the fork attached in ctx_create so the accdb fork pool slot
      is released back for reuse.  Without this, repeated harness

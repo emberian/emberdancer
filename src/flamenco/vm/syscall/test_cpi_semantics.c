@@ -916,6 +916,28 @@ test_indexed_accounts( fd_svm_mini_t * mini ) {
   run_matrix( mini, cfg, "test_indexed_accounts", e );
 }
 
+/* Of several AccountInfos with one key the first one counts.  What the
+   others point to is never looked at, however many there are. */
+static void
+test_first_account_info( fd_svm_mini_t * mini ) {
+  for( ulong n=2UL; n<=MAX_CFG_ACCTS; n+=2UL ) for( ulong bad=0UL; bad<n; bad++ ) {
+    cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+    cfg->n_accts = 2UL;
+    cfg->accts[1] = cfg->accts[0];
+    cfg->accts[1].pubkey = &acct2_pubkey;
+    cfg->n_outer = cfg->n_infos = n;
+    for( ulong i=0UL; i<n; i++ ) {
+      uchar idx = (uchar)( i&1UL );
+      cfg->outer[i] = (outer_acct_spec_t){ .acct_idx=idx, .is_writable=1 };
+      cfg->infos[i] = (info_spec_t){ .acct_idx=idx, .bad_owner=i==bad };
+      cfg->cpi_meta_writable[i] = 1;
+    }
+
+    int e[2][2]; expect_all( e, bad<2UL ? FD_VM_SYSCALL_ERR_INVALID_POINTER : FD_VM_SUCCESS );
+    run_matrix( mini, cfg, "test_first_account_info", e );
+  }
+}
+
 static void
 test_executable_account( fd_svm_mini_t * mini ) {
   cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
@@ -2536,6 +2558,7 @@ main( int argc, char ** argv ) {
   test_missing_account                          ( mini );
   test_duplicate_accounts                       ( mini );
   test_indexed_accounts                        ( mini );
+  test_first_account_info                      ( mini );
   test_executable_account                       ( mini );
   test_cpi_dup_writable_or_merge                ( mini );
   test_cpi_dup_signer_or_merge                  ( mini );
