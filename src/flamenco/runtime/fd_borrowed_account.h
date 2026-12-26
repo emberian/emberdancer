@@ -97,6 +97,14 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
                                   uchar * *               data_out,
                                   ulong *                 dlen_out );
 
+/* fd_borrowed_account_get_data_mut_told is the same for a caller that
+   tells fd_exec_payer.h itself what it reads. */
+
+int
+fd_borrowed_account_get_data_mut_told( fd_borrowed_account_t * borrowed_acct,
+                                       uchar * *               data_out,
+                                       ulong *                 dlen_out );
+
 static inline fd_pubkey_t const *
 fd_borrowed_account_get_owner( fd_borrowed_account_t const * borrowed_acct ) {
   return (fd_pubkey_t const *)borrowed_acct->acc->owner;

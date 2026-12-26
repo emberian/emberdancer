@@ -548,6 +548,22 @@ conveyor_rent_known( fd_rent_t const * rent ) {
 /* Burn, FreezeAccount and ThawAccount of Token-2022: a token account,
    its mint and an authority.  Returns 1 if handled, 0 with nothing
    changed if not. */
+/* conveyor_tell tells fd_exec_payer.h that a token instruction read all
+   of acc but the u64 at off: the supply of a mint, or the amount of a
+   token account.  Of that word it asked whether there is at least x.
+   Called before the word is changed. */
+#define FD_TOKEN_SUPPLY_OFF (36UL)
+#define FD_TOKEN_AMOUNT_OFF (64UL)
+
+static inline void
+conveyor_tell( fd_acc_t const * acc,
+               ulong            off,
+               ulong            x ) {
+  if( FD_LIKELY( !fd_exec_payer_tls ) ) return;
+  fd_exec_payer_data_ask( acc, off, x );
+  fd_exec_payer_data_read_rest( acc );
+}
+
 static int
 conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
                             int *                 out_instr_err ) {
@@ -611,12 +627,15 @@ conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
   if( FD_UNLIKELY( pre_insn_cus<heap_cost+cu ) ) return 0;
 
   uchar * out = NULL; ulong out_len = 0UL;
-  FD_TEST( !fd_borrowed_account_get_data_mut( &acct, &out, &out_len ) );
+  conveyor_tell( mint.acc, FD_TOKEN_SUPPLY_OFF, amount );
+  if( burn ) conveyor_tell( acct.acc, FD_TOKEN_AMOUNT_OFF, amount );
+  else       fd_exec_payer_data_read_all( acct.acc );
+  FD_TEST( !fd_borrowed_account_get_data_mut_told( &acct, &out, &out_len ) );
   if( burn ) {
     uchar * mout = NULL;
-    FD_TEST( !fd_borrowed_account_get_data_mut( &mint, &mout, &out_len ) );
-    FD_STORE( ulong, out +64UL, FD_LOAD( ulong, out +64UL )-amount );
-    FD_STORE( ulong, mout+36UL, FD_LOAD( ulong, mout+36UL )-amount );
+    FD_TEST( !fd_borrowed_account_get_data_mut_told( &mint, &mout, &out_len ) );
+    fd_exec_payer_data_store( acct.acc, FD_TOKEN_AMOUNT_OFF, FD_LOAD( ulong, out +64UL )-amount );
+    fd_exec_payer_data_store( mint.acc, FD_TOKEN_SUPPLY_OFF, FD_LOAD( ulong, mout+36UL )-amount );
     if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook ) ) {
       fd_vm_mvcc_tls_access_hook( (ulong)( out +64UL ), 8UL, 1U );
       fd_vm_mvcc_tls_access_hook( (ulong)( mout+36UL ), 8UL, 1U );
@@ -872,10 +891,19 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   if( FD_UNLIKELY( is_deprecated || !instr->data_sz ) ) return 0;
   uchar const tag = instr->data[ 0 ];
   if( proved_only && ( prog_kind!=FD_TOKEN_KIND_SPL || ( tag!=3U && tag!=12U ) ) ) return 0;
-  if( FD_UNLIKELY( fd_exec_payer_tls ) ) {
+
+  /* What is read here matters only if the instruction is handled: the VM
+     says itself what it reads.  Transfers, burns, freezes and thaws say
+     it when they are.  Of the rest, the two that name a mint do not care
+     for its supply. */
+  int const lifecycle = tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U;
+  if( FD_UNLIKELY( fd_exec_payer_tls && lifecycle ) ) {
+    ushort const mint_at = tag==18U ? 1U : tag==21U ? 0U : USHORT_MAX;
     for( ushort i=0U; i<instr->acct_cnt; i++ ) {
       ushort ti = instr->accounts[ i ].index_in_transaction;
-      if( FD_LIKELY( ti<txn_out->accounts.cnt ) ) fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
+      if( FD_UNLIKELY( ti>=txn_out->accounts.cnt || !txn_out->accounts.account[ ti ] ) ) continue;
+      if( i==mint_at ) conveyor_tell( txn_out->accounts.account[ ti ], FD_TOKEN_SUPPLY_OFF, 0UL );
+      else             fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
     }
   }
   if( tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U ) return conveyor_try_token_lifecycle( instr_ctx, prog_kind, out_instr_err );
@@ -953,9 +981,9 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     return 0;
   }
 
-  uchar const * src_data = fd_borrowed_account_get_data( &src_b );
+  uchar const * src_data = src_b.acc->data; /* conveyor_tell, once it is handled */
   ulong const   src_len  = fd_borrowed_account_get_data_len( &src_b );
-  uchar const * dst_data = fd_borrowed_account_get_data( &dst_b );
+  uchar const * dst_data = dst_b.acc->data;
   ulong const   dst_len  = fd_borrowed_account_get_data_len( &dst_b );
   ulong const   auth_len = auth_acc->data_len;
 
@@ -997,7 +1025,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
       if( src_native && FD_UNLIKELY( src_b.acc->lamports < amount || dst_b.acc->lamports + amount < amount ) ) return 0;
       if( FD_UNLIKELY( src_amt < amount || memcmp( src_data + 32UL, auth_acc->pubkey, 32UL ) || memcmp( src_data, dst_data, 32UL ) ) ) return 0;
       if( tag == 12U ) {
-        uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
+        uchar const * mint_data = mint_b.acc->data;
         ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
         if( FD_UNLIKELY( mint_len != 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ||
                          memcmp( src_data, mint_b.acc->pubkey, 32UL ) ) ) return 0;
@@ -1013,17 +1041,22 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     if( FD_UNLIKELY( pre_insn_cus < heap_cost + vm_cus ) ) return 0;
 
     /* All guards satisfied: apply balance update, mark touched, bill exact CUs & log! */
+    conveyor_tell( src_b.acc, FD_TOKEN_AMOUNT_OFF, amount );
+    conveyor_tell( dst_b.acc, FD_TOKEN_AMOUNT_OFF, 0UL    ); /* the sum wraps */
+    if( tag == 12U )           conveyor_tell( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 0UL );
+    if( !auth_dup )            fd_exec_payer_data_read_all( auth_b.acc  );
+    if( extra && !extra_dup )  fd_exec_payer_data_read_all( extra_b.acc );
     uchar * src_mut = NULL; ulong slen_mut = 0UL;
     uchar * dst_mut = NULL; ulong dlen_mut = 0UL;
     if( amount ) { /* otherwise the program returns without a write */
-      if( FD_UNLIKELY( fd_borrowed_account_get_data_mut( &src_b, &src_mut, &slen_mut ) ||
-                       fd_borrowed_account_get_data_mut( &dst_b, &dst_mut, &dlen_mut ) ) ) {
+      if( FD_UNLIKELY( fd_borrowed_account_get_data_mut_told( &src_b, &src_mut, &slen_mut ) ||
+                       fd_borrowed_account_get_data_mut_told( &dst_b, &dst_mut, &dlen_mut ) ) ) {
         return 0;
       }
       ulong new_src = src_amt - amount;
       ulong new_dst = dst_amt + amount; /* modulo 2^64, as the program does */
-      memcpy( src_mut + 64UL, &new_src, 8UL );
-      memcpy( dst_mut + 64UL, &new_dst, 8UL );
+      fd_exec_payer_data_store( src_b.acc, FD_TOKEN_AMOUNT_OFF, new_src );
+      fd_exec_payer_data_store( dst_b.acc, FD_TOKEN_AMOUNT_OFF, new_dst );
       if( src_native ) {
         FD_TEST( !fd_borrowed_account_checked_sub_lamports( &src_b, amount ) );
         FD_TEST( !fd_borrowed_account_checked_add_lamports( &dst_b, amount ) );
@@ -1080,7 +1113,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   if( FD_UNLIKELY( src_amt < amount ) ) return 0;
 
   if( FD_UNLIKELY( memcmp( mint_b.acc->owner, g_token_2022_id.uc, 32UL ) != 0 ) ) return 0;
-  uchar const * mint_data = fd_borrowed_account_get_data( &mint_b );
+  uchar const * mint_data = mint_b.acc->data;
   ulong const   mint_len  = fd_borrowed_account_get_data_len( &mint_b );
   if( FD_UNLIKELY( mint_len < 82UL || mint_data[ 45 ] != 1U || mint_data[ 44 ] != instr->data[ 9 ] ) ) return 0;
   if( FD_UNLIKELY( !t22_tlv_parse( mint_tlv, mint_data, mint_len, 1 ) ) ) return 0;
@@ -1117,20 +1150,26 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   if( FD_UNLIKELY( dst_amt + amount < dst_amt ) ) return 0;
   if( FD_UNLIKELY( pre_insn_cus < heap_cost + vm_cus ) ) return 0;
 
+  ulong const withheld_off = fee ? (ulong)dst_tlv->off[ FD_T22_EXT_FEE_AMOUNT ] : 0UL;
+  conveyor_tell( src_b.acc,  FD_TOKEN_AMOUNT_OFF, amount );
+  conveyor_tell( dst_b.acc,  FD_TOKEN_AMOUNT_OFF, amount ? 0UL-amount : 0UL ); /* with that much it overflows */
+  if( fee ) conveyor_tell( dst_b.acc, withheld_off, 0UL-fee );
+  conveyor_tell( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 0UL );
+  fd_exec_payer_data_read_all( auth_b.acc );
   uchar * src_mut = NULL; ulong slen_mut = 0UL;
   uchar * dst_mut = NULL; ulong dlen_mut = 0UL;
-  if( FD_UNLIKELY( fd_borrowed_account_get_data_mut( &src_b, &src_mut, &slen_mut ) ||
-                   fd_borrowed_account_get_data_mut( &dst_b, &dst_mut, &dlen_mut ) ) ) {
+  if( FD_UNLIKELY( fd_borrowed_account_get_data_mut_told( &src_b, &src_mut, &slen_mut ) ||
+                   fd_borrowed_account_get_data_mut_told( &dst_b, &dst_mut, &dlen_mut ) ) ) {
     return 0;
   }
 
   ulong new_src = src_amt - amount;
   ulong new_dst = dst_amt + amount - fee;
-  memcpy( src_mut + 64UL, &new_src, 8UL );
-  memcpy( dst_mut + 64UL, &new_dst, 8UL );
+  fd_exec_payer_data_store( src_b.acc, FD_TOKEN_AMOUNT_OFF, new_src );
+  fd_exec_payer_data_store( dst_b.acc, FD_TOKEN_AMOUNT_OFF, new_dst );
   if( fee ) {
-    uchar * withheld = dst_mut + dst_tlv->off[ FD_T22_EXT_FEE_AMOUNT ];
-    FD_STORE( ulong, withheld, FD_LOAD( ulong, withheld ) + fee );
+    uchar * withheld = dst_mut + withheld_off;
+    fd_exec_payer_data_store( dst_b.acc, withheld_off, FD_LOAD( ulong, withheld ) + fee );
     if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook != NULL ) ) fd_vm_mvcc_tls_access_hook( (ulong)withheld, 8UL, 1U );
   }
 

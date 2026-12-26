@@ -247,6 +247,30 @@ struct early_acct_meta {
 };
 typedef struct early_acct_meta early_acct_meta_t;
 
+/* The same for a u64 at byte offset off of the data of account idx.
+   seen_off: the account's data as the run found it, from early_out_t,
+   zero up to a multiple of 8.  All of it but the words with a room has
+   to be so at the turn. */
+struct early_data_room {
+  ushort idx;
+  uchar  pad_[ 2 ];
+  uint   off;
+  uint   seen_off;
+  uint   data_len;
+  ulong  start;
+  ulong  least;
+  ulong  most;
+  ulong  left;
+};
+typedef struct early_data_room early_data_room_t;
+
+/* What result_holds found in the words that have a room */
+struct early_now {
+  ulong lam [ FD_EXEC_PAYER_ROOM_MAX      ];
+  ulong data[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+};
+typedef struct early_now early_now_t;
+
 struct __attribute__((aligned(128))) early_out {
   __typeof__(((fd_txn_out_t *)0)->err)     err;
   __typeof__(((fd_txn_out_t *)0)->details) details;
@@ -259,6 +283,8 @@ struct __attribute__((aligned(128))) early_out {
   ushort ov_in_cnt; /* overlay-fed inputs verified by trjitt_early_changed_ov */
   uchar  is_guess;  /* 1 if produced by a cross-block guess run */
   uchar  room_cnt;  /* 1..FD_EXEC_PAYER_ROOM_MAX (room[0] is fee payer) */
+  uint   data_room_cnt; /* rooms of one account are next to each other */
+  uint   data_room_off;
   ulong  nonce_idx;
   ulong  nonce_rollback_data_len;
   ulong  fee_payer_rollback_lamports;
@@ -1055,6 +1081,7 @@ fd_exec_early_stats_sum( fd_exec_early_t const *   early,
     out->cross_taken      += m->cross_taken;
     out->tier1_taken      += m->tier1_taken;
     out->tier3_taken      += m->tier3_taken;
+    out->data_moved_taken += m->data_moved_taken;
   }
   out->cross_mispredict = FD_VOLATILE_CONST( early->guess_mispredict_cnt );
 }
@@ -1392,6 +1419,53 @@ data_how( fd_acc_t const * acc,
   return STORE_DATA_ALL;
 }
 
+/* data_rooms_of finds the words of account data that may be other than
+   they were when the run began, and returns how many.  seen_sz is set to
+   the bytes that their accounts take. */
+static uint
+data_rooms_of( fd_exec_early_tile_t const * tile,
+               fd_txn_out_t const *         out,
+               early_data_room_t            room[ FD_EXEC_PAYER_DATA_ROOM_MAX ],
+               ulong *                      seen_sz ) {
+  fd_exec_payer_t const * p   = &tile->payer;
+  uint                    cnt = 0U;
+  *seen_sz = 0UL;
+  if( FD_LIKELY( !p->data_room_cnt || p->track_cnt!=out->accounts.cnt ) ) return 0U;
+  for( ulong i=0UL; i<p->track_cnt; i++ ) {
+    uint             first = cnt;
+    fd_acc_t const * acc   = p->track[ i ].acc;
+    for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+      fd_exec_payer_data_room_t const * r = &p->data_room[ e ];
+      if( FD_LIKELY( (ulong)r->track!=i || r->seen || i==out->accounts.nonce_idx_in_txn || out->accounts.account[ i ]!=acc ) ) continue;
+      if( FD_UNLIKELY( !acc->lamports || !acc->prior_lamports || !acc->prior_data || acc->data_len!=acc->prior_data_len ||
+                       acc->executable!=acc->prior_executable || memcmp( acc->owner, acc->prior_owner, 32UL ) ||
+                       FD_LOAD( ulong, acc->data+r->off )!=r->left ) ) continue;
+      ulong left = out->err.txn_err ? r->start : r->left;
+      ulong lo   = trjitt_early_least_end( r->least, r->start, left );
+      ulong hi   = trjitt_early_most_end ( r->most,  r->start, left );
+      if( FD_UNLIKELY( lo>hi || ( lo==r->start && hi==r->start ) ) ) continue;
+      room[ cnt++ ] = (early_data_room_t){ .idx = (ushort)i, .off = r->off, .seen_off = (uint)*seen_sz, .data_len = (uint)acc->data_len,
+                                           .start = r->start, .least = lo, .most = hi, .left = left };
+    }
+    if( cnt!=first ) *seen_sz += fd_ulong_align_up( acc->data_len, 8UL );
+  }
+  return cnt;
+}
+
+/* data_moved sets the words with a room in data, which is what the run
+   left of account i, to what they come to with what is there now. */
+static void
+data_moved( early_out_t const * r,
+            early_now_t const * now,
+            ulong               i,
+            uchar *             data ) {
+  early_data_room_t const * room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
+  for( uint m=0U; m<r->data_room_cnt; m++ ) {
+    if( FD_LIKELY( room[ m ].idx!=(ushort)i ) ) continue;
+    FD_STORE( ulong, data+room[ m ].off, trjitt_early_balance( room[ m ].start, room[ m ].left, now->data[ m ] ) );
+  }
+}
+
 /* result_keep puts what the run left into a result.  Returns its id, or
    ULONG_MAX and a reason.  The accounts are still held. */
 static ulong
@@ -1424,6 +1498,11 @@ result_keep( fd_exec_early_tile_t * tile,
   ulong  ov_in_off = sz; sz += (ulong)tile->ov_in_cnt*sizeof(early_ov_in_t);
   ulong  ov_data_off = sz;
   for( uint m=0U; m<tile->ov_in_cnt; m++ ) sz += fd_ulong_align_up( tile->ov_in[ m ].data_len, 8UL );
+  early_data_room_t data_room[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+  ulong  seen_sz;
+  uint   data_room_cnt = data_rooms_of( tile, out, data_room, &seen_sz );
+  ulong  data_room_off = sz; sz += data_room_cnt*sizeof(early_data_room_t);
+  ulong  seen_off      = sz; sz += seen_sz;
   ulong  nonce_off = sz; sz += fd_ulong_align_up( out->accounts.nonce_rollback_data_len, 8UL );
   ulong  data_sz   = 0UL;
   if( FD_LIKELY( !out->err.txn_err ) ) {
@@ -1555,7 +1634,20 @@ result_keep( fd_exec_early_tile_t * tile,
       ov_cur += fd_ulong_align_up( ov_dst[ m ].data_len, 8UL );
     }
   }
-  FD_TEST( ov_cur==nonce_off );
+  FD_TEST( ov_cur==data_room_off );
+
+  r->data_room_cnt = data_room_cnt;
+  r->data_room_off = (uint)data_room_off;
+  for( uint m=0U; m<data_room_cnt; m++ ) {
+    early_data_room_t * d = &data_room[ m ];
+    d->seen_off += (uint)seen_off;
+    if( !m || d->idx!=data_room[ m-1U ].idx ) {
+      ulong pad_at = fd_ulong_align_dn( (ulong)d->data_len, 8UL );
+      if( pad_at!=d->data_len ) FD_STORE( ulong, base+d->seen_off+pad_at, 0UL );
+      memcpy( base+d->seen_off, out->accounts.account[ d->idx ]->prior_data, d->data_len );
+    }
+  }
+  if( data_room_cnt ) memcpy( base+data_room_off, data_room, data_room_cnt*sizeof(early_data_room_t) );
 
   memcpy( base+nonce_off, out->accounts.nonce_rollback_data, r->nonce_rollback_data_len );
 
@@ -1938,13 +2030,55 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
   return 1;
 }
 
+/* data_rooms_hold returns whether account i, whose data changed, has
+   words with a room, each has now a value in it, and all else of the
+   account is as the run found it.  The words are left in now. */
+static int
+data_rooms_hold( fd_exec_early_tile_t *    tile,
+                 fd_accdb_t *              accdb,
+                 fd_accdb_fork_id_t        fork_id,
+                 early_out_t const *       r,
+                 ulong                     i,
+                 fd_pubkey_t const *       key,
+                 early_acct_meta_t const * am,
+                 early_now_t *             now ) {
+  early_data_room_t const * room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
+  uint m0 = 0U;
+  while( m0<r->data_room_cnt && room[ m0 ].idx!=(ushort)i ) m0++;
+  if( FD_LIKELY( m0==r->data_room_cnt ) ) return 0;
+
+  ulong name, lamports, data_len;
+  int   executable;
+  uchar owner[ 32UL ];
+  if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, room[ m0 ].data_len, &name, &lamports, &executable, owner, tile->ov_cmp_buf, &data_len ) ) ) return 0;
+  if( FD_UNLIKELY( !lamports || lamports!=am->lamports || data_len!=(ulong)room[ m0 ].data_len || !!executable!=!!am->executable || memcmp( owner, am->owner, 32UL ) ) ) return 0;
+
+  ulong words = fd_ulong_align_up( data_len, 8UL )/8UL;
+  memset( tile->ov_cmp_buf+data_len, 0, 8UL*words-data_len );
+  ulong mask[ FD_EXEC_PAYER_DATA_ACCT_MAX/8UL ];
+  memset( mask, 0, 8UL*words );
+  for( uint m=m0; m<r->data_room_cnt && room[ m ].idx==(ushort)i; m++ ) {
+    ulong off = room[ m ].off;
+    for( ulong w=off>>3; w<=(off+7UL)>>3; w++ ) mask[ w ] |= trjitt_early_window_mask( off, w );
+  }
+  if( trjitt_early_differ_rest( fd_type_pun_const( (uchar const *)r+room[ m0 ].seen_off ), fd_type_pun_const( tile->ov_cmp_buf ), mask, words, 0UL )!=ULONG_MAX ) return 0;
+  for( uint m=m0; m<r->data_room_cnt && room[ m ].idx==(ushort)i; m++ ) {
+    ulong v = FD_LOAD( ulong, tile->ov_cmp_buf+room[ m ].off );
+    if( FD_UNLIKELY( !trjitt_early_room_ok( room[ m ].least, room[ m ].most, v ) ) ) return 0;
+    now->data[ m ] = v;
+  }
+  return 1;
+}
+
 /* result_holds returns FD_EXEC_EARLY_TURN_TAKEN if all of the result's
    accounts hold (by version name or overlay witness via the proved
    trjitt_early_changed_ov kernel), _TAKEN_MOVED if every changed
    account is a plain zero-data account whose balance lies inside its
    proved [least, most] room (trjitt_early_room_ok), and _STALE_PAYER
-   or _STALE otherwise.  room_now[m] receives the current balance for
-   each room m (or r->room[m].start if unchanged). */
+   or _STALE otherwise.  A changed account may also have words in its
+   data that moved within their rooms, and else be the same.  now
+   receives the current value for each room (or its start if
+   unchanged). */
 static int
 result_holds( fd_exec_early_tile_t * tile,
               fd_accdb_t *           accdb,
@@ -1952,7 +2086,7 @@ result_holds( fd_exec_early_tile_t * tile,
               early_block_t *        b,
               early_out_t const *    r,
               int                    at_turn,
-              ulong                  room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+              early_now_t *          room_now,
               uint *                 out_tier_flags ) {
   ulong                     cnt  = (ulong)r->acct_cnt+(ulong)r->pd_cnt;
   ulong const *             name = fd_type_pun_const( (uchar const *)r+r->name_off );
@@ -1961,7 +2095,9 @@ result_holds( fd_exec_early_tile_t * tile,
   ulong now[ 2UL*ACCT_MAX ];
   uchar own[ 2UL*ACCT_MAX ];
   if( out_tier_flags ) *out_tier_flags = 0U;
-  for( uchar m=0; m<r->room_cnt; m++ ) room_now[ m ] = r->room[ m ].start;
+  for( uchar m=0; m<r->room_cnt; m++ ) room_now->lam[ m ] = r->room[ m ].start;
+  early_data_room_t const * data_room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
+  for( uint m=0U; m<r->data_room_cnt; m++ ) room_now->data[ m ] = data_room[ m ].start;
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
 
   ulong ov_eq[ 2UL*ACCT_MAX ];
@@ -1999,9 +2135,6 @@ result_holds( fd_exec_early_tile_t * tile,
       return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
     }
     if( FD_UNLIKELY( r->is_guess || name[ i ]==NAME_OVERLAY ) ) dirty_chunks_since = ~0UL;
-    if( FD_UNLIKELY( am->data_written && dirty_chunks_since!=0UL ) ) {
-      return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
-    }
     uchar m = 0U;
     for( ; m<r->room_cnt; m++ ) if( r->room[ m ].idx==(ushort)i ) break;
     ulong lam_lo = ( m<r->room_cnt ) ? r->room[ m ].least : am->lamports;
@@ -2012,17 +2145,21 @@ result_holds( fd_exec_early_tile_t * tile,
       ( !lamports==!am->lamports ) &&
       ( !lamports || !memcmp( owner, am->owner, 32UL ) )
     );
-    uint8_t tier = trjitt_early_account_tier(
+    uint8_t tier = ( am->data_written && dirty_chunks_since!=0UL ) ? (uint8_t)0U : trjitt_early_account_tier(
         name[ i ], now[ i ], ov_arg,
         hdr_same, am->data_read_touched,
         lam_lo, lam_hi, lamports,
         am->read_chunks, dirty_chunks_since );
+    if( !tier && data_rooms_hold( tile, accdb, fork_id, r, i, &key[ i ], am, room_now ) ) {
+      tier_flags |= 4U;
+      continue;
+    }
     if( FD_UNLIKELY( !tier ) ) {
       return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
     }
     if( tier==2U && am->data_len>0U ) tier_flags |= 1U;
     else if( tier==3U )               tier_flags |= 2U;
-    if( m<r->room_cnt ) room_now[ m ] = lamports;
+    if( m<r->room_cnt ) room_now->lam[ m ] = lamports;
   }
   if( out_tier_flags ) *out_tier_flags = tier_flags;
   return FD_EXEC_EARLY_TURN_TAKEN_MOVED;
@@ -2107,7 +2244,7 @@ find_suspect( fd_exec_early_tile_t * tile,
 
     *looked = 1;
     tile->metrics.looked++;
-    ulong room_now[ FD_EXEC_PAYER_ROOM_MAX ];
+    early_now_t room_now[ 1 ];
     if( FD_LIKELY( turn_takes( result_holds( tile, rt->accdb, bank->accdb_fork_id, b, r, 0 /* !at_turn */, room_now, NULL ) ) ) ) {
       tags_enter( b, idx, (fd_pubkey_t const *)( tile->look_ov+r->key_off ), (ulong)r->acct_cnt+(ulong)r->pd_cnt, turns ); /* the commit took it out */
       if( FD_UNLIKELY( !--left ) ) break;
@@ -2441,12 +2578,12 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
 
 static inline ulong
 room_shifted_balance( early_out_t const * r,
-                      ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+                      early_now_t const * room_now,
                       ulong               acct_idx,
                       ulong               post_lamports ) {
   for( uchar m=0U; m<r->room_cnt; m++ ) {
     if( r->room[ m ].idx==(ushort)acct_idx ) {
-      return trjitt_early_balance( r->room[ m ].start, post_lamports, room_now[ m ] );
+      return trjitt_early_balance( r->room[ m ].start, post_lamports, room_now->lam[ m ] );
     }
   }
   return post_lamports;
@@ -2459,7 +2596,7 @@ static void
 result_apply( fd_runtime_t *      rt,
               fd_bank_t *         bank,
               early_out_t const * r,
-              ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+              early_now_t const * room_now,
               fd_txn_out_t *      out,
               long                start ) {
   uchar const * base = (uchar const *)r;
@@ -2524,6 +2661,7 @@ result_apply( fd_runtime_t *      rt,
       }
       acc->_dirty_shift = 0U;
       memcpy( acc->data, data, st[ k ].data_len );
+      data_moved( r, room_now, i, acc->data );
     }
     acc->data_len = st[ k ].data_len;
   }
@@ -2535,7 +2673,7 @@ result_apply( fd_runtime_t *      rt,
    just made of the same transaction, or returns NULL. */
 static char const *
 result_differs( early_out_t const * r,
-                ulong const         room_now[ FD_EXEC_PAYER_ROOM_MAX ],
+                early_now_t const * room_now,
                 fd_txn_out_t *      out ) {
   uchar const * base = (uchar const *)r;
   ulong         cnt  = r->acct_cnt;
@@ -2583,7 +2721,15 @@ result_differs( early_out_t const * r,
     uchar const * data = base+s->data_off;
     ulong         at   = 0UL; /* everything before is equal */
     int           eq   = 1;
-    if( s->how==STORE_DATA_ALL ) eq = !memcmp( data, acc->data, s->data_len );
+    if( s->how==STORE_DATA_ALL ) {
+      uchar moved[ FD_EXEC_PAYER_DATA_ACCT_MAX ];
+      if( FD_LIKELY( r->data_room_cnt && s->data_len<=sizeof(moved) ) ) { /* no longer account has a room */
+        memcpy( moved, data, s->data_len );
+        data_moved( r, room_now, i, moved );
+        data = moved;
+      }
+      eq = !memcmp( data, acc->data, s->data_len );
+    }
     else if( s->how==STORE_DATA_SAME || s->how==STORE_DATA_SAME_OV ) eq = !memcmp( acc->data, acc->prior_data, acc->data_len );
     else {
       for( uint q=0U; q<s->run_cnt && eq; q++ ) {
@@ -2642,7 +2788,7 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
   early_res_t *       res       = NULL;
   early_out_t const * r         = NULL;
   ulong               taken     = 0UL;
-  ulong               room_now[ FD_EXEC_PAYER_ROOM_MAX ] = {0};
+  early_now_t         room_now[ 1 ];
   switch( ENT_ST( word ) ) {
   case ENT_RUN:
     fd_exec_early_stop( early, ENT_TILE( word ) );
@@ -2691,6 +2837,7 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
     if( r->is_guess  )   tile->metrics.cross_taken++;
     if( tier_flags & 1U ) tile->metrics.tier1_taken++;
     if( tier_flags & 2U ) tile->metrics.tier3_taken++;
+    if( tier_flags & 4U ) tile->metrics.data_moved_taken++;
   }
 
   int took = turn_takes( turn ) && early->mode!=FD_EXEC_EARLY_VERIFY;

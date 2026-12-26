@@ -52,9 +52,9 @@ fd_borrowed_account_is_zeroed( fd_borrowed_account_t const * borrowed_acct ) {
 }
 
 int
-fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
-                                  uchar * *               data_out,
-                                  ulong *                 dlen_out ) {
+fd_borrowed_account_get_data_mut_told( fd_borrowed_account_t * borrowed_acct,
+                                       uchar * *               data_out,
+                                       ulong *                 dlen_out ) {
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L170 */
   int err;
@@ -64,7 +64,6 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
   }
 
   *borrowed_acct->touched = 1;
-  fd_exec_payer_data_read_all( borrowed_acct->acc );
   fd_accdb_acc_own( borrowed_acct->acc );
 
   if ( data_out != NULL )
@@ -73,6 +72,15 @@ fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
     *dlen_out = borrowed_acct->acc->data_len;
 
   return FD_EXECUTOR_INSTR_SUCCESS;
+}
+
+int
+fd_borrowed_account_get_data_mut( fd_borrowed_account_t * borrowed_acct,
+                                  uchar * *               data_out,
+                                  ulong *                 dlen_out ) {
+  int err = fd_borrowed_account_get_data_mut_told( borrowed_acct, data_out, dlen_out );
+  if( FD_LIKELY( !err ) ) fd_exec_payer_data_read_all( borrowed_acct->acc );
+  return err;
 }
 
 int
@@ -188,6 +196,7 @@ fd_borrowed_account_set_data_length( fd_borrowed_account_t * borrowed_acct,
   }
 
   *borrowed_acct->touched = 1;
+  fd_exec_payer_data_read_all( borrowed_acct->acc ); /* what grows back is zero, whatever was there */
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/instruction_accounts.rs#L203 */
   if( FD_UNLIKELY( !fd_borrowed_account_update_accounts_resize_delta( borrowed_acct, new_len, &err ) ) ) {

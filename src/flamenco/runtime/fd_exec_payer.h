@@ -33,7 +33,17 @@
    balance counts as seen from the start.  System calls see it through
    fd_vm_mvcc_tls_access_hook, but for the lamports that a call to another
    program copies from and to the account.  A program that is interpreted
-   counts as one that sees it. */
+   counts as one that sees it.
+
+   A u64 inside the data of an account can have such a range as well, at
+   any byte offset: the supply of a mint (36), the amount of a token
+   account (64), fees withheld, any counter.  Who knows what it asks of
+   such a word says so with fd_exec_payer_data_ask, changes it with
+   fd_exec_payer_data_store, and says with fd_exec_payer_data_read_rest
+   that it read the rest of the account.  Any other read of those bytes
+   leaves only the value that was read, and so does a program that could
+   write to the account: what it stores need not depend on what was
+   there. */
 
 #include "trjitt_early.h"
 #include "../accdb/fd_accdb.h"
@@ -50,6 +60,12 @@
 #define FD_EXEC_PAYER_ROOM_MAX  (1UL + FD_EXEC_PAYER_EXTRA_MAX)
 #define FD_EXEC_PAYER_TRACK_MAX (MAX_TX_ACCOUNT_LOCKS)
 
+/* Words of account data that are watched per transaction, and how long
+   an account may be to have any: the rest of its data is kept with the
+   result and compared at the turn. */
+#define FD_EXEC_PAYER_DATA_ROOM_MAX (16UL)
+#define FD_EXEC_PAYER_DATA_ACCT_MAX (4096UL)
+
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
 
@@ -61,8 +77,22 @@ struct fd_exec_read_track {
   uchar            data_read_touched;  /* 1 iff any byte of account.data was read */
   uchar            lazy_opened;        /* 1 once scalar load trap opened region[1] */
   uchar            pad_[ 5 ];
+  ulong            read_lo;            /* reads that name no word are in [read_lo,read_hi) */
+  ulong            read_hi;
 };
 typedef struct fd_exec_read_track fd_exec_read_track_t;
+
+struct fd_exec_payer_data_room {
+  uchar track; /* index of the account in the transaction */
+  uchar seen;  /* only start will do */
+  uchar pad_[ 2 ];
+  uint  off;   /* of the word in the account's data */
+  ulong start; /* what the word was before the transaction */
+  ulong least;
+  ulong most;
+  ulong left;  /* what fd_exec_payer_data_store left there */
+};
+typedef struct fd_exec_payer_data_room fd_exec_payer_data_room_t;
 
 struct fd_exec_payer_room {
   fd_acc_t const * acc;
@@ -93,6 +123,9 @@ struct fd_exec_payer {
      + Tier-3 64-bit read_chunks).  Indexed by txn account index. */
   ulong                 track_cnt;
   fd_exec_read_track_t  track[ FD_EXEC_PAYER_TRACK_MAX ];
+
+  ulong                     data_room_cnt;
+  fd_exec_payer_data_room_t data_room[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
 
   /* Where the programs that are running have watched balances and
      region[1] account.data regions */
@@ -256,7 +289,54 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
     p->track[ i ].chunk_shift       = (uchar)fd_wavestate_chunk_shift( dlen );
     p->track[ i ].data_read_touched = 0U;
     p->track[ i ].lazy_opened       = (uchar)( !dlen );
+    p->track[ i ].read_lo           = ULONG_MAX;
+    p->track[ i ].read_hi           = 0UL;
   }
+  p->data_room_cnt = 0UL;
+}
+
+/* fd_exec_payer_track_saw is called when bytes [lo,hi) of account ti
+   were seen, or may have been stored to, by something that says no more
+   about it. */
+
+static inline void
+fd_exec_payer_track_saw( fd_exec_payer_t * p,
+                         ulong             ti,
+                         ulong             lo,
+                         ulong             hi ) {
+  fd_exec_read_track_t * t = &p->track[ ti ];
+  t->read_lo = fd_ulong_min( t->read_lo, lo );
+  t->read_hi = fd_ulong_max( t->read_hi, hi );
+  for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+    fd_exec_payer_data_room_t * r = &p->data_room[ e ];
+    if( FD_LIKELY( (ulong)r->track!=ti || hi<=(ulong)r->off || (ulong)r->off+8UL<=lo ) ) continue;
+    r->least = r->most = r->start;
+    r->seen  = 1U;
+  }
+}
+
+/* fd_exec_payer_track_opaque marks all of account ti as read */
+
+static inline void
+fd_exec_payer_track_opaque( fd_exec_payer_t * p,
+                            ulong             ti ) {
+  p->track[ ti ].data_read_touched = 1U;
+  p->track[ ti ].read_chunks       = ~0UL;
+  p->track[ ti ].lazy_opened       = 1U;
+  fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
+}
+
+/* fd_exec_payer_track_range marks bytes [off,off+sz) of account ti as
+   read */
+
+static inline void
+fd_exec_payer_track_range( fd_exec_payer_t * p,
+                           ulong             ti,
+                           ulong             off,
+                           ulong             sz ) {
+  p->track[ ti ].data_read_touched = 1U;
+  p->track[ ti ].read_chunks      |= fd_wavestate_chunk_range_mask( off, sz, (uint)p->track[ ti ].chunk_shift );
+  fd_exec_payer_track_saw( p, ti, off, fd_ulong_sat_add( off, sz ) );
 }
 
 static inline fd_exec_read_track_t *
@@ -274,11 +354,7 @@ fd_exec_payer_data_read_all( fd_acc_t const * acc ) {
   fd_exec_payer_t * p = fd_exec_payer_tls;
   if( FD_LIKELY( !p || !acc ) ) return;
   fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
-  if( FD_LIKELY( t ) ) {
-    t->data_read_touched = 1U;
-    t->read_chunks       = ~0UL;
-    t->lazy_opened       = 1U;
-  }
+  if( FD_LIKELY( t ) ) fd_exec_payer_track_opaque( p, (ulong)( t-p->track ) );
 }
 
 static inline void
@@ -288,10 +364,7 @@ fd_exec_payer_data_read_range( fd_exec_payer_t * p,
                                ulong             sz ) {
   if( FD_LIKELY( !p || !acc || !sz ) ) return;
   fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
-  if( FD_LIKELY( t ) ) {
-    t->data_read_touched = 1U;
-    t->read_chunks      |= fd_wavestate_chunk_range_mask( off, sz, (uint)t->chunk_shift );
-  }
+  if( FD_LIKELY( t ) ) fd_exec_payer_track_range( p, (ulong)( t-p->track ), off, sz );
 }
 
 static inline void
@@ -299,11 +372,89 @@ fd_exec_payer_data_lazy_open( fd_exec_payer_t * p,
                               fd_acc_t const *  acc ) {
   if( FD_LIKELY( !p || !acc ) ) return;
   fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
-  if( FD_LIKELY( t ) ) {
-    t->data_read_touched = 1U;
-    t->read_chunks       = ~0UL;
-    t->lazy_opened       = 1U;
+  if( FD_LIKELY( t ) ) fd_exec_payer_track_opaque( p, (ulong)( t-p->track ) );
+}
+
+/* fd_exec_payer_data_room returns the room of the u64 at byte offset off
+   of the data of acc, or NULL if it has none: nothing is watched, the
+   account is too long, or somebody saw the word or could have written
+   it before. */
+
+static inline fd_exec_payer_data_room_t *
+fd_exec_payer_data_room( fd_acc_t const * acc,
+                         ulong            off ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p ) ) return NULL;
+  fd_exec_read_track_t const * t = fd_exec_payer_track_find( p, acc );
+  if( FD_UNLIKELY( !t ) ) return NULL;
+  ulong ti   = (ulong)( t-p->track );
+  int   over = 0;
+  for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+    fd_exec_payer_data_room_t * r = &p->data_room[ e ];
+    if( (ulong)r->track!=ti ) continue;
+    if( (ulong)r->off==off ) return r;
+    over |= ( off<(ulong)r->off+8UL ) & ( (ulong)r->off<off+8UL );
   }
+  if( FD_UNLIKELY( over || p->data_room_cnt>=FD_EXEC_PAYER_DATA_ROOM_MAX ) ) return NULL;
+  if( FD_UNLIKELY( !acc->lamports || !acc->prior_data || acc->data_len!=t->data_len || t->data_len>FD_EXEC_PAYER_DATA_ACCT_MAX ) ) return NULL;
+  if( FD_UNLIKELY( off>t->data_len || t->data_len-off<8UL ) ) return NULL;
+  if( FD_UNLIKELY( t->read_lo<off+8UL && off<t->read_hi ) ) return NULL;
+  ulong start = FD_LOAD( ulong, (uchar const *)acc->prior_data+off );
+  if( FD_UNLIKELY( FD_LOAD( ulong, acc->data+off )!=start ) ) return NULL;
+  fd_exec_payer_data_room_t * r = &p->data_room[ p->data_room_cnt++ ];
+  r->track = (uchar)ti;
+  r->seen  = 0U;
+  r->off   = (uint)off;
+  r->start = start;
+  r->least = 0UL;
+  r->most  = ULONG_MAX;
+  r->left  = start;
+  return r;
+}
+
+/* fd_exec_payer_data_ask is to be called when it matters whether the
+   word has now at least x.  Whether d>0 can be added to it is the
+   question x = 0-d.  With x==0 it says that the word is there and that
+   nothing depends on it. */
+
+static inline void
+fd_exec_payer_data_ask( fd_acc_t const * acc,
+                        ulong            off,
+                        ulong            x ) {
+  if( FD_LIKELY( !fd_exec_payer_tls ) ) return;
+  fd_exec_payer_data_room_t * r = fd_exec_payer_data_room( acc, off );
+  if( FD_UNLIKELY( !r ) ) { fd_exec_payer_data_read_range( fd_exec_payer_tls, acc, off, 8UL ); return; }
+  if( FD_UNLIKELY( r->seen ) ) return;
+  ulong now = FD_LOAD( ulong, acc->data+off );
+  r->least = trjitt_early_least( r->least, r->start, now, x );
+  r->most  = trjitt_early_most ( r->most,  r->start, now, x );
+}
+
+/* fd_exec_payer_data_store stores v, which has to be what was in the
+   word and as much more or less as does not depend on it.  The word was
+   asked about before, and the data is the transaction's own. */
+
+static inline void
+fd_exec_payer_data_store( fd_acc_t * acc,
+                          ulong      off,
+                          ulong      v ) {
+  FD_STORE( ulong, acc->data+off, v );
+  if( FD_LIKELY( !fd_exec_payer_tls ) ) return;
+  fd_exec_payer_data_room_t * r = fd_exec_payer_data_room( acc, off );
+  if( FD_LIKELY( r ) ) r->left = v;
+}
+
+/* fd_exec_payer_data_read_rest says that all of the account was read but
+   for the words that were asked about. */
+
+static inline void
+fd_exec_payer_data_read_rest( fd_acc_t const * acc ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_UNLIKELY( !t ) ) return;
+  t->data_read_touched = 1U;
+  t->read_chunks       = ~0UL;
 }
 
 static inline int
@@ -395,11 +546,7 @@ fd_exec_payer_interpreted( void ) {
     }
     for( uint d=0U; d<p->vm[ k ].data_cnt; d++ ) {
       uchar ti = p->vm[ k ].data_track[ d ];
-      if( FD_LIKELY( ti<p->track_cnt ) ) {
-        p->track[ ti ].data_read_touched = 1U;
-        p->track[ ti ].read_chunks       = ~0UL;
-        p->track[ ti ].lazy_opened       = 1U;
-      }
+      if( FD_LIKELY( ti<p->track_cnt ) ) fd_exec_payer_track_opaque( p, ti );
     }
   }
 }

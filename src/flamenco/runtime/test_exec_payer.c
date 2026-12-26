@@ -40,6 +40,134 @@ run( struct step const * step,
   return h;
 }
 
+/* The same for a u64 at any byte offset of an account's data.  Returns a
+   digest of the answers. */
+static ulong
+run_data( struct step const * step,
+          ulong               cnt,
+          fd_acc_t *          acc,
+          ulong               off ) {
+  ulong h = 1UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong x   = step[ i ].x;
+    ulong now = FD_LOAD( ulong, acc->data+off );
+    int   yes;
+    if( step[ i ].kind<2 ) {
+      fd_exec_payer_data_ask( acc, off, x );
+      yes = now>=x;
+      if( yes && step[ i ].kind ) fd_exec_payer_data_store( acc, off, now-x );
+    } else {
+      fd_exec_payer_data_ask( acc, off, x ? 0UL-x : 0UL );
+      yes = now+x>=x;
+      if( yes ) fd_exec_payer_data_store( acc, off, now+x );
+    }
+    h = 2UL*h+(ulong)yes;
+  }
+  return h;
+}
+
+static void
+data_acc_init( fd_acc_t *    acc,
+               uchar *       data,
+               uchar const * prior,
+               ulong         sz ) {
+  memset( acc, 0, sizeof(fd_acc_t) );
+  acc->lamports   = acc->prior_lamports = 1000000UL;
+  acc->data_len   = sz;
+  acc->prior_data_len = sz;
+  acc->data       = data;
+  acc->prior_data = (uchar *)prior;
+}
+
+static void
+test_data_rooms( fd_rng_t * rng ) {
+  ulong moved = 0UL, edges = 0UL;
+  uchar prior[ 256 ], data[ 256 ];
+  fd_acc_t        acc[ 1 ];
+  fd_acc_t *      accs[ 1 ] = { acc };
+  static fd_exec_payer_t p[ 1 ];
+  for( ulong iter=0UL; iter<200000UL; iter++ ) {
+    int   wide  = !( iter&7UL );
+    ulong sz    = 8UL+fd_rng_ulong_roll( rng, sizeof(data)-7UL );
+    ulong off   = fd_rng_ulong_roll( rng, sz-7UL );
+    ulong start = wide ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, 1000UL );
+    ulong cnt   = fd_rng_ulong_roll( rng, STEP_MAX+1UL );
+    struct step step[ STEP_MAX ];
+    for( ulong i=0UL; i<cnt; i++ ) {
+      step[ i ].kind = (int)fd_rng_uint_roll( rng, 3U );
+      step[ i ].x    = wide ? fd_rng_ulong( rng )>>fd_rng_uint_roll( rng, 64U ) : fd_rng_ulong_roll( rng, 600UL );
+    }
+    for( ulong i=0UL; i<sz; i++ ) prior[ i ] = fd_rng_uchar( rng );
+    FD_STORE( ulong, prior+off, start );
+    memcpy( data, prior, sz );
+    data_acc_init( acc, data, prior, sz );
+    fd_exec_payer_begin_mask( p, 0U );
+    fd_exec_payer_track_init( p, 1UL, accs );
+    fd_exec_payer_data_ask( acc, off, 0UL );
+    fd_exec_payer_data_read_rest( acc );
+    ulong h = run_data( step, cnt, acc, off );
+    fd_exec_payer_end();
+    FD_TEST( p->data_room_cnt==1UL );
+    fd_exec_payer_data_room_t const * r = &p->data_room[ 0 ];
+    ulong left = FD_LOAD( ulong, data+off );
+    FD_TEST( !r->seen && r->start==start && r->left==left && r->least<=start && start<=r->most );
+
+    for( ulong k=0UL; k<4UL; k++ ) {
+      ulong span = r->most-r->least;
+      ulong s2   = k==0UL ? r->least : k==1UL ? r->most : r->least+( span==ULONG_MAX ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, span+1UL ) );
+      FD_STORE( ulong, data+off, s2 );
+      FD_TEST( run_data( step, cnt, acc, off )==h );
+      FD_TEST( FD_LOAD( ulong, data+off )==trjitt_early_balance( start, left, s2 ) );
+      moved += s2!=start;
+    }
+    for( ulong k=0UL; k<2UL; k++ ) {
+      if( k ? r->most==ULONG_MAX : !r->least ) continue;
+      FD_STORE( ulong, data+off, k ? r->most+1UL : r->least-1UL );
+      FD_TEST( run_data( step, cnt, acc, off )!=h );
+      edges++;
+    }
+
+    /* The mask leaves out these eight bytes and no others */
+    ulong seen[ 32 ] = {0}, now[ 32 ] = {0}, mask[ 32 ] = {0};
+    ulong words = ( sz+7UL )/8UL;
+    memcpy( seen, prior, sz );
+    memcpy( now,  prior, sz );
+    for( ulong w=0UL; w<words; w++ ) mask[ w ] = trjitt_early_window_mask( off, w );
+    ulong at = fd_rng_ulong_roll( rng, sz );
+    ((uchar *)now)[ at ] ^= (uchar)( 1U<<fd_rng_uint_roll( rng, 8U ) );
+    FD_TEST( trjitt_early_differ_rest( seen, now, mask, words, 0UL )==( at-off<8UL ? ULONG_MAX : at/8UL ) );
+  }
+  FD_TEST( moved>100000UL && edges>100000UL );
+
+  /* What takes a room away, or lets there be none */
+  for( int how=0; how<9; how++ ) {
+    for( ulong i=0UL; i<256UL; i++ ) prior[ i ] = (uchar)i;
+    memcpy( data, prior, 256UL );
+    data_acc_init( acc, data, prior, 256UL );
+    fd_exec_payer_begin_mask( p, 0U );
+    fd_exec_payer_track_init( p, 1UL, accs );
+    if( how==0 ) fd_exec_payer_data_read_range( p, acc, 43UL, 1UL ); /* its last byte, before */
+    if( how==1 ) fd_exec_payer_data_read_range( p, acc, 44UL, 9UL ); /* what follows */
+    fd_exec_payer_data_ask( acc, 36UL, 5UL );
+    if( how==2 ) fd_exec_payer_data_read_range( p, acc, 0UL, 37UL );
+    if( how==3 ) fd_exec_payer_data_read_range( p, acc, 0UL, 36UL );
+    if( how==4 ) fd_exec_payer_data_read_all( acc );
+    if( how==5 ) fd_exec_payer_data_lazy_open( p, acc );
+    if( how==6 ) fd_exec_payer_track_saw( p, 0UL, 0UL, ULONG_MAX ); /* a program that may write */
+    if( how==7 ) fd_exec_payer_data_ask( acc, 40UL, 1UL ); /* half of it is in another word */
+    if( how==8 ) fd_exec_payer_data_ask( acc, 44UL, 1UL ); /* a neighbour */
+    fd_exec_payer_data_ask( acc, 36UL, 9UL );
+    fd_exec_payer_end();
+    if( how==0 ) { FD_TEST( !p->data_room_cnt ); continue; }
+    fd_exec_payer_data_room_t const * r = &p->data_room[ 0 ];
+    int keeps = how==1 || how==3 || how==8;
+    FD_TEST( p->data_room_cnt==( how==8 ? 2UL : 1UL ) && r->off==36U && r->seen==( keeps ? 0U : 1U ) );
+    if( keeps ) FD_TEST( r->least==9UL && r->most==ULONG_MAX );
+    else        FD_TEST( r->least==r->start && r->most==r->start );
+  }
+  FD_LOG_NOTICE(( "%lu other values of words in the data, %lu next to the room", moved, edges ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -187,6 +315,8 @@ main( int     argc,
                                       20000UL, 20000UL, 20000UL,
                                       p->track[ 1 ].read_chunks, ( 1UL<<0 ) )==0U );
   fd_exec_payer_end();
+
+  test_data_rooms( rng );
 
   FD_LOG_NOTICE(( "%lu other balances in the room, %lu next to it", moved, edges ));
   fd_rng_delete( fd_rng_leave( rng ) );

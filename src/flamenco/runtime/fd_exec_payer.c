@@ -33,10 +33,7 @@ access_hook( ulong haddr,
         ulong lo = haddr>r_lo ? haddr-r_lo : 0UL;
         ulong hi = ( haddr+sz<r_lo+r_sz ? haddr+sz : r_lo+r_sz ) - r_lo;
         uchar ti = p->vm[ i ].data_track[ d ];
-        if( FD_LIKELY( ti<p->track_cnt && hi>lo ) ) {
-          p->track[ ti ].data_read_touched = 1U;
-          p->track[ ti ].read_chunks      |= fd_wavestate_chunk_range_mask( lo, hi-lo, (uint)p->track[ ti ].chunk_shift );
-        }
+        if( FD_LIKELY( ti<p->track_cnt && hi>lo ) ) fd_exec_payer_track_range( p, ti, lo, hi-lo );
       }
     }
   }
@@ -64,6 +61,7 @@ fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
   payer->most       = 0UL;
   payer->extra_cnt  = 0UL;
   payer->track_cnt  = 0UL;
+  payer->data_room_cnt = 0UL;
   payer->vm_cnt     = 0UL;
   fd_exec_payer_tls = payer;
 }
@@ -113,6 +111,8 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
             uint dpos = p->vm[ k ].data_cnt++;
             p->vm[ k ].data_region[ dpos ] = dr;
             p->vm[ k ].data_track [ dpos ] = (uchar)ti;
+            /* It may store to any of it, whatever was there */
+            if( vm->input_mem_regions[ dr ].is_writable ) fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
           }
           break;
         }

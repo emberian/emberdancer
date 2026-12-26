@@ -13,7 +13,9 @@
  *   - Tier 0 (`trjitt_early_ver_ok`): O(1) version equality or overlay witness (`seen_ver == UINT64_MAX - 1`);
  *   - Tier 1 (`trjitt_early_unread_data_ok`): unread `account.data` write-lock severing + `[lam_lo, lam_hi]` room;
  *   - Tier 2 (`trjitt_early_room_ok`, `trjitt_early_least_end`, `trjitt_early_most_end`, `trjitt_early_balance`):
- *     generalized `[least, most]` overflow/underflow-safe balance room & shift (`cur + (post - seen)`);
+ *     generalized `[least, most]` overflow/underflow-safe room & shift (`cur + (post - seen)`) of lamports, or of any u64 in
+ *     account.data at any byte offset when the rest of the account is the same (`trjitt_early_window_mask`,
+ *     `trjitt_early_differ_rest`; `extractDeltaLens_sound` and `differRest_rest` in DeltaLensExtract.lean);
  *   - Tier 3 (`trjitt_early_chunks_ok`, `trjitt_early_chunk_merge_ok`, `trjitt_early_chunk_select`): 64-bit
  *     `(read_chunks & dirty_chunks_since) == 0` disjointness & selective `written_chunks` merge.
  *
@@ -163,7 +165,7 @@ static inline uint8_t trjitt_early_ver_ok(uint64_t seen_ver, uint64_t ver, uint8
     }
 }
 
-/* Tier 2: generalized `[lo, hi]` balance or accumulator room test (lamports or SPL Token u64 amount at offset 64). */
+/* Tier 2: generalized `[lo, hi]` room test of lamports or of any u64 in account.data (see trjitt_early_window_mask). */
 static inline uint8_t trjitt_early_room_ok(uint64_t lo, uint64_t hi, uint64_t cur) {
     return (uint8_t)((lo <= cur) && (cur <= hi));
 }
@@ -223,6 +225,45 @@ static inline uint64_t trjitt_early_chunk_select(uint64_t written_chunks, uint64
         return post_word;
     } else {
         return cur_word;
+    }
+}
+
+/* A word of account.data with a room of its own (mint supply at byte 36, token amount at byte 64, any fee counter) is left out when the
+ * rest of the account is compared. The bytes of 64-bit word `i` that lie in `[off, off + 8)`; `off` need not be aligned. With several such
+ * words the masks are or-ed. */
+static inline uint64_t trjitt_early_window_mask(uint64_t off, uint64_t i) {
+    const uint64_t w = off >> (3ULL & 63ULL);
+    const uint64_t s = (off & 7ULL) << (3ULL & 63ULL);
+    if (i == w) {
+        return 18446744073709551615ULL << (s & 63ULL);
+    } else {
+        if (s == 0ULL) {
+            return 0ULL;
+        } else {
+            if (i == (w + 1ULL)) {
+                return 18446744073709551615ULL >> ((64ULL - s) & 63ULL);
+            } else {
+                return 0ULL;
+            }
+        }
+    }
+}
+
+/* The first word from i on, and below n, at which two copies of account.data differ outside of `mask`, or UINT64_MAX. The words left out are
+ * then asked about one by one with trjitt_early_room_ok, and stored with trjitt_early_balance. */
+static inline uint64_t trjitt_early_differ_rest(uint64_t const *a, uint64_t const *b, uint64_t const *mask, uint64_t n, uint64_t i) {
+    for (;;) {
+        if (i < n) {
+            if (((a[i] ^ b[i]) ^ ((a[i] ^ b[i]) & mask[i])) == 0ULL) {
+                const uint64_t _next_i = i + 1ULL;
+                i = _next_i;
+                continue;
+            } else {
+                return i;
+            }
+        } else {
+            return 18446744073709551615ULL;
+        }
     }
 }
 
