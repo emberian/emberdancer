@@ -1308,7 +1308,9 @@ fission_store_accounts( fission_t *          f,
   int           wr[ FISSION_STORE_MAX ];
   fd_acc_t      acc[ FISSION_STORE_MAX ];
   for( ulong i=0UL; i<cnt; i++ ) { pk[ i ] = a[ i ]->pubkey; wr[ i ] = 1; }
-  fd_accdb_acquire( accdb, bank->accdb_fork_id, cnt, pk, wr, acc );
+  fd_accdb_found_t found[ FISSION_STORE_MAX ];
+  fd_accdb_find      ( accdb, bank->accdb_fork_id, cnt, pk, found );
+  fd_accdb_acquire_ab( accdb, bank->accdb_fork_id, cnt, pk, wr, found, acc, 0UL, NULL, NULL, NULL );
   for( ulong i=0UL; i<cnt; i++ ) {
     fd_acc_t *          c   = &acc[ i ];
     fd_pubkey_t const * key = (fd_pubkey_t const *)pk[ i ];
@@ -1320,16 +1322,15 @@ fission_store_accounts( fission_t *          f,
     if( FD_LIKELY( c->lamports ) ) {
       memcpy( c->owner, a[ i ]->owner, 32UL );
       c->executable = a[ i ]->executable;
-      c->data_len   = a[ i ]->data_len;
-      if( c->data_len ) memcpy( c->data, a[ i ]->data, c->data_len );
+      fd_accdb_acc_replace_data( c, a[ i ]->data, a[ i ]->data_len );
     } else {
       memset( c->owner, 0, 32UL );
       c->executable = 0;
-      c->data_len   = 0UL;
+      fd_accdb_acc_replace_data( c, NULL, 0UL );
     }
     c->commit = 1;
   }
-  fd_accdb_release( accdb, cnt, acc );
+  fd_accdb_release_ab( accdb, cnt, acc, 0UL, NULL );
 }
 
 /* Settles transaction t, of which the runtime said o or, unless full,

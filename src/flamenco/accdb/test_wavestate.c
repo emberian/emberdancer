@@ -244,6 +244,28 @@ test_zero_flush_names_and_read_named( void ) {
   FD_TEST( batch_name==name_c1 && batch_own==1 );
   FD_TEST( fd_wavestate_metrics( db1 )->store==0UL ); /* ZERO FLUSH! */
 
+  /* Index fallback may first be needed in a later batch.  k1 is
+     resident too, so use an uninterned key for the one miss. */
+  {
+    fd_pubkey_t keys[ FD_ACCDB_MAX_ACQUIRE_CNT+1UL ];
+    ulong       names[ FD_ACCDB_MAX_ACQUIRE_CNT+1UL ];
+    uchar       own[ FD_ACCDB_MAX_ACQUIRE_CNT+1UL ];
+    ulong n = FD_ACCDB_MAX_ACQUIRE_CNT;
+    for( ulong i=0UL; i<=n; i++ ) keys[ i ] = pk0;
+    for( ulong miss=0UL; miss<=n; miss+=n ) {
+      make_key( keys[ miss ].uc, 102UL );
+      fd_accdb_names( db1, f2, n+1UL, keys, names, own );
+      FD_TEST( e.shmem->joiner_epochs[ 1 ].val==ULONG_MAX );
+      for( ulong i=0UL; i<=n; i++ ) {
+        FD_TEST( names[ i ]==( i==miss ? FD_ACCDB_NAME_NONE : name_c1 ) && own[ i ]==( i!=miss ) );
+      }
+      keys[ miss ] = pk0;
+    }
+    fd_accdb_names( db1, f2, n+1UL, keys, names, own );
+    FD_TEST( e.shmem->joiner_epochs[ 1 ].val==ULONG_MAX );
+    for( ulong i=0UL; i<=n; i++ ) FD_TEST( names[ i ]==name_c1 && own[ i ] );
+  }
+
   /* Parent fork f1 must STILL see f1's parent value (1000UL, data_parent) */
   ulong name_f1_after = 0UL;
   FD_TEST( fd_accdb_read_named( db1, f1, k0, sizeof(got_data), &name_f1_after, &lamp, &exec, got_owner, got_data, &dlen )==1 );
@@ -273,6 +295,51 @@ test_zero_flush_names_and_read_named( void ) {
 
   env_fini( &e );
   FD_LOG_NOTICE(( "pass: test_zero_flush_names_and_read_named" ));
+}
+
+/* A replacement must never write through the prior pointer, or let
+   an empty dirty map suppress the write on a same-class shrink. */
+static void
+test_replace_data( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 1 ];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
+  uchar key[ 32 ], owner[ 32 ], old[ 49152 ], data[ 49152 ];
+  make_key( key, 801UL );
+  make_key( owner, 802UL );
+  fill_pattern( old,  sizeof(old),  1UL );
+  fill_pattern( data, sizeof(data), 2UL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    ulong len = i ? 128UL : sizeof(old);
+    ulong sz  = i==0UL ? len-1UL : i==1UL ? len : i==2UL ? len+1UL : 0UL;
+    if( i==1UL ) {
+      fd_wavestate_follow( db, f, e.root );
+      uint r = fd_wavestate_make( e.ws, key, fd_wavestate_metrics( db ) );
+      FD_TEST( fd_wavestate_fill( db, r ) );
+    }
+    write_acct_ab( e.joins[ 0 ], f, key, 1000UL, owner, old, len, 0 );
+    uchar const * pk = key;
+    fd_accdb_found_t found[ 1 ];
+    fd_acc_t a[ 1 ];
+    fd_accdb_find( db, f, 1UL, &pk, found );
+    fd_accdb_acquire_ab( db, f, 1UL, &pk, (int[]){1}, found, a, 0UL, NULL, NULL, NULL );
+    FD_TEST( a->_lazy==FD_ACCDB_LAZY_UNOWN && a->data==a->prior_data );
+    FD_TEST( i || a->_dirty_shift );
+    ulong moves = fd_accdb_own_cnt;
+    fd_accdb_acc_replace_data( a, sz ? data : NULL, sz );
+    FD_TEST( fd_accdb_own_cnt==moves+1UL && !a->_dirty_shift && a->_lazy==FD_ACCDB_LAZY_NONE );
+    FD_TEST( a->prior_data_len==len && !memcmp( a->prior_data, old, len ) );
+    FD_TEST( a->data_len==sz && !memcmp( a->data, data, sz ) );
+    a->lamports = sz ? 2000UL : 0UL;
+    a->commit   = 1;
+    fd_accdb_release_ab( db, 1UL, a, 0UL, NULL );
+    fd_acc_t check = fd_accdb_read_one( e.joins[ 0 ], f, key );
+    FD_TEST( check.lamports==( sz ? 2000UL : 0UL ) && check.data_len==sz );
+    FD_TEST( !sz || !memcmp( check.data, data, sz ) );
+    fd_accdb_unread_one( e.joins[ 0 ], &check );
+  }
+  env_fini( &e );
 }
 
 static void
@@ -323,6 +390,10 @@ test_zero_copy_stage_batch_and_cow( void ) {
   for( ulong i=0UL; i<4UL; i++ ) {
     FD_TEST( !memcmp( accs[ i ].prior_data, orig[ i ], sizeof(orig[ i ]) ) );
   }
+
+  /* The old lines are hazard-held, but only the four current
+     versions should still count against the class pin budget. */
+  FD_TEST( e.ws->pin[ fd_accdb_cache_class( sizeof(mutated) ) ].val==4UL );
 
   /* Trigger CoW on account 2 only */
   fd_accdb_acc_own( &accs[ 2 ] );
@@ -1744,6 +1815,30 @@ names_check( env_t *             e,
   }
 }
 
+/* A fill from the active fork keeps the index name only until
+   WaveState commits a new version. */
+static void
+test_origin_name( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
+  fd_pubkey_t key;
+  make_key( key.uc, 800UL );
+  write_acct_ab( db, f, key.uc, 1UL, NULL, NULL, 0UL, 0 );
+  fd_wavestate_follow( db, f, e.root );
+  uint r = fd_wavestate_make( e.ws, key.uc, fd_wavestate_metrics( db ) );
+  FD_TEST( fd_wavestate_fill( db, r ) && fd_wavestate_origin( e.ws, r )->own_cnt );
+  ulong before, after;
+  uchar own;
+  fd_accdb_names( db, f, 1UL, &key, &before, &own );
+  FD_TEST( own && !fd_wavestate_is_name( before ) );
+  write_acct_ab( db, f, key.uc, 2UL, NULL, NULL, 0UL, 0 );
+  fd_accdb_names( db, f, 1UL, &key, &after, &own );
+  FD_TEST( own && fd_wavestate_is_name( after ) && after!=before );
+  env_fini( &e );
+}
+
 static void
 test_names_stay( void ) {
   env_t e;
@@ -1982,6 +2077,7 @@ main( int argc, char ** argv ) {
   test_in_place_reader();
   test_index_and_blocks();
   test_zero_flush_names_and_read_named();
+  test_replace_data();
   test_zero_copy_stage_batch_and_cow();
   test_mixed_hazards();
   test_empty_parent();
@@ -1995,6 +2091,7 @@ main( int argc, char ** argv ) {
   test_cold_prefetch_and_hot_survival();
   test_guard_stamps();
   test_guard_stamps_race();
+  test_origin_name();
   test_names_stay();
   test_names_wait_for_commit();
   test_dirty_chunks_unseen_commit();

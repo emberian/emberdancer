@@ -72,9 +72,9 @@ typedef struct fd_accdb_entry fd_acc_t;
 #define FD_ACCDB_LAZY_UNOWN (1) /* data==prior_data, not to be written */
 #define FD_ACCDB_LAZY_OWN   (2) /* copied since */
 
-/* fd_accdb_own_cnt counts the copies fd_accdb_acc_own made on this
-   thread.  Whoever keeps pointers to account data across a call can
-   tell from it whether any moved. */
+/* fd_accdb_own_cnt counts moves to writable staging on this thread.
+   Whoever keeps pointers to account data across a call can tell from
+   it whether any moved. */
 
 extern FD_TL ulong fd_accdb_own_cnt;
 
@@ -101,6 +101,23 @@ static inline void
 fd_accdb_acc_own( fd_acc_t * acc ) {
   if( FD_UNLIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) fd_accdb_acc_own_private( acc );
   acc->_dirty_shift = 0U;
+}
+
+/* Replace the entire payload of a writable account from a separate
+   buffer.  Leave prior_data intact for prestate readers.  Even on a
+   shrink or close, release must not use the old dirty map. */
+static inline void
+fd_accdb_acc_replace_data( fd_acc_t *    acc,
+                           uchar const * data,
+                           ulong         data_len ) {
+  if( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) {
+    acc->data  = acc->_own;
+    acc->_lazy = FD_ACCDB_LAZY_NONE;
+    fd_accdb_own_cnt++;
+  }
+  acc->_dirty_shift = 0U;
+  acc->data_len     = data_len;
+  if( data_len ) fd_memcpy( acc->data, data, data_len );
 }
 
 static inline void

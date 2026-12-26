@@ -3092,12 +3092,7 @@ result_apply( fd_runtime_t *      rt,
         memcpy( acc->data+lo, data+lo, hi-lo );
       }
     } else if( st[ k ].how==STORE_DATA_ALL && st[ k ].data_len ) {
-      if( FD_LIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) {
-        acc->data  = acc->_own;
-        acc->_lazy = FD_ACCDB_LAZY_NONE;
-      }
-      acc->_dirty_shift = 0U;
-      memcpy( acc->data, data, st[ k ].data_len );
+      fd_accdb_acc_replace_data( acc, data, st[ k ].data_len );
       data_moved( r, room_now, i, acc->data );
     }
     acc->data_len = st[ k ].data_len;

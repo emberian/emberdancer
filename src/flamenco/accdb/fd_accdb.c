@@ -4281,8 +4281,9 @@ ws_pin_sub( fd_accdb_t * accdb,
   uchar                   prev = FD_ATOMIC_FETCH_AND_SUB( &l->pin_cnt, 1 );
   FD_TEST( prev>0 );
   if( prev==1 ) {
+    /* The locked class decrement is also the StoreLoad fence between
+       pin_cnt reaching zero and the pin_dead / acc_idx recheck. */
     FD_ATOMIC_FETCH_AND_SUB( &accdb->ws->pin[ FD_ACCDB_ACC_CIDX_CLASS( cidx ) ].val, 1UL );
-    FD_HW_MFENCE(); /* StoreLoad: pin_cnt==0 before checking pin_dead / acc_idx */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( l->pin_dead ) || l->acc_idx==UINT_MAX ) ) {
       orphan_note( accdb, cidx );
     }
@@ -4897,7 +4898,10 @@ ws_write( fd_accdb_t * accdb,
     return;
   }
 
-  fd_wavestate_origin( ws, r )->own_cnt = 0U;
+  /* Origins of adjacent records share a line.  Only a fill from
+     this fork can have left an index name to retire. */
+  fd_wavestate_origin_t * origin = fd_wavestate_origin( ws, r );
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( origin->own_cnt ) ) ) FD_VOLATILE( origin->own_cnt ) = 0U;
   rec->lamports = a->lamports;
   rec->data_len = (uint)a->data_len;
   if( a->lamports ) fd_memcpy( rec->owner, a->owner, 32UL );
@@ -5894,11 +5898,8 @@ batch_meta( fd_accdb_t *        accdb,
   int ws_was_open = accdb->ws_open;
   int ws_mode     = accdb->ws ? ws_enter( accdb, fork_id ) : 0;
 
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
-  FD_HW_MFENCE();
-
-  uint              root_generation = accdb->fork_pool[ accdb->shmem->root_fork_id.val ].shmem->generation;
+  int               epoch_open      = 0;
+  uint              root_generation = 0U;
   fd_accdb_fork_t * fork            = &accdb->fork_pool[ fork_id.val ];
   ulong             seed            = accdb->shmem->seed;
   ulong             mask            = accdb->shmem->chain_cnt-1UL;
@@ -5954,6 +5955,16 @@ batch_meta( fd_accdb_t *        accdb,
     }
 
     if( FD_LIKELY( !db_need ) ) continue;
+
+    /* The WaveState bracket suffices for hits.  Publish once, before
+       the first access to the index, and keep it across later batches. */
+    if( !epoch_open ) {
+      FD_COMPILER_MFENCE();
+      FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+      FD_HW_MFENCE();
+      root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
+      epoch_open = 1;
+    }
 
     for( ulong i=0UL; i<n; i++ ) {
       if( ws_hit[ i ] ) continue;
@@ -6013,8 +6024,10 @@ batch_meta( fd_accdb_t *        accdb,
     }
   }
 
-  FD_COMPILER_MFENCE();
-  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  if( epoch_open ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  }
   if( ws_mode && !ws_was_open ) ws_exit( accdb );
 }
 
