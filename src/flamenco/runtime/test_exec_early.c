@@ -2214,6 +2214,90 @@ test_spl_lifecycle( int          mode,
   FD_TEST( !wrong );
 }
 
+/* The program treats token accounts of the system program and of the
+   incinerator in its own way, and looks at the first word of the owner's
+   address for that.  An owner who shares it costs other units.  What a
+   burn costs is compared with what the program itself takes. */
+static void
+test_spl_burn_owner( char const * path ) {
+  FILE * f = fopen( path, "rb" );
+  if( FD_UNLIKELY( !f ) ) FD_LOG_ERR(( "cannot read %s", path ));
+  static uchar elf[ 1UL<<20 ];
+  ulong elf_sz = fread( elf, 1UL, sizeof(elf), f );
+  FD_TEST( elf_sz && elf_sz<sizeof(elf) && !fclose( f ) );
+  fd_accdb_t * accdb = g_mini->runtime->accdb;
+  fd_pubkey_t prog; FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", prog.uc ) );
+
+  ulong wrong = 0UL;
+  ulong direct[ 2 ] = {0};
+  for( ulong c=0UL; c<16UL; c++ ) {
+    ulong              root      = reset();
+    fd_bank_t *        root_bank = fd_svm_mini_bank( g_mini, root );
+    fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( g_mini, root );
+    put_acct( accdb, root_fk, root_bank, &prog, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, elf, elf_sz );
+    fd_pubkey_t mint = key_of( 250UL );
+    uchar md[ 82 ] = {0};
+    FD_STORE( ulong, md+36UL, 1000000UL ); md[ 44 ] = 6U; md[ 45 ] = 1U;
+    put_acct( accdb, root_fk, root_bank, &mint, &prog, 100000000UL, 0, md, sizeof(md) );
+
+    /* Owner 0 is any other, 1 has the first word of the incinerator.  Each
+       has an account with a delegate, and one without. */
+    fd_pubkey_t owner[ 2 ] = { key_of( 280UL ), key_of( 281UL ) };
+    owner[ 1 ].ul[ 0 ] = fd_sysvar_incinerator_id.ul[ 0 ];
+    for( ulong o=0UL; o<2UL; o++ ) {
+      put_acct( accdb, root_fk, root_bank, &owner[ o ], &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+      for( ulong d=0UL; d<2UL; d++ ) {
+        uchar ad[ 165 ] = {0};
+        memcpy( ad,       mint.uc,       32UL );
+        memcpy( ad+32UL,  owner[ o ].uc, 32UL );
+        FD_STORE( ulong, ad+64UL, 1000UL );
+        if( d ) { FD_STORE( uint, ad+72UL, 1U ); memcpy( ad+76UL, key_of( 253UL ).uc, 32UL ); }
+        ad[ 108 ] = 1U;
+        fd_pubkey_t acct = key_of( 290UL+2UL*o+d );
+        put_acct( accdb, root_fk, root_bank, &acct, &prog, 100000000UL, 0, ad, sizeof(ad) );
+      }
+    }
+
+    ulong o = c&1UL, d = ( c>>1 )&1UL;
+    int   checked = !!( c&4UL );
+    fd_pubkey_t acct = key_of( 290UL+2UL*o+d );
+    uchar data[ 10 ] = { checked ? 15U : 8U };
+    FD_STORE( ulong, data+1UL, c&8UL ? 7UL : 0UL );
+    data[ 9 ] = 6U;
+    ulong left[ 2 ];
+    for( int with=0; with<2; with++ ) {
+      fd_hash_t   bh;
+      fd_bank_t * bank = bank_new( root, 2UL, &bh );
+      fd_txn_builder_t b[ 1 ];
+      FD_TEST( fd_txn_builder_new( b, 2UL ) && fd_txn_builder_fee_payer_set( b, &owner[ o ] ) );
+      fd_txn_builder_blockhash_set( b, &bh );
+      FD_TEST( fd_txn_builder_instr_open( b, &prog, data, checked ? 10UL : 9UL ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &acct,       FD_TXN_ACCT_CAT_WRITABLE ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &mint,       FD_TXN_ACCT_CAT_WRITABLE ) );
+      FD_TEST( fd_txn_builder_instr_account_push( b, &owner[ o ], FD_TXN_ACCT_CAT_SIGNER   ) );
+      fd_txn_builder_instr_close( b );
+      memset( &g_txn[ 0 ], 0, sizeof(fd_txn_p_t) );
+      FD_TEST( fd_txn_build_p( b, &g_txn[ 0 ] ) );
+      fd_txn_builder_delete( b );
+      fd_exec_conveyor_set_token_fastpath( with ? FD_EXEC_TOKEN_FASTPATH_ALL : FD_EXEC_TOKEN_FASTPATH_OFF );
+      fd_exec_conveyor_stats_t s0[ 1 ], s1[ 1 ];
+      fd_exec_conveyor_get_stats( s0 );
+      turn( NULL, bank, 0UL );
+      fd_exec_conveyor_get_stats( s1 );
+      FD_TEST( !g_out.err.txn_err );
+      left[ with ] = g_out.details.compute_budget.compute_meter;
+      if( with ) direct[ o ] += s1->token_fastpath_spl_hits-s0->token_fastpath_spl_hits;
+    }
+    if( FD_UNLIKELY( left[ 0 ]!=left[ 1 ] ) ) {
+      wrong++;
+      FD_LOG_WARNING(( "burn case %lu: %lu units left, the program leaves %lu", c, left[ 1 ], left[ 0 ] ));
+    }
+  }
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_OFF );
+  FD_LOG_NOTICE(( "burns by owner: %lu of 8 direct for any other, %lu of 8 for one who shares a word with the incinerator; %lu cost other units", direct[ 0 ], direct[ 1 ], wrong ));
+  FD_TEST( direct[ 0 ]==8UL && !wrong );
+}
+
 /* A result that is not what the turn gives stops verify mode */
 static void
 test_differs( void ) {
@@ -2711,6 +2795,7 @@ main( int     argc,
     test_spl_token( FD_EXEC_EARLY_VERIFY, spl_elf );
     test_spl_lifecycle( FD_EXEC_EARLY_ON,     spl_elf );
     test_spl_lifecycle( FD_EXEC_EARLY_VERIFY, spl_elf );
+    test_spl_burn_owner( spl_elf );
   } else FD_LOG_NOTICE(( "skip: SPL Token (--spl ELF)" ));
 
   /* Last, as from here on programs run in native code */
