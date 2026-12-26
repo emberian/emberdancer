@@ -827,6 +827,81 @@ test_name_wrap( void ) {
   FD_LOG_NOTICE(( "pass: test_name_wrap" ));
 }
 
+/* Unheld copies of an account that its fork overwrites in place are of one
+   version.  To have the overwrites made with non-temporal stores, set
+   GLIBC_TUNABLES=glibc.cpu.x86_non_temporal_threshold=0x4040. */
+
+typedef struct {
+  fd_accdb_t *       db;
+  fd_accdb_fork_id_t fork;
+  uchar const *      key;
+  uint               ready;
+  uint               stop;
+  ulong              copies;
+  ulong              versions;
+} in_place_reader_t;
+
+static void *
+in_place_reader( void * arg ) {
+  in_place_reader_t * r = arg;
+  static uchar buf[ 65536 ];
+  uchar last = 0;
+  while( !FD_VOLATILE_CONST( r->stop ) ) {
+    ulong lamports, len;
+    int   executable;
+    uchar owner[ 32 ];
+    FD_TEST( fd_accdb_read_one_nocache( r->db, r->fork, r->key, &lamports, &executable, owner, buf, &len )==FD_ACCDB_READ_ONE_NOCACHE_CACHE );
+    FD_TEST( len==sizeof(buf) );
+    for( ulong i=0UL; i<32UL; i++ ) FD_TEST( owner[ i ]==buf[ 0 ] );
+    FD_TEST( !memcmp( buf, buf+1, sizeof(buf)-1UL ) );
+    r->versions += ( !r->copies || buf[ 0 ]!=last );
+    last = buf[ 0 ];
+    r->copies++;
+    FD_VOLATILE( r->ready ) = 1U;
+  }
+  return NULL;
+}
+
+static void
+test_in_place_reader( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  uchar key[ 32 ], owner[ 32 ];
+  static uchar data[ 65536 ];
+  make_key( key, 920UL );
+  memset( owner, 1, 32UL );
+  memset( data,  1, sizeof(data) );
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, fork, key, 7UL, owner, data, sizeof(data), 0 );
+
+  in_place_reader_t r = { .db=e.joins[ 1 ], .fork=fork, .key=key };
+  pthread_t t;
+  FD_TEST( !pthread_create( &t, NULL, in_place_reader, &r ) );
+  while( !FD_VOLATILE_CONST( r.ready ) ) FD_YIELD();
+  uint  line = UINT_MAX;
+  ulong same = 0UL, cnt = 50000UL;
+  uchar const * pk = key;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_acc_t acc[ 1 ];
+    fd_accdb_acquire( db, fork, 1UL, &pk, (int[]){ 1 }, acc );
+    same += acc->_overwrite && acc->_cidx==line;
+    line  = acc->_cidx;
+    fd_accdb_acc_own( acc );
+    memset( acc->owner, (uchar)i, 32UL );
+    memset( acc->data,  (uchar)i, sizeof(data) );
+    acc->commit = 1;
+    fd_accdb_release( db, 1UL, acc );
+    /* Leave time for a part of a copy, up to a few whole ones */
+    for( ulong k=fd_ulong_hash( i )&1023UL; k; k-- ) FD_SPIN_PAUSE();
+  }
+  FD_VOLATILE( r.stop ) = 1U;
+  FD_TEST( !pthread_join( t, NULL ) );
+  FD_TEST( same>cnt/2UL && r.versions>100UL );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_in_place_reader (%lu of %lu in place, %lu copies of %lu versions)", same, cnt, r.copies, r.versions ));
+}
+
 /* A version too large to pin stays on the direct database path.
    First inherit it unchanged, then overwrite one chunk in place. */
 static void
@@ -1904,6 +1979,7 @@ main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
   test_name_wrap();
   test_dirty_in_place();
+  test_in_place_reader();
   test_index_and_blocks();
   test_zero_flush_names_and_read_named();
   test_zero_copy_stage_batch_and_cow();

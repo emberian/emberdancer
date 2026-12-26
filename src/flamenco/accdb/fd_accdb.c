@@ -1347,6 +1347,11 @@ line_seq_close( fd_accdb_cache_line_t * line ) {
   FD_VOLATILE( line->seq ) = line->seq+1UL;
 }
 
+/* From this size on (its least x86_non_temporal_threshold, 0x4040, rounded
+   down) glibc may copy with non-temporal stores. */
+
+#define STREAM_SZ_MIN (16384UL)
+
 /* line_grab takes a FREE line, OWNED by us, if nobody grabs it first. */
 
 static inline int
@@ -5001,6 +5006,10 @@ release_inner( fd_accdb_t * accdb,
           !FD_VOLATILE_CONST( L->pin_cnt ) && ws_h>=0 ) {
         D = og;
         line_seq_open( L );
+        /* x86 may show non-temporal stores before the odd seq, which is an
+           ordinary one, and nothing but seq tells unheld readers of this
+           overwrite.  memcpy fences behind them itself. */
+        if( FD_UNLIKELY( a->data_len>=STREAM_SZ_MIN ) ) FD_HW_MFENCE();
         fd_memcpy( L->owner, a->owner, 32UL );
         if( FD_UNLIKELY( parts ) ) {
           if( FD_LIKELY( !unown ) ) dirty_copy( accdb, a, (uchar *)( L+1UL ), src );
