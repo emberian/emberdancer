@@ -199,6 +199,7 @@ typedef struct {
 typedef struct { ulong data_len; uchar owner[ 32 ]; uint account; uint executable; } path_form_t;
 typedef struct { ulong offset; uint account; uint len; uint at; uint pad; } path_bytes_t;                    /* offset: in the data, or PATH_LAMPORTS */
 typedef struct { ulong offset; ulong found; ulong least; ulong most; uint account; uint pad; } path_move_t;  /* a word that may be anything from least to most */
+typedef struct { uint at; uint move; } path_adjust_t;
 typedef struct {
   path_outcome_t out;
   ulong          whole[ 2 ];     /* accounts, by position, whose version must be the same */
@@ -239,6 +240,12 @@ struct fission_lib {
   /* At the transaction's turn: stores the result and returns 1 if it is still what the trace gives on accts, else changes nothing and returns 0, and why
      is the account that is in the way.  Bit i of same says that account i is of the version that the trace ran on: it is not looked at. */
   int      (* path_take        )( path_receipt_t * receipt, ulong const same[ 2 ], path_acct_t const * accts,
+                                  void (* write)( void * user, uint acct, ulong off, void const * bytes, ulong sz ), void * user, uint * why );
+  /* As path_take, with per-account 64-bit dirty_chunks masks (indexed by transaction account position, or NULL for all chunks
+     dirty) at canonical chunk shift fd_wavestate_chunk_shift(data_len).  Non-lamports reads and data moves whose chunk range
+     is disjoint from dirty_chunks[acct] skip reading accts[acct].data; overlapping chunks and lamports still validate exactly. */
+  int      (* path_take_chunks )( path_receipt_t * receipt, ulong const same[ 2 ], ulong const * dirty_chunks,
+                                  path_acct_t const * accts,
                                   void (* write)( void * user, uint acct, ulong off, void const * bytes, ulong sz ), void * user, uint * why );
   void     (* path_publish     )( void * ps, uint path, uint tag );
   void     (* path_drop        )( void * ps, uint path );

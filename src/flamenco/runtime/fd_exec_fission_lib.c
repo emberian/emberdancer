@@ -96,6 +96,10 @@ fission_load_lib( fission_lib_t * lib,
     void * p = dlsym( handle, "trjitt_path_run_write" );
     memcpy( &lib->path_run_write, &p, sizeof(void *) );
   }
+  {
+    void * p = dlsym( handle, "trjitt_path_take_chunks" );
+    memcpy( &lib->path_take_chunks, &p, sizeof(void *) );
+  }
   if( FD_UNLIKELY( lib->abi()!=fission_abi() || lib->path_abi()!=fission_path_abi() ) )
     FD_LOG_ERR(( "kept paths and call traces need another trjitt library: the interface of %s is %016lx and %016lx, this program was built for %016lx and %016lx",
                  path, lib->abi(), lib->path_abi(), fission_abi(), fission_path_abi() ));
