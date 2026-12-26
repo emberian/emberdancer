@@ -103,6 +103,7 @@
 #define TRJITT_SLOT_SPEC_CALLS_LAND       (1U << 2)
 #define TRJITT_SLOT_SPEC_SKIP_SYSCALLS    (1U << 4)
 #define TRJITT_SLOT_SPEC_PATCHES_ONLY     (1U << 6)
+#define TRJITT_SLOT_SPEC_PREFER_LEADER    (1U << 7)
 #define TRJITT_SLOT_MAX_LOG               (2048U)
 
 typedef struct TrjittExtRegion {
@@ -4996,8 +4997,14 @@ trjitt_build_jitspec( fd_vm_jitcode_prog_t const * prog,
         .reserved         = 0U,
         .cpi_write_mask   = NULL,
       };
-      if( g_trjitt.fn_slot_prog_fast_prefix( sprog, &tctx, NULL, ext_masks, &scfg, &fp_info, &fp ) == 0 &&
-          fp != NULL && fp_info.ok && fp_info.skipped_steps >= FD_VM_JITSPEC_MIN_STEPS ) {
+      if( g_trjitt.fn_resume_index ) scfg.flags |= TRJITT_SLOT_SPEC_PREFER_LEADER;
+      int64_t prc = g_trjitt.fn_slot_prog_fast_prefix( sprog, &tctx, NULL, ext_masks, &scfg, &fp_info, &fp );
+      if( prc==-1L && !fp && (scfg.flags & TRJITT_SLOT_SPEC_PREFER_LEADER) ) {
+        /* An older resumable compiler rejects unknown flags. */
+        scfg.flags &= ~TRJITT_SLOT_SPEC_PREFER_LEADER;
+        prc = g_trjitt.fn_slot_prog_fast_prefix( sprog, &tctx, NULL, ext_masks, &scfg, &fp_info, &fp );
+      }
+      if( !prc && fp && fp_info.ok && fp_info.skipped_steps >= FD_VM_JITSPEC_MIN_STEPS ) {
         uint8_t quick = (tier != FD_VM_JITCODE_TIER_FULL) ? 1U : 0U;
         hdr.resume_idx = trjitt_base_index( prog, job, fp_info.resume_pc );
         if( !hdr.resume_idx ) resume_code = g_trjitt.fn_fast_prefix_compile_resume( sprog, fp, quick, &resume_code_sz );

@@ -2498,7 +2498,8 @@ venue_fixture_setup( venue_fixture_t *     f,
 
 /* Each discriminator reaches the same dynamic reserve calculation.
    Nonzero r3 excludes Kind so we actually exercise the prefix. Moving
-   a load past the last guard changes the cut from leader to interior. */
+   the guard earlier leaves no eligible leader after step 16. A
+   guard just one step earlier permits the shorter checked plan. */
 static ulong
 reserve_program( ulong * text,
                  int     interior,
@@ -2514,9 +2515,11 @@ reserve_program( ulong * text,
   R( STXDW,    10, 8,-8, 0 );
   R( LDXDW,     4, 7, 8, 0 );
   R( LDXDW,     9, 2,16, 0 );   /* variable mode */
-  for( ulong i=0UL; i<12UL; i++ ) R( ADD64_IMM, 5, 0, 0, 1 );
-  R( JGT_IMM,   5, 0, 1, 12 );
+  uint before = interior==1 ? 0U : 12U;
+  for( uint i=0U; i<before; i++ ) R( ADD64_IMM, 5, 0, 0, 1 );
+  R( JGT_IMM,   5, 0, 1, before );
   R( EXIT,      0, 0, 0, 0 );
+  for( uint i=before; i<12U; i++ ) R( ADD64_IMM, 5, 0, 0, 1 );
   if( interior ) R( MOV64_REG, 6, 5, 0, 0 );
   R( ADD64_REG, 4, 8, 0, 0 );
   R( ADD64_REG, 4, interior ? 6 : 5, 0, 0 );
@@ -2556,10 +2559,10 @@ test_reserve_handover( fd_exec_instr_ctx_t * ctx ) {
   int direct = !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_compile_resumable_with_registries" ) &&
                !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_host_resume_index" );
   int cuts = direct && !!dlsym( fd_vm_trjitt_lib_handle(), "trjitt_kind_build_forward_with_registries" );
-  /* Leader, mid-block, cold branch, cold loop, already covered loop. */
-  for( ulong which=0UL; which<5UL; which++ ) {
+  /* Leader, mid-block, cold branch, cold loop, already covered loop, nearby leader. */
+  for( ulong which=0UL; which<6UL; which++ ) {
     ulong text[ 128 ];
-    ulong n = reserve_program( text, which==1UL, 8UL+which, which>=3UL );
+    ulong n = reserve_program( text, which==5UL ? 2 : which==1UL, 8UL+which, which==3UL || which==4UL );
     fd_progcache_rec_t rec;
     make_rec( &rec, 0xA117000UL+which, 0xBEE1000UL+which, 761UL+which );
     fd_vm_trjitt_stats_t before, after;
@@ -2572,7 +2575,7 @@ test_reserve_handover( fd_exec_instr_ctx_t * ctx ) {
       for( ulong j=0UL; j<2UL; j++ ) {
         venue_fixture_setup( fx+j, ctx, c, 9000UL+c, VENUE_DISC_POOL, 7000UL+c, 5000UL,
                              1UL+c%4UL, c+20UL, mode, 0, 0U, 0UL );
-        ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx[j].instr_data_vaddr, which<2UL };
+        ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx[j].instr_data_vaddr, which<2UL || which==5UL };
         ctx->instr = &fx[j].instr;
         FD_TEST( fd_vm_init( v[j], ctx, FD_VM_HEAP_DEFAULT, cu,
                              (uchar const *)text, n*8UL, text, n, 0UL, n*8UL, 0UL, NULL,
@@ -2589,7 +2592,9 @@ test_reserve_handover( fd_exec_instr_ctx_t * ctx ) {
                     after.spec_kind_forward-before.spec_kind_forward, after.spec_kind_handovers-before.spec_kind_handovers, after.spec_kind_hits-before.spec_kind_hits ));
     if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_TIERED ) continue;
     FD_TEST( after.spec_compiles-before.spec_compiles==4UL );
-    if( which<2UL ) {
+    if( which==5UL ) {
+      FD_TEST( after.spec_fast_hits>before.spec_fast_hits );
+    } else if( which<2UL ) {
       FD_TEST( after.spec_fast_hits>before.spec_fast_hits );
       FD_TEST( after.spec_fast_direct-before.spec_fast_direct == (which || !direct ? 0UL : after.spec_fast_hits-before.spec_fast_hits) );
     } else if( which==4UL ) {
