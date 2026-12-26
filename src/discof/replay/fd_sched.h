@@ -430,24 +430,51 @@ FD_PROTOTYPES_BEGIN
 ulong
 fd_sched_align( void );
 
+/* Select WaveState at construction so the replay scratch reservation can
+   omit the dispatcher's writable sets and the scheduler's LtHash pools.
+   Pass a non-NULL ws to new_ext iff use_wavestate was set at sizing.
+   The joined ws must remain available throughout the scheduler lifetime.
+   Blocks open/close their sliding window on it and transactions intern
+   their keys at parse time.  WaveState settles the delta at BLOCK_END. */
 ulong
+fd_sched_footprint_ext( ulong depth,
+                        ulong block_cnt_max,
+                        ulong max_shreds_per_block,
+                        ulong max_txn_per_slot,
+                        int   use_wavestate );
+
+static inline ulong
 fd_sched_footprint( ulong depth,                /* in [FD_SCHED_MIN_DEPTH,FD_SCHED_MAX_DEPTH] */
                     ulong block_cnt_max,        /* >= 1 */
                     ulong max_shreds_per_block, /* in [1,UINT_MAX] */
-                    ulong max_txn_per_slot );   /* in [1,UINT_MAX] */
+                    ulong max_txn_per_slot ) {  /* in [1,UINT_MAX] */
+  return fd_sched_footprint_ext( depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, 0 );
+}
 
 /* fd_sched_new creates a sched object backed by the given memory region
    (conforming to align() and footprint()).  Returns NULL if any
    parameter is invalid. */
 
 void *
+fd_sched_new_ext( void *           mem,
+                  fd_rng_t *       rng,
+                  ulong            depth,
+                  ulong            block_cnt_max,
+                  ulong            max_shreds_per_block,
+                  ulong            max_txn_per_slot,
+                  ulong            exec_cnt,
+                  fd_wavestate_t * ws );
+
+static inline void *
 fd_sched_new( void *     mem,
               fd_rng_t * rng,
               ulong      depth,
               ulong      block_cnt_max,
               ulong      max_shreds_per_block,
               ulong      max_txn_per_slot,
-              ulong      exec_cnt );
+              ulong      exec_cnt ) {
+  return fd_sched_new_ext( mem, rng, depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, exec_cnt, NULL );
+}
 
 fd_sched_t *
 fd_sched_join( void * mem );
@@ -851,13 +878,6 @@ fd_sched_set_lthash_txn_writers_max( fd_sched_t * sched, ulong lthash_txn_writer
    should not use this. */
 void
 fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_max );
-
-/* fd_sched_set_wavestate attaches a WaveState instance to the scheduler:
-   blocks open/close their sliding window on it, transactions intern their
-   account keys at parse time, and out-of-band LtHash is deferred to
-   WaveState block-delta settlement at BLOCK_END. */
-void
-fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws );
 
 /* fd_sched_set_txn_memo makes the scheduler begin a new use of
    memo[ txn_idx ] (fd_txn_memo.h) for every transaction that it parses,

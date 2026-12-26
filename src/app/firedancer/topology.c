@@ -2023,7 +2023,8 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
 
     tile->replay.expected_shred_version = config->consensus.expected_shred_version;
 
-    tile->replay.sched_depth = config->tiles.replay.max_transaction_lookahead_buffer_size;
+    tile->replay.has_wavestate = fd_pod_query_ulong( config->topo.props, "wavestate", ULONG_MAX )!=ULONG_MAX;
+    tile->replay.sched_depth   = config->tiles.replay.max_transaction_lookahead_buffer_size;
     wfs_decode_bank_hash( config, &tile->replay.wait_for_supermajority_with_bank_hash );
     tile->replay.wait_for_supermajority_at_slot = config->firedancer.consensus.wait_for_supermajority_at_slot;
 

@@ -273,9 +273,14 @@ FD_PROTOTYPES_BEGIN
    FD_RDISP_MAX_ACCT_PER_TXN accounts each of the depth transactions can
    reference, plus acct_extra entries for the accounts a staging lane
    keeps in its writable set past the life of their transactions.  See
-   fd_rdisp_add_pseudo_txn.  Pass 0 for acct_extra when the writable
-   sets are not used.  Returns 0 if the account pool would exceed the
-   index space of an account edge. */
+   fd_rdisp_add_pseudo_txn.  Zero extra accounts still permits tracking.
+   Pass FD_RDISP_NO_LTHASH for a transaction-only dispatcher.  This
+   reserves no extra accounts, writable queues or pseudo transactions.
+   In that mode pass NULL for new_writable.  Requests to register
+   writers or create pseudo transactions fail, and writable sets always
+   read as empty.  Returns 0 if the account pool would exceed the index
+   space of an account edge. */
+#define FD_RDISP_NO_LTHASH ULONG_MAX
 ulong fd_rdisp_align    ( void        );
 ulong fd_rdisp_footprint( ulong depth, ulong block_depth, ulong acct_extra );
 
@@ -828,6 +833,7 @@ fd_rdisp_lane_ready_acct_cnt( fd_rdisp_t * disp, ulong staging_lane );
    checks of some internal data structures.  Aborts with an error
    message if anything fails verification.  disp is a pointer to a valid
    local join, and scratch is a pointer to a region of scratch memory
+   with at least depth+1 entries for FD_RDISP_NO_LTHASH, otherwise
    with at least depth+depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra+2
    elements, one per transaction and pseudo-transaction slot, that will
    be clobbered (its contents at the time of the function call are

@@ -716,36 +716,73 @@ typedef struct fd_rdisp fd_rdisp_t;
 
 ulong fd_rdisp_align( void ) { return 128UL; }
 
+/* Footprint, format and join must agree on both the optional allocations
+   and the capacities of the shared ones.  A NULL base computes offsets
+   only. */
+struct rdisp_layout {
+  ulong acct_depth;
+  ulong full_depth;
+  ulong acct_chain_cnt;
+  ulong chain_cnt;
+
+  void *        pool;
+  void *        unstaged;
+  void *        ptxn_pool;
+  void *        mq;
+  void *        bmap;
+  void *        bpool;
+  uchar *       pending;
+  void *        acct_map;
+  acct_info_t * apool;
+  ustlt_t *     upool;
+  void *        ustlt_map;
+};
+
+static ulong
+rdisp_layout( struct rdisp_layout * m,
+              void *                mem,
+              ulong                 depth,
+              ulong                 block_depth,
+              ulong                 acct_extra ) {
+  if( FD_UNLIKELY( (depth>FD_RDISP_MAX_DEPTH)             | (depth<2UL) |
+                   (block_depth>FD_RDISP_MAX_BLOCK_DEPTH) | (block_depth<4UL) ) ) return 0UL;
+  int   track      = acct_extra!=FD_RDISP_NO_LTHASH;
+  ulong acct_depth = depth*FD_RDISP_MAX_ACCT_PER_TXN;
+  if( FD_UNLIKELY( track && acct_extra>EDGE_SPECIAL_IDX_MAX-acct_depth ) ) return 0UL;
+  if( track ) acct_depth += acct_extra;
+  if( FD_UNLIKELY( acct_depth>EDGE_SPECIAL_IDX_MAX ) ) return 0UL;
+
+  m->acct_depth     = acct_depth;
+  m->full_depth     = track ? depth+acct_depth : depth;
+  m->chain_cnt      = block_map_chain_cnt_est( block_depth );
+  m->acct_chain_cnt = acct_map_chain_cnt_est( 2UL*acct_depth ); /* load factor at most 0.5 */
+
+  FD_SCRATCH_ALLOC_INIT( l, mem );
+  /*         */ FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             sizeof(fd_rdisp_t)                               );
+  m->pool     = FD_SCRATCH_ALLOC_APPEND( l, pool_align(),                 pool_footprint( depth+1UL )                      );
+  m->unstaged = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_rdisp_unstaged_t), sizeof(fd_rdisp_unstaged_t)*(depth+1UL)          );
+  if( track ) {
+    m->ptxn_pool = FD_SCRATCH_ALLOC_APPEND( l, ptxn_pool_align(),   ptxn_pool_footprint( acct_depth+1UL )                      );
+    m->mq        = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_mq_align(), fd_rdisp_mq_footprint( acct_depth, MAX_WRITERS_PER_BLOCK ) );
+  }
+  m->bmap     = FD_SCRATCH_ALLOC_APPEND( l, block_map_align(),            block_map_footprint( m->chain_cnt )              );
+  m->bpool    = FD_SCRATCH_ALLOC_APPEND( l, block_pool_align(),           block_pool_footprint( block_depth+1UL )          );
+  m->pending  = FD_SCRATCH_ALLOC_APPEND( l, pending_prq_align(),          4UL*pending_prq_footprint( m->full_depth )       );
+  m->acct_map = FD_SCRATCH_ALLOC_APPEND( l, acct_map_align(),             acct_map_footprint( m->acct_chain_cnt )          );
+  m->apool    = FD_SCRATCH_ALLOC_APPEND( l, alignof(acct_info_t),         (acct_depth+1UL)*sizeof(acct_info_t)             );
+  if( track ) {
+    m->upool     = FD_SCRATCH_ALLOC_APPEND( l, alignof(ustlt_t),    (acct_depth+1UL)*sizeof(ustlt_t)         );
+    m->ustlt_map = FD_SCRATCH_ALLOC_APPEND( l, ustlt_map_align(),   ustlt_map_footprint( m->acct_chain_cnt ) );
+  }
+  return FD_SCRATCH_ALLOC_FINI( l, fd_rdisp_align() ) - (ulong)mem;
+}
+
 ulong
 fd_rdisp_footprint( ulong depth,
                     ulong block_depth,
                     ulong acct_extra ) {
-  if( FD_UNLIKELY( (depth>FD_RDISP_MAX_DEPTH)             | (depth<2UL) |
-                   (block_depth>FD_RDISP_MAX_BLOCK_DEPTH) | (block_depth<4UL) ) ) return 0UL;
-  ulong acct_depth     = depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra;
-  if( FD_UNLIKELY( acct_depth>EDGE_SPECIAL_IDX_MAX ) ) return 0UL; /* account indices are 30-bit special edges */
-
-  ulong chain_cnt      = block_map_chain_cnt_est( block_depth );
-  /* The map holds at most acct_depth entries, keep load factor at most
-     0.5 to speed up chain operations. */
-  ulong acct_chain_cnt = acct_map_chain_cnt_est( 2UL*acct_depth );
-  ulong mq_footprint   = fd_rdisp_mq_footprint( acct_depth, MAX_WRITERS_PER_BLOCK );
-  ulong full_depth     = depth+acct_depth; /* normal and pseudo transactions */
-
-  ulong l = FD_LAYOUT_INIT;
-  l = FD_LAYOUT_APPEND( l, fd_rdisp_align(),             sizeof(fd_rdisp_t)                              );
-  l = FD_LAYOUT_APPEND( l, pool_align(),                 pool_footprint              ( depth+1UL       ) ); /* pool       */
-  l = FD_LAYOUT_APPEND( l, alignof(fd_rdisp_unstaged_t), sizeof(fd_rdisp_unstaged_t)*( depth+1UL       ) ); /* unstaged   */
-  l = FD_LAYOUT_APPEND( l, ptxn_pool_align(),            ptxn_pool_footprint         ( acct_depth+1UL  ) ); /* ptxn_pool  */
-  l = FD_LAYOUT_APPEND( l, fd_rdisp_mq_align(),          mq_footprint                                    ); /* mq         */
-  l = FD_LAYOUT_APPEND( l, block_map_align(),            block_map_footprint         ( chain_cnt       ) ); /* blockmap   */
-  l = FD_LAYOUT_APPEND( l, block_pool_align(),           block_pool_footprint        ( block_depth+1UL ) ); /* block_pool */
-  l = FD_LAYOUT_APPEND( l, pending_prq_align(),          4UL*pending_prq_footprint   ( full_depth      ) ); /* pending    */
-  l = FD_LAYOUT_APPEND( l, acct_map_align(),             acct_map_footprint          ( acct_chain_cnt  ) ); /* acct_map   */
-  l = FD_LAYOUT_APPEND( l, alignof(acct_info_t),         (acct_depth+1UL)*sizeof(acct_info_t)            ); /* acct_pool  */
-  l = FD_LAYOUT_APPEND( l, alignof(ustlt_t),             (acct_depth+1UL)*sizeof(ustlt_t)                ); /* ustlt_pool */
-  l = FD_LAYOUT_APPEND( l, ustlt_map_align(),            ustlt_map_footprint         ( acct_chain_cnt  ) ); /* ustlt_map  */
-  return FD_LAYOUT_FINI( l, fd_rdisp_align() );
+  struct rdisp_layout m[1];
+  return rdisp_layout( m, NULL, depth, block_depth, acct_extra );
 }
 
 void *
@@ -754,31 +791,9 @@ fd_rdisp_new( void * mem,
               ulong  block_depth,
               ulong  acct_extra,
               ulong  seed ) {
-  if( FD_UNLIKELY( (depth>FD_RDISP_MAX_DEPTH)             | (depth<2UL) |
-                   (block_depth>FD_RDISP_MAX_BLOCK_DEPTH) | (block_depth<4UL) ) ) return NULL;
-  ulong acct_depth     = depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra;
-  if( FD_UNLIKELY( acct_depth>EDGE_SPECIAL_IDX_MAX ) ) return NULL;
-
-  ulong chain_cnt      = block_map_chain_cnt_est( block_depth );
-  ulong acct_chain_cnt = acct_map_chain_cnt_est( 2UL*acct_depth ); /* see fd_rdisp_footprint */
-  ulong mq_footprint   = fd_rdisp_mq_footprint( acct_depth, MAX_WRITERS_PER_BLOCK );
-  ulong full_depth     = depth+acct_depth;
-
-  FD_SCRATCH_ALLOC_INIT( l, mem );
-  fd_rdisp_t * disp   = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             sizeof(fd_rdisp_t)                              );
-  void  * _pool       = FD_SCRATCH_ALLOC_APPEND( l, pool_align(),                 pool_footprint              ( depth+1UL       ) );
-  void  * _unstaged   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_rdisp_unstaged_t), sizeof(fd_rdisp_unstaged_t)*( depth+1UL       ) );
-  void  * _ptxn_pool  = FD_SCRATCH_ALLOC_APPEND( l, ptxn_pool_align(),            ptxn_pool_footprint         ( acct_depth+1UL  ) );
-  void  * _mq         = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_mq_align(),          mq_footprint                                    );
-  void  * _bmap       = FD_SCRATCH_ALLOC_APPEND( l, block_map_align(),            block_map_footprint         ( chain_cnt       ) );
-  void  * _bpool      = FD_SCRATCH_ALLOC_APPEND( l, block_pool_align(),           block_pool_footprint        ( block_depth+1UL ) );
-  uchar * _pending    = FD_SCRATCH_ALLOC_APPEND( l, pending_prq_align(),          4UL*pending_prq_footprint   ( full_depth      ) );
-  void  * _acct_map   = FD_SCRATCH_ALLOC_APPEND( l, acct_map_align(),             acct_map_footprint          ( acct_chain_cnt  ) );
-  acct_info_t * apool = FD_SCRATCH_ALLOC_APPEND( l, alignof(acct_info_t),         (acct_depth+1UL)*sizeof(acct_info_t)            );
-  ustlt_t     * upool = FD_SCRATCH_ALLOC_APPEND( l, alignof(ustlt_t),             (acct_depth+1UL)*sizeof(ustlt_t)                );
-  void  * _ustlt_map  = FD_SCRATCH_ALLOC_APPEND( l, ustlt_map_align(),            ustlt_map_footprint         ( acct_chain_cnt  ) );
-  FD_SCRATCH_ALLOC_FINI( l, fd_rdisp_align() );
-
+  struct rdisp_layout m[1] = {0};
+  if( FD_UNLIKELY( !rdisp_layout( m, mem, depth, block_depth, acct_extra ) ) ) return NULL;
+  fd_rdisp_t * disp = (fd_rdisp_t *)mem;
   disp->depth             = depth;
   disp->block_depth       = block_depth;
   disp->acct_extra        = acct_extra;
@@ -788,22 +803,24 @@ fd_rdisp_new( void * mem,
   for( ulong i=0UL; i<EMA_DECAY_CNT; i++ ) disp->decay[ i ] = ema_decay( i+1UL );
 #endif
 
-  fd_rdisp_txn_t * temp_pool_join = pool_join( pool_new( _pool, depth+1UL ) );
+  fd_rdisp_txn_t * temp_pool_join = pool_join( pool_new( m->pool, depth+1UL ) );
   for( ulong i=0UL; i<depth+1UL; i++ ) temp_pool_join[ i ].in_degree = IN_DEGREE_FREE;
   pool_leave( temp_pool_join );
 
-  memset( _unstaged, '\0', sizeof(fd_rdisp_unstaged_t)*(depth+1UL) );
+  memset( m->unstaged, '\0', sizeof(fd_rdisp_unstaged_t)*(depth+1UL) );
 
-  fd_rdisp_ptxn_t * temp_ppool_join = ptxn_pool_join( ptxn_pool_new( _ptxn_pool, acct_depth+1UL ) );
-  for( ulong i=0UL; i<acct_depth+1UL; i++ ) temp_ppool_join[ i ].in_degree = IN_DEGREE_FREE;
-  ptxn_pool_leave( temp_ppool_join );
+  if( m->mq ) {
+    fd_rdisp_ptxn_t * temp_ppool_join = ptxn_pool_join( ptxn_pool_new( m->ptxn_pool, m->acct_depth+1UL ) );
+    for( ulong i=0UL; i<m->acct_depth+1UL; i++ ) temp_ppool_join[ i ].in_degree = IN_DEGREE_FREE;
+    ptxn_pool_leave( temp_ppool_join );
 
-  fd_rdisp_mq_new( _mq, acct_depth, MAX_WRITERS_PER_BLOCK );
+    fd_rdisp_mq_new( m->mq, m->acct_depth, MAX_WRITERS_PER_BLOCK );
+  }
 
-  block_map_new ( _bmap,  chain_cnt, seed );
-  block_pool_new( _bpool, block_depth+1UL );
+  block_map_new ( m->bmap,  m->chain_cnt, seed );
+  block_pool_new( m->bpool, block_depth+1UL );
 
-  fd_rdisp_blockinfo_t * bpool_temp_join = block_pool_join( _bpool );
+  fd_rdisp_blockinfo_t * bpool_temp_join = block_pool_join( m->bpool );
   for( ulong i=0UL; i<block_depth+1UL; i++ ) zombie_dlist_new( bpool_temp_join[ i ].zombie_list );
   block_pool_leave( bpool_temp_join );
 
@@ -811,8 +828,8 @@ fd_rdisp_new( void * mem,
 
   disp->free_lanes = 0xF;
   for( ulong i=0UL; i<4UL; i++ ) {
-    pending_prq_new( _pending, full_depth );
-    _pending += pending_prq_footprint( full_depth );
+    pending_prq_new( m->pending, m->full_depth );
+    m->pending += pending_prq_footprint( m->full_depth );
 
     disp->lanes[i].linear_block_number = 0UL;
     disp->lanes[i].inserted_cnt        = 0U;
@@ -820,24 +837,25 @@ fd_rdisp_new( void * mem,
     disp->lanes[i].completed_cnt       = 0U;
   }
 
-  acct_map_new( _acct_map,  acct_chain_cnt, fd_ulong_hash( seed+1UL ) );
+  acct_map_new( m->acct_map,  m->acct_chain_cnt, fd_ulong_hash( seed+1UL ) );
 
   free_dlist_t * temp_join = free_dlist_join( free_dlist_new( disp->free_acct_dlist ) );
-  for( ulong i=1UL; i<acct_depth+1UL; i++ ) {
-    apool[ i ].next = apool[ i ].prev = 0U;
-    free_dlist_idx_push_tail( disp->free_acct_dlist, i, apool );
+  for( ulong i=1UL; i<m->acct_depth+1UL; i++ ) {
+    m->apool[ i ].next = m->apool[ i ].prev = 0U;
+    free_dlist_idx_push_tail( disp->free_acct_dlist, i, m->apool );
   }
   free_dlist_leave( temp_join );
 
-  ustlt_map_new( _ustlt_map, acct_chain_cnt, fd_ulong_hash( seed+3UL ) );
+  if( m->mq ) {
+    ustlt_map_new( m->ustlt_map, m->acct_chain_cnt, fd_ulong_hash( seed+3UL ) );
 
-  ustlt_dlist_t * temp_join_ustlt = ustlt_dlist_join( ustlt_dlist_new( disp->ustlt_free ) );
-  for( ulong i=1UL; i<acct_depth+1UL; i++ ) {
-    upool[ i ].ll_next = upool[ i ].ll_prev = 0U;
-    ustlt_dlist_idx_push_tail( disp->ustlt_free, i, upool );
+    ustlt_dlist_t * temp_join_ustlt = ustlt_dlist_join( ustlt_dlist_new( disp->ustlt_free ) );
+    for( ulong i=1UL; i<m->acct_depth+1UL; i++ ) {
+      m->upool[ i ].ll_next = m->upool[ i ].ll_prev = 0U;
+      ustlt_dlist_idx_push_tail( disp->ustlt_free, i, m->upool );
+    }
+    ustlt_dlist_leave( temp_join_ustlt );
   }
-  ustlt_dlist_leave( temp_join_ustlt );
-
 
   return disp;
 }
@@ -846,50 +864,31 @@ fd_rdisp_t *
 fd_rdisp_join( void * mem ) {
   fd_rdisp_t * disp = (fd_rdisp_t *)mem;
 
-  ulong depth          = disp->depth;
-  ulong block_depth    = disp->block_depth;
-  ulong chain_cnt      = block_map_chain_cnt_est( block_depth );
-  ulong acct_depth     = depth*FD_RDISP_MAX_ACCT_PER_TXN+disp->acct_extra;
-  ulong acct_chain_cnt = acct_map_chain_cnt_est( 2UL*acct_depth ); /* see fd_rdisp_footprint */
-  ulong mq_footprint   = fd_rdisp_mq_footprint( acct_depth, MAX_WRITERS_PER_BLOCK );
-  ulong full_depth     = depth+acct_depth;
+  ulong block_depth = disp->block_depth;
+  struct rdisp_layout m[1] = {0};
+  FD_TEST( rdisp_layout( m, mem, disp->depth, block_depth, disp->acct_extra ) );
 
-  FD_SCRATCH_ALLOC_INIT( l, mem );
-  /*                 */ FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             sizeof(fd_rdisp_t)                              );
-  void  * _pool       = FD_SCRATCH_ALLOC_APPEND( l, pool_align(),                 pool_footprint              ( depth+1UL       ) );
-  void  * _unstaged   = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_rdisp_unstaged_t), sizeof(fd_rdisp_unstaged_t)*( depth+1UL       ) );
-  void  * _ptxn_pool  = FD_SCRATCH_ALLOC_APPEND( l, ptxn_pool_align(),            ptxn_pool_footprint         ( acct_depth+1UL  ) );
-  void  * _mq         = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_mq_align(),          mq_footprint                                    );
-  void  * _bmap       = FD_SCRATCH_ALLOC_APPEND( l, block_map_align(),            block_map_footprint         ( chain_cnt       ) );
-  void  * _bpool      = FD_SCRATCH_ALLOC_APPEND( l, block_pool_align(),           block_pool_footprint        ( block_depth+1UL ) );
-  uchar * _pending    = FD_SCRATCH_ALLOC_APPEND( l, pending_prq_align(),          4UL*pending_prq_footprint   ( full_depth      ) );
-  void  * _acct_map   = FD_SCRATCH_ALLOC_APPEND( l, acct_map_align(),             acct_map_footprint          ( acct_chain_cnt  ) );
-  acct_info_t * apool = FD_SCRATCH_ALLOC_APPEND( l, alignof(acct_info_t),         (acct_depth+1UL)*sizeof(acct_info_t)            );
-  ustlt_t     * upool = FD_SCRATCH_ALLOC_APPEND( l, alignof(ustlt_t),             (acct_depth+1UL)*sizeof(ustlt_t)                );
-  void  * _ustlt_map  = FD_SCRATCH_ALLOC_APPEND( l, ustlt_map_align(),            ustlt_map_footprint         ( acct_chain_cnt  ) );
-  FD_SCRATCH_ALLOC_FINI( l, fd_rdisp_align() );
-
-  disp->pool       = pool_join( _pool );
-  disp->unstaged   = (fd_rdisp_unstaged_t *)_unstaged;
-  disp->ptxn_pool  = ptxn_pool_join( _ptxn_pool );
-  disp->mq         = fd_rdisp_mq_join( _mq );
-  disp->blockmap   = block_map_join( _bmap );
-  disp->block_pool = block_pool_join( _bpool );
+  disp->pool       = pool_join( m->pool );
+  disp->unstaged   = (fd_rdisp_unstaged_t *)m->unstaged;
+  disp->ptxn_pool  = m->ptxn_pool ? ptxn_pool_join( m->ptxn_pool ) : NULL;
+  disp->mq         = m->mq ? fd_rdisp_mq_join( m->mq ) : NULL;
+  disp->blockmap   = block_map_join( m->bmap );
+  disp->block_pool = block_pool_join( m->bpool );
 
   for( ulong i=0UL; i<block_depth+1UL; i++ ) zombie_dlist_join( disp->block_pool[ i ].zombie_list );
 
   for( ulong i=0UL; i<4UL; i++ ) {
-    disp->lanes[i].pending = pending_prq_join( _pending );
-    _pending += pending_prq_footprint( full_depth );
+    disp->lanes[i].pending = pending_prq_join( m->pending );
+    m->pending += pending_prq_footprint( m->full_depth );
   }
 
-  disp->acct_map      = acct_map_join( _acct_map );
-  disp->acct_pool     = apool;
+  disp->acct_map      = acct_map_join( m->acct_map );
+  disp->acct_pool     = m->apool;
   free_dlist_join( disp->free_acct_dlist );
 
-  disp->ustlt_pool    = upool;
-  disp->ustlt_map     = ustlt_map_join( _ustlt_map );
-  ustlt_dlist_join( disp->ustlt_free );
+  disp->ustlt_pool    = m->upool;
+  disp->ustlt_map     = m->ustlt_map ? ustlt_map_join( m->ustlt_map ) : NULL;
+  if( m->upool ) ustlt_dlist_join( disp->ustlt_free );
 
   return disp;
 }
@@ -1047,7 +1046,7 @@ fd_rdisp_abandon_block( fd_rdisp_t          * disp,
          However, if it's not insert-ready, then we know the caller
          would already have created the pseudo-transactions if they were
          needed, so we don't need to do anything in that case. */
-      while( fd_rdisp_mq_cnt( disp->mq, staging_lane ) ) {
+      while( fd_rdisp_lane_writable_cnt( disp, staging_lane ) ) {
         ulong acct_idx = fd_rdisp_mq_pop( disp->mq, staging_lane );
         acct_info_t * ai = disp->acct_pool + acct_idx;
         uint s = ai->states;
@@ -1266,7 +1265,7 @@ fd_rdisp_demote_block( fd_rdisp_t *          disp,
        information.  If it wasn't, then that information should have
        been encoded in the created LtHash addition tasks, but the block
        can't contain any PENDING transactions by contract... */
-    while( fd_rdisp_mq_cnt( disp->mq, staging_lane ) ) {
+    while( fd_rdisp_lane_writable_cnt( disp, staging_lane ) ) {
       ulong acct_idx = fd_rdisp_mq_pop( disp->mq, staging_lane );
       acct_info_t * ai = disp->acct_pool + acct_idx;
 
@@ -1292,7 +1291,7 @@ fd_rdisp_clear_writable_set( fd_rdisp_t *          disp,
   if( FD_UNLIKELY( !block->staged         ) ) return -1;
   if( FD_UNLIKELY( !block->schedule_ready ) ) return -1;
   ulong staging_lane = block->staging_lane;
-  while( fd_rdisp_mq_cnt( disp->mq, staging_lane ) ) untrack_writer( disp, staging_lane, fd_rdisp_mq_pop( disp->mq, staging_lane ) );
+  while( fd_rdisp_lane_writable_cnt( disp, staging_lane ) ) untrack_writer( disp, staging_lane, fd_rdisp_mq_pop( disp->mq, staging_lane ) );
   return 0;
 }
 
@@ -1507,7 +1506,7 @@ add_edges( fd_rdisp_t           * disp,
       }
       /* An account in the ready class is getting rewritten.  So we bump
          it out of the ready class. */
-      if( fd_rdisp_mq_test( disp->mq, idx, lane ) && fd_rdisp_mq_test_prio0( disp->mq, idx, lane ) ) fd_rdisp_mq_adjust( disp->mq, idx, lane, mq_prio( disp, ai, 0 ) );
+      if( disp->mq && fd_rdisp_mq_test( disp->mq, idx, lane ) && fd_rdisp_mq_test_prio0( disp->mq, idx, lane ) ) fd_rdisp_mq_adjust( disp->mq, idx, lane, mq_prio( disp, ai, 0 ) );
     } else {
       if( ACCT_INFO_STATE_IS( states, lane, LAST_REF_WAS_WRITE ) ) { /* unclear prob */
         /* Case 3: w-r. Similar to case 1, but need to initialize my
@@ -1641,7 +1640,8 @@ fd_rdisp_add_txn( fd_rdisp_t          *  disp,
                   fd_acct_addr_t const * alts,
                   int                    serializing,
                   fd_rdisp_neww_t      * new_writable ) {
-  if( FD_LIKELY( new_writable ) ) fd_rdisp_neww_new( new_writable ); /* clear it */
+  if( FD_UNLIKELY( new_writable && !disp->mq ) ) return 0UL;
+  if( new_writable ) fd_rdisp_neww_new( new_writable ); /* clear it */
 
   fd_rdisp_blockinfo_t * block   = block_map_ele_query( disp->blockmap, &insert_block, NULL, disp->block_pool );
   if( FD_UNLIKELY( !block || !block->insert_ready ) ) return 0UL;
@@ -1925,7 +1925,7 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
            that state. */
         if( edge_idx<w_cnt ) {
           ai->last_reference[ lane ] = 0U;
-          int needs_ptxn = fd_rdisp_mq_test( disp->mq, acct_idx, lane );
+          int needs_ptxn = disp->mq && fd_rdisp_mq_test( disp->mq, acct_idx, lane );
           ai->states = fd_uchar_if( needs_ptxn, ACCT_INFO_STATE_SET(ai->states, lane, NEEDS_PTXN), ACCT_INFO_STATE_SET(ai->states, lane, NO_WRITERS) );
           /* The account's last writer is done, so we bump it into the
              ready class, hotness threshold permitting. */
@@ -2044,7 +2044,7 @@ fd_rdisp_complete_txn( fd_rdisp_t * disp,
           acct_info_t * ai = disp->acct_pool + acct_idx;
           uint s = ai->states;
           if( !ACCT_INFO_STATE_IS( s, lane, LAST_REF_WAS_WRITE ) ) {
-            int needs_ptxn = fd_rdisp_mq_test( disp->mq, acct_idx, lane );
+            int needs_ptxn = disp->mq && fd_rdisp_mq_test( disp->mq, acct_idx, lane );
             s = fd_uint_if( needs_ptxn, ACCT_INFO_STATE_SET(s, lane, NEEDS_PTXN), ACCT_INFO_STATE_SET(s, lane, NO_WRITERS) );
             ai->states = (uchar)s;
             /* The account's last writer is done, so we bump it into the
@@ -2172,6 +2172,7 @@ add_staged_pseudo_txn( fd_rdisp_t *           disp,
 ulong
 fd_rdisp_add_ready_pseudo_txn( fd_rdisp_t          *  disp,
                                FD_RDISP_BLOCK_TAG_T   insert_block ) {
+  if( FD_UNLIKELY( !disp->mq ) ) return 0UL;
   fd_rdisp_blockinfo_t * block = block_map_ele_query( disp->blockmap, &insert_block, NULL, disp->block_pool );
   if( FD_UNLIKELY( !block || !block->insert_ready || !block->staged ) ) return 0UL;
   if( FD_UNLIKELY( !fd_rdisp_mq_prio0_cnt( disp->mq, block->staging_lane ) ) ) return 0UL;
@@ -2181,6 +2182,7 @@ fd_rdisp_add_ready_pseudo_txn( fd_rdisp_t          *  disp,
 ulong
 fd_rdisp_add_pseudo_txn( fd_rdisp_t          *  disp,
                          FD_RDISP_BLOCK_TAG_T   insert_block ) {
+  if( FD_UNLIKELY( !disp->mq ) ) return 0UL;
   fd_rdisp_blockinfo_t * block   = block_map_ele_query( disp->blockmap, &insert_block, NULL, disp->block_pool );
   if( FD_UNLIKELY( !block || !block->insert_ready ) ) return 0UL;
 
@@ -2217,6 +2219,7 @@ int
 fd_rdisp_add_writable( fd_rdisp_t           * disp,
                        FD_RDISP_BLOCK_TAG_T   insert_block,
                        fd_acct_addr_t const * addr ) {
+  if( FD_UNLIKELY( !disp->mq ) ) return -1;
   fd_rdisp_blockinfo_t * block   = block_map_ele_query( disp->blockmap, &insert_block, NULL, disp->block_pool );
   if( FD_UNLIKELY( !block || !block->insert_ready ) ) return -1;
 
@@ -2253,6 +2256,7 @@ ulong
 fd_rdisp_add_extra_pseudo_txn( fd_rdisp_t           * disp,
                                FD_RDISP_BLOCK_TAG_T   schedule_block,
                                fd_acct_addr_t const * addr ) {
+  if( FD_UNLIKELY( !disp->mq ) ) return 0UL;
   fd_rdisp_blockinfo_t * block   = block_map_ele_query( disp->blockmap, &schedule_block, NULL, disp->block_pool );
   if( FD_UNLIKELY( !block || !block->schedule_ready ) ) return 0UL;
 
@@ -2360,13 +2364,13 @@ ulong
 fd_rdisp_lane_writable_cnt( fd_rdisp_t * disp,
                             ulong        staging_lane ) {
   FD_TEST( staging_lane<4UL );
-  return fd_rdisp_mq_cnt( disp->mq, staging_lane );
+  return disp->mq ? fd_rdisp_mq_cnt( disp->mq, staging_lane ) : 0UL;
 }
 
 ulong
 fd_rdisp_lane_ready_acct_cnt( fd_rdisp_t * disp,
                               ulong        staging_lane ) {
-  return fd_rdisp_mq_prio0_cnt( disp->mq, staging_lane );
+  return disp->mq ? fd_rdisp_mq_prio0_cnt( disp->mq, staging_lane ) : 0UL;
 }
 
 void
@@ -2378,11 +2382,12 @@ fd_rdisp_set_ready_acct_ema_max( fd_rdisp_t * disp,
 void
 fd_rdisp_verify( fd_rdisp_t const * disp,
                  uint             * scratch ) {
-  ulong acct_depth  = disp->depth*FD_RDISP_MAX_ACCT_PER_TXN+disp->acct_extra;
+  ulong acct_depth  = disp->depth*FD_RDISP_MAX_ACCT_PER_TXN + (disp->mq ? disp->acct_extra : 0UL);
+  ulong txn_cnt     = disp->depth+1UL + (disp->mq ? acct_depth+1UL : 0UL);
   ulong block_depth = disp->block_depth;
   FD_TEST( 0==acct_map_verify ( disp->acct_map,  acct_depth +1UL, disp->acct_pool  ) );
   FD_TEST( 0==block_map_verify( disp->blockmap,  block_depth+1UL, disp->block_pool ) );
-  FD_TEST( 0==ustlt_map_verify( disp->ustlt_map, acct_depth +1UL, disp->ustlt_pool ) );
+  if( disp->mq ) FD_TEST( 0==ustlt_map_verify( disp->ustlt_map, acct_depth +1UL, disp->ustlt_pool ) );
 
   /* Every element of the free list that is in the map is CACHED under
      its own key, every element in the map is either ACTIVE with a
@@ -2408,34 +2413,36 @@ fd_rdisp_verify( fd_rdisp_t const * disp,
   }
   FD_TEST( cached_cnt==0UL );
 
-  /* Every unstaged LtHash entry is in the free list or in one list of
-     one unstaged block. */
-  ulong ustlt_cnt = 0UL;
-  for( ustlt_dlist_iter_t it=ustlt_dlist_iter_fwd_init( disp->ustlt_free, disp->ustlt_pool );
-       !ustlt_dlist_iter_done( it, disp->ustlt_free, disp->ustlt_pool );
-       it=ustlt_dlist_iter_fwd_next( it, disp->ustlt_free, disp->ustlt_pool ) ) ustlt_cnt++;
-  for( block_map_iter_t it=block_map_iter_init( disp->blockmap, disp->block_pool );
-       !block_map_iter_done( it, disp->blockmap, disp->block_pool );
-       it=block_map_iter_next( it, disp->blockmap, disp->block_pool ) ) {
-    fd_rdisp_blockinfo_t const * block = block_map_iter_ele_const( it, disp->blockmap, disp->block_pool );
-    if( block->staged ) continue;
-    ustlt_dlist_t const * lists[ 2 ] = { block->ustlt_needed, block->ustlt_created };
-    for( ulong l=0UL; l<2UL; l++ ) {
-      for( ustlt_dlist_iter_t jt=ustlt_dlist_iter_fwd_init( lists[ l ], disp->ustlt_pool );
-           !ustlt_dlist_iter_done( jt, lists[ l ], disp->ustlt_pool );
-           jt=ustlt_dlist_iter_fwd_next( jt, lists[ l ], disp->ustlt_pool ) ) {
-        FD_TEST( ustlt_dlist_iter_ele_const( jt, lists[ l ], disp->ustlt_pool )->key.block_idx==(uint)(block-disp->block_pool) );
-        ustlt_cnt++;
+  if( disp->mq ) {
+    /* Every unstaged LtHash entry is in the free list or in one list of
+       one unstaged block. */
+    ulong ustlt_cnt = 0UL;
+    for( ustlt_dlist_iter_t it=ustlt_dlist_iter_fwd_init( disp->ustlt_free, disp->ustlt_pool );
+         !ustlt_dlist_iter_done( it, disp->ustlt_free, disp->ustlt_pool );
+         it=ustlt_dlist_iter_fwd_next( it, disp->ustlt_free, disp->ustlt_pool ) ) ustlt_cnt++;
+    for( block_map_iter_t it=block_map_iter_init( disp->blockmap, disp->block_pool );
+         !block_map_iter_done( it, disp->blockmap, disp->block_pool );
+         it=block_map_iter_next( it, disp->blockmap, disp->block_pool ) ) {
+      fd_rdisp_blockinfo_t const * block = block_map_iter_ele_const( it, disp->blockmap, disp->block_pool );
+      if( block->staged ) continue;
+      ustlt_dlist_t const * lists[ 2 ] = { block->ustlt_needed, block->ustlt_created };
+      for( ulong l=0UL; l<2UL; l++ ) {
+        for( ustlt_dlist_iter_t jt=ustlt_dlist_iter_fwd_init( lists[ l ], disp->ustlt_pool );
+             !ustlt_dlist_iter_done( jt, lists[ l ], disp->ustlt_pool );
+             jt=ustlt_dlist_iter_fwd_next( jt, lists[ l ], disp->ustlt_pool ) ) {
+          FD_TEST( ustlt_dlist_iter_ele_const( jt, lists[ l ], disp->ustlt_pool )->key.block_idx==(uint)(block-disp->block_pool) );
+          ustlt_cnt++;
+        }
       }
     }
+    FD_TEST( ustlt_cnt==acct_depth );
   }
-  FD_TEST( ustlt_cnt==acct_depth );
 
   /* Check all the in degree counts are right */
-  memset( scratch, '\0', sizeof(uint)*((disp->depth+acct_depth+2UL)) );
+  memset( scratch, '\0', sizeof(uint)*txn_cnt );
   scratch[ 0 ] = UINT_MAX;
 
-  for( ulong j=0UL; j<(disp->depth+acct_depth+2UL); j++ ) {
+  for( ulong j=0UL; j<txn_cnt; j++ ) {
     int ptxn = j>disp->depth;
     fd_rdisp_txn_t const * rtxn = !ptxn ? disp->pool+j : (fd_rdisp_txn_t const *)(disp->ptxn_pool+(j-disp->depth-1UL));
     if( rtxn->in_degree==IN_DEGREE_FREE ) { scratch[ j ]=UINT_MAX; continue; }
@@ -2485,7 +2492,7 @@ fd_rdisp_verify( fd_rdisp_t const * disp,
       }
     }
   }
-  for( ulong i=0UL; i<(disp->depth+acct_depth+2UL); i++ ) {
+  for( ulong i=0UL; i<txn_cnt; i++ ) {
     fd_rdisp_txn_t const * rtxn = i<=disp->depth ? disp->pool+i : (fd_rdisp_txn_t const *)(disp->ptxn_pool+(i-disp->depth-1UL));
     FD_TEST( scratch[ i ]==UINT_MAX ||
              rtxn->in_degree==IN_DEGREE_DISPATCHED ||

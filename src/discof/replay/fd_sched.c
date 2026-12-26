@@ -983,6 +983,11 @@ block_is_activatable( fd_sched_block_t * block ) {
 static inline ulong
 block_to_idx( fd_sched_t * sched, fd_sched_block_t * block ) { return (ulong)(block-sched->block_pool); }
 
+static inline ulong
+lthash_held_cnt( fd_sched_t const * sched ) {
+  return sched->lthash_add_batch ? sched->lthash_add_batch->cnt : 0UL;
+}
+
 static inline int
 block_is_lane_head( fd_sched_t * sched, fd_sched_block_t * block ) {
   return block->staged && sched->staged_head_bank_idx[ block->staging_lane ]==block_to_idx( sched, block );
@@ -1215,7 +1220,7 @@ print_metrics( fd_sched_t * sched ) {
 FD_FN_UNUSED static void
 print_sched( fd_sched_t * sched ) {
   fd_sched_printf( sched, "sched canary 0x%lx, exec_cnt %lu, root_idx %lu, txn_exec_ready_bitset[ 0 ] 0x%lx, sigverify_ready_bitset[ 0 ] 0x%lx, poh_ready_bitset[ 0 ] 0x%lx, footer_ready_bitset[ 0 ] 0x%lx, lthash_ready_bitset[ 0 ] 0x%lx, active_idx %lu, staged_bitset %lu, staged_head_idx[0] %lu, staged_head_idx[1] %lu, staged_head_idx[2] %lu, staged_head_idx[3] %lu, staged_popcnt_wmk %lu, txn_pool_free_cnt %lu/%lu, lthash_add_batch_cnt %lu, lthash_draining_cnt %u, block_pool_popcnt %lu/%lu\n",
-                   sched->canary, sched->exec_cnt, sched->root_idx, sched->txn_exec_ready_bitset[ 0 ], sched->sigverify_ready_bitset[ 0 ], sched->poh_ready_bitset[ 0 ], sched->footer_ready_bitset[ 0 ], sched->lthash_ready_bitset[ 0 ], sched->active_bank_idx, sched->staged_bitset, sched->staged_head_bank_idx[ 0 ], sched->staged_head_bank_idx[ 1 ], sched->staged_head_bank_idx[ 2 ], sched->staged_head_bank_idx[ 3 ], sched->staged_popcnt_wmk, sched->txn_pool_free_cnt, sched->depth, sched->lthash_add_batch->cnt, sched->lthash_draining_cnt, sched->block_pool_popcnt, sched->block_cnt_max );
+                   sched->canary, sched->exec_cnt, sched->root_idx, sched->txn_exec_ready_bitset[ 0 ], sched->sigverify_ready_bitset[ 0 ], sched->poh_ready_bitset[ 0 ], sched->footer_ready_bitset[ 0 ], sched->lthash_ready_bitset[ 0 ], sched->active_bank_idx, sched->staged_bitset, sched->staged_head_bank_idx[ 0 ], sched->staged_head_bank_idx[ 1 ], sched->staged_head_bank_idx[ 2 ], sched->staged_head_bank_idx[ 3 ], sched->staged_popcnt_wmk, sched->txn_pool_free_cnt, sched->depth, lthash_held_cnt( sched ), sched->lthash_draining_cnt, sched->block_pool_popcnt, sched->block_cnt_max );
   fd_sched_block_t * active_block = block_pool_ele( sched, sched->active_bank_idx );
   if( active_block ) print_block_debug( sched, active_block );
   for( int l=0; l<(int)FD_SCHED_MAX_STAGING_LANES; l++ ) {
@@ -1904,7 +1909,7 @@ lthash_metrics_check( fd_sched_t * sched ) {
     else                                    sub_on_tile_cnt += rec->cnt;
     task_on_tile_cnt++;
   }
-  ulong add_held_cnt = sched->lthash_add_batch->cnt;
+  ulong add_held_cnt = lthash_held_cnt( sched );
   FD_TEST( task_in_flight_cnt==task_on_tile_cnt );
   FD_TEST( sub_in_flight_cnt==sub_on_tile_cnt );
   FD_TEST( m->lthash_parsed_writable_cnt+m->lthash_start_reg_cnt+m->lthash_late_reg_cnt+m->lthash_demote_reg_cnt+m->lthash_spec_given_up_cnt==m->lthash_first_write_cnt+m->lthash_coalesced_cnt );
@@ -2146,7 +2151,7 @@ static void
 lthash_release_held_batch( fd_sched_t *       sched,
                            fd_sched_block_t * block ) {
   fd_sched_lthash_batch_t * batch = sched->lthash_add_batch;
-  if( FD_LIKELY( !batch->cnt || batch->bank_idx!=block_to_idx( sched, block ) ) ) return;
+  if( FD_LIKELY( !batch || !batch->cnt || batch->bank_idx!=block_to_idx( sched, block ) ) ) return;
   for( ulong i=0UL; i<batch->cnt; i++ ) {
     fd_sched_lthash_entry_t * e = sched->lthash_lane[ batch->lane ].entry_pool+batch->entry_idx[ i ];
     if( FD_LIKELY( e->ptxn_idx==batch->ptxn_idx[ i ] ) ) {
@@ -2270,17 +2275,19 @@ sched_lthash_batch_sz( void ) {
 }
 
 ulong
-fd_sched_footprint( ulong depth,
-                    ulong block_cnt_max,
-                    ulong max_shreds_per_block,
-                    ulong max_txn_per_slot ) {
+fd_sched_footprint_ext( ulong depth,
+                        ulong block_cnt_max,
+                        ulong max_shreds_per_block,
+                        ulong max_txn_per_slot,
+                        int   use_wavestate ) {
   if( FD_UNLIKELY( depth<FD_SCHED_MIN_DEPTH || depth>FD_SCHED_MAX_DEPTH ) ) return 0UL; /* bad depth */
   if( FD_UNLIKELY( !block_cnt_max ) ) return 0UL; /* bad block_cnt_max */
   if( FD_UNLIKELY( depth>UINT_MAX-1UL ) ) return 0UL; /* mblk_pool use uint as pointers */
   if( FD_UNLIKELY( !max_shreds_per_block || max_shreds_per_block>UINT_MAX ) ) return 0UL; /* shred_cnt is uint */
   if( FD_UNLIKELY( !max_txn_per_slot     || max_txn_per_slot    >UINT_MAX ) ) return 0UL; /* txn_parsed_cnt is uint */
 
-  ulong rdisp_footprint = fd_rdisp_footprint( depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA );
+  ulong acct_extra      = use_wavestate ? FD_RDISP_NO_LTHASH : FD_SCHED_LTHASH_ACCT_EXTRA;
+  ulong rdisp_footprint = fd_rdisp_footprint( depth, block_cnt_max, acct_extra );
   if( FD_UNLIKELY( !rdisp_footprint ) ) return 0UL;
 
   ulong l = FD_LAYOUT_INIT;
@@ -2291,25 +2298,28 @@ fd_sched_footprint( ulong depth,
   l = FD_LAYOUT_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           ); /* txn_pool */
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  ); /* txn_info_pool */
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      ); /* mblk_pool */
-  for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
-    l = FD_LAYOUT_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
-    l = FD_LAYOUT_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
+  if( !use_wavestate ) {
+    for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
+      l = FD_LAYOUT_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
+      l = FD_LAYOUT_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
+    }
+    l = FD_LAYOUT_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) ); /* lthash_spec_pool */
+    l = FD_LAYOUT_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              ); /* lthash_spec_free */
+    l = FD_LAYOUT_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            ); /* lthash_inflight, lthash_add_batch */
   }
-  l = FD_LAYOUT_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) ); /* lthash_spec_pool */
-  l = FD_LAYOUT_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              ); /* lthash_spec_free */
-  l = FD_LAYOUT_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            ); /* lthash_inflight, lthash_add_batch */
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_alut_cache_ent_t), FD_SCHED_ALUT_CACHE_CNT*sizeof(fd_sched_alut_cache_ent_t) ); /* alut_cache */
   return FD_LAYOUT_FINI( l, fd_sched_align() );
 }
 
 void *
-fd_sched_new( void *     mem,
-              fd_rng_t * rng,
-              ulong      depth,
-              ulong      block_cnt_max,
-              ulong      max_shreds_per_block,
-              ulong      max_txn_per_slot,
-              ulong      exec_cnt ) {
+fd_sched_new_ext( void *           mem,
+                  fd_rng_t *       rng,
+                  ulong            depth,
+                  ulong            block_cnt_max,
+                  ulong            max_shreds_per_block,
+                  ulong            max_txn_per_slot,
+                  ulong            exec_cnt,
+                  fd_wavestate_t * ws ) {
 
   if( FD_UNLIKELY( !mem ) ) {
     FD_LOG_WARNING(( "NULL mem" ));
@@ -2356,24 +2366,32 @@ fd_sched_new( void *     mem,
     return NULL;
   }
 
+  ulong acct_extra = ws ? FD_RDISP_NO_LTHASH : FD_SCHED_LTHASH_ACCT_EXTRA;
   FD_SCRATCH_ALLOC_INIT( l, mem );
   fd_sched_t *          sched          = FD_SCRATCH_ALLOC_APPEND( l, fd_sched_align(),             sizeof(fd_sched_t)                                 );
-  void *                _rdisp         = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             fd_rdisp_footprint( depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA ) );
+  void *                _rdisp         = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             fd_rdisp_footprint( depth, block_cnt_max, acct_extra ) );
   void *                _bpool         = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_block_t),    block_cnt_max*sizeof(fd_sched_block_t)             );
   void *                _ref_q         = FD_SCRATCH_ALLOC_APPEND( l, ref_q_align(),                ref_q_footprint( block_cnt_max )                   );
   fd_txn_p_t *          _txn_pool      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           );
   fd_sched_txn_info_t * _txn_info_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  );
   fd_sched_mblk_t *     _mblk_pool     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      );
   for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
-    /* */                                FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
-    void *              _lane_map      = FD_SCRATCH_ALLOC_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
-    FD_TEST( lthash_map_new( _lane_map, lthash_chain_cnt(), fd_rng_ulong( rng ) ) );
-    sched->lthash_lane[ i ].entry_cnt = 0U;
-    sched->lthash_lane[ i ].bank_idx  = ULONG_MAX;
+    sched->lthash_lane[ i ] = (fd_sched_lthash_lane_t){ .bank_idx=ULONG_MAX };
+    if( ws ) continue;
+    /* */             FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
+    void * lane_map = FD_SCRATCH_ALLOC_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
+    FD_TEST( lthash_map_new( lane_map, lthash_chain_cnt(), fd_rng_ulong( rng ) ) );
   }
-  /* */                                  FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) );
-  uint *                _spec_free     = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              );
-  void *                _lthash_batch  = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            );
+  sched->lthash_spec_free_cnt = 0UL;
+  if( !ws ) {
+    /* */          FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_lthash_value_t), FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) );
+    uint * stack = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),              FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              );
+    void * batch = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),             sched_lthash_batch_sz()                            );
+    /* Acquire is LIFO, so this hands out speculation entries 0, 1, 2, ... */
+    for( ulong i=0UL; i<FD_SCHED_LTHASH_SPEC_MAX; i++ ) stack[ i ] = (uint)(FD_SCHED_LTHASH_SPEC_MAX-1UL-i);
+    sched->lthash_spec_free_cnt = FD_SCHED_LTHASH_SPEC_MAX;
+    fd_memset( batch, 0, sched_lthash_batch_sz() );
+  }
   fd_sched_alut_cache_ent_t * _alut_cache = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_alut_cache_ent_t), FD_SCHED_ALUT_CACHE_CNT*sizeof(fd_sched_alut_cache_ent_t) );
   FD_SCRATCH_ALLOC_FINI( l, fd_sched_align() );
 
@@ -2389,13 +2407,9 @@ fd_sched_new( void *     mem,
   sched->have_slot_hashes   = 0;
   for( ulong i=0UL; i<FD_SCHED_ALUT_CACHE_CNT; i++ ) _alut_cache[ i ].gen = 0UL;
 
-  FD_TEST( fd_rdisp_new( _rdisp, depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA, fd_rng_ulong( rng ) ) );
+  FD_TEST( fd_rdisp_new( _rdisp, depth, block_cnt_max, acct_extra, fd_rng_ulong( rng ) ) );
 
-  /* Acquire is LIFO, so this hands out speculation entries 0, 1, 2, ... */
-  for( ulong i=0UL; i<FD_SCHED_LTHASH_SPEC_MAX; i++ ) _spec_free[ i ] = (uint)(FD_SCHED_LTHASH_SPEC_MAX-1UL-i);
-  sched->lthash_spec_free_cnt = FD_SCHED_LTHASH_SPEC_MAX;
   fd_memset( sched->lthash_delta, 0, sizeof(sched->lthash_delta) );
-  fd_memset( _lthash_batch, 0, sched_lthash_batch_sz() );
 
   fd_sched_block_t * bpool = (fd_sched_block_t *)_bpool;
   for( ulong i=0; i<block_cnt_max; i++ ) {
@@ -2415,7 +2429,7 @@ fd_sched_new( void *     mem,
   sched->state_bank_idx           = ULONG_MAX;
   sched->state_cnt                = 0UL;
   sched->state_drop_cnt           = 0UL;
-  sched->ws                       = NULL;
+  sched->ws                       = ws;
   memset( sched->ws_metrics, 0, sizeof(sched->ws_metrics) );
 
   sched->canary                 = FD_SCHED_MAGIC;
@@ -2492,32 +2506,39 @@ fd_sched_join( void * mem ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   ulong        depth                = sched->depth;
   ulong        block_cnt_max        = sched->block_cnt_max;
+  ulong        acct_extra           = sched->ws ? FD_RDISP_NO_LTHASH : FD_SCHED_LTHASH_ACCT_EXTRA;
 
   FD_SCRATCH_ALLOC_INIT( l, mem );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, fd_sched_align(),             sizeof(fd_sched_t)                                 );
-  void *           _rdisp    = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             fd_rdisp_footprint( depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA ) );
+  void *           _rdisp    = FD_SCRATCH_ALLOC_APPEND( l, fd_rdisp_align(),             fd_rdisp_footprint( depth, block_cnt_max, acct_extra ) );
   void *           _bpool    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_block_t),    block_cnt_max*sizeof(fd_sched_block_t)             );
   void *           _ref_q    = FD_SCRATCH_ALLOC_APPEND( l, ref_q_align(),                ref_q_footprint( block_cnt_max )                   );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      );
-  for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
-    void *         _pool     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
-    void *         _map      = FD_SCRATCH_ALLOC_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
-    sched->lthash_lane[ i ].entry_pool = (fd_sched_lthash_entry_t *)_pool;
-    sched->lthash_lane[ i ].map        = lthash_map_join( _map );
-    FD_TEST( sched->lthash_lane[ i ].map );
+  if( !sched->ws ) {
+    for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
+      void *         _pool     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_lthash_entry_t), FD_RDISP_MAX_WRITERS_PER_BLOCK*sizeof(fd_sched_lthash_entry_t) );
+      void *         _map      = FD_SCRATCH_ALLOC_APPEND( l, lthash_map_align(),               lthash_map_footprint( lthash_chain_cnt() )                     );
+      sched->lthash_lane[ i ].entry_pool = (fd_sched_lthash_entry_t *)_pool;
+      sched->lthash_lane[ i ].map        = lthash_map_join( _map );
+      FD_TEST( sched->lthash_lane[ i ].map );
+    }
+    sched->lthash_spec_pool    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) );
+    sched->lthash_spec_free    = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              );
+    sched->lthash_inflight     = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            );
+    sched->lthash_add_batch = sched->lthash_inflight+FD_SCHED_MAX_EXEC_TILE_CNT;
+  } else {
+    sched->lthash_spec_pool = NULL;
+    sched->lthash_spec_free = NULL;
+    sched->lthash_inflight  = NULL;
+    sched->lthash_add_batch = NULL;
   }
-  sched->lthash_spec_pool    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_lthash_value_t),   FD_SCHED_LTHASH_SPEC_MAX*sizeof(fd_lthash_value_t) );
-  sched->lthash_spec_free    = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                FD_SCHED_LTHASH_SPEC_MAX*sizeof(uint)              );
-  void *           _batch    = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               sched_lthash_batch_sz()                            );
   FD_SCRATCH_ALLOC_FINI( l, fd_sched_align() );
 
   sched->rdisp      = fd_rdisp_join( _rdisp );
   sched->ref_q      = ref_q_join( _ref_q );
   sched->block_pool = _bpool;
-  sched->lthash_inflight  = (fd_sched_lthash_batch_t *)_batch;
-  sched->lthash_add_batch = sched->lthash_inflight+FD_SCHED_MAX_EXEC_TILE_CNT;
 
   for( ulong i=0; i<block_cnt_max; i++ ) {
     mblk_slist_join( sched->block_pool[ i ].mblks_unhashed );
@@ -3254,7 +3275,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
 
   ulong exec_queued_cnt = exec_unassigned_cnt( block );
   int   add_unsurfaced  = block->add_created_cnt>block->add_surfaced_cnt; /* Addition pseudo transactions are queued in rdisp along with real transactions. */
-  int   add_held        = sched->lthash_add_batch->cnt>0UL;
+  int   add_held        = lthash_held_cnt( sched )>0UL;
   ulong txn_idx = 0UL;
   if( FD_LIKELY( (exec_queued_cnt>0UL || add_unsurfaced || add_held) && idle_cnt ) ) { /* Optimize for no fork switching. */
     /* Transaction execution has the highest priority.  Current mainnet
@@ -3322,7 +3343,7 @@ task_next_ready( fd_sched_t * sched, fd_sched_task_t * out, int may_drain ) {
       txn_idx = fd_rdisp_get_next_ready( sched->rdisp, bank_idx );
     }
     block->state_conflict = (uchar)( !txn_idx && exec_queued_cnt>0UL );
-    if( FD_UNLIKELY( sched->lthash_add_batch->cnt ) ) {
+    if( FD_UNLIKELY( lthash_held_cnt( sched ) ) ) {
       if( FD_LIKELY( !txn_idx ) ) {
         /* Nothing is ready behind the batch, or the batch is at its
            cap. */
@@ -4335,12 +4356,6 @@ fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_ma
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( lthash_oob_block_max<=FD_SCHED_LTHASH_OOB_BLOCK_MAX );
   sched->lthash_oob_block_max = lthash_oob_block_max;
-}
-
-void
-fd_sched_set_wavestate( fd_sched_t * sched, fd_wavestate_t * ws ) {
-  FD_TEST( sched->canary==FD_SCHED_MAGIC );
-  sched->ws = ws;
 }
 
 void

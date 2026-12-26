@@ -1058,6 +1058,65 @@ check:
   FD_TEST( longest>=8UL );
 }
 
+/* Replay the same transactions with writable tracking unused and
+   unavailable.  Promotion builds the DAG, a claim skips the ready
+   queue, and a deferred reclaim keeps a zombie until its release. */
+static void
+test_no_lthash( void ) {
+  ulong order[ 2 ][ 4 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_rng_t rng_mem[1];
+    fd_rng_t * rng = fd_rng_join( fd_rng_new( rng_mem, 0U, 0UL ) );
+    ulong extra = i ? FD_RDISP_NO_LTHASH : 0UL;
+    ulong sz    = fd_rdisp_footprint( 16UL, 4UL, extra );
+    FD_TEST( sz && sz+128UL<=TEST_FOOTPRINT );
+    if( i ) FD_TEST( sz<fd_rdisp_footprint( 16UL, 4UL, 0UL ) );
+    memset( footprint+sz, 0xa5, 128UL );
+    fd_rdisp_t * d = fd_rdisp_join( fd_rdisp_new( footprint, 16UL, 4UL, extra, SEED ) );
+    FD_TEST( d && !!d->mq==!i && !!d->ptxn_pool==!i && !!d->ustlt_pool==!i && !!d->ustlt_map==!i );
+    FD_TEST( !fd_rdisp_add_block( d, tag( 1UL ), FD_RDISP_UNSTAGED ) );
+    ulong a = add_txn( d, rng, tag( 1UL ), "A", "", 0 );
+    ulong b = add_txn( d, rng, tag( 1UL ), "A", "", 0 );
+    FD_TEST( a && b );
+    FD_TEST( !fd_rdisp_promote_block( d, tag( 1UL ), 2UL ) );
+    if( i ) {
+      FD_TEST( fd_rdisp_add_writable( d, tag( 1UL ), test_acct( 'A' ) )==-1 );
+      FD_TEST( !fd_rdisp_add_extra_pseudo_txn( d, tag( 1UL ), test_acct( 'A' ) ) );
+    }
+    FD_TEST( !fd_rdisp_lane_writable_cnt( d, 2UL ) && !fd_rdisp_lane_ready_acct_cnt( d, 2UL ) );
+    FD_TEST( !fd_rdisp_add_pseudo_txn( d, tag( 1UL ) ) && !fd_rdisp_add_ready_pseudo_txn( d, tag( 1UL ) ) );
+    fd_rdisp_verify( d, verify_scratch );
+    FD_TEST( fd_rdisp_get_next_ready( d, tag( 1UL ) )==a );
+    fd_rdisp_chain_claim( d, b );
+    fd_rdisp_complete_txn( d, a, 0 );
+    FD_TEST( !fd_rdisp_get_next_ready( d, tag( 1UL ) ) );
+    fd_rdisp_complete_txn( d, b, 1 );
+    fd_rdisp_complete_txn( d, a, 1 );
+    FD_TEST( !fd_rdisp_demote_block( d, tag( 1UL ) ) );
+    FD_TEST( !fd_rdisp_promote_block( d, tag( 1UL ), 1UL ) );
+    FD_TEST( add_txn( d, rng, tag( 1UL ), "C", "A", 0 ) );
+    FD_TEST( add_txn( d, rng, tag( 1UL ), "D", "A", 0 ) );
+    FD_TEST( add_txn( d, rng, tag( 1UL ), "A", "CD", 0 ) );
+    FD_TEST( add_txn( d, rng, tag( 1UL ), "E", "", 1 ) );
+    for( ulong j=0UL; j<4UL; j++ ) {
+      FD_TEST( fd_rdisp_has_next_ready_txn( d, tag( 1UL ) ) );
+      order[ i ][ j ] = fd_rdisp_get_next_ready( d, tag( 1UL ) );
+      FD_TEST( order[ i ][ j ] );
+      fd_rdisp_complete_txn( d, order[ i ][ j ], 1 );
+    }
+    FD_TEST( !fd_rdisp_clear_writable_set( d, tag( 1UL ) ) );
+    FD_TEST( !fd_rdisp_remove_block( d, tag( 1UL ) ) );
+    FD_TEST( !fd_rdisp_add_block( d, tag( 2UL ), 0UL ) );
+    FD_TEST( add_txn( d, rng, tag( 2UL ), "F", "", 0 ) );
+    FD_TEST( !fd_rdisp_abandon_block( d, tag( 2UL ) ) );
+    fd_rdisp_verify( d, verify_scratch );
+    FD_TEST( pool_free( d->pool )==16UL );
+    for( ulong j=0UL; j<128UL; j++ ) FD_TEST( footprint[ sz+j ]==0xa5 );
+    fd_rng_delete( fd_rng_leave( rng ) );
+  }
+  FD_TEST( !memcmp( order[ 0 ], order[ 1 ], sizeof(order[ 0 ]) ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1076,6 +1135,7 @@ main( int     argc,
   FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL, 0UL ) ));
   FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1693591424UL+sizeof(((fd_rdisp_t *)0)->decay) );
 
+  test_no_lthash();
   test_acct_layout();
 #if !FD_RDISP_DISABLE_EMA
   test_ema();

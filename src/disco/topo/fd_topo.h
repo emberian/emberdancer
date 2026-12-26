@@ -518,6 +518,7 @@ struct fd_topo_tile {
       ulong     wait_for_supermajority_at_slot;
       ushort expected_shred_version;
 
+      int   has_wavestate;
       ulong sched_depth;
       ulong max_live_slots;
       ulong genesis_max_message_size;

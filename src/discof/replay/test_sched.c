@@ -35,17 +35,19 @@ test_fec_ingest( fd_sched_t *     sched,
 }
 
 static fd_sched_t *
-new_sched_ext( ulong depth,
-               ulong block_cnt_max,
-               ulong max_shreds_per_block,
-               ulong max_txn_per_slot ) {
+new_sched_with_ws( ulong            depth,
+                   ulong            block_cnt_max,
+                   ulong            max_shreds_per_block,
+                   ulong            max_txn_per_slot,
+                   fd_wavestate_t * ws ) {
   static fd_rng_t rng[ 1 ];
   fd_rng_join( fd_rng_new( rng, 0U, 0UL ) );
-  ulong footprint = fd_sched_footprint( depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot );
+  ulong footprint = fd_sched_footprint_ext( depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, !!ws );
   FD_TEST( footprint );
   void * mem = fd_wksp_alloc_laddr( test_wksp, fd_sched_align(), footprint, TEST_WKSP_TAG );
   FD_TEST( mem );
-  fd_sched_t * sched = fd_sched_join( fd_sched_new( mem, rng, depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, TEST_EXEC_CNT ) );
+  if( ws ) memset( mem, 0xa5, footprint ); /* Reused workspaces need not be zeroed. */
+  fd_sched_t * sched = fd_sched_join( fd_sched_new_ext( mem, rng, depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, TEST_EXEC_CNT, ws ) );
   FD_TEST( sched );
   /* One sigverify task per transaction; the sigverify cases set the
      group they exercise. */
@@ -53,6 +55,14 @@ new_sched_ext( ulong depth,
   fd_sched_set_parse_max( sched, test_parse_max );
   fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
   return sched;
+}
+
+static fd_sched_t *
+new_sched_ext( ulong depth,
+               ulong block_cnt_max,
+               ulong max_shreds_per_block,
+               ulong max_txn_per_slot ) {
+  return new_sched_with_ws( depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, NULL );
 }
 
 /* new_sched is new_sched_ext at the production limits, and
@@ -83,6 +93,8 @@ static void
 test_sched_footprint( void ) {
   ulong footprint = fd_sched_footprint( 65536UL, 2048UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
   FD_TEST( footprint );
+  ulong compact = fd_sched_footprint_ext( 65536UL, 2048UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, 1 );
+  FD_TEST( compact && compact+(1UL<<30)<footprint );
   /* Retain the per-block savings and the 4992-byte transaction
      records. */
   FD_TEST( footprint-fd_sched_footprint( 65536UL, 1024UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT )==1024UL*TEST_SCHED_PER_SLOT_FOOTPRINT );
@@ -4003,15 +4015,18 @@ test_chain_class( void *             ctx,
    Neither initial dispatch nor extension may claim a partial result. */
 static void
 test_chain_fanout( int use_ws ) {
-  fd_sched_t * sched = new_sched( 4UL );
+  fd_wavestate_t * ws = NULL;
   void * mem = NULL;
   if( use_ws ) {
     mem = fd_wksp_alloc_laddr( test_wksp, fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 2048UL, 4UL ), TEST_WKSP_TAG );
     FD_TEST( mem );
-    fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 4096UL, 2048UL, 4UL, 42UL ) );
+    ws = fd_wavestate_join( fd_wavestate_new( mem, 4096UL, 2048UL, 4UL, 42UL ) );
     FD_TEST( ws );
-    fd_sched_set_wavestate( sched, ws );
   }
+  fd_sched_t * sched = new_sched_with_ws( fd_ulong_max( FD_SCHED_MIN_DEPTH, 2048UL ), 4UL, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, ws );
+  /* Also exhaust the reservations, so lthash_pick_mode clears an
+     empty writable set and the bank hashes in band. */
+  if( use_ws==2 ) fd_sched_set_lthash_oob_block_max( sched, 0UL );
   fd_sched_set_bypass_poh_verify( sched, 1 );
   fd_sched_set_chain_ahead( sched, 2UL );
   ulong class[ 36 ];
@@ -4048,6 +4063,8 @@ test_chain_fanout( int use_ws ) {
   lthash_drive( sched, ctx, 500UL );
   FD_TEST( ctx->txn_exec_cnt==36UL && ctx->block_end_cnt==1UL && fd_sched_is_drained( sched ) );
   FD_TEST( lthash_state_has( sched, "lthash_entry_cnt %lu,", use_ws ? 0UL : 68UL ) );
+  FD_TEST( ctx->inband[ 2 ]==(use_ws==2) );
+  if( use_ws ) FD_TEST( !ctx->sub_cnt && !ctx->add_cnt );
   delete_sched( sched );
   if( mem ) fd_wksp_free_laddr( mem );
 }
@@ -4398,6 +4415,7 @@ static void
 test_chains( void ) {
   test_chain_fanout( 0 );
   test_chain_fanout( 1 );
+  test_chain_fanout( 2 );
   ulong stats[ 3 ] = {0};
   for( ulong seed=0UL; seed<150UL; seed++ ) run_chain_ahead_case( seed, 1UL+seed%3UL, stats );
   FD_LOG_NOTICE(( "chains: %lu transactions given to a tile at work, %lu too late, the longest chain has %lu", stats[ 0 ], stats[ 1 ], stats[ 2 ] ));
