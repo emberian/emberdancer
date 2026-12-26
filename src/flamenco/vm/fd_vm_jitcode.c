@@ -243,6 +243,33 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
   return (uchar const *)exec->code + code_off;
 }
 
+fd_vm_jitspec_dir_t const *
+fd_vm_jitcode_lookup_spec( fd_vm_jitcode_exec_t * exec,
+                           ulong                  idx ) {
+  if( FD_UNLIKELY( !exec || idx>=FD_VM_JITCODE_ENTRY_MAX || exec->ctl->spec_disabled ) ) return NULL;
+  ulong off = __atomic_load_n( &exec->code->entry[ idx ].spec_off, __ATOMIC_ACQUIRE );
+  if( FD_LIKELY( !off ) ) return NULL;
+  ulong reuse_seq = __atomic_load_n( &exec->code->reuse_seq, __ATOMIC_ACQUIRE );
+  if( FD_UNLIKELY( reuse_seq!=exec->reuse_seen ) ) {
+#   if FD_HAS_X86
+    uint a, b, c, d;
+    __cpuid( 0U, a, b, c, d );
+    (void)a; (void)b; (void)c; (void)d;
+#   endif
+    exec->reuse_seen = reuse_seq;
+  }
+  return (fd_vm_jitspec_dir_t const *)( (uchar const *)exec->code + off );
+}
+
+void
+fd_vm_jitcode_spec_notify( fd_vm_jitcode_exec_t * exec,
+                           uint                   q ) {
+  if( FD_UNLIKELY( !exec || q>=FD_VM_JITSPEC_QUEUE_CNT ) ) return;
+  __atomic_store_n( &exec->ctl->spec_job[ q ].state, FD_VM_JITSPEC_JOB_READY, __ATOMIC_RELEASE );
+  __atomic_fetch_add( &exec->ctl->spec_pending, 1U, __ATOMIC_RELEASE );
+  need_changed( exec->ctl );
+}
+
 void
 fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
                        fd_progcache_rec_t *   rec,
@@ -260,16 +287,41 @@ fd_vm_jitcode_prewarm( fd_vm_jitcode_exec_t * exec,
   }
 }
 
+static inline int
+spec_eligible_prog( fd_vm_jitcode_t const *       code,
+                    fd_vm_jitcode_ctl_t const *   ctl,
+                    fd_vm_jitcode_entry_t const * e ) {
+  return code->policy==FD_VM_JITCODE_POLICY_TIERED &&
+         !__atomic_load_n( &ctl->spec_disabled, __ATOMIC_RELAXED ) &&
+         e->text_cnt>=16U && e->text_cnt<=250000U;
+}
+
 static inline void
-ran_add( fd_vm_jitcode_ctl_t * ctl,
-         ulong                 idx,
-         ulong                 cu,
-         ulong                 line ) {
-  fd_vm_jitcode_heat_t * h   = &ctl->heat[ idx ];
-  ulong                  tot = __atomic_add_fetch( &h->need.cu, cu, __ATOMIC_RELAXED );
-  /* Once, when it crosses the line: the rate goes back to 0 when there
-     are calls enough. */
-  if( FD_UNLIKELY( tot>=line && tot-cu<line ) ) __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELAXED );
+ran_add( fd_vm_jitcode_t const *       code,
+         fd_vm_jitcode_ctl_t *         ctl,
+         fd_vm_jitcode_entry_t const * e,
+         ulong                         idx,
+         ulong                         cu,
+         ulong                         calls,
+         ulong                         line ) {
+  fd_vm_jitcode_heat_t * h = &ctl->heat[ idx ];
+  if( !__atomic_load_n( &h->settled, __ATOMIC_RELAXED ) && cu ) {
+    ulong tot = __atomic_add_fetch( &h->need.cu, cu, __ATOMIC_RELAXED );
+    /* Once, when it crosses the line: the rate goes back to 0 when there
+       are calls enough. */
+    if( FD_UNLIKELY( tot>=line && tot-cu<line ) ) __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELAXED );
+  }
+  if( !__atomic_load_n( &h->spec_armed, __ATOMIC_RELAXED ) ) {
+    if( !spec_eligible_prog( code, ctl, e ) ) {
+      __atomic_store_n( &h->spec_armed, 2U, __ATOMIC_RELAXED );
+      return;
+    }
+    ulong tcu    = cu    ? __atomic_add_fetch( &h->total_cu,    cu,    __ATOMIC_RELAXED ) : __atomic_load_n( &h->total_cu,    __ATOMIC_RELAXED );
+    ulong tcalls = calls ? __atomic_add_fetch( &h->total_calls, calls, __ATOMIC_RELAXED ) : __atomic_load_n( &h->total_calls, __ATOMIC_RELAXED );
+    if( tcalls>=FD_VM_JITSPEC_HEAT_CALLS || tcu>=FD_VM_JITSPEC_HEAT_CU ) {
+      __atomic_store_n( &h->spec_armed, 1U, __ATOMIC_RELEASE );
+    }
+  }
 }
 
 void
@@ -279,7 +331,9 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
   fd_vm_jitcode_ctl_t *  ctl = exec->ctl;
   fd_vm_jitcode_heat_t * h   = &ctl->heat[ idx ];
   if( FD_UNLIKELY( !__atomic_load_n( &h->ref, __ATOMIC_RELAXED ) ) ) __atomic_store_n( &h->ref, 1U, __ATOMIC_RELAXED );
-  if( FD_LIKELY( __atomic_load_n( &h->settled, __ATOMIC_RELAXED ) || !cu ) ) return;
+  int const settled    = !!__atomic_load_n( &h->settled,    __ATOMIC_RELAXED );
+  int const spec_done  = !!__atomic_load_n( &h->spec_armed, __ATOMIC_RELAXED );
+  if( FD_LIKELY( ( settled && spec_done ) || ( !cu && settled ) ) ) return;
 
   fd_vm_jitcode_entry_t const * e    = &exec->code->entry[ idx ];
   uint                          gen  = __atomic_load_n( &e->gen, __ATOMIC_RELAXED );
@@ -288,28 +342,31 @@ fd_vm_jitcode_ran( fd_vm_jitcode_exec_t * exec,
   fd_vm_jitcode_ran_slot_t *    s    = &exec->ran[ slot ];
 
   if( FD_UNLIKELY( s->idx1!=(uint)idx+1U || s->gen!=gen ) ) {
-    if( s->idx1 && s->cu ) {
+    if( s->idx1 && ( s->cu || s->calls ) ) {
       ulong                         oidx = (ulong)( s->idx1-1U );
       fd_vm_jitcode_entry_t const * oe   = &exec->code->entry[ oidx ];
-      if( __atomic_load_n( &oe->gen, __ATOMIC_RELAXED )==s->gen &&
-          !__atomic_load_n( &ctl->heat[ oidx ].settled, __ATOMIC_RELAXED ) ) {
-        ran_add( ctl, oidx, s->cu, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( oe->text_cnt ) );
+      if( __atomic_load_n( &oe->gen, __ATOMIC_RELAXED )==s->gen ) {
+        ran_add( exec->code, ctl, oe, oidx, s->cu, (ulong)s->calls, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( oe->text_cnt ) );
       }
       exec->ran_dirty &= ~( 1UL<<slot );
     }
-    s->idx1 = (uint)idx+1U;
-    s->gen  = gen;
-    s->cu   = 0UL;
+    s->idx1  = (uint)idx+1U;
+    s->gen   = gen;
+    s->calls = 0U;
+    s->cu    = 0UL;
   }
 
-  ulong local = s->cu + cu;
-  ulong prev  = __atomic_load_n( &h->need.cu, __ATOMIC_RELAXED );
-  if( FD_UNLIKELY( local>=FD_VM_JITCODE_RAN_BATCH || ( prev<line && prev+local>=line ) ) ) {
-    s->cu = 0UL;
+  ulong local   = s->cu + cu;
+  uint  lcalls  = s->calls + 1U;
+  ulong prev    = settled ? line : __atomic_load_n( &h->need.cu, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( local>=FD_VM_JITCODE_RAN_BATCH || lcalls>=FD_VM_JITSPEC_RAN_CALLS || ( prev<line && prev+local>=line ) ) ) {
+    s->cu    = 0UL;
+    s->calls = 0U;
     exec->ran_dirty &= ~( 1UL<<slot );
-    ran_add( ctl, idx, local, line );
+    ran_add( exec->code, ctl, e, idx, local, (ulong)lcalls, line );
   } else {
-    s->cu = local;
+    s->cu    = local;
+    s->calls = lcalls;
     exec->ran_dirty |= 1UL<<slot;
   }
 }
@@ -321,16 +378,17 @@ fd_vm_jitcode_flush( fd_vm_jitcode_exec_t * exec ) {
   exec->ran_dirty = 0UL;
   fd_vm_jitcode_ctl_t * ctl = exec->ctl;
   for( ; dirty; dirty=fd_ulong_pop_lsb( dirty ) ) {
-    ulong                      slot = (ulong)fd_ulong_find_lsb( dirty );
-    fd_vm_jitcode_ran_slot_t * s    = &exec->ran[ slot ];
-    ulong                      cu   = s->cu;
-    s->cu = 0UL;
-    if( FD_UNLIKELY( !cu || !s->idx1 ) ) continue;
+    ulong                      slot  = (ulong)fd_ulong_find_lsb( dirty );
+    fd_vm_jitcode_ran_slot_t * s     = &exec->ran[ slot ];
+    ulong                      cu    = s->cu;
+    uint                       calls = s->calls;
+    s->cu    = 0UL;
+    s->calls = 0U;
+    if( FD_UNLIKELY( ( !cu && !calls ) || !s->idx1 ) ) continue;
     ulong                         idx = (ulong)( s->idx1-1U );
     fd_vm_jitcode_entry_t const * e   = &exec->code->entry[ idx ];
-    if( __atomic_load_n( &e->gen, __ATOMIC_RELAXED )==s->gen &&
-        !__atomic_load_n( &ctl->heat[ idx ].settled, __ATOMIC_RELAXED ) ) {
-      ran_add( ctl, idx, cu, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( e->text_cnt ) );
+    if( __atomic_load_n( &e->gen, __ATOMIC_RELAXED )==s->gen ) {
+      ran_add( exec->code, ctl, e, idx, cu, (ulong)calls, FD_VM_JITCODE_LAYOUT_CU*FD_VM_JITCODE_COST( e->text_cnt ) );
     }
   }
 }
@@ -476,6 +534,41 @@ quiesce( fd_vm_jitcode_ctl_t const * ctl ) {
   }
 }
 
+static void
+free_entry_pages( fd_vm_jitcode_t *       code,
+                  fd_vm_jitcode_ctl_t *   ctl,
+                  fd_vm_jitcode_entry_t * e ) {
+  pages_mark( code, e->page0, e->page_cnt, 0 );
+  if( FD_UNLIKELY( e->spec_dir_off ) ) {
+    fd_vm_jitspec_dir_t const * dir = (fd_vm_jitspec_dir_t const *)( (uchar const *)code + e->spec_dir_off );
+    uint                        cnt = fd_uint_min( dir->cnt, FD_VM_JITSPEC_WAYS );
+    ulong                       dp0 = dir->dir_page0;
+    ulong                       dpc = dir->dir_page_cnt;
+    for( uint w=0U; w<cnt; w++ ) {
+      if( dir->page_cnt[ w ] ) pages_mark( code, dir->page0[ w ], dir->page_cnt[ w ], 0 );
+    }
+    if( dpc ) pages_mark( code, dp0, dpc, 0 );
+    e->spec_dir_off = 0UL;
+    e->spec_bytes   = 0UL;
+  }
+  /* Release any half-filled spec_job slots owned by the evicted entry now
+     that quiesce(ctl) has guaranteed no executor is still in-flight on it. */
+  if( FD_LIKELY( ctl ) ) {
+    ulong idx = (ulong)( e - code->entry );
+    for( uint w=0U; w<FD_VM_JITSPEC_WAYS; w++ ) {
+      uint st = __atomic_load_n( &ctl->heat[ idx ].spec_state[ w ], __ATOMIC_ACQUIRE );
+      if( st==FD_VM_JITSPEC_WAY_WANT_S1 || st==FD_VM_JITSPEC_WAY_BUSY_S0 || st==FD_VM_JITSPEC_WAY_BUSY_S1 ) {
+        uint q = ctl->heat[ idx ].spec_qslot[ w ];
+        if( q<FD_VM_JITSPEC_QUEUE_CNT && ctl->spec_job[ q ].entry_idx==(uint)idx ) {
+          uint exp_f = FD_VM_JITSPEC_JOB_FILLING;
+          (void)__atomic_compare_exchange_n( &ctl->spec_job[ q ].state, &exp_f, FD_VM_JITSPEC_JOB_FREE, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+        }
+        __atomic_store_n( &ctl->heat[ idx ].spec_state[ w ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+      }
+    }
+  }
+}
+
 /* Makes the next cold entry unreachable.  The caller quiesces before it
    frees the entry's pages.  Returns the entry, or NULL if none is live. */
 static fd_vm_jitcode_entry_t *
@@ -488,10 +581,11 @@ evict_one( fd_vm_jitcode_t *     code,
     if( __atomic_exchange_n( &ctl->heat[ idx ].ref, 0U, __ATOMIC_RELAXED ) ) continue;
     __atomic_store_n( &e->gen, e->gen+1U, __ATOMIC_SEQ_CST );
     __atomic_store_n( &e->code_off, 0UL, __ATOMIC_SEQ_CST );
+    __atomic_store_n( &e->spec_off, 0UL, __ATOMIC_SEQ_CST );
     e->live = 0U;
     code->stats.evictions++;
     code->stats.entry_cnt--;
-    code->stats.code_bytes -= e->code_sz;
+    code->stats.code_bytes -= e->code_sz + e->spec_bytes;
     return e;
   }
   return NULL;
@@ -518,7 +612,7 @@ pages_alloc_evict( fd_vm_jitcode_t *     code,
     }
     if( FD_UNLIKELY( !batch_cnt ) ) return ULONG_MAX;
     quiesce( ctl );
-    for( ulong i=0UL; i<batch_cnt; i++ ) pages_mark( code, batch[ i ]->page0, batch[ i ]->page_cnt, 0 );
+    for( ulong i=0UL; i<batch_cnt; i++ ) free_entry_pages( code, ctl, batch[ i ] );
   }
 }
 
@@ -598,9 +692,13 @@ rec_text_off( fd_progcache_rec_t const * rec ) {
 /* Copies the program of req's record if the record still holds the
    native word of the request.  Returns 0 if it does not. */
 static int
-snapshot( fd_vm_jitcode_svc_t *       svc,
-          fd_vm_jitcode_need_t const * req,
-          fd_vm_jitcode_prog_t *      prog ) {
+snapshot_ex( fd_vm_jitcode_svc_t *        svc,
+             fd_vm_jitcode_need_t const * req,
+             fd_vm_jitcode_prog_t *       prog,
+             uchar const **               out_rodata,
+             ulong *                      out_rodata_sz ) {
+  if( out_rodata    ) *out_rodata    = NULL;
+  if( out_rodata_sz ) *out_rodata_sz = 0UL;
   fd_progcache_join_t const * pc = svc->progcache;
   if( FD_UNLIKELY( (ulong)req->rec_idx>=pc->rec.max ) ) return 0;
   fd_progcache_rec_t * rec = pc->rec.ele + req->rec_idx;
@@ -618,9 +716,12 @@ snapshot( fd_vm_jitcode_svc_t *       svc,
     fd_sbpf_calldests_t const * calldests = rec->sbpf_version<3 ? fd_progcache_rec_calldests( rec, pc->data_base ) : NULL;
     ulong text_sz   = 8UL*(ulong)rec->text_cnt;
     ulong pairs_max = rec->sbpf_version<3 ? 1UL + ( calldests ? fd_sbpf_calldests_cnt( calldests ) : 0UL ) : 0UL;
-    uchar * buf = buf_reserve( &svc->buf, &svc->buf_sz, text_sz+8UL*pairs_max );
+    ulong ro_sz     = out_rodata ? (ulong)rec->rodata_sz : 0UL;
+    ulong ro_off    = fd_ulong_align_up( text_sz+8UL*pairs_max, 16UL );
+    uchar * buf = buf_reserve( &svc->buf, &svc->buf_sz, ro_off+ro_sz );
     if( FD_LIKELY( buf ) ) {
-      memcpy( buf, fd_progcache_rec_rodata( rec, pc->data_base )+rec->text_off, text_sz );
+      uchar const * rec_ro = fd_progcache_rec_rodata( rec, pc->data_base );
+      memcpy( buf, rec_ro+rec->text_off, text_sz );
       uint * pairs = (uint *)( buf+text_sz );
       ulong  cnt   = 0UL;
       if( pairs_max ) {
@@ -637,6 +738,11 @@ snapshot( fd_vm_jitcode_svc_t *       svc,
           }
         }
       }
+      if( out_rodata ) {
+        if( ro_sz ) memcpy( buf+ro_off, rec_ro, ro_sz );
+        *out_rodata    = buf+ro_off;
+        *out_rodata_sz = ro_sz;
+      }
       *prog = (fd_vm_jitcode_prog_t){
         .text           = buf,
         .text_sz        = text_sz,
@@ -652,6 +758,13 @@ snapshot( fd_vm_jitcode_svc_t *       svc,
   }
   fd_rwlock_unread( &rec->lock );
   return ok;
+}
+
+static int
+snapshot( fd_vm_jitcode_svc_t *        svc,
+          fd_vm_jitcode_need_t const * req,
+          fd_vm_jitcode_prog_t *       prog ) {
+  return snapshot_ex( svc, req, prog, NULL, NULL );
 }
 
 /* The key covers every input of the compiler, so equal keys mean
@@ -718,12 +831,21 @@ dir_insert( fd_vm_jitcode_t *            code,
       return NULL;
     }
     quiesce( ctl );
-    pages_mark( code, victim->page0, victim->page_cnt, 0 );
+    free_entry_pages( code, ctl, victim );
   }
 
   ulong idx = (ulong)( e-code->entry );
-  /* Evicted while it waited for a second compile */
+  /* Evicted while it waited for a second compile or left an orphaned half-filled spec_job */
   if( FD_UNLIKELY( need_cas( &ctl->heat[ idx ].need, FD_VM_JITCODE_NEED_WAITING, FD_VM_JITCODE_NEED_TAKEN ) ) ) __atomic_fetch_sub( &ctl->layout_cnt, 1U, __ATOMIC_RELAXED );
+  for( uint w=0U; w<FD_VM_JITSPEC_WAYS; w++ ) {
+    if( __atomic_load_n( &ctl->heat[ idx ].spec_state[ w ], __ATOMIC_ACQUIRE )==FD_VM_JITSPEC_WAY_WANT_S1 ) {
+      uint q = ctl->heat[ idx ].spec_qslot[ w ];
+      if( q<FD_VM_JITSPEC_QUEUE_CNT && ctl->spec_job[ q ].entry_idx==(uint)idx ) {
+        uint exp_f = FD_VM_JITSPEC_JOB_FILLING;
+        (void)__atomic_compare_exchange_n( &ctl->spec_job[ q ].state, &exp_f, FD_VM_JITSPEC_JOB_FREE, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+      }
+    }
+  }
   memset( &ctl->heat[ idx ], 0, sizeof(fd_vm_jitcode_heat_t) );
   ctl->heat[ idx ].ref           = 1U;
   ctl->heat[ idx ].settled       = (uint)settled;
@@ -737,8 +859,11 @@ dir_insert( fd_vm_jitcode_t *            code,
   e->code_sz      = sz;
   e->page0        = page0;
   e->page_cnt     = page_cnt;
+  e->spec_dir_off = 0UL;
+  e->spec_bytes   = 0UL;
   e->tier         = tier;
   e->live         = 1U;
+  __atomic_store_n( &e->spec_off, 0UL, __ATOMIC_RELEASE );
   __atomic_store_n( &e->code_off, off, __ATOMIC_RELEASE );
   code->stats.entry_cnt++;
   code->stats.code_bytes += sz;
@@ -1069,6 +1194,113 @@ serve_layout( fd_vm_jitcode_svc_t * svc,
   if( FD_LIKELY( handle ) ) svc->compiler->free( svc->compiler->ctx, handle );
 }
 
+/* Specializes a hot venue shape captured in ctl->spec_job[q] and publishes
+   its zero-copy FastPrefix + KindSynth bundle into e->spec_off. */
+static void
+serve_spec( fd_vm_jitcode_svc_t * svc,
+            ulong                 q ) {
+  fd_vm_jitcode_t *     code = svc->code;
+  fd_vm_jitcode_ctl_t * ctl  = svc->ctl;
+  fd_vm_jitspec_job_t * job  = &ctl->spec_job[ q ];
+
+  ulong idx = job->entry_idx;
+  uint  gen = job->entry_gen;
+  uint  way = job->way;
+  if( FD_UNLIKELY( !svc->compiler->specialize || idx>=FD_VM_JITCODE_ENTRY_MAX || way>=FD_VM_JITSPEC_WAYS ||
+                   __atomic_load_n( &code->entry[ idx ].gen, __ATOMIC_ACQUIRE )!=gen ) ) {
+    __atomic_store_n( &job->state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+    return;
+  }
+
+  fd_vm_jitcode_need_t req[ 1 ] = {{
+    .native      = job->native,
+    .rec_idx     = job->rec_idx,
+    .syscall_set = job->syscall_set,
+  }};
+  fd_vm_jitcode_prog_t prog[ 1 ];
+  uchar const *        rodata    = NULL;
+  ulong                rodata_sz = 0UL;
+  fd_vm_jitspec_t *    spec      = NULL;
+  if( FD_LIKELY( snapshot_ex( svc, req, prog, &rodata, &rodata_sz ) ) ) {
+    spec = svc->compiler->specialize( svc->compiler->ctx, prog, rodata, rodata_sz, policy_tier( code ), job );
+  }
+
+  fd_rwlock_write( &code->lock );
+  fd_vm_jitcode_entry_t * e = &code->entry[ idx ];
+  if( FD_LIKELY( e->live && e->gen==gen ) ) {
+    ctl->heat[ idx ].ref = 1U;
+    int dup = 0;
+    if( e->spec_dir_off ) {
+      fd_vm_jitspec_dir_t const * cur_dir = (fd_vm_jitspec_dir_t const *)( (uchar const *)code + e->spec_dir_off );
+      uint cur_cnt = fd_uint_min( cur_dir->cnt, FD_VM_JITSPEC_WAYS );
+      for( uint d=0U; d<cur_cnt; d++ ) {
+        if( cur_dir->shape_key[ d ]==job->shape_key ) { dup = 1; break; }
+      }
+    }
+    if( !dup && spec && spec->total_sz>=sizeof(fd_vm_jitspec_t) ) {
+      ulong sp_p0 = 0UL, sp_pc = 0UL;
+      ulong sp_off = code_place( code, ctl, (uchar const *)spec, spec->total_sz, &sp_p0, &sp_pc );
+      if( FD_LIKELY( sp_off && e->live && e->gen==gen ) ) {
+        fd_vm_jitspec_dir_t new_dir;
+        memset( &new_dir, 0, sizeof(new_dir) );
+        ulong old_dir_off = e->spec_dir_off;
+        ulong old_dir_p0  = 0UL;
+        ulong old_dir_pc  = 0UL;
+        if( old_dir_off ) {
+          fd_vm_jitspec_dir_t const * old_dir = (fd_vm_jitspec_dir_t const *)( (uchar const *)code + old_dir_off );
+          new_dir    = *old_dir;
+          old_dir_p0 = old_dir->dir_page0;
+          old_dir_pc = old_dir->dir_page_cnt;
+        }
+        int dup2 = 0;
+        uint cur_cnt2 = fd_uint_min( new_dir.cnt, FD_VM_JITSPEC_WAYS );
+        for( uint d=0U; d<cur_cnt2; d++ ) {
+          if( new_dir.shape_key[ d ]==job->shape_key ) { dup2 = 1; break; }
+        }
+        if( !dup2 && new_dir.cnt < FD_VM_JITSPEC_WAYS ) {
+          uint slot = new_dir.cnt++;
+          new_dir.shape_key[ slot ] = job->shape_key;
+          new_dir.spec_off [ slot ] = sp_off;
+          new_dir.page0    [ slot ] = sp_p0;
+          new_dir.page_cnt [ slot ] = sp_pc;
+          ulong dp0 = 0UL, dpc = 0UL;
+          ulong dir_off = code_place( code, ctl, (uchar const *)&new_dir, sizeof(new_dir), &dp0, &dpc );
+          if( FD_LIKELY( dir_off && e->live && e->gen==gen ) ) {
+            fd_vm_jitspec_dir_t * placed_dir = (fd_vm_jitspec_dir_t *)( (uchar *)code + dir_off );
+            placed_dir->dir_page0    = dp0;
+            placed_dir->dir_page_cnt = dpc;
+            e->spec_dir_off          = dir_off;
+            e->spec_bytes           += spec->total_sz;
+            code->stats.code_bytes  += spec->total_sz;
+            code->stats.spec_compiles++;
+            if( spec->has_fast_prefix ) code->stats.spec_fast_prefix++;
+            if( spec->has_kind        ) code->stats.spec_kinds++;
+            __atomic_store_n( &e->spec_off, dir_off, __ATOMIC_SEQ_CST );
+            if( old_dir_pc ) {
+              quiesce( ctl );
+              pages_mark( code, old_dir_p0, old_dir_pc, 0 );
+            }
+          } else {
+            if( dir_off ) pages_mark( code, dp0, dpc, 0 );
+            pages_mark( code, sp_p0, sp_pc, 0 );
+          }
+        } else {
+          pages_mark( code, sp_p0, sp_pc, 0 );
+        }
+      } else if( sp_off ) {
+        pages_mark( code, sp_p0, sp_pc, 0 );
+      }
+    } else if( !dup ) {
+      code->stats.spec_refused++;
+    }
+    __atomic_store_n( &ctl->heat[ idx ].spec_state[ way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+  }
+  fd_rwlock_unwrite( &code->lock );
+
+  if( spec && svc->compiler->free_spec ) svc->compiler->free_spec( svc->compiler->ctx, spec );
+  __atomic_store_n( &job->state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+}
+
 /* Units per unit of cost, scaled, that need's program has run up */
 static inline ulong
 need_score( fd_vm_jitcode_need_t const * need,
@@ -1110,6 +1342,21 @@ fd_vm_jitcode_svc_poll( fd_vm_jitcode_svc_t * svc ) {
       } else if( __atomic_load_n( &need->prewarm, __ATOMIC_RELAXED ) && (ulong)need->text_cnt<prewarm_sz ) {
         prewarm_sz = (ulong)need->text_cnt;
         prewarm_i  = i;
+      }
+    }
+    /* Hot-venue online specializations come right after urgent first-time
+       compiles so genuinely hot contracts specialize in < 2.5 ms without
+       waiting behind cold prewarms. */
+    if( best_i==ULONG_MAX && svc->compiler->specialize && __atomic_load_n( &ctl->spec_pending, __ATOMIC_ACQUIRE ) ) {
+      for( ulong q=0UL; q<FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+        uint exp_r = FD_VM_JITSPEC_JOB_READY;
+        if( __atomic_load_n( &ctl->spec_job[ q ].state, __ATOMIC_ACQUIRE )==FD_VM_JITSPEC_JOB_READY &&
+            __atomic_compare_exchange_n( &ctl->spec_job[ q ].state, &exp_r, FD_VM_JITSPEC_JOB_TAKEN, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+          __atomic_fetch_sub( &ctl->spec_pending, 1U, __ATOMIC_RELAXED );
+          serve_spec( svc, q );
+          return 1;
+        }
       }
     }
     /* Executors write to these lines at every call: left alone unless

@@ -83,6 +83,7 @@
 #include "../../../flamenco/runtime/fd_exec_conveyor.h"
 #include "../../../flamenco/runtime/fd_exec_fission.h"
 #include "../../../flamenco/vm/fd_vm_jitcode.h"
+#include "../../../flamenco/vm/fd_vm_trjitt.h"
 #else
 #define IS_UPSTREAM 1
 #endif
@@ -1967,10 +1968,12 @@ main( int     argc,
   if( base_mode ) {
     if( !early_set ) early = 0;
     if( !token_set ) token = 0;
+    fd_vm_trjitt_set_online_specialize( 0 );
   }
   if( verify_mode ) {
     if( !early_set ) early = 2;
     setenv( "EMBERDANCER_VERIFY", "1", 1 );
+    fd_vm_trjitt_set_verify_specialize( 1 );
   }
   static char auto_jit_lib[ PATH_MAX ];
   if( strcmp( vm_mode, "interp" ) && ( !jit_lib || !jit_lib[ 0 ] ) ) {
@@ -2023,6 +2026,7 @@ main( int     argc,
   config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, lim );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
+  if( base_mode   ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 0 ) );
   if( verify_mode ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.verify", 1 ) );
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
   if( !lt_trees ) FD_TEST( !fd_pod_remove( topo->props, "lthash_trees" ) );
@@ -2399,6 +2403,14 @@ main( int     argc,
                     jit[ FD_METRICS_GAUGE_JIT_PROGRAM_PENDING_OFF ], jit[ FD_METRICS_COUNTER_JIT_CALL_INTERPRETED_OFF ], (double)jit[ FD_METRICS_COUNTER_JIT_COMPUTE_UNIT_INTERPRETED_OFF ]/1e6,
                     jit[ FD_METRICS_COUNTER_JIT_CALL_SAMPLED_OFF ], (double)jit[ FD_METRICS_COUNTER_JIT_COMPUTE_UNIT_SAMPLED_OFF ]/1e6 ));
     FD_TEST( compiled || loaded );
+    ulong jc_id = fd_pod_query_ulong( topo->props, "jitcode", ULONG_MAX );
+    if( jc_id!=ULONG_MAX ) {
+      fd_vm_jitcode_t const * jc = fd_topo_obj_laddr( topo, jc_id );
+      if( jc && ( jc->stats.spec_compiles || jc->stats.spec_refused ) ) {
+        FD_LOG_NOTICE(( "jit online venue specialization: %lu published (%lu fast_prefix, %lu kinds), %lu refused",
+                        jc->stats.spec_compiles, jc->stats.spec_fast_prefix, jc->stats.spec_kinds, jc->stats.spec_refused ));
+      }
+    }
     native_check();
   }
 

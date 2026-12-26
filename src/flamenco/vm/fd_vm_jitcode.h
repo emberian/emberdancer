@@ -96,6 +96,192 @@
 #define FD_VM_JITCODE_RUN_BLOCK_MAX (2032UL)
 #define FD_VM_JITCODE_RUN_POOL_SZ   (1UL<<25)
 
+/* Online hot-venue specialization (Stage 1 SlotSpecFast + Stage 2 KindSynth). */
+#define FD_VM_JITSPEC_WAYS          (4U)
+#define FD_VM_JITSPEC_ACCT_MAX      (32U)
+#define FD_VM_JITSPEC_REGION_MAX    (68U)
+#define FD_VM_JITSPEC_QUEUE_CNT     (16UL)
+#define FD_VM_JITSPEC_SAMPLE_BYTES  (65536UL)
+#define FD_VM_JITSPEC_HEAT_CALLS    (64UL)
+#define FD_VM_JITSPEC_HEAT_CU       (2000000UL)
+#define FD_VM_JITSPEC_RAN_CALLS     (16U)
+#define FD_VM_JITSPEC_MIN_STEPS     (16U)
+
+#define FD_VM_JITSPEC_WAY_FREE      (0U)
+#define FD_VM_JITSPEC_WAY_WANT_S0   (1U)
+#define FD_VM_JITSPEC_WAY_BUSY_S0   (2U)
+#define FD_VM_JITSPEC_WAY_WANT_S1   (3U)
+#define FD_VM_JITSPEC_WAY_BUSY_S1   (4U)
+#define FD_VM_JITSPEC_WAY_QUEUED    (5U)
+#define FD_VM_JITSPEC_WAY_DONE      (6U)
+
+#define FD_VM_JITSPEC_JOB_FREE      (0U)
+#define FD_VM_JITSPEC_JOB_FILLING   (1U)
+#define FD_VM_JITSPEC_JOB_READY     (2U)
+#define FD_VM_JITSPEC_JOB_TAKEN     (3U)
+
+struct fd_vm_jitspec_acct {
+  uchar is_dup;
+  uchar dup_of;
+  uchar is_signer;
+  uchar is_writable;
+  uchar executable;
+  uchar data_writable;
+  uchar check_key;
+  uchar check_owner;
+  uchar check_data_disc;
+  uchar _pad[ 3 ];
+  uint  data_region_idx; /* UINT_MAX if dup or no separate data region */
+  ulong data_len;
+  ulong expected_data_disc;
+  uchar expected_owner[ 32 ];
+  uchar expected_key  [ 32 ];
+};
+typedef struct fd_vm_jitspec_acct fd_vm_jitspec_acct_t;
+
+struct fd_vm_jitspec_reg {
+  ulong vaddr_offset;
+  uint  region_sz;
+  uchar is_writable;
+  uchar _pad[ 3 ];
+};
+typedef struct fd_vm_jitspec_reg fd_vm_jitspec_reg_t;
+
+struct fd_vm_jitspec_rpatch {
+  uchar  reg;
+  uchar  byte;
+  ushort pad;
+  uint   src_tag; /* 0xFFFFFFFF = flat input, else input_mem_regions index */
+  ulong  src_off;
+};
+typedef struct fd_vm_jitspec_rpatch fd_vm_jitspec_rpatch_t;
+
+struct fd_vm_jitspec_mpatch {
+  uchar kind;     /* 1 = constRun, 2 = copyRun */
+  uchar pad[ 3 ];
+  uint  dst_tag;  /* 0xFFFFFFFD = stack, 0xFFFFFFFE = heap, 0xFFFFFFFF = input, else region index */
+  ulong dst_off;
+  uint  src_tag;  /* 0xFFFFFFFF = input, else region index */
+  uint  len;
+  ulong src_or_const_off;
+};
+typedef struct fd_vm_jitspec_mpatch fd_vm_jitspec_mpatch_t;
+
+/* Self-contained, position-independent venue specialization bundle placed in
+   jitcode (Shared mode) or RX pages (Private mode).  All payload offsets are
+   relative to the start of this struct. */
+struct __attribute__((aligned(64))) fd_vm_jitspec {
+  ulong                shape_key;
+  uint                 acct_cnt;
+  uint                 region_cnt;
+  uint                 instr_data_sz;
+  uint                 disc_len;
+  ulong                disc_val;
+  ulong                disc_mask;
+  ulong                reg_r2;
+  ulong                reg_r3;
+  ulong                reg_r4;
+  ulong                reg_r5;
+  ulong                reg_r10;
+  ulong                rodata_vaddr;
+  ulong                heap_max;
+  uint                 reg0_instr_off;
+  uchar                check_program_id;
+  uchar                _pad_p[ 3 ];
+  uchar                program_id[ 32 ];
+  fd_vm_jitspec_acct_t acct[ FD_VM_JITSPEC_ACCT_MAX ];
+  fd_vm_jitspec_reg_t  reg [ FD_VM_JITSPEC_REGION_MAX ];
+
+  /* Stage 2: Constructive verified zero-copy trace graph (KindSynth) */
+  uint                 has_kind;
+  uint                 kind_solid;
+  ulong                kind_code_off;
+  ulong                kind_code_sz;
+  ulong                kind_ret_off;
+  ulong                kind_units_off;
+  ulong                kind_jnl_vaddr;
+  ulong                kind_jnl_end_vaddr;
+  ulong                kind_fp;
+  ulong                kind_stack_reach;
+  ulong                kind_heap_reach;
+  ulong                kind_lines[ 64 ];
+  uint                 kind_n_facts;
+  uint                 kind_facts_bytes;
+  uint                 kind_facts_off;
+  uint                 _pad_k;
+
+  /* Stage 1: Sub-ms pool- & user-general sparse prefix (SlotSpecFast) */
+  uint                 has_fast_prefix;
+  uint                 skipped_steps;
+  uint                 resume_pc;
+  uint                 skipped_log_len;
+  ulong                cu_cost;
+  ulong                base_regs[ 11 ];
+  uint                 n_reg_patches;
+  uint                 reg_patches_off;
+  uint                 n_mem_patches;
+  uint                 mem_patches_off;
+  uint                 const_pool_len;
+  uint                 const_pool_off;
+  uint                 skipped_log_off;
+  uint                 _pad_f;
+  ulong                resume_code_off;
+  ulong                resume_code_sz;
+
+  ulong                total_sz;
+};
+typedef struct fd_vm_jitspec fd_vm_jitspec_t;
+
+struct __attribute__((aligned(64))) fd_vm_jitspec_dir {
+  uint  cnt;
+  uint  _pad;
+  ulong shape_key[ FD_VM_JITSPEC_WAYS ];
+  ulong spec_off [ FD_VM_JITSPEC_WAYS ]; /* offset from start of fd_vm_jitcode_t */
+  ulong page0    [ FD_VM_JITSPEC_WAYS ]; /* compiler-private page tracking */
+  ulong page_cnt [ FD_VM_JITSPEC_WAYS ];
+  ulong dir_page0;
+  ulong dir_page_cnt;
+};
+typedef struct fd_vm_jitspec_dir fd_vm_jitspec_dir_t;
+
+struct fd_vm_jitspec_sample {
+  uint                 acct_cnt;
+  uint                 region_cnt;
+  uint                 instr_data_sz;
+  uint                 quiet; /* 1 iff run completed OK (r0==0) with only quiet syscalls & no resize */
+  ulong                cu_entry;
+  ulong                heap_max;
+  ulong                rodata_vaddr;
+  ulong                regs[ 11 ];
+  uchar                has_clock;
+  uchar                has_program_id;
+  uchar                _pad[ 2 ];
+  uint                 reg0_instr_off;
+  uchar                clock     [ 40 ];
+  uchar                program_id[ 32 ];
+  fd_vm_jitspec_acct_t acct    [ FD_VM_JITSPEC_ACCT_MAX ];
+  fd_vm_jitspec_reg_t  reg     [ FD_VM_JITSPEC_REGION_MAX ];
+  uint                 reg_off [ FD_VM_JITSPEC_REGION_MAX ];
+  uint                 data_used;
+  uint                 _pad2;
+  uchar                data    [ FD_VM_JITSPEC_SAMPLE_BYTES ];
+};
+typedef struct fd_vm_jitspec_sample fd_vm_jitspec_sample_t;
+
+struct __attribute__((aligned(64))) fd_vm_jitspec_job {
+  uint                   state;
+  uint                   entry_idx;
+  uint                   entry_gen;
+  uint                   way;
+  uint                   native;
+  uint                   rec_idx;
+  uint                   syscall_set;
+  uint                   _pad;
+  ulong                  shape_key;
+  fd_vm_jitspec_sample_t sample[ 2 ];
+};
+typedef struct fd_vm_jitspec_job fd_vm_jitspec_job_t;
+
 /* What the compiler does with a program: compile it Quick and lay it
    out by the blocks that run, the same with Full, or compile it Quick
    once in the order of the program. */
@@ -111,8 +297,8 @@
 #define FD_VM_JITCODE_IDX_BITS         (13)
 #define FD_VM_JITCODE_GEN_MAX          ((1U<<(30-FD_VM_JITCODE_IDX_BITS))-1U)
 
-/* One compiled program.  gen, code_off and the identity fields are read
-   by executors without a lock. */
+/* One compiled program.  gen, code_off, spec_off and the identity fields
+   are read by executors without a lock. */
 struct __attribute__((aligned(64))) fd_vm_jitcode_entry {
   uint  gen;          /* bumped by eviction; an entry whose gen reaches GEN_MAX is never used again */
   uint  tier;
@@ -123,11 +309,14 @@ struct __attribute__((aligned(64))) fd_vm_jitcode_entry {
   uint  entry_pc;
   uint  sbpf_version;
   uint  syscall_set;
-  uint  live;         /* the fields below are compiler-private */
+  uint  live;         /* the fields below spec_off are compiler-private */
+  ulong spec_off;     /* offset of fd_vm_jitspec_dir_t in code region; 0 = none */
 
   uchar key[ 32 ];
   ulong page0;
   ulong page_cnt;
+  ulong spec_dir_off;
+  ulong spec_bytes;
 };
 typedef struct fd_vm_jitcode_entry fd_vm_jitcode_entry_t;
 
@@ -146,6 +335,10 @@ struct fd_vm_jitcode_stats {
   ulong evictions;
   ulong code_bytes;      /* machine code live in the region */
   ulong entry_cnt;
+  ulong spec_compiles;   /* hot-venue specializations published */
+  ulong spec_fast_prefix;/* specializations with Stage 1 SlotSpecFast active */
+  ulong spec_kinds;      /* specializations with Stage 2 KindSynth active */
+  ulong spec_refused;    /* hot-venue shapes with nothing worthwhile to specialize */
 };
 typedef struct fd_vm_jitcode_stats fd_vm_jitcode_stats_t;
 
@@ -223,6 +416,14 @@ struct __attribute__((aligned(64))) fd_vm_jitcode_heat {
   uint                 settled; /* no second compile will come */
   uint                 sample;  /* interpret one call in so many, 0: none */
   uint                 sampled; /* calls counted for sample */
+  ulong                total_cu;
+  ulong                total_calls;
+  uint                 spec_armed;
+  uint                 _pad_h;
+  ulong                spec_key  [ FD_VM_JITSPEC_WAYS ];
+  uint                 spec_state[ FD_VM_JITSPEC_WAYS ];
+  uint                 spec_qslot[ FD_VM_JITSPEC_WAYS ];
+  uint                 spec_tries[ FD_VM_JITSPEC_WAYS ];
 };
 typedef struct fd_vm_jitcode_heat fd_vm_jitcode_heat_t;
 
@@ -237,10 +438,12 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   uint                   learn;     /* compilers lay code out: note blocks */
   uint                   sample;    /* interpret one call in so many for a second compile, 0: note no blocks at
                                        all.  Set it after fd_vm_jitcode_ctl_new and before compilers join. */
+  uint                   spec_disabled; /* 1: disable online hot-venue specialization (--baseline) */
   uint                   req_id  __attribute__((aligned(128)));
   uint                   want_cnt;  /* places taken */
   uint                   want_high; /* places at or above were never taken */
   uint                   layout_cnt; /* programs that wait for a second compile */
+  uint                   spec_pending; /* hot-venue jobs ready for compiler specialization */
   ulong                  need_seq;  /* bumped when a compiler may find more to do than before */
   ulong                  drop_cnt;
   ulong                  interp_calls;  /* without native code */
@@ -250,6 +453,7 @@ struct __attribute__((aligned(4096))) fd_vm_jitcode_ctl {
   fd_vm_jitcode_reader_t reader[ FD_VM_JITCODE_READER_MAX ];
   fd_vm_jitcode_want_t   want[ FD_VM_JITCODE_WANT_MAX ];
   fd_vm_jitcode_heat_t   heat[ FD_VM_JITCODE_ENTRY_MAX ];
+  fd_vm_jitspec_job_t    spec_job[ FD_VM_JITSPEC_QUEUE_CNT ] __attribute__((aligned(128)));
   ulong                  run_pos __attribute__((aligned(128))); /* end of what was ever handed out of the pool */
   uchar                  run_pool[ FD_VM_JITCODE_RUN_POOL_SZ ] __attribute__((aligned(128)));
 };
@@ -260,6 +464,8 @@ typedef struct fd_vm_jitcode_ctl fd_vm_jitcode_ctl_t;
 struct fd_vm_jitcode_ran_slot {
   uint  idx1; /* directory index + 1, 0 = empty */
   uint  gen;
+  uint  calls;
+  uint  _pad;
   ulong cu;
 };
 typedef struct fd_vm_jitcode_ran_slot fd_vm_jitcode_ran_slot_t;
@@ -319,6 +525,18 @@ fd_vm_jitcode_lookup( fd_vm_jitcode_exec_t * exec,
                       ulong                  rec_idx,
                       uint                   syscall_set,
                       ulong *                out_idx );
+
+/* fd_vm_jitcode_lookup_spec returns the published hot-venue specialization
+   directory for entry idx (inside an active enter/leave bracket), or NULL. */
+fd_vm_jitspec_dir_t const *
+fd_vm_jitcode_lookup_spec( fd_vm_jitcode_exec_t * exec,
+                           ulong                  idx );
+
+/* fd_vm_jitcode_spec_notify wakes compiler tiles when an executor finishes
+   capturing both hot-venue samples into ctl->spec_job[q]. */
+void
+fd_vm_jitcode_spec_notify( fd_vm_jitcode_exec_t * exec,
+                           uint                   q );
 
 /* fd_vm_jitcode_prewarm enqueues rec for low-priority compilation when
    a jit tile has no hotter interpreted or layout work pending. */
@@ -428,6 +646,8 @@ typedef struct fd_vm_jitcode_prog fd_vm_jitcode_prog_t;
 struct fd_vm_jitcode_compiler {
   void * (* compile)( void * ctx, fd_vm_jitcode_prog_t const * prog, uint tier, uchar const ** code, ulong * code_sz );
   void   (* free   )( void * ctx, void * handle );
+  fd_vm_jitspec_t * (* specialize)( void * ctx, fd_vm_jitcode_prog_t const * prog, uchar const * rodata, ulong rodata_sz, uint tier, fd_vm_jitspec_job_t const * job );
+  void              (* free_spec )( void * ctx, fd_vm_jitspec_t * spec );
   /* Block profiles.  All NULL: the compiler has none and no calls are
      sampled.  As trjitt_profile_* in trjitt_host.h. */
   void * (* profile_new    )( void );

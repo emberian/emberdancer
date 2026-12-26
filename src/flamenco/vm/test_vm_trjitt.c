@@ -6,6 +6,8 @@
 #include "../runtime/fd_emberdancer_cfg.h"
 #include "test_vm_util.h"
 #include "../progcache/fd_progcache_rec.h"
+#include "../progcache/fd_progcache_user.h"
+#include "../log_collector/fd_log_collector.h"
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_runtime.h"
 #include "../runtime/fd_executor_err.h"
@@ -18,7 +20,9 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 /* CPU time of the calling thread: unlike wall time, it does not grow
    when a busy machine takes the CPU away. */
@@ -1479,6 +1483,191 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_payer: %lu programs that do not see the balance, %lu that touch it, %lu whose syscalls do", unseen, fault, syscall ));
 }
 
+/* 6b. Progressive LAZY_READ prefix opening on read-only account.data
+       (outer DeFi router loading token_account.mint [0..32) and/or
+       token_account.owner [32..64) before CPI into SPL Token):
+       verifies that loading [0..8) and [32..40) of a 165 B token account
+       under fd_exec_payer_tls + LAZY_READ leaves lazy_opened==0,
+       lazy_open_len==40, read_hi==40, and fd_exec_payer_data_room(acc, 64)
+       unpoisoned, while a subsequent load at [64..72) traps and cancels
+       the room; and verifies full 8x LDXDW [0..64) mint+owner sweep
+       preserves [64..72) until the 9th step promotes to opaque. */
+static void
+test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
+  if( fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_INTERP || !fd_vm_trjitt_lib_handle() ) return;
+
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  static fd_instr_info_t instr[ 1 ];
+  memset( instr, 0, sizeof(instr) );
+  instr->acct_cnt  = 1;
+  instr_ctx->instr = instr;
+
+  uchar hdr  [  96 ] __attribute__((aligned(16)));
+  uchar prior[ 165 ] __attribute__((aligned(16)));
+  uchar data [ 165 ] __attribute__((aligned(16)));
+  memset( hdr, 0, sizeof(hdr) );
+  for( ulong i=0UL; i<sizeof(prior); i++ ) prior[ i ] = (uchar)( 0x20U + (i & 0x7FU) );
+  ulong const tok_amount = 1000000UL;
+  FD_STORE( ulong, prior + 64UL, tok_amount );
+  memcpy( data, prior, sizeof(prior) );
+
+  uchar touched = 0U;
+  fd_acc_t acc;
+  memset( &acc, 0, sizeof(acc) );
+  acc.lamports       = 2039280UL;
+  acc.prior_lamports = 2039280UL;
+  acc.data           = data;
+  acc.prior_data     = prior;
+  acc.data_len       = sizeof(data);
+  acc.prior_data_len = sizeof(prior);
+
+  fd_vm_acc_region_meta_t meta[ 1 ] = {{
+    .region_idx        = 0U,
+    .original_data_len = sizeof(data),
+    .acc               = &acc,
+    .touched           = &touched,
+    .vm_addr           = FD_VM_MEM_MAP_INPUT_REGION_START,
+    .vm_lamports_addr  = FD_VM_MEM_MAP_INPUT_REGION_START + 72UL,
+    .vm_data_addr      = FD_VM_MEM_MAP_INPUT_REGION_START + 96UL,
+  }};
+  fd_vm_input_region_t regions[ 2 ] = {
+    { .vaddr_offset =  0UL, .haddr = (ulong)hdr,  .region_sz =  96U, .address_space_reserved =  96UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX },
+    { .vaddr_offset = 96UL, .haddr = (ulong)data, .region_sz = 165U, .address_space_reserved = 165UL, .is_writable = 0U, .acc_region_meta_idx = 0UL       },
+  };
+
+  ulong const prog_prefix[ 7 ] = {
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     3, 1,  0, 0 ), /* [0..8)  -> trap 1: open 8  */
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     4, 1, 32, 0 ), /* [32..40)-> trap 2: open 40 */
+    fd_vm_instr( FD_SBPF_OP_LDXDW,     5, 1, 16, 0 ), /* [16..24)-> inside 40: 0 traps */
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG, 0, 3,  0, 0 ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0, 4,  0, 0 ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0, 5,  0, 0 ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0 ),
+  };
+  ulong const want_prefix = FD_LOAD( ulong, data +  0UL ) +
+                            FD_LOAD( ulong, data + 32UL ) +
+                            FD_LOAD( ulong, data + 16UL );
+
+  ulong const prog_amount[ 2 ] = {
+    fd_vm_instr( FD_SBPF_OP_LDXDW, 0, 1, 64, 0 ), /* [64..72) */
+    fd_vm_instr( FD_SBPF_OP_EXIT,  0, 0,  0, 0 ),
+  };
+
+  ulong prog_mint_owner[ 18 ];
+  ulong mo_n = 0UL;
+  ulong want_mo = 0UL;
+  prog_mint_owner[ mo_n++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+  for( ulong off=0UL; off<64UL; off+=8UL ) {
+    prog_mint_owner[ mo_n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     3, 1, (short)off, 0 );
+    prog_mint_owner[ mo_n++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0, 3, 0,          0 );
+    want_mo += FD_LOAD( ulong, data + off );
+  }
+  prog_mint_owner[ mo_n++ ] = fd_vm_instr( FD_SBPF_OP_EXIT, 0, 0, 0, 0 );
+
+  fd_progcache_rec_t rec_prefix, rec_amount, rec_mo;
+  make_rec( &rec_prefix, 0xCAFE1001UL, 0x101UL, 10UL );
+  make_rec( &rec_amount, 0xCAFE1002UL, 0x102UL, 10UL );
+  make_rec( &rec_mo,     0xCAFE1003UL, 0x103UL, 10UL );
+
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( sha && vm );
+
+  /* Warm-compile all 3 programs so every watched run below executes natively */
+  ulong const init_regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START + 96UL };
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_prefix, sizeof(prog_prefix), prog_prefix, 7UL, 0UL, sizeof(prog_prefix),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_prefix )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_prefix );
+
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_amount, sizeof(prog_amount), prog_amount, 2UL, 0UL, sizeof(prog_amount),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_amount )==FD_VM_SUCCESS && vm->reg[ 0 ]==tok_amount );
+
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_mint_owner, mo_n*8UL, prog_mint_owner, mo_n, 0UL, mo_n*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_mo )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_mo );
+  fd_vm_trjitt_wait_idle( 5000UL );
+
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+
+  /* Subtest 1: loads [0..8) and [32..40) (plus already-open [16..24)) leave
+     lazy_opened==0, lazy_open_len==40, read_hi==40, and [64..72) unpoisoned;
+     subsequent load at [64..72) traps and cancels the room. */
+  fd_exec_payer_t p[ 1 ];
+  fd_acc_t * accs[ 1 ] = { &acc };
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 1UL, accs );
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_prefix, sizeof(prog_prefix), prog_prefix, 7UL, 0UL, sizeof(prog_prefix),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  fd_exec_payer_vm_enter( p, vm );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_prefix )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_prefix );
+  fd_exec_payer_vm_leave( p );
+
+  FD_TEST( p->track[ 0 ].data_read_touched==1U );
+  FD_TEST( p->track[ 0 ].lazy_opened==0U );
+  FD_TEST( p->track[ 0 ].lazy_steps==2U );
+  FD_TEST( p->track[ 0 ].lazy_open_len==40U );
+  FD_TEST( p->track[ 0 ].read_lo==0UL && p->track[ 0 ].read_hi==40UL );
+  FD_TEST( fd_exec_payer_data_is_lazy( p, &acc )==1 );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, &acc, 165U )==40U );
+
+  fd_exec_payer_data_room_t * room = fd_exec_payer_data_room( &acc, 64UL );
+  FD_TEST( room!=NULL && !room->seen && room->off==64U && room->start==tok_amount );
+  fd_exec_payer_data_ask( &acc, 64UL, 250000UL );
+  FD_TEST( !room->seen && room->least==250000UL && room->most==ULONG_MAX );
+
+  /* Now load [64..72): must trap LAZY_READ and cancel the room */
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_amount, sizeof(prog_amount), prog_amount, 2UL, 0UL, sizeof(prog_amount),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  fd_exec_payer_vm_enter( p, vm );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_amount )==FD_VM_SUCCESS && vm->reg[ 0 ]==tok_amount );
+  fd_exec_payer_vm_leave( p );
+
+  FD_TEST( p->track[ 0 ].lazy_open_len==72U && p->track[ 0 ].read_hi==72UL );
+  FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
+  fd_exec_payer_end();
+
+  /* Subtest 2: full forward 8x LDXDW over mint [0..32) + owner [32..64) leaves
+     amount [64..72) unpoisoned; 9th step at [64..72) promotes to opaque & cancels room. */
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 1UL, accs );
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_mint_owner, mo_n*8UL, prog_mint_owner, mo_n, 0UL, mo_n*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  fd_exec_payer_vm_enter( p, vm );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_mo )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_mo );
+  fd_exec_payer_vm_leave( p );
+
+  FD_TEST( p->track[ 0 ].lazy_opened==0U );
+  FD_TEST( p->track[ 0 ].lazy_steps==FD_EXEC_PAYER_LAZY_STEP_MAX );
+  FD_TEST( p->track[ 0 ].lazy_open_len==64U && p->track[ 0 ].read_hi==64UL );
+  room = fd_exec_payer_data_room( &acc, 64UL );
+  FD_TEST( room!=NULL && !room->seen );
+
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                       (uchar const *)prog_amount, sizeof(prog_amount), prog_amount, 2UL, 0UL, sizeof(prog_amount),
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+  fd_exec_payer_vm_enter( p, vm );
+  FD_TEST( fd_vm_exec_cached( vm, &rec_amount )==FD_VM_SUCCESS && vm->reg[ 0 ]==tok_amount );
+  fd_exec_payer_vm_leave( p );
+
+  FD_TEST( p->track[ 0 ].lazy_opened==1U && p->track[ 0 ].read_chunks==~0UL && p->track[ 0 ].read_hi==ULONG_MAX );
+  FD_TEST( room->seen==1U && room->least==tok_amount && room->most==tok_amount );
+  fd_exec_payer_end();
+
+  fd_vm_trjitt_get_stats( &st1 );
+  FD_TEST( st1.native_calls - st0.native_calls >= 4UL );
+
+  instr_ctx->instr = saved_instr;
+  FD_LOG_NOTICE(( "PASS: test_lazy_read_progressive_prefix (165B token mint+owner prefix preserves [64..72) room; load [64..72) traps & cancels)" ));
+}
+
 /* 10. Mega-ELF (>= 100,000 sBPF slots) per-tile CabiLazy auto-tiering:
        builds a 120,000-slot sBPF v3 program (~960 KiB .text) where < 2% of
        basic blocks execute, runs 8 concurrent worker threads (simulating 8
@@ -1705,6 +1894,668 @@ test_mega_elf_lazy_autotier_multithread( void ) {
   free( text922 );
 }
 
+/* 11. Two-stage online hot-venue specialization (Stage 1 SlotSpecFast +
+       Stage 2 KindSynth zero-copy stack-journaled trace graph -> Stage 1
+       monotonic handover, pre-guard misses, OOC boundaries, WaveState CoW,
+       LAZY_READ, hidden payer balance hole, and non-quiet sol_log_ replay). */
+
+#define VENUE_DISC_POOL  (0x504f4f4c56454e55UL)
+#define VENUE_DISC_INSTR (0x535741505f563121UL)
+#define VENUE_USER_DSZ   (16UL)
+#define VENUE_POOL_DSZ   (32UL)
+#define VENUE_IX_DSZ     (24UL)
+
+struct venue_fixture {
+  uchar                   ser_buf[ 512 ] __attribute__((aligned(16)));
+  uchar                   user_shared[ VENUE_USER_DSZ ] __attribute__((aligned(16)));
+  uchar                   user_own   [ VENUE_USER_DSZ ] __attribute__((aligned(16)));
+  uchar                   pool_shared[ VENUE_POOL_DSZ ] __attribute__((aligned(16)));
+  uchar                   pool_own   [ VENUE_POOL_DSZ ] __attribute__((aligned(16)));
+  uchar                   ix_data    [ VENUE_IX_DSZ   ] __attribute__((aligned(16)));
+  uchar                   touched    [ 2 ];
+  fd_acc_t                acc        [ 2 ];
+  fd_acc_t                prog_acc;
+  fd_vm_acc_region_meta_t metas      [ 2 ];
+  fd_vm_input_region_t    regions    [ 5 ];
+  fd_instr_info_t         instr;
+  ulong                   instr_data_vaddr;
+};
+typedef struct venue_fixture venue_fixture_t;
+
+static void
+venue_fixture_setup( venue_fixture_t *     f,
+                     fd_exec_instr_ctx_t * instr_ctx,
+                     ulong                 user_seed,
+                     ulong                 user_lamports,
+                     ulong                 pool_disc,
+                     ulong                 res_a,
+                     ulong                 res_b,
+                     ulong                 ix_disc,
+                     ulong                 amount,
+                     ulong                 mode_flag,
+                     int                   pool_cow_unown,
+                     uchar                 wrong_owner_byte,
+                     ulong                 pool_data_len_override ) {
+  memset( f, 0, sizeof(*f) );
+
+  fd_pubkey_t user_key = {0};
+  fd_pubkey_t pool_key = {0};
+  fd_pubkey_t prog_key = {0};
+  FD_STORE( ulong, user_key.uc,       0x1111000000000000UL + user_seed );
+  FD_STORE( ulong, user_key.uc + 8UL, 0x2222000000000000UL ^ (user_seed * 131UL) );
+  FD_STORE( ulong, pool_key.uc,       0xCAFEBABE12345678UL );
+  FD_STORE( ulong, prog_key.uc,       0x9988776655443322UL );
+  fd_pubkey_t owner_key = prog_key;
+  owner_key.uc[ 0 ] ^= wrong_owner_byte;
+
+  ulong const pool_dlen = pool_data_len_override ? pool_data_len_override : VENUE_POOL_DSZ;
+
+  FD_STORE( ulong, f->user_shared +  0UL, user_seed );
+  FD_STORE( ulong, f->user_shared +  8UL, 0xABCDEFUL );
+  memcpy( f->user_own, f->user_shared, VENUE_USER_DSZ );
+
+  FD_STORE( ulong, f->pool_shared +  0UL, pool_disc );
+  FD_STORE( ulong, f->pool_shared +  8UL, res_a );
+  FD_STORE( ulong, f->pool_shared + 16UL, res_b );
+  FD_STORE( ulong, f->pool_shared + 24UL, 0UL );
+  memcpy( f->pool_own, f->pool_shared, VENUE_POOL_DSZ );
+
+  FD_STORE( ulong, f->ix_data +  0UL, ix_disc   );
+  FD_STORE( ulong, f->ix_data +  8UL, amount    );
+  FD_STORE( ulong, f->ix_data + 16UL, mode_flag );
+
+  fd_txn_out_t * txn_out = instr_ctx->txn_out;
+  txn_out->accounts.cnt         = 3UL;
+  txn_out->accounts.keys[ 0 ]   = user_key;
+  txn_out->accounts.keys[ 1 ]   = pool_key;
+  txn_out->accounts.keys[ 2 ]   = prog_key;
+  txn_out->accounts.account[ 0 ] = &f->acc[ 0 ];
+  txn_out->accounts.account[ 1 ] = &f->acc[ 1 ];
+  txn_out->accounts.account[ 2 ] = &f->prog_acc;
+
+  f->touched[ 0 ] = 1U;
+  f->touched[ 1 ] = pool_cow_unown ? 0U : 1U;
+
+  f->acc[ 0 ].lamports       = user_lamports;
+  f->acc[ 0 ].data           = f->user_own;
+  f->acc[ 0 ].prior_data     = f->user_shared;
+  f->acc[ 0 ]._own           = f->user_own;
+  f->acc[ 0 ].data_len       = f->acc[ 0 ].prior_data_len = VENUE_USER_DSZ;
+  memcpy( f->acc[ 0 ].pubkey, user_key.uc, 32UL );
+
+  f->acc[ 1 ].lamports       = 5000000UL;
+  f->acc[ 1 ].data           = pool_cow_unown ? f->pool_shared : f->pool_own;
+  f->acc[ 1 ].prior_data     = f->pool_shared;
+  f->acc[ 1 ]._own           = f->pool_own;
+  f->acc[ 1 ]._lazy          = (uchar)(pool_cow_unown ? FD_ACCDB_LAZY_UNOWN : FD_ACCDB_LAZY_NONE);
+  f->acc[ 1 ].data_len       = f->acc[ 1 ].prior_data_len = pool_dlen;
+  memcpy( f->acc[ 1 ].pubkey, pool_key.uc,  32UL );
+  memcpy( f->acc[ 1 ].owner,  owner_key.uc, 32UL );
+
+  f->prog_acc.executable = 1;
+  memcpy( f->prog_acc.pubkey, prog_key.uc, 32UL );
+
+  f->instr.program_id = 2U;
+  f->instr.acct_cnt   = 2U;
+  f->instr.data_sz    = (ushort)VENUE_IX_DSZ;
+  memcpy( f->instr.data, f->ix_data, VENUE_IX_DSZ );
+  f->instr.accounts[ 0 ] = (fd_instruction_account_t){ .index_in_transaction = 0U, .index_in_caller = 0U, .index_in_callee = 0U, .is_writable = 1U, .is_signer = 1U };
+  f->instr.accounts[ 1 ] = (fd_instruction_account_t){ .index_in_transaction = 1U, .index_in_caller = 1U, .index_in_callee = 1U, .is_writable = 1U, .is_signer = 0U };
+
+  /* Serialize ABI v1 5-region layout matching fd_bpf_loader_input_serialize_for_abiv1 */
+  uchar * p      = f->ser_buf;
+  uchar * start  = p;
+  ulong   offset = 0UL;
+
+  FD_STORE( ulong, p, 2UL );
+  p += 8UL;
+
+  /* Account 0 header (88B) */
+  ulong va0 = FD_VM_MEM_MAP_INPUT_REGION_START + offset + (ulong)(p - start);
+  p[ 0 ] = 0xFFU; p[ 1 ] = 1U; p[ 2 ] = 1U; p[ 3 ] = 0U;
+  FD_STORE( uint,  p +  4UL, 0U );
+  memcpy( p +  8UL, user_key.uc, 32UL );
+  memset( p + 40UL, 0,           32UL );
+  FD_STORE( ulong, p + 72UL, user_lamports  );
+  FD_STORE( ulong, p + 80UL, VENUE_USER_DSZ );
+  p += 88UL;
+
+  ulong hdr0_sz = (ulong)(p - start);
+  f->metas[ 0 ] = (fd_vm_acc_region_meta_t){
+    .region_idx = 0U, .original_data_len = VENUE_USER_DSZ, .acc = &f->acc[ 0 ], .touched = &f->touched[ 0 ],
+    .vm_addr = va0, .vm_key_addr = va0 + 8UL, .vm_lamports_addr = va0 + 72UL, .vm_owner_addr = va0 + 40UL, .vm_data_addr = va0 + 88UL,
+  };
+  f->regions[ 0 ] = (fd_vm_input_region_t){ .vaddr_offset = offset, .haddr = (ulong)start, .region_sz = (uint)hdr0_sz, .address_space_reserved = hdr0_sz, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+  f->regions[ 1 ] = (fd_vm_input_region_t){ .vaddr_offset = offset + hdr0_sz, .haddr = (ulong)f->acc[ 0 ].data, .region_sz = (uint)VENUE_USER_DSZ, .address_space_reserved = VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE, .is_writable = 0U, .acc_region_meta_idx = 0UL };
+  offset += hdr0_sz + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE;
+
+  memset( p, 0, 8UL );
+  start = p + 8UL;
+  p    += 8UL;
+  FD_STORE( ulong, p, ULONG_MAX );
+  p += 8UL;
+
+  /* Account 1 header (88B) */
+  ulong va1 = FD_VM_MEM_MAP_INPUT_REGION_START + offset + (ulong)(p - start);
+  p[ 0 ] = 0xFFU; p[ 1 ] = 0U; p[ 2 ] = 1U; p[ 3 ] = 0U;
+  FD_STORE( uint,  p +  4UL, 0U );
+  memcpy( p +  8UL, pool_key.uc,  32UL );
+  memcpy( p + 40UL, owner_key.uc, 32UL );
+  FD_STORE( ulong, p + 72UL, 5000000UL );
+  FD_STORE( ulong, p + 80UL, pool_dlen );
+  p += 88UL;
+
+  ulong hdr1_sz = (ulong)(p - start);
+  f->metas[ 1 ] = (fd_vm_acc_region_meta_t){
+    .region_idx = 2U, .original_data_len = pool_dlen, .acc = &f->acc[ 1 ], .touched = &f->touched[ 1 ],
+    .vm_addr = va1, .vm_key_addr = va1 + 8UL, .vm_lamports_addr = va1 + 72UL, .vm_owner_addr = va1 + 40UL, .vm_data_addr = va1 + 88UL,
+  };
+  f->regions[ 2 ] = (fd_vm_input_region_t){ .vaddr_offset = offset, .haddr = (ulong)start, .region_sz = (uint)hdr1_sz, .address_space_reserved = hdr1_sz, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+  f->regions[ 3 ] = (fd_vm_input_region_t){ .vaddr_offset = offset + hdr1_sz, .haddr = (ulong)f->acc[ 1 ].data, .region_sz = (uint)pool_dlen, .address_space_reserved = pool_dlen + MAX_PERMITTED_DATA_INCREASE, .is_writable = (uchar)(wrong_owner_byte == 0U), .acc_region_meta_idx = 1UL };
+  offset += hdr1_sz + pool_dlen + MAX_PERMITTED_DATA_INCREASE;
+
+  ulong pad1 = fd_ulong_align_up( pool_dlen, 8UL ) - pool_dlen;
+  memset( p, 0, 8UL );
+  start = p + (8UL - pad1);
+  p    += 8UL;
+  FD_STORE( ulong, p, ULONG_MAX );
+  p += 8UL;
+
+  FD_STORE( ulong, p, VENUE_IX_DSZ );
+  p += 8UL;
+  f->instr_data_vaddr = FD_VM_MEM_MAP_INPUT_REGION_START + offset + (ulong)(p - start);
+  memcpy( p, f->ix_data, VENUE_IX_DSZ );
+  p += VENUE_IX_DSZ;
+  memcpy( p, prog_key.uc, 32UL );
+  p += 32UL;
+
+  ulong tail_sz = (ulong)(p - start);
+  f->regions[ 4 ] = (fd_vm_input_region_t){ .vaddr_offset = offset, .haddr = (ulong)start, .region_sz = (uint)tail_sz, .address_space_reserved = tail_sz, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+}
+
+static void
+test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
+  if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || !fd_vm_trjitt_lib_handle() ) return;
+
+  __typeof__(instr_ctx->instr) saved_instr = instr_ctx->instr;
+  fd_vm_trjitt_set_online_specialize( 1 );
+  fd_vm_trjitt_set_verify_specialize( 1 );
+
+  /* Venue 1 (quiet leaf AMM):
+     - Prefix (22 instructions, constant across all valid calls):
+       checks acct_cnt == 2, user dup_marker/is_signer, pool owner[0..8),
+       pool discriminator == VENUE_DISC_POOL, instr discriminator == VENUE_DISC_INSTR,
+       stores pool_data_vaddr at [r10 - 8] and amount ([r2 + 8]) at [r10 - 16].
+     - Core:
+       loads res_a = [pool + 8], res_b = [pool + 16], amount = [r10 - 16], mode = [r2 + 16];
+       writes [pool + 8] = res_a + amount;
+       if mode == 0 (hot path): writes [pool + 16] = res_b - (amount >> 1), r0 = 0, exit;
+       else (cold branch unseen during S0/S1!): writes [pool + 16] = res_b + amount,
+       [pool + 24] = 0x7777UL, r0 = 0, exit. */
+  ulong const pool_hdr_off  = 96UL + VENUE_USER_DSZ + MAX_PERMITTED_DATA_INCREASE + 8UL;
+  ulong const pool_data_off = pool_hdr_off + 88UL;
+
+  ulong venue_prog[ 64 ];
+  ulong n = 0UL;
+# define VI( op, d, s, o, i ) venue_prog[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+  /* Prefix: check acct_cnt == 2 */
+  VI( FD_SBPF_OP_LDXDW,     3, 1, 0,   0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   101 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 40,  2 ); /* -> pc 43 (EXIT) */
+  /* Check user dup_marker == 0xFF and is_signer == 1 */
+  VI( FD_SBPF_OP_LDXB,      3, 1, 8,   0 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 38,  0xFF );
+  VI( FD_SBPF_OP_LDXB,      3, 1, 9,   0 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 36,  1 );
+  /* Compute r6 = r1 + pool_hdr_off, r7 = r1 + pool_data_off */
+  VI( FD_SBPF_OP_MOV64_REG, 6, 1, 0,   0 );
+  VI( FD_SBPF_OP_ADD64_IMM, 6, 0, 0,   (uint)pool_hdr_off );
+  VI( FD_SBPF_OP_MOV64_REG, 7, 1, 0,   0 );
+  VI( FD_SBPF_OP_ADD64_IMM, 7, 0, 0,   (uint)pool_data_off );
+  /* Check pool owner[0..8) == program_id[0..8) ([r2 + 24]) */
+  VI( FD_SBPF_OP_LDXDW,     3, 6, 40,  0 );
+  VI( FD_SBPF_OP_LDXDW,     4, 2, 24,  0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   102 );
+  VI( FD_SBPF_OP_JNE_REG,   3, 4, 28,  0 );
+  /* Check pool data[0..8) discriminator == [r7 + 0] vs expected low32 */
+  VI( FD_SBPF_OP_LDXW,      3, 7, 0,   0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   103 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 25,  (uint)VENUE_DISC_POOL );
+  /* Check instr_data[0..4) discriminator == [r2 + 0] */
+  VI( FD_SBPF_OP_LDXW,      3, 2, 0,   0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   104 );
+  VI( FD_SBPF_OP_JNE_IMM,   3, 0, 22,  (uint)VENUE_DISC_INSTR );
+  /* Spill pool_data ptr and dynamic amount onto stack frame */
+  VI( FD_SBPF_OP_STXDW,    10, 7, -8,  0 );
+  VI( FD_SBPF_OP_LDXDW,     8, 2, 8,   0 );
+  VI( FD_SBPF_OP_STXDW,    10, 8, -16, 0 );
+  /* Dynamic core: update pool reserve_a += amount */
+  VI( FD_SBPF_OP_LDXDW,     7, 10, -8, 0 );
+  VI( FD_SBPF_OP_LDXDW,     8, 10,-16, 0 );
+  VI( FD_SBPF_OP_LDXDW,     4, 7,  8,  0 );
+  VI( FD_SBPF_OP_ADD64_REG, 4, 8,  0,  0 );
+  VI( FD_SBPF_OP_STXDW,     7, 4,  8,  0 );
+  /* Branch on mode_flag ([r2 + 16]) */
+  VI( FD_SBPF_OP_LDXDW,     5, 2, 16,  0 );
+  VI( FD_SBPF_OP_JNE_IMM,   5, 0,  6,  0 ); /* -> cold_branch */
+  /* Hot branch (mode == 0): reserve_b -= (amount >> 1) */
+  VI( FD_SBPF_OP_LDXDW,     4, 7, 16,  0 );
+  VI( FD_SBPF_OP_RSH64_IMM, 8, 0,  0,  1 );
+  VI( FD_SBPF_OP_SUB64_REG, 4, 8,  0,  0 );
+  VI( FD_SBPF_OP_STXDW,     7, 4, 16,  0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0,  0,  0 );
+  VI( FD_SBPF_OP_EXIT,      0, 0,  0,  0 );
+  /* Cold branch (pc 37): reserve_b += amount; [pool + 24] = 0x7777 */
+  VI( FD_SBPF_OP_LDXDW,     4, 7, 16,  0 );
+  VI( FD_SBPF_OP_ADD64_REG, 4, 8,  0,  0 );
+  VI( FD_SBPF_OP_STXDW,     7, 4, 16,  0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 3, 0,  0,  0x7777U );
+  VI( FD_SBPF_OP_STXDW,     7, 3, 24,  0 );
+  VI( FD_SBPF_OP_MOV64_IMM, 0, 0,  0,  0 );
+  VI( FD_SBPF_OP_EXIT,      0, 0,  0,  0 );
+# undef VI
+
+  fd_progcache_rec_t vrec;
+  make_rec( &vrec, 0xA11CE01UL, 0xBEEF01UL, 777UL );
+
+  fd_sha256_t _sha[ 1 ]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  fd_vm_t     _ref[ 1 ]; fd_vm_t     * ref = fd_vm_join    ( fd_vm_new    ( _ref ) );
+  FD_TEST( sha && vm && ref );
+
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+
+  /* Phase A: 70 warm calls across varying user pubkeys, user lamports, amounts,
+     and mutating pool reserves so the venue crosses the 64-call heat threshold,
+     captures S0 & S1 across distinct users/reserves, and publishes its bundle! */
+  for( ulong c = 0UL; c < 70UL; c++ ) {
+    venue_fixture_t fx, fx_ref;
+    venue_fixture_setup( &fx,     instr_ctx, 100UL + c, 10000UL + c * 9UL, VENUE_DISC_POOL, 100000UL + c * 50UL, 200000UL - c * 10UL, VENUE_DISC_INSTR, 40UL + c * 2UL, 0UL, 0, 0U, 0UL );
+    venue_fixture_setup( &fx_ref, instr_ctx, 100UL + c, 10000UL + c * 9UL, VENUE_DISC_POOL, 100000UL + c * 50UL, 200000UL - c * 10UL, VENUE_DISC_INSTR, 40UL + c * 2UL, 0UL, 0, 0U, 0UL );
+
+    ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+    instr_ctx->instr = &fx.instr;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+    int e1 = fd_vm_exec_cached( vm, &vrec );
+
+    ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+    instr_ctx->instr = &fx_ref.instr;
+    FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+    int e2 = fd_vm_exec_notrace_interp( ref );
+
+    FD_TEST( e1 == FD_VM_SUCCESS && e1 == e2 );
+    FD_TEST( vm->reg[ 0 ] == 0UL && vm->reg[ 0 ] == ref->reg[ 0 ] && vm->cu == ref->cu );
+    FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+    if( c == 1UL || c == 65UL || c == 69UL ) fd_vm_trjitt_wait_idle( 5000UL );
+  }
+  fd_vm_trjitt_wait_idle( 5000UL );
+  fd_vm_trjitt_get_stats( &st1 );
+  FD_TEST( st1.spec_compiles > st0.spec_compiles );
+
+  /* Phase B: 16 hot-path swaps with unseen user wallets & reserves -> Stage 2 KindSynth hits! */
+  fd_vm_trjitt_get_stats( &st0 );
+  for( ulong c = 0UL; c < 16UL; c++ ) {
+    venue_fixture_t fx, fx_ref;
+    venue_fixture_setup( &fx,     instr_ctx, 9000UL + c * 37UL, 888888UL + c, VENUE_DISC_POOL, 500000UL + c * 777UL, 900000UL - c * 111UL, VENUE_DISC_INSTR, 128UL + c * 4UL, 0UL, 0, 0U, 0UL );
+    venue_fixture_setup( &fx_ref, instr_ctx, 9000UL + c * 37UL, 888888UL + c, VENUE_DISC_POOL, 500000UL + c * 777UL, 900000UL - c * 111UL, VENUE_DISC_INSTR, 128UL + c * 4UL, 0UL, 0, 0U, 0UL );
+
+    ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+    instr_ctx->instr = &fx.instr;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &vrec ) == FD_VM_SUCCESS );
+
+    ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+    instr_ctx->instr = &fx_ref.instr;
+    FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+    FD_TEST( fd_vm_exec_notrace_interp( ref ) == FD_VM_SUCCESS );
+    FD_TEST( vm->reg[ 0 ] == ref->reg[ 0 ] && vm->cu == ref->cu );
+    FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+  }
+  fd_vm_trjitt_get_stats( &st1 );
+  FD_TEST( st1.spec_kind_hits - st0.spec_kind_hits == 16UL );
+  FD_TEST( st1.spec_verified  - st0.spec_verified  == 16UL );
+
+  /* Phase C: Planted cold-branch miss (mode_flag == 7):
+     KindSynth journals store to pool[+8], hits cold branch mode != 0,
+     undoes pool[+8] via kind_undo, cleans stack lines, and hands over
+     monotonically to Stage 1 SlotSpecFast at resume_pc! */
+  {
+    fd_vm_trjitt_stats_t b0, b1;
+    fd_vm_trjitt_get_stats( &b0 );
+    venue_fixture_t fx, fx_ref;
+    venue_fixture_setup( &fx,     instr_ctx, 424242UL, 333333UL, VENUE_DISC_POOL, 7000UL, 9000UL, VENUE_DISC_INSTR, 500UL, 7UL /* cold branch! */, 0, 0U, 0UL );
+    venue_fixture_setup( &fx_ref, instr_ctx, 424242UL, 333333UL, VENUE_DISC_POOL, 7000UL, 9000UL, VENUE_DISC_INSTR, 500UL, 7UL,                  0, 0U, 0UL );
+
+    ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+    instr_ctx->instr = &fx.instr;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &vrec ) == FD_VM_SUCCESS );
+
+    ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+    instr_ctx->instr = &fx_ref.instr;
+    FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                         (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                         0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+    FD_TEST( fd_vm_exec_notrace_interp( ref ) == FD_VM_SUCCESS );
+
+    /* If kind_undo failed to roll back [pool + 8], [pool + 8] would be 7000 + 500 + 500 = 8000 instead of 7500! */
+    FD_TEST( FD_LOAD( ulong, fx.pool_own +  8UL ) == 7500UL );
+    FD_TEST( FD_LOAD( ulong, fx.pool_own + 16UL ) == 9500UL );
+    FD_TEST( FD_LOAD( ulong, fx.pool_own + 24UL ) == 0x7777UL );
+    FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+    FD_TEST( vm->cu == ref->cu && vm->reg[ 0 ] == ref->reg[ 0 ] );
+
+    fd_vm_trjitt_get_stats( &b1 );
+    FD_TEST( b1.spec_kind_handovers - b0.spec_kind_handovers == 1UL );
+    FD_TEST( b1.spec_fast_hits      - b0.spec_fast_hits      == 1UL );
+  }
+
+  /* Phase D: Planted pre-guard misses (wrong ix disc, wrong pool disc, wrong owner, wrong data_len)
+     and exact OOC budget sweep from 0..45 CU! */
+  {
+    fd_vm_trjitt_stats_t m0, m1;
+    fd_vm_trjitt_get_stats( &m0 );
+    for( uint bad = 0U; bad < 4U; bad++ ) {
+      venue_fixture_t fx, fx_ref;
+      ulong p_disc = (bad == 1U) ? (VENUE_DISC_POOL ^ 1UL)  : VENUE_DISC_POOL;
+      ulong i_disc = (bad == 0U) ? (VENUE_DISC_INSTR ^ 1UL) : VENUE_DISC_INSTR;
+      uchar w_own  = (bad == 2U) ? 0x55U : 0U;
+      ulong p_dlen = (bad == 3U) ? 24UL  : 0UL;
+      venue_fixture_setup( &fx,     instr_ctx, 555UL + bad, 10000UL, p_disc, 1000UL, 2000UL, i_disc, 10UL, 0UL, 0, w_own, p_dlen );
+      venue_fixture_setup( &fx_ref, instr_ctx, 555UL + bad, 10000UL, p_disc, 1000UL, 2000UL, i_disc, 10UL, 0UL, 0, w_own, p_dlen );
+
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      int e1 = fd_vm_exec_cached( vm, &vrec );
+
+      ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+      instr_ctx->instr = &fx_ref.instr;
+      FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+      int e2 = fd_vm_exec_notrace_interp( ref );
+      FD_TEST( e1 == e2 && vm->reg[ 0 ] == ref->reg[ 0 ] && vm->cu == ref->cu );
+    }
+    fd_vm_trjitt_get_stats( &m1 );
+    FD_TEST( m1.spec_guard_misses > m0.spec_guard_misses );
+
+    for( ulong budget = 0UL; budget <= 45UL; budget++ ) {
+      for( ulong mode = 0UL; mode <= 7UL; mode += 7UL ) {
+        venue_fixture_t fx, fx_ref;
+        venue_fixture_setup( &fx,     instr_ctx, 777UL, 10000UL, VENUE_DISC_POOL, 1000UL, 2000UL, VENUE_DISC_INSTR, 10UL, mode, 0, 0U, 0UL );
+        venue_fixture_setup( &fx_ref, instr_ctx, 777UL, 10000UL, VENUE_DISC_POOL, 1000UL, 2000UL, VENUE_DISC_INSTR, 10UL, mode, 0, 0U, 0UL );
+
+        ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+        instr_ctx->instr = &fx.instr;
+        FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, budget,
+                             (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                             0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+        int e1 = fd_vm_exec_cached( vm, &vrec );
+
+        ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+        instr_ctx->instr = &fx_ref.instr;
+        FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, budget,
+                             (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                             0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+        int e2 = fd_vm_exec_notrace_interp( ref );
+        FD_TEST( e1 == e2 );
+        if( e1 == FD_VM_SUCCESS ) {
+          FD_TEST( vm->reg[ 0 ] == ref->reg[ 0 ] && vm->cu == ref->cu );
+          FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+        } else {
+          FD_TEST( vm->cu == 0UL && ref->cu == 0UL );
+        }
+      }
+    }
+  }
+
+  /* Phase E: WaveState CoW (FD_ACCDB_LAZY_UNOWN pool account) + fd_exec_payer_tls
+     LAZY_READ & watched fee-payer balance hole parity! */
+  {
+    for( uint pass = 0U; pass < 3U; pass++ ) {
+      ulong const mode = (pass == 1U) ? 7UL : 0UL;
+      venue_fixture_t fx, fx_ref;
+      venue_fixture_setup( &fx,     instr_ctx, 888UL + pass, 999999UL, VENUE_DISC_POOL, 3000UL, 4000UL, VENUE_DISC_INSTR, 200UL, mode, 1 /* pool_cow_unown! */, 0U, 0UL );
+      venue_fixture_setup( &fx_ref, instr_ctx, 888UL + pass, 999999UL, VENUE_DISC_POOL, 3000UL, 4000UL, VENUE_DISC_INSTR, 200UL, mode, 0,                       0U, 0UL );
+      uchar pristine_pool[ VENUE_POOL_DSZ ];
+      memcpy( pristine_pool, fx.pool_shared, VENUE_POOL_DSZ );
+
+      fd_exec_payer_t payer[ 1 ];
+      if( pass >= 1U ) {
+        fd_exec_payer_begin( payer, 0 );
+        if( pass == 2U ) fd_exec_payer_watch( &fx.acc[ 0 ] );
+      }
+
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      if( pass >= 1U ) fd_exec_payer_vm_enter( payer, vm );
+      int e1 = fd_vm_exec_cached( vm, &vrec );
+      if( pass >= 1U ) {
+        fd_exec_payer_vm_leave( payer );
+        fd_exec_payer_end();
+      }
+
+      ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+      instr_ctx->instr = &fx_ref.instr;
+      FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+      int e2 = fd_vm_exec_notrace_interp( ref );
+
+      FD_TEST( e1 == FD_VM_SUCCESS && e1 == e2 );
+      /* Pristine shared pool snapshot was NOT mutated in place; CoW moved acc[1].data to pool_own! */
+      FD_TEST( memcmp( fx.pool_shared, pristine_pool, VENUE_POOL_DSZ ) == 0 );
+      FD_TEST( fx.touched[ 1 ] == 1U && fx.acc[ 1 ].data == fx.pool_own );
+      FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+      FD_TEST( vm->cu == ref->cu && vm->reg[ 0 ] == ref->reg[ 0 ] );
+      if( pass == 2U ) FD_TEST( !payer->fault && !payer->seen );
+    }
+  }
+
+  /* Phase F: Non-quiet logging venue (sol_log_ in constant prefix):
+     Stage 2 KindSynth is automatically declined while Stage 1 SlotSpecFast
+     skips the prefix + sol_log_ syscall, replays skipped_log into
+     fd_log_collector_t, debits cu_cost, and resumes natively at resume_pc! */
+  {
+    fd_log_collector_t log_vm[ 1 ], log_ref[ 1 ];
+    fd_log_collector_t * saved_log = instr_ctx->runtime->log.log_collector;
+
+    ulong log_prog[ 48 ];
+    ulong ln = 0UL;
+#   define LI( op, d, s, o, i ) log_prog[ ln++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+    /* Prefix checks + constant ASCII "OK_SWAP!" on stack -> sol_log_(r10-16, 8) */
+    LI( FD_SBPF_OP_LDXDW,     3, 1, 0,   0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   201 );
+    LI( FD_SBPF_OP_JNE_IMM,   3, 0, 23,  2 ); /* -> pc 26 (EXIT) */
+    LI( FD_SBPF_OP_MOV64_REG, 7, 1, 0,   0 );
+    LI( FD_SBPF_OP_ADD64_IMM, 7, 0, 0,   (uint)pool_data_off );
+    LI( FD_SBPF_OP_LDXW,      3, 7, 0,   0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   202 );
+    LI( FD_SBPF_OP_JNE_IMM,   3, 0, 18,  (uint)VENUE_DISC_POOL );
+    LI( FD_SBPF_OP_LDXW,      3, 2, 0,   0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   203 );
+    LI( FD_SBPF_OP_JNE_IMM,   3, 0, 15,  (uint)VENUE_DISC_INSTR );
+    LI( FD_SBPF_OP_MOV64_REG, 6, 2, 0,   0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 3, 0, 0,   0x535f4b4fU ); /* "OK_S" */
+    LI( FD_SBPF_OP_STXW,     10, 3,-16,  0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 3, 0, 0,   0x21504157U ); /* "WAP!" */
+    LI( FD_SBPF_OP_STXW,     10, 3,-12,  0 );
+    LI( FD_SBPF_OP_MOV64_REG, 1,10, 0,   0 );
+    LI( FD_SBPF_OP_ADD64_IMM, 1, 0, 0,  -16 );
+    LI( FD_SBPF_OP_MOV64_IMM, 2, 0, 0,   8 );
+    LI( FD_SBPF_OP_CALL_IMM,  0, 0, 0,   0x207559bdU ); /* sol_log_ */
+    /* Dynamic core: pool[+8] += amount ([r6 + 8]) */
+    LI( FD_SBPF_OP_LDXDW,     8, 6, 8,   0 );
+    LI( FD_SBPF_OP_LDXDW,     4, 7, 8,   0 );
+    LI( FD_SBPF_OP_ADD64_REG, 4, 8, 0,   0 );
+    LI( FD_SBPF_OP_STXDW,     7, 4, 8,   0 );
+    LI( FD_SBPF_OP_MOV64_IMM, 0, 0, 0,   0 );
+    LI( FD_SBPF_OP_EXIT,      0, 0, 0,   0 );
+    LI( FD_SBPF_OP_EXIT,      0, 0, 0,   0 );
+#   undef LI
+
+    fd_progcache_rec_t lrec;
+    make_rec( &lrec, 0xA11CE02UL, 0xBEEF02UL, 778UL );
+    fd_vm_trjitt_stats_t l0, l1;
+    fd_vm_trjitt_get_stats( &l0 );
+
+    for( ulong c = 0UL; c < 76UL; c++ ) {
+      venue_fixture_t fx, fx_ref;
+      venue_fixture_setup( &fx,     instr_ctx, 5000UL + c, 20000UL + c, VENUE_DISC_POOL, 1000UL + c * 10UL, 2000UL, VENUE_DISC_INSTR, 15UL + c, 0UL, 0, 0U, 0UL );
+      venue_fixture_setup( &fx_ref, instr_ctx, 5000UL + c, 20000UL + c, VENUE_DISC_POOL, 1000UL + c * 10UL, 2000UL, VENUE_DISC_INSTR, 15UL + c, 0UL, 0, 0U, 0UL );
+
+      fd_log_collector_init( log_vm,  1 );
+      fd_log_collector_init( log_ref, 1 );
+
+      instr_ctx->runtime->log.log_collector = log_vm;
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)log_prog, ln * 8UL, log_prog, ln, 0UL, ln * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      FD_TEST( fd_vm_exec_cached( vm, &lrec ) == FD_VM_SUCCESS );
+
+      instr_ctx->runtime->log.log_collector = log_ref;
+      ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+      instr_ctx->instr = &fx_ref.instr;
+      FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)log_prog, ln * 8UL, log_prog, ln, 0UL, ln * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+      FD_TEST( fd_vm_exec_notrace_interp( ref ) == FD_VM_SUCCESS );
+
+      FD_TEST( vm->cu == ref->cu && vm->reg[ 0 ] == ref->reg[ 0 ] );
+      FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+      FD_TEST( log_vm->buf_sz == log_ref->buf_sz && log_vm->log_sz == log_ref->log_sz );
+      FD_TEST( memcmp( log_vm->buf, log_ref->buf, log_vm->buf_sz ) == 0 );
+      if( c == 1UL || c == 66UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    }
+    instr_ctx->runtime->log.log_collector = saved_log;
+    fd_vm_trjitt_get_stats( &l1 );
+    FD_TEST( l1.spec_compiles  > l0.spec_compiles );
+    FD_TEST( l1.spec_fast_hits > l0.spec_fast_hits );
+    FD_TEST( l1.spec_kind_hits == l0.spec_kind_hits );
+  }
+
+  /* Phase G: Shared fd_vm_jitcode_t + fd_vm_jitcode_svc_poll path (simulating
+     multi-tile fd_jit_tile -> sandboxed execrp tile execution via separate
+     W^X RW compiler and RX executor mappings of jitcode)! */
+  {
+    ulong const code_sz = 16UL << 20;
+    ulong const jc_fp   = fd_ulong_align_up( fd_vm_jitcode_footprint( code_sz ), fd_vm_jitcode_align() );
+    ulong const ctl_fp  = fd_vm_jitcode_ctl_footprint();
+    int jc_fd = memfd_create( "jitspec_test", MFD_CLOEXEC );
+    FD_TEST( jc_fd >= 0 && !ftruncate( jc_fd, (off_t)jc_fp ) );
+    void * jc_rw = mmap( NULL, jc_fp, PROT_READ | PROT_WRITE, MAP_SHARED, jc_fd, 0 );
+    void * jc_rx = mmap( NULL, jc_fp, PROT_READ | PROT_EXEC,  MAP_SHARED, jc_fd, 0 );
+    FD_TEST( jc_rw != MAP_FAILED && jc_rx != MAP_FAILED && jc_rw != jc_rx );
+    void * ctl_mem = aligned_alloc( fd_vm_jitcode_ctl_align(), fd_ulong_align_up( ctl_fp, fd_vm_jitcode_ctl_align() ) );
+    FD_TEST( ctl_mem );
+    fd_vm_jitcode_t *       jc     = fd_vm_jitcode_new( jc_rw, code_sz, FD_VM_JITCODE_POLICY_TIERED );
+    fd_vm_jitcode_t const * jc_exe = (fd_vm_jitcode_t const *)jc_rx;
+    fd_vm_jitcode_ctl_t *   ctl    = fd_vm_jitcode_ctl_new( ctl_mem );
+    FD_TEST( jc && ctl );
+
+    uchar *            ro_base   = calloc( 1UL, 8192UL );
+    fd_progcache_rec_t recs[ 4 ];
+    memset( recs, 0, sizeof(recs) );
+    for( ulong i = 0UL; i < 4UL; i++ ) atomic_store_explicit( &recs[ i ].lock.value, FD_RWLOCK_WRITE_LOCK, memory_order_relaxed );
+
+    fd_progcache_t pcache[ 1 ];
+    memset( pcache, 0, sizeof(pcache) );
+    pcache->join[ 0 ] = (fd_progcache_join_t){
+      .rec       = { .ele = recs, .max = 4UL },
+      .data_base = ro_base,
+    };
+
+    fd_progcache_t * saved_pcache = instr_ctx->runtime->progcache;
+    instr_ctx->runtime->progcache = pcache;
+
+    fd_progcache_rec_t * srec = &recs[ 0 ];
+    srec->data_gaddr    = 4096UL;
+    srec->rodata_sz     = (uint)(n * 8UL);
+    srec->text_cnt      = (uint)n;
+    srec->text_off      = 0U;
+    srec->text_sz       = (uint)(n * 8UL);
+    srec->entry_pc      = 0U;
+    srec->calldests_off = UINT_MAX;
+    srec->sbpf_version  = FD_SBPF_V3;
+    srec->exists        = 1U;
+    memcpy( ro_base + srec->data_gaddr, venue_prog, n * 8UL );
+    atomic_store_explicit( &srec->lock.value, (ushort)1, memory_order_release );
+
+    char lib_buf[ PATH_MAX ];
+    char const * lib_path = fd_trjitt_default_lib_path( lib_buf, sizeof(lib_buf) );
+    FD_TEST( lib_path && *lib_path );
+    fd_vm_jitcode_compiler_t comp[ 1 ];
+    FD_TEST( fd_vm_trjitt_compiler( comp, lib_path ) && fd_vm_trjitt_compiler_warm( comp ) );
+    fd_vm_jitcode_svc_t svc[ 1 ];
+    FD_TEST( fd_vm_jitcode_svc_init( svc, jc, ctl, pcache->join, comp, NULL ) );
+    FD_TEST( !fd_vm_trjitt_attach( jc_exe, ctl ) );
+
+    fd_vm_trjitt_stats_t s0, s1;
+    fd_vm_trjitt_get_stats( &s0 );
+    for( ulong c = 0UL; c < 120UL; c++ ) {
+      venue_fixture_t fx, fx_ref;
+      ulong mode = (c == 118UL) ? 7UL : 0UL;
+      venue_fixture_setup( &fx,     instr_ctx, 3000UL + c, 50000UL + c, VENUE_DISC_POOL, 10000UL + c * 20UL, 30000UL - c * 5UL, VENUE_DISC_INSTR, 50UL + c, mode, 0, 0U, 0UL );
+      venue_fixture_setup( &fx_ref, instr_ctx, 3000UL + c, 50000UL + c, VENUE_DISC_POOL, 10000UL + c * 20UL, 30000UL - c * 5UL, VENUE_DISC_INSTR, 50UL + c, mode, 0, 0U, 0UL );
+
+      ulong regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx.instr_data_vaddr };
+      instr_ctx->instr = &fx.instr;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx.regions, 5U, fx.metas, 0, 0, regs ) );
+      FD_TEST( fd_vm_trjitt_exec_progcache( vm, srec ) == FD_VM_SUCCESS );
+      fd_vm_trjitt_flush();
+      while( fd_vm_jitcode_svc_poll( svc ) ) {}
+
+      ulong regs_ref[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START, fx_ref.instr_data_vaddr };
+      instr_ctx->instr = &fx_ref.instr;
+      FD_TEST( fd_vm_init( ref, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)venue_prog, n * 8UL, venue_prog, n, 0UL, n * 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, fx_ref.regions, 5U, fx_ref.metas, 0, 0, regs_ref ) );
+      FD_TEST( fd_vm_exec_notrace_interp( ref ) == FD_VM_SUCCESS );
+      FD_TEST( vm->cu == ref->cu && vm->reg[ 0 ] == ref->reg[ 0 ] );
+      FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
+    }
+    fd_vm_trjitt_get_stats( &s1 );
+    FD_TEST( jc->stats.spec_compiles >= 1UL && jc->stats.spec_fast_prefix >= 1UL && jc->stats.spec_kinds >= 1UL );
+    FD_TEST( s1.spec_kind_hits      > s0.spec_kind_hits );
+    FD_TEST( s1.spec_kind_handovers > s0.spec_kind_handovers );
+    FD_TEST( s1.spec_fast_hits      > s0.spec_fast_hits );
+
+    /* Detach shared mode and restore private tiered mode */
+    fd_vm_jitcode_svc_fini( svc );
+    instr_ctx->runtime->progcache = saved_pcache;
+    (void)fd_vm_trjitt_attach( NULL, NULL );
+    FD_TEST( !fd_vm_trjitt_init_from_env() );
+    free( ro_base );
+    free( ctl_mem );
+    FD_TEST( !munmap( jc_rx, jc_fp ) && !munmap( jc_rw, jc_fp ) && !close( jc_fd ) );
+  }
+
+  fd_vm_trjitt_set_verify_specialize( 0 );
+  instr_ctx->instr = saved_instr;
+  FD_LOG_NOTICE(( "PASS: test_online_venue_specialize (Stage 1 SlotSpecFast + Stage 2 KindSynth + handover + WaveState CoW/LAZY_READ + shared jitcode)" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1741,7 +2592,9 @@ main( int     argc,
   test_memory_syscalls( instr_ctx );
   test_tracked_chunks( instr_ctx );
   test_payer( instr_ctx );
+  test_lazy_read_progressive_prefix( instr_ctx );
   test_mega_elf_lazy_autotier_multithread();
+  test_online_venue_specialize( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );
   test_hardening_hash_churn_and_clock_eviction( instr_ctx );
 

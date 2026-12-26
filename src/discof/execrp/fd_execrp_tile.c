@@ -838,11 +838,15 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->ed25519_cache_seed, sizeof(ulong) ) );
 
   fd_jit_attach( topo );
+  if( !fd_pod_query_int( topo->props, "emberdancer.online_specialize", 1 ) ) {
+    fd_vm_trjitt_set_online_specialize( 0 );
+  }
   fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );
   if( FD_UNLIKELY( fd_pod_query_int( topo->props, "emberdancer.verify", 0 ) || fd_ed_env_verify( NULL ) ) ) {
     fd_exec_conveyor_set_verify_token_fastpath( 1 );
     fd_vm_pda_cache_set_verify( 1 );
     fd_vm_trjitt_set_verify_region_mem( 1 );
+    fd_vm_trjitt_set_verify_specialize( 1 );
   }
 
   ctx->early = NULL;

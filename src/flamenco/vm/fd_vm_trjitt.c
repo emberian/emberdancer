@@ -7,6 +7,7 @@
 #include "syscall/fd_vm_syscall.h"
 #include "../progcache/fd_progcache_user.h"
 #include "../runtime/fd_exec_workload.h"
+#include "../runtime/fd_system_ids.h"
 #include "../runtime/tests/fd_dump_pb.h"
 #include "../../ballet/murmur3/fd_murmur3.h"
 #include "../../ballet/sbpf/fd_sbpf_instr.h"
@@ -77,6 +78,31 @@
 #define FD_SYSCALL_HASH_INVOKE_C         (0xa22b9c85U)
 #define FD_SYSCALL_HASH_INVOKE_RUST      (0xd7449092U)
 #define FD_SYSCALL_HASH_MULTI3           (0xdb0f6d13U)
+#define FD_SYSCALL_HASH_ABORT            (0xb6fc1a11U)
+#define FD_SYSCALL_HASH_PANIC            (0x686093bbU)
+#define FD_SYSCALL_HASH_LOG              (0x207559bdU)
+#define FD_SYSCALL_HASH_LOG_64           (0x5c2a3178U)
+#define FD_SYSCALL_HASH_LOG_CU           (0x52ba5096U)
+#define FD_SYSCALL_HASH_LOG_PUBKEY       (0x7ef088caU)
+#define FD_SYSCALL_HASH_LOG_DATA         (0x7317b434U)
+#define FD_SYSCALL_HASH_GET_CLOCK        (0xd56b5fe9U)
+#define FD_SYSCALL_HASH_GET_RENT         (0xbf7188f6U)
+#define FD_SYSCALL_HASH_GET_SYSVAR       (0x13c1b505U)
+#define FD_SYSCALL_HASH_SHA256           (0x11f49d86U)
+#define FD_SYSCALL_HASH_SET_RETURN_DATA  (0xa226d3ebU)
+#define FD_SYSCALL_HASH_GET_RETURN_DATA  (0x5d2245e4U)
+#define FD_SYSCALL_HASH_GET_STACK_HEIGHT (0x85532d94U)
+#define FD_SYSCALL_HASH_CREATE_PDA       (0x9377323cU)
+#define FD_SYSCALL_HASH_TRY_FIND_PDA     (0x48504a38U)
+
+#define FD_TRJITT_LAZY_READ_LDX          (1U)
+#define FD_TRJITT_LAZY_READ_ANSWER_MEM   (2U)
+
+#define TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS (1U << 0)
+#define TRJITT_SLOT_SPEC_STD_SYSCALLS     (1U << 1)
+#define TRJITT_SLOT_SPEC_CALLS_LAND       (1U << 2)
+#define TRJITT_SLOT_SPEC_SKIP_SYSCALLS    (1U << 4)
+#define TRJITT_SLOT_MAX_LOG               (2048U)
 
 typedef struct TrjittExtRegion {
   uint64_t vm_addr;
@@ -161,6 +187,131 @@ typedef int      (*fn_trjitt_enable_inline_mem_t)( TrjittNativeCtx * ctx );
 typedef void     (*fn_lean_init_thread_t)( void );
 typedef void     (*fn_lean_fini_thread_t)( void );
 typedef uint64_t (*fn_lean_abi_ver_t)( void );
+
+typedef struct TrjittSlotProg   TrjittSlotProg;
+typedef struct TrjittFastPrefix TrjittFastPrefix;
+typedef struct TrjittKind       TrjittKind;
+
+typedef struct TrjittSlotSysvar {
+  uint8_t         id[ 32 ];
+  uint8_t const * data;
+  uint64_t        data_len;
+} TrjittSlotSysvar;
+
+typedef struct TrjittSlotSpecConfig {
+  uint32_t                struct_size;
+  uint32_t                flags;
+  uint32_t                max_prefix_steps;
+  uint32_t                max_forks;
+  TrjittSlotSysvar const * sysvars;
+  uint32_t                n_sysvars;
+  uint32_t                reserved;
+  uint8_t const *         cpi_write_mask;
+} TrjittSlotSpecConfig;
+
+typedef struct TrjittFastPrefixInfo {
+  uint32_t ok;
+  uint32_t skipped_steps;
+  uint32_t resume_pc;
+  uint32_t total_slots;
+  uint64_t cu_cost;
+  uint32_t n_skipped_syscalls;
+  uint32_t n_reg_patches;
+  uint32_t n_mem_patches;
+  uint32_t patch_bytes;
+  uint32_t skipped_log_len;
+  uint8_t  skipped_log[ TRJITT_SLOT_MAX_LOG ];
+} TrjittFastPrefixInfo;
+
+typedef struct TrjittFastRegPatch {
+  uint8_t  reg;
+  uint8_t  byte;
+  uint16_t pad;
+  uint32_t src_tag;
+  uint64_t src_off;
+} TrjittFastRegPatch;
+
+typedef struct TrjittFastMemPatch {
+  uint8_t  kind;
+  uint8_t  pad[ 3 ];
+  uint32_t dst_tag;
+  uint64_t dst_off;
+  uint32_t src_tag;
+  uint32_t len;
+  uint64_t src_or_const_off;
+} TrjittFastMemPatch;
+
+typedef struct TrjittKindExport {
+  uint8_t const * code_ptr;
+  uint64_t        code_len;
+  uint64_t        ret_off;
+  uint64_t        units_off;
+  uint64_t        jnl_vaddr;
+  uint64_t        jnl_end_vaddr;
+  uint64_t        fp;
+  uint64_t        stack_reach;
+  uint64_t        heap_reach;
+  uint64_t        lines[ 64 ];
+  uint8_t const * facts_ptr;
+  uint64_t        facts_bytes;
+  uint64_t        n_facts;
+  int             copy;
+  int             solid;
+} TrjittKindExport;
+
+FD_STATIC_ASSERT( sizeof(TrjittFastRegPatch)==sizeof(fd_vm_jitspec_rpatch_t), jitspec_rpatch_abi );
+FD_STATIC_ASSERT( sizeof(TrjittFastMemPatch)==sizeof(fd_vm_jitspec_mpatch_t), jitspec_mpatch_abi );
+
+typedef int64_t         (*fn_trjitt_slot_prog_prepare_reg_t)( uint8_t const *          code,
+                                                              uint64_t                 code_len,
+                                                              uint64_t                 entry_pc,
+                                                              uint32_t                 sbpf_ver,
+                                                              TrjittHostConfig const * cfg,
+                                                              uint32_t const *         syscall_keys,
+                                                              uint64_t                 syscall_keys_cnt,
+                                                              uint32_t const *         func_keys_and_pcs,
+                                                              uint64_t                 func_pairs_cnt,
+                                                              TrjittSlotProg **        out );
+typedef void            (*fn_trjitt_slot_prog_free_t)( TrjittSlotProg * prog );
+typedef int64_t         (*fn_trjitt_slot_prog_fast_prefix_t)( TrjittSlotProg const *       prog,
+                                                              TrjittNativeCtx const *      template_ctx,
+                                                              uint8_t const *              unknown_input_mask,
+                                                              uint8_t const * const *      unknown_ext_masks,
+                                                              TrjittSlotSpecConfig const * spec,
+                                                              TrjittFastPrefixInfo *       info,
+                                                              TrjittFastPrefix **          out );
+typedef uint8_t const * (*fn_trjitt_fast_prefix_compile_resume_t)( TrjittSlotProg const * sprog,
+                                                                   TrjittFastPrefix *     fp,
+                                                                   uint8_t                quick,
+                                                                   uint64_t *             out_code_len );
+typedef int             (*fn_trjitt_fast_prefix_export_patches_t)( TrjittFastPrefix const *    fp,
+                                                                   uint64_t                    out_base_regs[ 11 ],
+                                                                   TrjittFastRegPatch const ** out_reg_patches,
+                                                                   uint32_t *                  out_n_reg_patches,
+                                                                   TrjittFastMemPatch const ** out_mem_patches,
+                                                                   uint32_t *                  out_n_mem_patches,
+                                                                   uint8_t const **            out_const_pool,
+                                                                   uint64_t *                  out_const_pool_len );
+typedef void            (*fn_trjitt_fast_prefix_free_t)( TrjittFastPrefix * fp );
+typedef int64_t         (*fn_trjitt_kind_build_reg_t)( uint8_t const *          code,
+                                                       uint64_t                 code_len,
+                                                       uint8_t const *          rodata,
+                                                       uint64_t                 rodata_len,
+                                                       uint64_t                 rodata_vaddr,
+                                                       uint64_t                 entry_pc,
+                                                       uint32_t                 sbpf_ver,
+                                                       TrjittHostConfig const * cfg,
+                                                       uint32_t const *         syscall_keys,
+                                                       uint64_t                 syscall_keys_cnt,
+                                                       uint32_t const *         func_keys_and_pcs,
+                                                       uint64_t                 func_pairs_cnt,
+                                                       uint64_t const *         job,
+                                                       uint64_t                 n_job,
+                                                       TrjittKind **            out,
+                                                       char *                   why,
+                                                       uint64_t                 n_why );
+typedef int             (*fn_trjitt_kind_export_t)( TrjittKind const * kind, TrjittKindExport * out );
+typedef void            (*fn_trjitt_kind_free_t)( TrjittKind * kind );
 
 static inline void
 trjitt_mark_regions_unchanged( TrjittNativeCtx * ctx ) {
@@ -322,6 +473,13 @@ struct fd_vm_trjitt_tls {
   ulong                       stat_store_extends;       /* times a store went past the open part            */
   ulong                       stat_mem_verified;        /* memory syscalls checked by trjitt_mem_verify     */
   ulong                       stat_mem_refused;         /* and those that were not eligible for the short path */
+  ulong                       stat_spec_fast_hits;
+  ulong                       stat_spec_kind_hits;
+  ulong                       stat_spec_kind_handovers;
+  ulong                       stat_spec_guard_misses;
+  ulong                       stat_spec_verified;
+  uint                        saw_nonquiet;
+  uint                        in_spec_verify;
   ulong                       lazy_clock;
   fd_vm_trjitt_tls_lazy_t     lazy_cache[ FD_TRJITT_TLS_LAZY_CAP ];
   fd_vm_trjitt_open_memo_t    open_memo[ FD_TRJITT_OPEN_MEMO_CNT ];
@@ -500,13 +658,23 @@ struct __attribute__((aligned(64))) fd_vm_trjitt_entry {
   uint                max_call_depth;
 
   /* Hot lock-free execution pointer and profiling counters */
-  TrjittHostProgram * active_prog;
-  ulong               cum_cu;
-  ulong               call_cnt;
+  TrjittHostProgram *     active_prog;
+  ulong                   cum_cu;
+  ulong                   call_cnt;
+  uint                    spec_armed;
+  uint                    _pad_spec;
+  fd_vm_jitspec_t const * active_specs[ FD_VM_JITSPEC_WAYS ];
+  ulong                   spec_map_sz [ FD_VM_JITSPEC_WAYS ];
+  ulong                   spec_keys   [ FD_VM_JITSPEC_WAYS ];
+  uint                    spec_states [ FD_VM_JITSPEC_WAYS ];
+  uint                    spec_qslot  [ FD_VM_JITSPEC_WAYS ];
+  uint                    spec_tries  [ FD_VM_JITSPEC_WAYS ];
 
   /* Self-contained bytecode & registry snapshot owned for async background JIT */
   pthread_mutex_t     snap_lock;
   uchar *             snap_text;
+  uchar *             snap_rodata;
+  ulong               snap_rodata_vaddr;
   uint *              snap_func_pairs;
   ulong               snap_func_pairs_cnt;
   uint                snap_syscall_keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
@@ -517,17 +685,41 @@ typedef struct fd_vm_trjitt_entry fd_vm_trjitt_entry_t;
 struct fd_vm_trjitt_job {
   fd_vm_trjitt_entry_t * entry;
   ulong                  generation;
-  int                    is_full_promo; /* 0 = Tier-1 Quick, 1 = Tier-2 Full */
+  int                    is_full_promo; /* 0 = Tier-1 Quick, 1 = Tier-2 Full, 2 = Online Hot-Venue Spec */
+  uint                   spec_way;
+  uint                   spec_qslot;
 };
 typedef struct fd_vm_trjitt_job fd_vm_trjitt_job_t;
 
 struct fd_vm_trjitt_retired {
   TrjittHostProgram *           prog;
+  uchar *                       rx_spec;
+  ulong                         rx_spec_sz;
   struct fd_vm_trjitt_retired * next;
 };
 typedef struct fd_vm_trjitt_retired fd_vm_trjitt_retired_t;
 
-#define FD_TRJITT_MAX_WORKERS (32U)
+#define FD_TRJITT_MAX_WORKERS         (32U)
+#define FD_TRJITT_SLOT_PROG_CACHE_CAP (32U)
+
+struct fd_vm_trjitt_sprog_ref {
+  TrjittSlotProg * sprog;
+  uint             refcnt; /* protected by g_trjitt.slot_prog_lock */
+};
+typedef struct fd_vm_trjitt_sprog_ref fd_vm_trjitt_sprog_ref_t;
+
+struct fd_vm_trjitt_sprog_slot {
+  fd_vm_trjitt_sprog_ref_t * ref;
+  ulong                      lru_tick;
+  ulong                      text_sz;
+  ulong                      text_off;
+  ulong                      entry_pc;
+  ulong                      sbpf_version;
+  uint                       syscall_set;
+  ulong                      func_pairs_cnt;
+  uchar                      digest[ 32 ];
+};
+typedef struct fd_vm_trjitt_sprog_slot fd_vm_trjitt_sprog_slot_t;
 
 struct fd_vm_trjitt_global {
   int                           mode;
@@ -537,6 +729,8 @@ struct fd_vm_trjitt_global {
   int                           exec_cpu;
   int                           scratch_check; /* EMBERDANCER_JIT_SCRATCH_CHECK: verify that the re-zeroing missed nothing */
   int                           mem_check;     /* EMBERDANCER_VERIFY_REGION_MEM: see trjitt_mem_verify */
+  int                           spec_enable;   /* automatic hot-venue specialization (default on; disabled via --baseline / API) */
+  int                           spec_verify;   /* EMBERDANCER_VERIFY / --verify: lockstep differential check */
   FILE *                        layout_log;    /* EMBERDANCER_LAYOUT_LOG: see trjitt_log_layout */
   uint                          frame_base;    /* fd_vm_jitcode_t::frame_{base,sz} of the library in this process */
   uint                          frame_sz;
@@ -563,10 +757,27 @@ struct fd_vm_trjitt_global {
   fn_trjitt_live_code_len_t     fn_live_code_len;
   fn_trjitt_code_ptr_t          fn_code_ptr;
   fn_trjitt_active_preset_t     fn_active_preset;
-  fn_trjitt_enable_inline_mem_t fn_enable_inline_mem;
-  fn_lean_init_thread_t         fn_lean_init_thread;
-  fn_lean_fini_thread_t         fn_lean_fini_thread;
-  fn_lean_abi_ver_t             fn_lean_abi_ver;
+  fn_trjitt_enable_inline_mem_t          fn_enable_inline_mem;
+  fn_lean_init_thread_t                  fn_lean_init_thread;
+  fn_lean_fini_thread_t                  fn_lean_fini_thread;
+  fn_lean_abi_ver_t                      fn_lean_abi_ver;
+  fn_trjitt_slot_prog_prepare_reg_t      fn_slot_prog_prepare_reg;
+  fn_trjitt_slot_prog_free_t             fn_slot_prog_free;
+  fn_trjitt_slot_prog_fast_prefix_t      fn_slot_prog_fast_prefix;
+  fn_trjitt_fast_prefix_compile_resume_t fn_fast_prefix_compile_resume;
+  fn_trjitt_fast_prefix_export_patches_t fn_fast_prefix_export_patches;
+  fn_trjitt_fast_prefix_free_t           fn_fast_prefix_free;
+  fn_trjitt_kind_build_reg_t             fn_kind_build_reg;
+  fn_trjitt_kind_export_t                fn_kind_export;
+  fn_trjitt_kind_free_t                  fn_kind_free;
+
+  fd_vm_jitspec_job_t                    priv_spec_job[ FD_VM_JITSPEC_QUEUE_CNT ];
+
+  /* Per-compiler refcounted LRU cache of prepared TrjittSlotProg handles so
+     multiple shape specializations of the same program reuse verified/lifted IR */
+  pthread_mutex_t               slot_prog_lock;
+  ulong                         slot_prog_clock;
+  fd_vm_trjitt_sprog_slot_t     slot_prog_cache[ FD_TRJITT_SLOT_PROG_CACHE_CAP ];
 
   /* Open-addressed lock-free program table + Clock eviction & RCU retirement */
   fd_vm_trjitt_entry_t          table[ FD_TRJITT_TABLE_CAP ];
@@ -606,6 +817,12 @@ struct fd_vm_trjitt_global {
   ulong                         stat_store_extends;       /* likewise */
   ulong                         stat_mem_verified;        /* likewise */
   ulong                         stat_mem_refused;         /* likewise */
+  ulong                         stat_spec_fast_hits;      /* likewise */
+  ulong                         stat_spec_kind_hits;      /* likewise */
+  ulong                         stat_spec_kind_handovers; /* likewise */
+  ulong                         stat_spec_guard_misses;   /* likewise */
+  ulong                         stat_spec_verified;       /* likewise */
+  ulong                         stat_spec_compiles;
   ulong                         stat_quick_compiles;
   ulong                         stat_full_compiles;
   ulong                         stat_lazy_compiles;
@@ -875,9 +1092,23 @@ trjitt_rcu_synchronize( void ) {
 static void
 trjitt_retire_prog_rcu( TrjittHostProgram * old_prog ) {
   if( !old_prog || !g_trjitt.fn_free ) return;
-  fd_vm_trjitt_retired_t * node = (fd_vm_trjitt_retired_t *)malloc( sizeof(fd_vm_trjitt_retired_t) );
+  fd_vm_trjitt_retired_t * node = (fd_vm_trjitt_retired_t *)calloc( 1UL, sizeof(fd_vm_trjitt_retired_t) );
   if( FD_UNLIKELY( !node ) ) return;
   node->prog = old_prog;
+  pthread_mutex_lock( &g_trjitt.retire_lock );
+  node->next            = g_trjitt.retired_head;
+  g_trjitt.retired_head = node;
+  pthread_mutex_unlock( &g_trjitt.retire_lock );
+}
+
+static void
+trjitt_retire_spec_rcu( uchar * rx_spec,
+                        ulong   rx_spec_sz ) {
+  if( !rx_spec || !rx_spec_sz ) return;
+  fd_vm_trjitt_retired_t * node = (fd_vm_trjitt_retired_t *)calloc( 1UL, sizeof(fd_vm_trjitt_retired_t) );
+  if( FD_UNLIKELY( !node ) ) return;
+  node->rx_spec    = rx_spec;
+  node->rx_spec_sz = rx_spec_sz;
   pthread_mutex_lock( &g_trjitt.retire_lock );
   node->next            = g_trjitt.retired_head;
   g_trjitt.retired_head = node;
@@ -898,6 +1129,9 @@ trjitt_reap_retired_rcu( void ) {
     if( list->prog && g_trjitt.fn_free ) {
       g_trjitt.fn_free( list->prog );
     }
+    if( list->rx_spec && list->rx_spec_sz ) {
+      trjitt_munmap_la48( list->rx_spec, list->rx_spec_sz );
+    }
     free( list );
     list = nxt;
   }
@@ -911,8 +1145,11 @@ static void
 trjitt_free_entry_snapshot( fd_vm_trjitt_entry_t * e ) {
   pthread_mutex_lock( &e->snap_lock );
   free( e->snap_text );
+  free( e->snap_rodata );
   free( e->snap_func_pairs );
   e->snap_text           = NULL;
+  e->snap_rodata         = NULL;
+  e->snap_rodata_vaddr   = 0UL;
   e->snap_func_pairs     = NULL;
   e->snap_func_pairs_cnt = 0UL;
   pthread_mutex_unlock( &e->snap_lock );
@@ -938,6 +1175,17 @@ trjitt_capture_entry_snapshot( fd_vm_trjitt_entry_t * e,
   }
   memcpy( text_copy, v->text, (size_t)v->text_sz );
 
+  uchar * ro_copy = NULL;
+  if( v->rodata && v->rodata_sz ) {
+    ro_copy = (uchar *)malloc( (size_t)v->rodata_sz );
+    if( FD_UNLIKELY( !ro_copy ) ) {
+      free( text_copy );
+      pthread_mutex_unlock( &e->snap_lock );
+      return 0;
+    }
+    memcpy( ro_copy, v->rodata, (size_t)v->rodata_sz );
+  }
+
   uint sys_cnt = 0U;
   for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
     fd_vm_syscall_t const * s = fd_vm_syscall_tbl + k;
@@ -953,6 +1201,7 @@ trjitt_capture_entry_snapshot( fd_vm_trjitt_entry_t * e,
     ulong cap_pairs = 1UL + (v->calldests ? fd_sbpf_calldests_cnt( v->calldests ) : 0UL);
     pairs = (uint *)malloc( (size_t)(2UL * cap_pairs * sizeof(uint)) );
     if( FD_UNLIKELY( !pairs ) ) {
+      free( ro_copy );
       free( text_copy );
       pthread_mutex_unlock( &e->snap_lock );
       return 0;
@@ -974,6 +1223,8 @@ trjitt_capture_entry_snapshot( fd_vm_trjitt_entry_t * e,
   }
 
   e->snap_text           = text_copy;
+  e->snap_rodata         = ro_copy;
+  e->snap_rodata_vaddr   = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
   e->snap_func_pairs     = pairs;
   e->snap_func_pairs_cnt = pairs_cnt;
   pthread_mutex_unlock( &e->snap_lock );
@@ -1054,6 +1305,140 @@ trjitt_compile_from_snapshot( fd_vm_trjitt_entry_t * e,
  *   CPU before initializing Lean's runtime task pool so neither worker threads
  *   nor Lean's internal Task.spawn threads ever preempt the validator core.
  * ============================================================================ */
+
+static fd_vm_jitspec_t *
+trjitt_build_jitspec( fd_vm_jitcode_prog_t const * prog,
+                      uchar const *                rodata,
+                      ulong                        rodata_sz,
+                      uint                         tier,
+                      fd_vm_jitspec_job_t const *  job );
+
+static void
+trjitt_free_jitspec( fd_vm_jitspec_t * spec );
+
+static void
+trjitt_enqueue_spec_nonblocking( fd_vm_trjitt_entry_t * e,
+                                 ulong                  generation,
+                                 uint                   way,
+                                 uint                   qslot ) {
+  if( pthread_mutex_trylock( &g_trjitt.q_lock ) != 0 ) {
+    __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+    if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation ) {
+      __atomic_store_n( &e->spec_states[ way ], FD_VM_JITSPEC_WAY_WANT_S0, __ATOMIC_RELEASE );
+    }
+    __atomic_fetch_add( &g_trjitt.stat_queue_drops, 1UL, __ATOMIC_RELAXED );
+    return;
+  }
+  if( FD_UNLIKELY( g_trjitt.shutting_down || g_trjitt.q_cnt >= g_trjitt.q_cap ) ) {
+    pthread_mutex_unlock( &g_trjitt.q_lock );
+    __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+    if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation ) {
+      __atomic_store_n( &e->spec_states[ way ], FD_VM_JITSPEC_WAY_WANT_S0, __ATOMIC_RELEASE );
+    }
+    __atomic_fetch_add( &g_trjitt.stat_queue_drops, 1UL, __ATOMIC_RELAXED );
+    return;
+  }
+  g_trjitt.q_buf[ g_trjitt.q_cnt++ ] = (fd_vm_trjitt_job_t){
+    .entry         = e,
+    .generation    = generation,
+    .is_full_promo = 2,
+    .spec_way      = way,
+    .spec_qslot    = qslot,
+  };
+  pthread_cond_broadcast( &g_trjitt.q_cv );
+  pthread_mutex_unlock( &g_trjitt.q_lock );
+}
+
+static void
+trjitt_build_entry_spec_bg( fd_vm_trjitt_entry_t * e,
+                            ulong                  generation,
+                            uint                   way,
+                            uint                   qslot ) {
+  if( FD_UNLIKELY( way >= FD_VM_JITSPEC_WAYS || qslot >= FD_VM_JITSPEC_QUEUE_CNT ) ) return;
+  fd_vm_jitspec_job_t * sjob = &g_trjitt.priv_spec_job[ qslot ];
+
+  pthread_mutex_lock( &e->snap_lock );
+  if( FD_UNLIKELY( !e->snap_text || __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != generation ) ) {
+    pthread_mutex_unlock( &e->snap_lock );
+    if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation ) {
+      __atomic_store_n( &e->spec_states[ way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+    }
+    __atomic_store_n( &sjob->state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+    return;
+  }
+  ulong   text_sz = e->text_sz;
+  ulong   ro_sz   = e->snap_rodata ? e->rodata_sz : 0UL;
+  ulong   fp_cnt  = e->snap_func_pairs_cnt;
+  uchar * text_cp = (uchar *)malloc( (size_t)text_sz );
+  uchar * ro_cp   = ro_sz  ? (uchar *)malloc( (size_t)ro_sz ) : NULL;
+  uint *  fp_cp   = fp_cnt ? (uint *)malloc( (size_t)(2UL * fp_cnt * sizeof(uint)) ) : NULL;
+  if( FD_UNLIKELY( !text_cp || (ro_sz && !ro_cp) || (fp_cnt && !fp_cp) ) ) {
+    free( text_cp ); free( ro_cp ); free( fp_cp );
+    pthread_mutex_unlock( &e->snap_lock );
+    if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation ) {
+      __atomic_store_n( &e->spec_states[ way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+    }
+    __atomic_store_n( &sjob->state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+    return;
+  }
+  memcpy( text_cp, e->snap_text, (size_t)text_sz );
+  if( ro_sz  ) memcpy( ro_cp, e->snap_rodata, (size_t)ro_sz );
+  if( fp_cnt ) memcpy( fp_cp, e->snap_func_pairs, (size_t)(2UL * fp_cnt * sizeof(uint)) );
+  fd_vm_jitcode_prog_t jprog = {
+    .text           = text_cp,
+    .text_sz        = text_sz,
+    .text_off       = e->text_off,
+    .entry_pc       = e->entry_pc,
+    .sbpf_version   = e->sbpf_version,
+    .syscall_set    = e->syscall_set,
+    .func_pairs     = fp_cp,
+    .func_pairs_cnt = fp_cnt,
+  };
+  pthread_mutex_unlock( &e->snap_lock );
+
+  fd_vm_jitspec_t * built = trjitt_build_jitspec(
+      &jprog, ro_cp ? ro_cp : text_cp, ro_cp ? ro_sz : text_sz, FD_VM_JITCODE_TIER_FULL, sjob );
+  free( text_cp );
+  free( ro_cp );
+  free( fp_cp );
+
+  if( built && built->total_sz >= sizeof(fd_vm_jitspec_t) &&
+      __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation &&
+      __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_SLOT_READY ) {
+    int dup = 0;
+    for( uint d = 0U; d < FD_VM_JITSPEC_WAYS; d++ ) {
+      if( d != way && __atomic_load_n( &e->active_specs[ d ], __ATOMIC_ACQUIRE ) != NULL &&
+          e->spec_keys[ d ] == built->shape_key ) {
+        dup = 1;
+        break;
+      }
+    }
+    if( !dup ) {
+      ulong map_sz = fd_ulong_align_up( built->total_sz, 4096UL );
+      uchar * rx = trjitt_mmap_zero_la48( map_sz );
+      if( FD_LIKELY( rx != NULL ) ) {
+        memcpy( rx, built, (size_t)built->total_sz );
+        if( map_sz > built->total_sz ) memset( rx + built->total_sz, 0xCC, (size_t)(map_sz - built->total_sz) );
+        if( FD_LIKELY( mprotect( rx, (size_t)map_sz, PROT_READ | PROT_EXEC ) == 0 &&
+                       __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation &&
+                       __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) == FD_TRJITT_SLOT_READY ) ) {
+          e->spec_map_sz[ way ] = map_sz;
+          e->spec_keys  [ way ] = built->shape_key;
+          __atomic_store_n( &e->active_specs[ way ], (fd_vm_jitspec_t const *)rx, __ATOMIC_RELEASE );
+          __atomic_fetch_add( &g_trjitt.stat_spec_compiles, 1UL,            __ATOMIC_RELAXED );
+          __atomic_fetch_add( &g_trjitt.stat_code_bytes,   built->total_sz, __ATOMIC_RELAXED );
+        } else {
+          trjitt_munmap_la48( rx, map_sz );
+        }
+      }
+    }
+  }
+  if( built ) trjitt_free_jitspec( built );
+  if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == generation ) {
+    __atomic_store_n( &e->spec_states[ way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+  }
+  __atomic_store_n( &sjob->state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+}
 
 static void
 trjitt_enqueue_bg_nonblocking( fd_vm_trjitt_entry_t * e,
@@ -1220,6 +1605,9 @@ trjitt_bg_worker_main( void * arg ) {
     fd_vm_trjitt_entry_t * e = job.entry;
     if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != job.generation ||
                      __atomic_load_n( &e->slot_state, __ATOMIC_ACQUIRE ) != FD_TRJITT_SLOT_READY ) ) {
+      if( job.is_full_promo == 2 && job.spec_qslot < FD_VM_JITSPEC_QUEUE_CNT ) {
+        __atomic_store_n( &g_trjitt.priv_spec_job[ job.spec_qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+      }
       trjitt_reap_retired_rcu();
       pthread_mutex_lock( &g_trjitt.q_lock );
       g_trjitt.in_flight--;
@@ -1229,7 +1617,9 @@ trjitt_bg_worker_main( void * arg ) {
       pthread_mutex_unlock( &g_trjitt.q_lock );
       continue;
     }
-    if( !job.is_full_promo ) {
+    if( job.is_full_promo == 2 ) {
+      trjitt_build_entry_spec_bg( e, job.generation, job.spec_way, job.spec_qslot );
+    } else if( !job.is_full_promo ) {
       TrjittHostProgram * quick_prog = trjitt_compile_from_snapshot( e, TRJITT_HOST_FLAG_QUICK );
       if( FD_LIKELY( quick_prog != NULL ) ) {
         if( FD_UNLIKELY( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != job.generation ||
@@ -1269,8 +1659,12 @@ trjitt_bg_worker_main( void * arg ) {
             __atomic_fetch_sub( &g_trjitt.stat_code_bytes, old_len - new_len, __ATOMIC_RELAXED );
           }
 
-          /* Free snapshot memory immediately, drain quiescent readers, and release Quick W^X map! */
-          trjitt_free_entry_snapshot( e );
+          /* Keep snapshot when online specialization is active for this hot program;
+             otherwise release immediately, drain quiescent readers, and release Quick W^X map! */
+          if( !__atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) ||
+              e->text_sz < 16UL * 8UL || e->text_sz > 250000UL * 8UL ) {
+            trjitt_free_entry_snapshot( e );
+          }
           if( old_prog ) {
             trjitt_retire_prog_rcu( old_prog );
           }
@@ -1279,7 +1673,9 @@ trjitt_bg_worker_main( void * arg ) {
         /* Keep running existing Quick program if Full promotion failed */
         if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == job.generation ) {
           __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_FULL_READY, __ATOMIC_RELEASE );
-          trjitt_free_entry_snapshot( e );
+          if( !__atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) ) {
+            trjitt_free_entry_snapshot( e );
+          }
         }
       }
     }
@@ -1320,6 +1716,7 @@ trjitt_init_once( void ) {
   pthread_mutex_init( &g_trjitt.retire_lock, NULL );
   pthread_mutex_init( &g_trjitt.tls_pool_lock, NULL );
   pthread_mutex_init( &g_trjitt.sync_compile_lock, NULL );
+  pthread_mutex_init( &g_trjitt.slot_prog_lock, NULL );
   pthread_mutex_init( &g_trjitt.q_lock, NULL );
   pthread_cond_init(  &g_trjitt.q_cv, NULL );
   pthread_cond_init(  &g_trjitt.q_idle_cv, NULL );
@@ -1337,6 +1734,8 @@ trjitt_init_once( void ) {
 
   g_trjitt.scratch_check         = fd_ed_env_bool( "EMBERDANCER_JIT_SCRATCH_CHECK", 0 );
   g_trjitt.mem_check             = fd_ed_env_verify( "EMBERDANCER_VERIFY_REGION_MEM" );
+  g_trjitt.spec_enable           = 1;
+  g_trjitt.spec_verify           = fd_ed_env_verify( NULL );
   char const * layout_log = fd_ed_env_cstr( "EMBERDANCER_LAYOUT_LOG" );
   if( FD_UNLIKELY( layout_log ) ) {
     g_trjitt.layout_log = fopen( layout_log, "w" );
@@ -1352,6 +1751,21 @@ void
 fd_vm_trjitt_set_verify_region_mem( int verify ) {
   pthread_once( &g_trjitt_once, trjitt_init_once );
   __atomic_store_n( &g_trjitt.mem_check, verify ? 1 : 0, __ATOMIC_RELEASE );
+}
+
+void
+fd_vm_trjitt_set_online_specialize( int enable ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+  __atomic_store_n( &g_trjitt.spec_enable, enable ? 1 : 0, __ATOMIC_RELEASE );
+  if( g_trjitt.shared_ctl ) {
+    __atomic_store_n( &g_trjitt.shared_ctl->spec_disabled, enable ? 0U : 1U, __ATOMIC_RELEASE );
+  }
+}
+
+void
+fd_vm_trjitt_set_verify_specialize( int verify ) {
+  pthread_once( &g_trjitt_once, trjitt_init_once );
+  __atomic_store_n( &g_trjitt.spec_verify, verify ? 1 : 0, __ATOMIC_RELEASE );
 }
 
 /* Loads the JIT library (or finds it linked into the process) and
@@ -1389,6 +1803,15 @@ trjitt_load_lib( char const * lib_path ) {
   LOAD( fn_lean_fini_thread,  "lean_finalize_thread"                );
   LOAD( fn_lean_abi_ver,      "lean_svm_jit_abi_version"            );
 #undef LOAD
+  (void)trjitt_load_sym( &g_trjitt.fn_slot_prog_prepare_reg,      sizeof(g_trjitt.fn_slot_prog_prepare_reg),      handle, "trjitt_slot_prog_prepare_with_registries" );
+  (void)trjitt_load_sym( &g_trjitt.fn_slot_prog_free,             sizeof(g_trjitt.fn_slot_prog_free),             handle, "trjitt_slot_prog_free"                    );
+  (void)trjitt_load_sym( &g_trjitt.fn_slot_prog_fast_prefix,      sizeof(g_trjitt.fn_slot_prog_fast_prefix),      handle, "trjitt_slot_prog_fast_prefix"             );
+  (void)trjitt_load_sym( &g_trjitt.fn_fast_prefix_compile_resume, sizeof(g_trjitt.fn_fast_prefix_compile_resume), handle, "trjitt_fast_prefix_compile_resume"        );
+  (void)trjitt_load_sym( &g_trjitt.fn_fast_prefix_export_patches, sizeof(g_trjitt.fn_fast_prefix_export_patches), handle, "trjitt_fast_prefix_export_patches"        );
+  (void)trjitt_load_sym( &g_trjitt.fn_fast_prefix_free,           sizeof(g_trjitt.fn_fast_prefix_free),           handle, "trjitt_fast_prefix_free"                  );
+  (void)trjitt_load_sym( &g_trjitt.fn_kind_build_reg,             sizeof(g_trjitt.fn_kind_build_reg),             handle, "trjitt_kind_build_with_registries"        );
+  (void)trjitt_load_sym( &g_trjitt.fn_kind_export,                sizeof(g_trjitt.fn_kind_export),                handle, "trjitt_kind_export"                       );
+  (void)trjitt_load_sym( &g_trjitt.fn_kind_free,                  sizeof(g_trjitt.fn_kind_free),                  handle, "trjitt_kind_free"                         );
   if( FD_UNLIKELY( g_trjitt.fn_ctx_size()!=sizeof(TrjittNativeCtx) ) )
     FD_LOG_ERR(( "this program needs another trjitt library: the context of %s has %lu bytes, here it has %lu", name, (ulong)g_trjitt.fn_ctx_size(), sizeof(TrjittNativeCtx) ));
 
@@ -1490,8 +1913,26 @@ trjitt_teardown( void ) {
       g_trjitt.fn_free( e->active_prog );
       e->active_prog = NULL;
     }
+    for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+      if( e->active_specs[ w ] && e->spec_map_sz[ w ] ) {
+        trjitt_munmap_la48( (uchar *)(uintptr_t)e->active_specs[ w ], e->spec_map_sz[ w ] );
+        e->active_specs[ w ] = NULL;
+        e->spec_map_sz [ w ] = 0UL;
+      }
+    }
     trjitt_free_entry_snapshot( e );
   }
+
+  pthread_mutex_lock( &g_trjitt.slot_prog_lock );
+  for( uint i = 0U; i < FD_TRJITT_SLOT_PROG_CACHE_CAP; i++ ) {
+    fd_vm_trjitt_sprog_ref_t * ref = g_trjitt.slot_prog_cache[ i ].ref;
+    g_trjitt.slot_prog_cache[ i ].ref = NULL;
+    if( ref && --ref->refcnt == 0U ) {
+      if( ref->sprog && g_trjitt.fn_slot_prog_free ) g_trjitt.fn_slot_prog_free( ref->sprog );
+      free( ref );
+    }
+  }
+  pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
 
   free( g_trjitt.q_buf );
   g_trjitt.q_buf = NULL;
@@ -1698,6 +2139,15 @@ trjitt_init_claimed_entry( fd_vm_trjitt_entry_t * e,
   e->active_prog    = NULL;
   e->cum_cu         = 0UL;
   e->call_cnt       = 0UL;
+  e->spec_armed     = 0U;
+  for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+    e->active_specs[ w ] = NULL;
+    e->spec_map_sz [ w ] = 0UL;
+    e->spec_keys   [ w ] = 0UL;
+    e->spec_states [ w ] = FD_VM_JITSPEC_WAY_FREE;
+    e->spec_qslot  [ w ] = 0U;
+    e->spec_tries  [ w ] = 0U;
+  }
   __atomic_store_n( &e->compile_state, FD_TRJITT_CSTATE_UNQUEUED, __ATOMIC_RELEASE );
   __atomic_store_n( &e->slot_state,    FD_TRJITT_SLOT_READY,      __ATOMIC_RELEASE );
   return gen;
@@ -1729,6 +2179,15 @@ trjitt_table_evict_one_clock( void ) {
     if( cst == FD_TRJITT_CSTATE_QUEUED_QUICK || cst == FD_TRJITT_CSTATE_QUEUED_FULL ) {
       continue;
     }
+    int spec_busy = 0;
+    for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+      uint sst = __atomic_load_n( &e->spec_states[ w ], __ATOMIC_ACQUIRE );
+      if( sst == FD_VM_JITSPEC_WAY_BUSY_S0 || sst == FD_VM_JITSPEC_WAY_BUSY_S1 || sst == FD_VM_JITSPEC_WAY_QUEUED ) {
+        spec_busy = 1;
+        break;
+      }
+    }
+    if( spec_busy ) continue;
 
     if( __atomic_load_n( &e->clock_ref, __ATOMIC_RELAXED ) != 0U ) {
       __atomic_store_n( &e->clock_ref, 0U, __ATOMIC_RELAXED );
@@ -1740,6 +2199,27 @@ trjitt_table_evict_one_clock( void ) {
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE ) ) {
       __atomic_fetch_add( &e->generation, 1UL, __ATOMIC_ACQ_REL );
       TrjittHostProgram * old_prog = __atomic_exchange_n( &e->active_prog, NULL, __ATOMIC_ACQ_REL );
+      for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+        uint exp_s1 = FD_VM_JITSPEC_WAY_WANT_S1;
+        if( __atomic_compare_exchange_n( &e->spec_states[ w ], &exp_s1, FD_VM_JITSPEC_WAY_FREE,
+                                         0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+          uint q = e->spec_qslot[ w ];
+          if( q < FD_VM_JITSPEC_QUEUE_CNT &&
+              g_trjitt.priv_spec_job[ q ].entry_idx == idx &&
+              g_trjitt.priv_spec_job[ q ].way       == w ) {
+            uint exp_f = FD_VM_JITSPEC_JOB_FILLING;
+            (void)__atomic_compare_exchange_n( &g_trjitt.priv_spec_job[ q ].state, &exp_f, FD_VM_JITSPEC_JOB_FREE,
+                                               0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED );
+          }
+        }
+        fd_vm_jitspec_t const * old_sp = __atomic_exchange_n( &e->active_specs[ w ], NULL, __ATOMIC_ACQ_REL );
+        if( old_sp && e->spec_map_sz[ w ] ) {
+          if( old_sp->total_sz ) __atomic_fetch_sub( &g_trjitt.stat_code_bytes, old_sp->total_sz, __ATOMIC_RELAXED );
+          trjitt_retire_spec_rcu( (uchar *)(uintptr_t)old_sp, e->spec_map_sz[ w ] );
+          e->spec_map_sz[ w ] = 0UL;
+        }
+        __atomic_store_n( &e->spec_states[ w ], FD_VM_JITSPEC_WAY_FREE, __ATOMIC_RELEASE );
+      }
       trjitt_free_entry_snapshot( e );
       if( old_prog ) {
         ulong old_len = g_trjitt.fn_code_len ? g_trjitt.fn_code_len( old_prog ) : 0UL;
@@ -1963,6 +2443,15 @@ struct fd_vm_trjitt_inv {
   fd_vm_t *         vm;
   TrjittHostProgram const * prog;   /* what trjitt_exec_prog runs, and */
   int64_t                   prog_rc; /* what came of it */
+  fd_vm_jitspec_t const *   kind_spec; /* non-NULL while Stage 2 KindSynth code runs */
+  ulong             kind_orig_stack_wlen;
+  ulong             kind_orig_heap_wlen;
+  ulong             kind_stack_reach;
+  ulong             kind_stack_lo;
+  ulong             kind_stack_hi;
+  ulong             kind_heap_reach;
+  ulong             kind_heap_lo;
+  ulong             kind_heap_hi;
   ulong             syscall_cu_spent;
   uint              cow_cnt;
   uint              region0_in_ext;
@@ -2127,19 +2616,21 @@ trjitt_make_ext_region( fd_vm_t const *              v,
   /* Arm TRJITT_EXT_REGION_LAZY_READ exclusively on region[1]
      (account.data, acc_region_meta_idx != ULONG_MAX), never on
      region[0] header, so entrypoint::deserialize pays 0 traps.
-     Per the trjitt LAZY_READ contract, len starts at 0 so the first
-     load traps with TRJITT_FAULT_LOAD_AV; if the region is writable,
-     keep COW armed so a store before any load also traps cleanly. */
+     Per the trjitt LAZY_READ contract, len starts at lazy_open_len
+     (< region_sz) so any load past the already-opened prefix traps
+     with TRJITT_FAULT_LOAD_AV; if the region is writable, keep COW
+     armed so a store before full open also traps cleanly. */
   uint64_t reg_len = (uint64_t)r->region_sz;
   if( FD_UNLIKELY( lazy_read && r->region_sz > 0U && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) ) {
-    fd_acc_t const * acc = v->acc_region_metas[ r->acc_region_meta_idx ].acc;
-    if( fd_exec_payer_data_is_lazy( fd_exec_payer_tls, acc ) ) {
+    fd_acc_t const * acc  = v->acc_region_metas[ r->acc_region_meta_idx ].acc;
+    uint const       llen = fd_exec_payer_data_lazy_len( fd_exec_payer_tls, acc, r->region_sz );
+    if( llen < r->region_sz ) {
       if( flags & TRJITT_EXT_REGION_WRITABLE ) {
         if( !( flags & TRJITT_EXT_REGION_COW ) ) (*inout_cow_cnt)++;
         flags = ( flags & ~TRJITT_EXT_REGION_WRITABLE ) | TRJITT_EXT_REGION_COW;
       }
       flags  |= TRJITT_EXT_REGION_LAZY_READ;
-      reg_len = 0UL;
+      reg_len = (uint64_t)llen;
     }
   }
   if( FD_UNLIKELY( !trjitt_ptr_below_la48( (void const *)r->haddr, (ulong)r->region_sz ) ) ) {
@@ -2195,13 +2686,12 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
   fd_vm_input_region_t const * in  = &inv->vm->input_mem_regions[ j ];
   TrjittExtRegion const *      r   = &inv->regions[ j ];
   ulong const                  len = r->len;
-  if( FD_UNLIKELY( !len && ( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) ) {
+  if( FD_UNLIKELY( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
     if( FD_UNLIKELY( !max ) ) return 0U;
     out[ 0 ] = *r;
     return 1U;
   }
-  uint const                   lz  = r->flags & TRJITT_EXT_REGION_LAZY_READ;
-  uint const                   wr  = lz | TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
+  uint const                   wr  = TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
   uint                         n   = 0U;
 # define PUT( at, end, fl ) do {                                                                                                    \
     if( FD_UNLIKELY( n >= max ) ) return 0U;                                                                                        \
@@ -2210,11 +2700,11 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
   ulong at = 0UL; /* where the next entry that cannot be stored to starts */
   for( ulong lo, hi = 0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ) && lo < len; ) {
     ulong end = fd_ulong_min( hi, len );
-    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW | lz );
-    PUT( lo, end, end == len ? wr : ( TRJITT_EXT_REGION_WRITABLE | lz ) );
+    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW );
+    PUT( lo, end, end == len ? wr : TRJITT_EXT_REGION_WRITABLE );
     at = end == len ? len : end - FD_TRJITT_ACCESS_OVER;
   }
-  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW | lz );
+  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW );
 # undef PUT
   return n;
 }
@@ -2227,8 +2717,10 @@ trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
    take words from other accounts.  An empty entry is no exception: the
    word it writes is wrong, or belongs to the entry before it, which is
    written after.  Where entries share a page, the one
-   that starts there first is kept: a program reads an account's header
-   before its data.  The first skip entries, the whole stack and heap,
+   that starts there first is kept in the low 16 bits (row0) and the next
+   region sharing that 8 KiB page in the high 16 bits (row1), so interleaved
+   account header and account data accesses both hit without binary search.
+   The first skip entries, the whole stack and heap,
    are left out: stack, heap and input all start at a multiple of 512
    pages, so they would take the words of the first accounts, and native
    code only looks there for a store to a part that is not open yet. */
@@ -2236,11 +2728,24 @@ static inline void
 trjitt_guess_regions( TrjittNativeCtx * c,
                       ulong             skip ) {
   TrjittExtRegion const * r = c->ext_regions_ptr;
+  ulong                   seen[ 8 ] = {0};
   for( ulong i=c->ext_regions_count; i-- > skip; ) {
-    ulong at  = r[ i ].vm_addr >> 13;
-    ulong end = fd_ulong_min( ( r[ i ].vm_addr + ( r[ i ].len ? r[ i ].len - 1UL : 0UL ) ) >> 13, at + 1UL );
-    c->region_guess[ end & 511UL ] = (uint)i;
-    c->region_guess[ at  & 511UL ] = (uint)i;
+    if( FD_UNLIKELY( i >= 65536UL ) ) continue;
+    if( !r[ i ].len && !( r[ i ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) continue;
+    ulong at    = r[ i ].vm_addr >> 13;
+    ulong end   = fd_ulong_min( ( r[ i ].vm_addr + ( r[ i ].len ? r[ i ].len - 1UL : 0UL ) ) >> 13, at + 1UL );
+    ulong s_end = end & 511UL;
+    ulong s_at  = at  & 511UL;
+    if( s_end != s_at ) {
+      ulong m_end  = 1UL << ( s_end & 63UL );
+      uint  hi_end = ( seen[ s_end >> 6 ] & m_end ) ? ( c->region_guess[ s_end ] & 0xFFFFU ) : 0xFFFFU;
+      c->region_guess[ s_end ] = ( hi_end << 16 ) | (uint)i;
+      seen[ s_end >> 6 ] |= m_end;
+    }
+    ulong m_at  = 1UL << ( s_at & 63UL );
+    uint  hi_at = ( seen[ s_at >> 6 ] & m_at ) ? ( c->region_guess[ s_at ] & 0xFFFFU ) : 0xFFFFU;
+    c->region_guess[ s_at ] = ( hi_at << 16 ) | (uint)i;
+    seen[ s_at >> 6 ] |= m_at;
   }
 }
 
@@ -2558,12 +3063,18 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
     ulong                   rlen = ( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ? (ulong)inv->vm->input_mem_regions[ *hint ].region_sz : (ulong)r->len;
     if( FD_UNLIKELY( va < r->vm_addr || va - r->vm_addr >= rlen ) ) {
       /* What native code last found there (see trjitt_guess_regions).
-         It names an entry of the published table, not of inv->regions. */
+         Each word packs two 16-bit indices (row0 in low 16, row1 in high 16)
+         into the published table, not inv->regions. */
       uint                    at = 0U;
-      ulong                   g  = c->region_guess[ (va >> 13) & 511UL ];
-      TrjittExtRegion const * e  = g < c->ext_regions_count ? c->ext_regions_ptr + g : NULL;
-      if( FD_LIKELY( e && va - e->vm_addr < e->len && e->region_index < cnt ) ) {
-        at = e->region_index;
+      uint                    gw = c->region_guess[ (va >> 13) & 511UL ];
+      ulong                   g0 = gw & 0xFFFFU;
+      ulong                   g1 = gw >> 16;
+      TrjittExtRegion const * e0 = g0 < c->ext_regions_count ? c->ext_regions_ptr + g0 : NULL;
+      TrjittExtRegion const * e1 = g1 < c->ext_regions_count ? c->ext_regions_ptr + g1 : NULL;
+      if( FD_LIKELY( e0 && va >= e0->vm_addr && va - e0->vm_addr < e0->len && e0->region_index < cnt ) ) {
+        at = e0->region_index;
+      } else if( FD_LIKELY( e1 && va >= e1->vm_addr && va - e1->vm_addr < e1->len && e1->region_index < cnt ) ) {
+        at = e1->region_index;
       } else {
         /* The last region that starts at or below va */
         for( uint n = cnt; n > 1U; ) {
@@ -2698,13 +3209,159 @@ trjitt_mem_syscall( fd_vm_trjitt_inv_t * inv ) {
   return 1;
 }
 
+static inline ulong
+trjitt_builtin_kind_effect( uint id ) {
+# define K_FIXED( r, n ) ( (ulong)(r) | ( (ulong)(n) << 4 ) )
+# define K_UPTO( r, l )  ( (ulong)(r) | 8UL | ( (ulong)(l) << 4 ) )
+# define K_TWO( a, b )   ( 3UL | ( (ulong)(a) << 4 ) | ( (ulong)(b) << 16 ) )
+  switch( id ) {
+  case FD_SYSCALL_HASH_MEMCPY:
+  case FD_SYSCALL_HASH_MEMMOVE:
+  case FD_SYSCALL_HASH_MEMSET:           return K_TWO( K_UPTO( 1, 3 ), 0UL );
+  case FD_SYSCALL_HASH_MEMCMP:           return K_TWO( K_FIXED( 4, 4 ), 0UL );
+  case FD_SYSCALL_HASH_SHA256:           return K_TWO( K_FIXED( 3, 32 ), 0UL );
+  case FD_SYSCALL_HASH_CREATE_PDA:       return K_TWO( K_FIXED( 4, 32 ), 0UL );
+  case FD_SYSCALL_HASH_TRY_FIND_PDA:     return K_TWO( K_FIXED( 4, 32 ), K_FIXED( 5, 1 ) );
+  case FD_SYSCALL_HASH_GET_CLOCK:        return K_TWO( K_FIXED( 1, 40 ), 0UL );
+  case FD_SYSCALL_HASH_GET_RENT:         return K_TWO( K_FIXED( 1, 24 ), 0UL );
+  case FD_SYSCALL_HASH_GET_SYSVAR:       return K_TWO( K_UPTO( 2, 4 ), 0UL );
+  case FD_SYSCALL_HASH_GET_RETURN_DATA:  return K_TWO( K_UPTO( 1, 2 ), K_FIXED( 3, 32 ) );
+  case FD_SYSCALL_HASH_GET_STACK_HEIGHT: return 3UL;
+  case FD_SYSCALL_HASH_INVOKE_C:
+  case FD_SYSCALL_HASH_INVOKE_RUST:      return 4UL;
+  case FD_SYSCALL_HASH_ABORT:
+  case FD_SYSCALL_HASH_PANIC:
+  case FD_SYSCALL_HASH_LOG:
+  case FD_SYSCALL_HASH_LOG_64:
+  case FD_SYSCALL_HASH_LOG_CU:
+  case FD_SYSCALL_HASH_LOG_PUBKEY:
+  case FD_SYSCALL_HASH_LOG_DATA:
+  case FD_SYSCALL_HASH_SET_RETURN_DATA:  return 1UL;
+  default:                               return 0UL;
+  }
+# undef K_TWO
+# undef K_UPTO
+# undef K_FIXED
+}
+
 static int64_t
 trjitt_callback_slow( TrjittNativeCtx * c );
+
+static int64_t
+trjitt_callback_general( TrjittNativeCtx * c );
+
+static int64_t
+trjitt_kind_syscall_cb( fd_vm_trjitt_inv_t * inv ) {
+  TrjittNativeCtx *       c  = &inv->ctx;
+  fd_vm_jitspec_t const * sp = inv->kind_spec;
+
+  if( FD_UNLIKELY( c->fault_kind != TRJITT_FAULT_NONE ) ) {
+    if( c->fault_kind == TRJITT_FAULT_STORE_AV && (c->fault_vaddr >> 33) == 1UL ) {
+      int   is_heap = ( (c->fault_vaddr >> 32) == FD_VM_HEAP_REGION );
+      ulong cap     = is_heap ? inv->kind_orig_heap_wlen : inv->kind_orig_stack_wlen;
+      ulong end     = (ulong)(uint)c->fault_vaddr + (ulong)c->fault_len;
+      if( FD_LIKELY( end <= cap ) ) {
+        ulong next = fd_ulong_min( cap, fd_ulong_align_up( end, FD_TRJITT_STORE_STEP ) );
+        if( is_heap ) {
+          if( next > inv->kind_heap_reach ) inv->kind_heap_reach = next;
+          c->heap_wlen = inv->kind_heap_reach;
+        } else {
+          if( next > inv->kind_stack_reach ) inv->kind_stack_reach = next;
+          c->stack_wlen = inv->kind_stack_reach;
+        }
+        c->fault_vaddr = 0UL;
+        c->fault_len   = 0U;
+        c->fault_kind  = TRJITT_FAULT_NONE;
+        c->exit_code   = TRJITT_HOST_EXIT_OK;
+        return 0L;
+      }
+      c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+      return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+    }
+    if( (c->fault_kind == TRJITT_FAULT_LOAD_AV || c->fault_kind == TRJITT_FAULT_STORE_AV) &&
+        (c->fault_vaddr >> 32) == FD_VM_INPUT_REGION ) {
+      int64_t own_cu   = c->cu;
+      int64_t guest_cu = 0L;
+      memcpy( &guest_cu, c->stack_ptr + sp->kind_units_off, 8UL );
+      if( FD_UNLIKELY( guest_cu < 0L ) ) {
+        c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+        return (int64_t)TRJITT_HOST_EXIT_SYSCALL_ABORT;
+      }
+      c->cu         = guest_cu;
+      c->stack_wlen = inv->kind_orig_stack_wlen;
+      c->heap_wlen  = inv->kind_orig_heap_wlen;
+      int64_t rc    = trjitt_callback_general( c );
+      c->cu         = own_cu;
+      c->stack_wlen = fd_ulong_min( inv->kind_orig_stack_wlen, inv->kind_stack_reach );
+      c->heap_wlen  = fd_ulong_min( inv->kind_orig_heap_wlen,  inv->kind_heap_reach  );
+      return rc;
+    }
+    c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
+    return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
+  }
+
+  ulong const effect = trjitt_builtin_kind_effect( c->syscall_id );
+  if( FD_UNLIKELY( !(effect & 2UL) ) ) {
+    /* Non-quiet syscall reached on an unseen branch: abort kind cleanly before
+       emitting any external side effect so kind_undo rolls back and Stage 1 / base runs. */
+    c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    return (int64_t)TRJITT_HOST_EXIT_SYSCALL_ABORT;
+  }
+
+  for( ulong e = effect >> 4; e & 7UL; e >>= 12 ) {
+    ulong rlen = (e >> 4) & 255UL;
+    ulong va   = c->regs[ e & 7UL ];
+    ulong n    = (e & 8UL) ? c->regs[ rlen ] : rlen;
+    ulong off  = va & FD_VM_OFFSET_MASK;
+    if( (va >> 32) == FD_VM_STACK_REGION && n && off < inv->kind_orig_stack_wlen ) {
+      ulong hi = fd_ulong_min( inv->kind_orig_stack_wlen, off + fd_ulong_min( n, inv->kind_orig_stack_wlen - off ) );
+      if( off < inv->kind_stack_lo ) inv->kind_stack_lo = off;
+      if( hi  > inv->kind_stack_hi ) inv->kind_stack_hi = hi;
+    } else if( (va >> 32) == FD_VM_HEAP_REGION && n && off < inv->kind_orig_heap_wlen ) {
+      ulong hi = fd_ulong_min( inv->kind_orig_heap_wlen, off + fd_ulong_min( n, inv->kind_orig_heap_wlen - off ) );
+      if( off < inv->kind_heap_lo ) inv->kind_heap_lo = off;
+      if( hi  > inv->kind_heap_hi ) inv->kind_heap_hi = hi;
+    }
+  }
+
+  int64_t guest_cu = 0L;
+  memcpy( &guest_cu, c->stack_ptr + sp->kind_units_off, 8UL );
+  if( FD_UNLIKELY( guest_cu < 0L ) ) {
+    c->exit_code = TRJITT_HOST_EXIT_SYSCALL_ABORT;
+    return (int64_t)TRJITT_HOST_EXIT_SYSCALL_ABORT;
+  }
+
+  uint64_t const prev_stack_wlen = c->stack_wlen;
+  uint64_t const prev_heap_wlen  = c->heap_wlen;
+  int64_t  const own_cu          = c->cu;
+  c->cu         = guest_cu;
+  c->stack_wlen = inv->kind_orig_stack_wlen;
+  c->heap_wlen  = inv->kind_orig_heap_wlen;
+
+  int64_t rc = 0L;
+  if( !( inv->mem_direct && trjitt_is_mem_syscall( c->syscall_id ) && trjitt_mem_syscall( inv ) ) ) {
+    rc = trjitt_callback_slow( c );
+  }
+
+  inv->kind_orig_stack_wlen = c->stack_wlen;
+  inv->kind_orig_heap_wlen  = c->heap_wlen;
+  guest_cu                  = c->cu;
+  memcpy( c->stack_ptr + sp->kind_units_off, &guest_cu, 8UL );
+  c->cu         = own_cu;
+  c->stack_wlen = fd_ulong_min( inv->kind_orig_stack_wlen, inv->kind_stack_reach );
+  c->heap_wlen  = fd_ulong_min( inv->kind_orig_heap_wlen,  inv->kind_heap_reach  );
+  if( (c->stack_wlen != prev_stack_wlen || c->heap_wlen != prev_heap_wlen) &&
+      c->fault_kind == TRJITT_HOST_REGIONS_UNCHANGED ) {
+    c->fault_kind = TRJITT_FAULT_NONE;
+  }
+  return rc;
+}
 
 /* What native code calls: a syscall, or a store that needs the host. */
 static __attribute__((used)) int64_t
 trjitt_syscall_callback( TrjittNativeCtx * c ) {
   fd_vm_trjitt_inv_t * inv  = (fd_vm_trjitt_inv_t *)c;
+  if( FD_UNLIKELY( inv->kind_spec != NULL ) ) return trjitt_kind_syscall_cb( inv );
   ulong const          open = c->stack_wlen + c->heap_wlen; /* either only grows */
   int64_t              rc   = 0L;
   /* A store fault leaves the syscall_id of the syscall before it */
@@ -2760,7 +3417,8 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       }
       ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
       if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-        fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+        ulong end_off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset + (ulong)c->fault_len;
+        fd_exec_payer_data_lazy_step( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, end_off );
       }
     } else {
       /* See trjitt_split_region for the bytes past the store */
@@ -2817,6 +3475,9 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
   }
 
   int const is_cpi = (sys_id == FD_SYSCALL_HASH_INVOKE_C || sys_id == FD_SYSCALL_HASH_INVOKE_RUST);
+  if( is_cpi || !(trjitt_builtin_kind_effect( sys_id ) & 2UL) ) {
+    if( t_trjitt_tls ) t_trjitt_tls->saw_nonquiet = 1U;
+  }
   long const resize_before = (v->instr_ctx && v->instr_ctx->txn_out)
                                ? v->instr_ctx->txn_out->details.accounts_resize_delta
                                : 0L;
@@ -2863,6 +3524,9 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
   long const resize_after = (v->instr_ctx && v->instr_ctx->txn_out)
                               ? v->instr_ctx->txn_out->details.accounts_resize_delta
                               : 0L;
+  if( FD_UNLIKELY( resize_after != resize_before ) && t_trjitt_tls ) {
+    t_trjitt_tls->saw_nonquiet = 1U;
+  }
   if( FD_UNLIKELY( resize_after != resize_before || fd_accdb_own_cnt != own_before ) ) {
     /* An account grew, or its data moved to where it can be written */
     if( FD_UNLIKELY( g_trjitt.layout_log && resize_after != resize_before ) ) {
@@ -2952,9 +3616,14 @@ trjitt_mem_verify( fd_vm_trjitt_inv_t * inv ) {
     uint cow = 0U, la48 = 1U;
     TrjittExtRegion const * have = &inv->regions[ j ];
     TrjittExtRegion         want = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, inv->lazy_read, &cow, &la48 );
-    /* An entry may still ask for a callback that is no longer needed */
-    if( FD_UNLIKELY( have->vm_addr != want.vm_addr || have->len != want.len || have->host_ptr != want.host_ptr ||
-                     ( !(have->flags & TRJITT_EXT_REGION_COW) && have->flags != want.flags ) ) ) {
+    /* An entry may still ask for a callback (COW or LAZY_READ) that is no longer needed,
+       provided it never grants a longer readable window or direct writes want lacks. */
+    int const len_ok   = ( have->len == want.len ) ||
+                         ( (have->flags & TRJITT_EXT_REGION_LAZY_READ) && have->len <= want.len );
+    int const flags_ok = ( have->flags == want.flags ) ||
+                         ( (have->flags & (TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_LAZY_READ)) &&
+                           !( (have->flags & TRJITT_EXT_REGION_WRITABLE) && !(want.flags & TRJITT_EXT_REGION_WRITABLE) ) );
+    if( FD_UNLIKELY( have->vm_addr != want.vm_addr || !len_ok || have->host_ptr != want.host_ptr || !flags_ok ) ) {
       FD_LOG_CRIT(( "entry %u of the region table is out of date", j ));
     }
   }
@@ -3117,6 +3786,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
 
   fd_vm_trjitt_inv_t inv;
   inv.vm               = v;
+  inv.kind_spec        = NULL;
   inv.bounded          = (uint)bounded;
   inv.lazy_read        = lazy_read;
   inv.syscall_cu_spent = 0UL;
@@ -3155,7 +3825,8 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.rodata_vaddr       = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
   inv.ctx.syscall_trampoline = trjitt_syscall_callback;
   inv.ctx.user_data          = NULL; /* Reserved for trjitt_host_enable_inline_mem! */
-  inv.ctx.halt_pc            = ( inv.mem_direct && !inv.lazy_read ) ? FD_TRJITT_ANSWER_MEM : 0UL;
+  uint const answer_mem_ok   = !inv.lazy_read || !!(has_lazy_read & FD_TRJITT_LAZY_READ_ANSWER_MEM);
+  inv.ctx.halt_pc            = ( inv.mem_direct && answer_mem_ok ) ? FD_TRJITT_ANSWER_MEM : 0UL;
   inv.ctx.stack_wptr         = stack_ptr;
   inv.ctx.stack_wlen         = stack_open;
   inv.ctx.heap_wptr          = heap_ptr;
@@ -3341,6 +4012,1745 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   default:
     return FD_VM_ERR_EBPF_VERIFIER_ERROR;
   }
+}
+
+/* ============================================================================
+ * Two-Stage Online Hot-Venue Specializer (Stage 1 SlotSpecFast + Stage 2 KindSynth)
+ * ============================================================================ */
+
+static inline int
+trjitt_has_online_spec_lib( void ) {
+  return g_trjitt.fn_slot_prog_prepare_reg      != NULL &&
+         g_trjitt.fn_slot_prog_free             != NULL &&
+         g_trjitt.fn_slot_prog_fast_prefix      != NULL &&
+         g_trjitt.fn_fast_prefix_compile_resume != NULL &&
+         g_trjitt.fn_fast_prefix_export_patches != NULL &&
+         g_trjitt.fn_fast_prefix_free           != NULL;
+}
+
+static inline int
+trjitt_has_kind_spec_lib( void ) {
+  return g_trjitt.fn_kind_build_reg != NULL &&
+         g_trjitt.fn_kind_export    != NULL &&
+         g_trjitt.fn_kind_free      != NULL;
+}
+
+static ulong
+trjitt_compute_shape_key( fd_vm_t const * v ) {
+  if( FD_UNLIKELY( v->trace || v->dump_syscall_to_pb || v->is_deprecated ) ) return 0UL;
+  uint const rcnt = v->input_mem_regions_cnt;
+  if( FD_UNLIKELY( !rcnt || rcnt > FD_VM_JITSPEC_REGION_MAX ) ) return 0UL;
+  if( FD_UNLIKELY( v->reg[ 1 ] != FD_VM_MEM_MAP_INPUT_REGION_START ||
+                   (v->reg[ 0 ] | v->reg[ 6 ] | v->reg[ 7 ] | v->reg[ 8 ] | v->reg[ 9 ]) != 0UL ) ) {
+    return 0UL;
+  }
+
+  fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
+  fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
+  if( instr != NULL ) {
+    if( FD_UNLIKELY( !ictx->txn_out || !v->acc_region_metas || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0UL;
+    uint const acnt = instr->acct_cnt;
+    uint const dsz  = instr->data_sz;
+    ulong      disc = 0UL;
+    uint const dlen = fd_uint_min( dsz, 8U );
+    if( dlen ) memcpy( &disc, instr->data, dlen );
+
+    ulong h = trjitt_mix64( 0x5350454356454e55UL ^ ((ulong)acnt << 32) ^ (ulong)rcnt );
+    h ^= trjitt_mix64( ((ulong)dsz << 16) ^ disc ^ v->heap_max );
+    h ^= trjitt_mix64( v->reg[ 2 ] ^ (v->reg[ 3 ] << 7) ^ (v->reg[ 4 ] << 13) ^ (v->reg[ 5 ] << 19) ^ v->reg[ 10 ] );
+
+    uchar first[ FD_TXN_ACCT_ADDR_MAX ];
+    memset( first, 0, sizeof(first) );
+    for( uint i = 0U; i < acnt; i++ ) {
+      ushort idx = instr->accounts[ i ].index_in_transaction;
+      if( FD_UNLIKELY( idx >= FD_TXN_ACCT_ADDR_MAX ) ) return 0UL;
+      if( first[ idx ] ) {
+        h = trjitt_mix64( h ^ (0xDUL << 56) ^ ((ulong)i << 8) ^ (ulong)(first[ idx ] - 1U) );
+      } else {
+        first[ idx ] = (uchar)(i + 1U);
+        fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+        if( FD_UNLIKELY( !acc ) ) return 0UL;
+        ulong flags = ((ulong)!!instr->accounts[ i ].is_signer) |
+                      ((ulong)!!instr->accounts[ i ].is_writable << 1) |
+                      ((ulong)!!acc->executable << 2);
+        h = trjitt_mix64( h ^ ((ulong)i << 48) ^ (flags << 40) ^ acc->data_len );
+      }
+    }
+    return h ? h : 1UL;
+  }
+
+  /* Standalone VM invocation (no instr_ctx): key on region geometry + discriminator at r2 or region[0]+0 */
+  fd_vm_input_region_t const * r0 = &v->input_mem_regions[ 0 ];
+  ulong r2_rel = 0UL;
+  if( v->reg[ 2 ] >= FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset &&
+      v->reg[ 2 ] - (FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset) < (ulong)r0->region_sz ) {
+    r2_rel = v->reg[ 2 ] - (FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset);
+  } else if( r0->vaddr_offset != 0UL ) {
+    return 0UL;
+  }
+  uint  rem  = r0->region_sz > (uint)r2_rel ? (r0->region_sz - (uint)r2_rel) : 0U;
+  uint  dlen = fd_uint_min( rem, 8U );
+  ulong disc = 0UL;
+  if( dlen && r0->haddr ) memcpy( &disc, (uchar const *)r0->haddr + r2_rel, dlen );
+
+  ulong h = trjitt_mix64( 0x5354414e44414c4eUL ^ (ulong)rcnt ^ (r2_rel << 16) ^ disc );
+  h ^= trjitt_mix64( v->reg[ 2 ] ^ (v->reg[ 3 ] << 7) ^ (v->reg[ 4 ] << 13) ^ (v->reg[ 5 ] << 19) ^ v->reg[ 10 ] ^ v->heap_max );
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    h = trjitt_mix64( h ^ r->vaddr_offset ^ ((ulong)r->region_sz << 32) ^ ((ulong)!!r->is_writable << 62) );
+  }
+  return h ? h : 1UL;
+}
+
+static int
+trjitt_capture_jitspec_sample( fd_vm_t const *          v,
+                               fd_vm_jitspec_sample_t * out ) {
+  /* Never capture learning samples during a speculative payer-tracked early run */
+  if( FD_UNLIKELY( fd_exec_payer_tls != NULL ) ) return 0;
+  uint const rcnt = v->input_mem_regions_cnt;
+  if( FD_UNLIKELY( !rcnt || rcnt > FD_VM_JITSPEC_REGION_MAX ) ) return 0;
+
+  ulong total_bytes = 0UL;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    if( FD_UNLIKELY( r->region_sz && !r->haddr ) ) return 0;
+    total_bytes += (ulong)r->region_sz;
+    if( FD_UNLIKELY( total_bytes > FD_VM_JITSPEC_SAMPLE_BYTES ) ) return 0;
+  }
+
+  memset( out, 0, offsetof(fd_vm_jitspec_sample_t, data) );
+  out->region_cnt   = rcnt;
+  out->cu_entry     = v->cu;
+  out->heap_max     = v->heap_max;
+  out->rodata_vaddr = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
+  memcpy( out->regs, v->reg, 11UL * sizeof(ulong) );
+
+  uint used = 0U;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    out->reg[ j ] = (fd_vm_jitspec_reg_t){
+      .vaddr_offset = r->vaddr_offset,
+      .region_sz    = r->region_sz,
+      .is_writable  = (uchar)!!r->is_writable,
+    };
+    out->reg_off[ j ] = used;
+    if( r->region_sz ) {
+      memcpy( out->data + used, (uchar const *)r->haddr, r->region_sz );
+      used += r->region_sz;
+    }
+  }
+  out->data_used = used;
+
+  fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
+  fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
+  if( instr != NULL ) {
+    if( FD_UNLIKELY( !ictx->txn_out || !v->acc_region_metas || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0;
+    out->acct_cnt       = instr->acct_cnt;
+    out->instr_data_sz  = instr->data_sz;
+    out->reg0_instr_off = UINT_MAX;
+    if( instr->program_id < ictx->txn_out->accounts.cnt ) {
+      out->has_program_id = 1U;
+      memcpy( out->program_id, ictx->txn_out->accounts.keys[ instr->program_id ].uc, 32UL );
+    }
+    if( ictx->sysvar_cache &&
+        (ictx->sysvar_cache->desc[ FD_SYSVAR_clock_IDX ].flags & FD_SYSVAR_FLAG_VALID) &&
+        ictx->sysvar_cache->desc[ FD_SYSVAR_clock_IDX ].data_sz >= 40U ) {
+      out->has_clock = 1U;
+      memcpy( out->clock, ictx->sysvar_cache->bin_clock, 40UL );
+    }
+    uchar first[ FD_TXN_ACCT_ADDR_MAX ];
+    memset( first, 0, sizeof(first) );
+    uint cur_reg = 0U;
+    for( uint i = 0U; i < instr->acct_cnt; i++ ) {
+      ushort idx = instr->accounts[ i ].index_in_transaction;
+      if( FD_UNLIKELY( idx >= FD_TXN_ACCT_ADDR_MAX ) ) return 0;
+      fd_vm_jitspec_acct_t * a = &out->acct[ i ];
+      if( first[ idx ] ) {
+        a->is_dup          = 1U;
+        a->dup_of          = (uchar)(first[ idx ] - 1U);
+        a->data_region_idx = UINT_MAX;
+      } else {
+        first[ idx ] = (uchar)(i + 1U);
+        fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+        if( FD_UNLIKELY( !acc || cur_reg + 2U >= rcnt ) ) return 0;
+        uint data_reg = cur_reg + 1U;
+        if( FD_UNLIKELY( out->reg[ data_reg ].region_sz != acc->data_len ) ) return 0;
+        a->is_dup          = 0U;
+        a->is_signer       = (uchar)!!instr->accounts[ i ].is_signer;
+        a->is_writable     = (uchar)!!instr->accounts[ i ].is_writable;
+        a->executable      = (uchar)!!acc->executable;
+        a->data_writable   = out->reg[ data_reg ].is_writable;
+        a->data_region_idx = data_reg;
+        a->data_len        = acc->data_len;
+        memcpy( a->expected_key,   ictx->txn_out->accounts.keys[ idx ].uc, 32UL );
+        memcpy( a->expected_owner, acc->owner,                             32UL );
+        if( acc->data_len >= 8UL && acc->data ) {
+          memcpy( &a->expected_data_disc, acc->data, 8UL );
+        }
+        cur_reg += 2U;
+      }
+    }
+    if( FD_UNLIKELY( cur_reg + 1U != rcnt ) ) return 0;
+  } else {
+    out->acct_cnt = 0U;
+    fd_vm_input_region_t const * r0 = &v->input_mem_regions[ 0 ];
+    uint r2_rel = 0U;
+    if( v->reg[ 2 ] >= FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset &&
+        v->reg[ 2 ] - (FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset) < (ulong)r0->region_sz ) {
+      r2_rel = (uint)(v->reg[ 2 ] - (FD_VM_MEM_MAP_INPUT_REGION_START + r0->vaddr_offset));
+    }
+    out->reg0_instr_off = r2_rel;
+    out->instr_data_sz  = r0->region_sz > r2_rel ? fd_uint_min( r0->region_sz - r2_rel, 8U ) : 0U;
+  }
+  return 1;
+}
+
+static inline void
+trjitt_jitspec_push_u64( uint64_t ** buf,
+                         ulong *     len,
+                         ulong *     cap,
+                         uint64_t    v ) {
+  if( FD_UNLIKELY( *len >= *cap ) ) {
+    ulong ncap = (*cap) ? (*cap * 2UL) : 4096UL;
+    uint64_t * nbuf = (uint64_t *)realloc( *buf, ncap * sizeof(uint64_t) );
+    if( FD_UNLIKELY( !nbuf ) ) return;
+    *buf = nbuf;
+    *cap = ncap;
+  }
+  (*buf)[ (*len)++ ] = v;
+}
+
+static inline void
+trjitt_jitspec_push_bytes( uint64_t **   buf,
+                           ulong *       len,
+                           ulong *       cap,
+                           uchar const * src,
+                           ulong         n ) {
+  ulong words = (n + 7UL) >> 3;
+  for( ulong w = 0UL; w < words; w++ ) {
+    uint64_t val = 0UL;
+    ulong    rem = fd_ulong_min( 8UL, n - 8UL * w );
+    if( rem && src ) memcpy( &val, src + 8UL * w, rem );
+    trjitt_jitspec_push_u64( buf, len, cap, val );
+  }
+}
+
+static void
+trjitt_slot_prog_release( fd_vm_trjitt_sprog_ref_t * ref ) {
+  if( !ref ) return;
+  TrjittSlotProg * dead = NULL;
+  pthread_mutex_lock( &g_trjitt.slot_prog_lock );
+  if( FD_UNLIKELY( --ref->refcnt == 0U ) ) {
+    dead = ref->sprog;
+    free( ref );
+  }
+  pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
+  if( dead && g_trjitt.fn_slot_prog_free ) g_trjitt.fn_slot_prog_free( dead );
+}
+
+static fd_vm_trjitt_sprog_ref_t *
+trjitt_slot_prog_acquire( fd_vm_jitcode_prog_t const * prog,
+                          TrjittHostConfig const *     cfg,
+                          uint const *                 keys,
+                          uint                         key_cnt ) {
+  uchar digest[ 32 ];
+  fd_sha256_t sha[ 1 ];
+  fd_sha256_init( sha );
+  if( prog->text && prog->text_sz ) {
+    fd_sha256_append( sha, prog->text, prog->text_sz );
+  }
+  if( prog->func_pairs && prog->func_pairs_cnt ) {
+    fd_sha256_append( sha, prog->func_pairs, prog->func_pairs_cnt * 2UL * sizeof(uint) );
+  }
+  fd_sha256_fini( sha, digest );
+
+  pthread_mutex_lock( &g_trjitt.slot_prog_lock );
+  for( uint i = 0U; i < FD_TRJITT_SLOT_PROG_CACHE_CAP; i++ ) {
+    fd_vm_trjitt_sprog_slot_t * sl = &g_trjitt.slot_prog_cache[ i ];
+    if( sl->ref != NULL &&
+        sl->text_sz        == prog->text_sz        &&
+        sl->text_off       == prog->text_off       &&
+        sl->entry_pc       == prog->entry_pc       &&
+        sl->sbpf_version   == prog->sbpf_version   &&
+        sl->syscall_set    == prog->syscall_set    &&
+        sl->func_pairs_cnt == prog->func_pairs_cnt &&
+        memcmp( sl->digest, digest, 32UL ) == 0 ) {
+      sl->lru_tick = ++g_trjitt.slot_prog_clock;
+      sl->ref->refcnt++;
+      fd_vm_trjitt_sprog_ref_t * hit = sl->ref;
+      pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
+      return hit;
+    }
+  }
+  pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
+
+  TrjittSlotProg * sprog = NULL;
+  if( g_trjitt.fn_slot_prog_prepare_reg(
+          prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, cfg,
+          key_cnt ? keys : NULL, key_cnt,
+          prog->func_pairs, prog->func_pairs_cnt, &sprog ) != 0 || sprog == NULL ) {
+    return NULL;
+  }
+
+  fd_vm_trjitt_sprog_ref_t * ref = (fd_vm_trjitt_sprog_ref_t *)calloc( 1UL, sizeof(*ref) );
+  if( FD_UNLIKELY( !ref ) ) {
+    g_trjitt.fn_slot_prog_free( sprog );
+    return NULL;
+  }
+  ref->sprog  = sprog;
+  ref->refcnt = 2U; /* 1 for cache slot + 1 for caller */
+
+  TrjittSlotProg * dead = NULL;
+  pthread_mutex_lock( &g_trjitt.slot_prog_lock );
+  for( uint i = 0U; i < FD_TRJITT_SLOT_PROG_CACHE_CAP; i++ ) {
+    fd_vm_trjitt_sprog_slot_t * sl = &g_trjitt.slot_prog_cache[ i ];
+    if( sl->ref != NULL &&
+        sl->text_sz        == prog->text_sz        &&
+        sl->text_off       == prog->text_off       &&
+        sl->entry_pc       == prog->entry_pc       &&
+        sl->sbpf_version   == prog->sbpf_version   &&
+        sl->syscall_set    == prog->syscall_set    &&
+        sl->func_pairs_cnt == prog->func_pairs_cnt &&
+        memcmp( sl->digest, digest, 32UL ) == 0 ) {
+      sl->lru_tick = ++g_trjitt.slot_prog_clock;
+      sl->ref->refcnt++;
+      fd_vm_trjitt_sprog_ref_t * winner = sl->ref;
+      pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
+      g_trjitt.fn_slot_prog_free( sprog );
+      free( ref );
+      return winner;
+    }
+  }
+  uint  victim    = 0U;
+  ulong best_tick = ULONG_MAX;
+  for( uint i = 0U; i < FD_TRJITT_SLOT_PROG_CACHE_CAP; i++ ) {
+    fd_vm_trjitt_sprog_slot_t * sl = &g_trjitt.slot_prog_cache[ i ];
+    if( sl->ref == NULL ) {
+      victim = i;
+      break;
+    }
+    if( sl->lru_tick < best_tick ) {
+      best_tick = sl->lru_tick;
+      victim    = i;
+    }
+  }
+  fd_vm_trjitt_sprog_slot_t * dst = &g_trjitt.slot_prog_cache[ victim ];
+  fd_vm_trjitt_sprog_ref_t *  ev  = dst->ref;
+  dst->ref            = ref;
+  dst->lru_tick       = ++g_trjitt.slot_prog_clock;
+  dst->text_sz        = prog->text_sz;
+  dst->text_off       = prog->text_off;
+  dst->entry_pc       = prog->entry_pc;
+  dst->sbpf_version   = prog->sbpf_version;
+  dst->syscall_set    = prog->syscall_set;
+  dst->func_pairs_cnt = prog->func_pairs_cnt;
+  memcpy( dst->digest, digest, 32UL );
+  if( ev != NULL && --ev->refcnt == 0U ) {
+    dead = ev->sprog;
+    free( ev );
+  }
+  pthread_mutex_unlock( &g_trjitt.slot_prog_lock );
+
+  if( dead && g_trjitt.fn_slot_prog_free ) g_trjitt.fn_slot_prog_free( dead );
+  return ref;
+}
+
+static fd_vm_jitspec_t *
+trjitt_build_jitspec( fd_vm_jitcode_prog_t const * prog,
+                      uchar const *                rodata,
+                      ulong                        rodata_sz,
+                      uint                         tier,
+                      fd_vm_jitspec_job_t const *  job ) {
+  if( FD_UNLIKELY( !prog || !job || !trjitt_has_online_spec_lib() ) ) return NULL;
+  fd_vm_jitspec_sample_t const * s0 = &job->sample[ 0 ];
+  fd_vm_jitspec_sample_t const * s1 = &job->sample[ 1 ];
+
+  if( FD_UNLIKELY( !s0->region_cnt || s0->region_cnt > FD_VM_JITSPEC_REGION_MAX ||
+                   s0->region_cnt    != s1->region_cnt    ||
+                   s0->acct_cnt      != s1->acct_cnt      ||
+                   s0->instr_data_sz != s1->instr_data_sz ||
+                   s0->heap_max      != s1->heap_max      ||
+                   s0->rodata_vaddr  != s1->rodata_vaddr  ||
+                   s0->reg0_instr_off != s1->reg0_instr_off ||
+                   memcmp( s0->regs, s1->regs, 11UL * sizeof(ulong) ) != 0 ||
+                   s0->regs[ 1 ] != FD_VM_MEM_MAP_INPUT_REGION_START ) ) {
+    return NULL;
+  }
+
+  uint const rcnt = s0->region_cnt;
+  uint const acnt = s0->acct_cnt;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    if( FD_UNLIKELY( s0->reg[ j ].vaddr_offset != s1->reg[ j ].vaddr_offset ||
+                     s0->reg[ j ].region_sz    != s1->reg[ j ].region_sz    ||
+                     s0->reg[ j ].is_writable  != s1->reg[ j ].is_writable  ||
+                     (ulong)s0->reg_off[ j ] + (ulong)s0->reg[ j ].region_sz > FD_VM_JITSPEC_SAMPLE_BYTES ||
+                     (ulong)s1->reg_off[ j ] + (ulong)s1->reg[ j ].region_sz > FD_VM_JITSPEC_SAMPLE_BYTES ) ) {
+      return NULL;
+    }
+  }
+
+  /* Allocate per-region masks initialized to ALL 1s (unknown), then clear
+     ONLY the exact bytes guaranteed by the ABI v1 serializer + verified by
+     our zero-copy runtime pre-guard! */
+  uchar * mask_slab = (uchar *)malloc( (size_t)s0->data_used + 16UL );
+  if( FD_UNLIKELY( !mask_slab ) ) return NULL;
+  memset( mask_slab, 1, (size_t)s0->data_used + 16UL );
+
+  uchar const * ext_masks[ FD_VM_JITSPEC_REGION_MAX ];
+  uchar *       mut_masks[ FD_VM_JITSPEC_REGION_MAX ];
+  for( uint j = 0U; j < rcnt; j++ ) {
+    mut_masks[ j ] = mask_slab + s0->reg_off[ j ];
+    ext_masks[ j ] = mut_masks[ j ];
+  }
+
+  fd_vm_jitspec_t hdr;
+  memset( &hdr, 0, sizeof(hdr) );
+  hdr.shape_key      = job->shape_key;
+  hdr.acct_cnt       = acnt;
+  hdr.region_cnt     = rcnt;
+  hdr.instr_data_sz  = s0->instr_data_sz;
+  hdr.reg_r2         = s0->regs[ 2 ];
+  hdr.reg_r3         = s0->regs[ 3 ];
+  hdr.reg_r4         = s0->regs[ 4 ];
+  hdr.reg_r5         = s0->regs[ 5 ];
+  hdr.reg_r10        = s0->regs[ 10 ];
+  hdr.rodata_vaddr   = s0->rodata_vaddr;
+  hdr.heap_max       = s0->heap_max;
+  hdr.reg0_instr_off = s0->reg0_instr_off;
+  memcpy( hdr.reg, s0->reg, rcnt * sizeof(fd_vm_jitspec_reg_t) );
+
+  if( acnt > 0U ) {
+    uint cur_reg = 0U;
+    uint off     = 0U;
+    /* [0..8) in region 0: acct_cnt */
+    if( FD_UNLIKELY( s0->reg[ 0 ].region_sz < 8U ||
+                     memcmp( s0->data + s0->reg_off[ 0 ], s1->data + s1->reg_off[ 0 ], 8UL ) != 0 ) ) {
+      free( mask_slab );
+      return NULL;
+    }
+    memset( mut_masks[ 0 ], 0, 8UL );
+    off = 8U;
+
+    for( uint i = 0U; i < acnt; i++ ) {
+      fd_vm_jitspec_acct_t const * a0 = &s0->acct[ i ];
+      fd_vm_jitspec_acct_t const * a1 = &s1->acct[ i ];
+      if( FD_UNLIKELY( a0->is_dup != a1->is_dup || a0->dup_of != a1->dup_of ) ) {
+        free( mask_slab );
+        return NULL;
+      }
+      hdr.acct[ i ] = *a0;
+      hdr.acct[ i ].check_key       = 0U;
+      hdr.acct[ i ].check_owner     = 0U;
+      hdr.acct[ i ].check_data_disc = 0U;
+
+      uchar const * r0p = s0->data + s0->reg_off[ cur_reg ];
+      uchar const * r1p = s1->data + s1->reg_off[ cur_reg ];
+      uint const    rsz = s0->reg[ cur_reg ].region_sz;
+
+      if( a0->is_dup ) {
+        if( FD_UNLIKELY( off + 8U > rsz || memcmp( r0p + off, r1p + off, 8UL ) != 0 ) ) {
+          free( mask_slab );
+          return NULL;
+        }
+        memset( mut_masks[ cur_reg ] + off, 0, 8UL );
+        off += 8U;
+        continue;
+      }
+
+      if( FD_UNLIKELY( a0->is_signer       != a1->is_signer       ||
+                       a0->is_writable     != a1->is_writable     ||
+                       a0->executable      != a1->executable      ||
+                       a0->data_writable   != a1->data_writable   ||
+                       a0->data_region_idx != a1->data_region_idx ||
+                       a0->data_len        != a1->data_len        ||
+                       a0->data_region_idx != cur_reg + 1U        ||
+                       cur_reg + 2U        >= rcnt                ||
+                       off + 88U           != rsz ) ) {
+        free( mask_slab );
+        return NULL;
+      }
+
+      /* +0..8: dup_marker(0xFF), is_signer, is_writable, executable, original_data_len(0) */
+      if( FD_LIKELY( memcmp( r0p + off, r1p + off, 8UL ) == 0 ) ) {
+        memset( mut_masks[ cur_reg ] + off, 0, 8UL );
+      }
+      /* +8..40: pubkey — freeze ONLY for non-signer accounts whose key matched across S0 and S1! */
+      if( !a0->is_signer && memcmp( a0->expected_key, a1->expected_key, 32UL ) == 0 &&
+          memcmp( r0p + off + 8U, r1p + off + 8U, 32UL ) == 0 ) {
+        hdr.acct[ i ].check_key = 1U;
+        memset( mut_masks[ cur_reg ] + off + 8U, 0, 32UL );
+      }
+      /* +40..72: owner — freeze when owner matched across S0 and S1 */
+      if( memcmp( a0->expected_owner, a1->expected_owner, 32UL ) == 0 &&
+          memcmp( r0p + off + 40U, r1p + off + 40U, 32UL ) == 0 ) {
+        hdr.acct[ i ].check_owner = 1U;
+        memset( mut_masks[ cur_reg ] + off + 40U, 0, 32UL );
+      }
+      /* +72..80: lamports — ALWAYS left unknown (mask = 1) */
+      /* +80..88: data_len — verified by pre-guard */
+      if( FD_LIKELY( memcmp( r0p + off + 80U, r1p + off + 80U, 8UL ) == 0 ) ) {
+        memset( mut_masks[ cur_reg ] + off + 80U, 0, 8UL );
+      }
+
+      /* Account data region (cur_reg + 1): freeze 8-byte Anchor/SPL state discriminator when identical */
+      uint const dreg = cur_reg + 1U;
+      if( !a0->executable && a0->data_len >= 8UL && s0->reg[ dreg ].region_sz >= 8U &&
+          a0->expected_data_disc == a1->expected_data_disc &&
+          memcmp( s0->data + s0->reg_off[ dreg ], s1->data + s1->reg_off[ dreg ], 8UL ) == 0 ) {
+        hdr.acct[ i ].check_data_disc = 1U;
+        memset( mut_masks[ dreg ], 0, 8UL );
+      }
+
+      /* Next metadata region (cur_reg + 2) begins with align_up(dlen,8)-dlen zero padding + 8B rent_epoch */
+      cur_reg += 2U;
+      uint pad = (uint)(fd_ulong_align_up( a0->data_len, 8UL ) - a0->data_len);
+      if( FD_UNLIKELY( pad + 8U > s0->reg[ cur_reg ].region_sz ||
+                       memcmp( s0->data + s0->reg_off[ cur_reg ], s1->data + s1->reg_off[ cur_reg ], pad + 8U ) != 0 ) ) {
+        free( mask_slab );
+        return NULL;
+      }
+      memset( mut_masks[ cur_reg ], 0, pad + 8U );
+      off = pad + 8U;
+    }
+
+    /* Trailer in final region: [instr_data_len: 8B][instr_data: dsz][program_id: 32B][optional acct_ptrs] */
+    if( FD_UNLIKELY( cur_reg + 1U != rcnt ) ) {
+      free( mask_slab );
+      return NULL;
+    }
+    uchar const * t0  = s0->data + s0->reg_off[ cur_reg ];
+    uchar const * t1  = s1->data + s1->reg_off[ cur_reg ];
+    uint const    tsz = s0->reg[ cur_reg ].region_sz;
+    uint const    dsz = s0->instr_data_sz;
+    if( FD_UNLIKELY( off + 8U + dsz + 32U > tsz ||
+                     memcmp( t0 + off, t1 + off, 8UL ) != 0 ) ) {
+      free( mask_slab );
+      return NULL;
+    }
+    memset( mut_masks[ cur_reg ] + off, 0, 8UL );
+    off += 8U;
+
+    uint const dlen = fd_uint_min( dsz, 8U );
+    hdr.disc_len    = dlen;
+    hdr.disc_val    = 0UL;
+    hdr.disc_mask   = 0UL;
+    for( uint b = 0U; b < dlen; b++ ) {
+      if( t0[ off + b ] == t1[ off + b ] ) {
+        hdr.disc_mask |= (0xFFUL << (8U * b));
+        hdr.disc_val  |= ((ulong)t0[ off + b ] << (8U * b));
+        mut_masks[ cur_reg ][ off + b ] = 0U;
+      }
+    }
+    off += dsz;
+
+    if( s0->has_program_id && s1->has_program_id &&
+        memcmp( s0->program_id, s1->program_id, 32UL ) == 0 &&
+        memcmp( t0 + off, s0->program_id, 32UL ) == 0 &&
+        memcmp( t1 + off, s1->program_id, 32UL ) == 0 ) {
+      hdr.check_program_id = 1U;
+      memcpy( hdr.program_id, s0->program_id, 32UL );
+      memset( mut_masks[ cur_reg ] + off, 0, 32UL );
+    }
+    off += 32U;
+
+    /* Optional direct_account_pointers_in_program_input (deterministic from verified account lengths) */
+    if( off < tsz && memcmp( t0 + off, t1 + off, tsz - off ) == 0 ) {
+      memset( mut_masks[ cur_reg ] + off, 0, tsz - off );
+    }
+  } else {
+    /* Standalone VM without ABI v1 account headers */
+    uint const off  = s0->reg0_instr_off;
+    uint const r0sz = s0->reg[ 0 ].region_sz;
+    uint const dlen = (off < r0sz) ? fd_uint_min( fd_uint_min( r0sz - off, s0->instr_data_sz ), 8U ) : 0U;
+    uchar const * p0 = s0->data + s0->reg_off[ 0 ];
+    uchar const * p1 = s1->data + s1->reg_off[ 0 ];
+    hdr.disc_len  = dlen;
+    hdr.disc_val  = 0UL;
+    hdr.disc_mask = 0UL;
+    for( uint b = 0U; b < dlen; b++ ) {
+      if( p0[ off + b ] == p1[ off + b ] ) {
+        hdr.disc_mask |= (0xFFUL << (8U * b));
+        hdr.disc_val  |= ((ulong)p0[ off + b ] << (8U * b));
+        mut_masks[ 0 ][ off + b ] = 0U;
+      }
+    }
+  }
+
+  uint keys[ FD_SBPF_SYSCALL_SLOT_CNT ];
+  uint key_cnt = 0U;
+  for( uint k = 0U; k < (uint)FD_SBPF_SYSCALL_SLOT_CNT; k++ ) {
+    fd_vm_syscall_t const * s = fd_vm_syscall_tbl + k;
+    if( s->gate & prog->syscall_set ) keys[ key_cnt++ ] = s->key;
+  }
+  TrjittHostConfig cfg = {
+    .text_vaddr              = FD_VM_MEM_MAP_PROGRAM_REGION_START + prog->text_off,
+    .max_call_depth          = (uint32_t)FD_VM_MAX_CALL_DEPTH,
+    .stack_frame_size        = (uint32_t)FD_VM_STACK_FRAME_SZ,
+    .enable_stack_frame_gaps = 0U,
+    .flags                   = 0U,
+    .order                   = NULL,
+  };
+
+  /* ---- Stage 1: SlotSpecFast (Sub-ms pool- & user-general sparse prefix) ---- */
+  fd_vm_trjitt_sprog_ref_t * sprog_ref      = NULL;
+  TrjittFastPrefix *         fp             = NULL;
+  uint8_t const *            resume_code    = NULL;
+  uint64_t                   resume_code_sz = 0UL;
+  TrjittFastRegPatch const * reg_patches    = NULL;
+  uint32_t                   n_reg_patches  = 0U;
+  TrjittFastMemPatch const * mem_patches    = NULL;
+  uint32_t                   n_mem_patches  = 0U;
+  uint8_t const *            const_pool     = NULL;
+  uint64_t                   const_pool_len = 0UL;
+  TrjittFastPrefixInfo       fp_info;
+  memset( &fp_info, 0, sizeof(fp_info) );
+
+  ulong const zero_sz  = FD_VM_STACK_MAX + s0->heap_max + 64UL;
+  uchar *     zero_buf = (uchar *)calloc( 1UL, (size_t)zero_sz );
+  if( FD_LIKELY( zero_buf != NULL ) ) {
+    TrjittExtRegion tmpl_ext[ FD_VM_JITSPEC_REGION_MAX ];
+    for( uint j = 0U; j < rcnt; j++ ) {
+      tmpl_ext[ j ] = (TrjittExtRegion){
+        .vm_addr      = FD_VM_MEM_MAP_INPUT_REGION_START + s0->reg[ j ].vaddr_offset,
+        .len          = s0->reg[ j ].region_sz,
+        .host_ptr     = (uint8_t *)(uintptr_t)(s0->data + s0->reg_off[ j ]),
+        .flags        = s0->reg[ j ].is_writable ? TRJITT_EXT_REGION_WRITABLE : 0U,
+        .region_index = j,
+      };
+    }
+    TrjittNativeCtx tctx;
+    memset( &tctx, 0, sizeof(tctx) );
+    memcpy( tctx.regs, s0->regs, 11UL * sizeof(uint64_t) );
+    tctx.cu                = 1400000L;
+    tctx.rodata_ptr        = (uint8_t *)(uintptr_t)rodata;
+    tctx.rodata_len        = rodata_sz;
+    tctx.rodata_vaddr      = s0->rodata_vaddr;
+    tctx.stack_ptr         = zero_buf;
+    tctx.stack_len         = FD_VM_STACK_MAX;
+    tctx.stack_wptr        = zero_buf;
+    tctx.stack_wlen        = FD_VM_STACK_MAX;
+    tctx.heap_ptr          = zero_buf + FD_VM_STACK_MAX;
+    tctx.heap_len          = s0->heap_max;
+    tctx.heap_wptr         = zero_buf + FD_VM_STACK_MAX;
+    tctx.heap_wlen         = s0->heap_max;
+    tctx.ext_regions_ptr   = tmpl_ext;
+    tctx.ext_regions_count = rcnt;
+
+    sprog_ref = trjitt_slot_prog_acquire( prog, &cfg, key_cnt ? keys : NULL, key_cnt );
+    if( sprog_ref != NULL ) {
+      TrjittSlotProg const * sprog = sprog_ref->sprog;
+      TrjittSlotSpecConfig scfg = {
+        .struct_size      = sizeof(TrjittSlotSpecConfig),
+        .flags            = TRJITT_SLOT_SPEC_STD_MEM_SYSCALLS | TRJITT_SLOT_SPEC_STD_SYSCALLS | TRJITT_SLOT_SPEC_SKIP_SYSCALLS,
+        .max_prefix_steps = 50000U,
+        .max_forks        = 0U,
+        .sysvars          = NULL,
+        .n_sysvars        = 0U, /* Slot-independent across blocks */
+        .reserved         = 0U,
+        .cpi_write_mask   = NULL,
+      };
+      if( g_trjitt.fn_slot_prog_fast_prefix( sprog, &tctx, NULL, ext_masks, &scfg, &fp_info, &fp ) == 0 &&
+          fp != NULL && fp_info.ok && fp_info.skipped_steps >= FD_VM_JITSPEC_MIN_STEPS ) {
+        uint8_t quick = (tier != FD_VM_JITCODE_TIER_FULL) ? 1U : 0U;
+        resume_code = g_trjitt.fn_fast_prefix_compile_resume( sprog, fp, quick, &resume_code_sz );
+        if( resume_code && resume_code_sz > 0UL &&
+            g_trjitt.fn_fast_prefix_export_patches(
+                fp, hdr.base_regs, &reg_patches, &n_reg_patches,
+                &mem_patches, &n_mem_patches, &const_pool, &const_pool_len ) == 0 ) {
+          hdr.has_fast_prefix = 1U;
+          hdr.skipped_steps   = fp_info.skipped_steps;
+          hdr.resume_pc       = fp_info.resume_pc;
+          hdr.cu_cost         = fp_info.cu_cost;
+          hdr.skipped_log_len = fp_info.skipped_log_len;
+          hdr.n_reg_patches   = n_reg_patches;
+          hdr.n_mem_patches   = n_mem_patches;
+          hdr.const_pool_len  = (uint)const_pool_len;
+        }
+      }
+    }
+    free( zero_buf );
+  }
+
+  /* ---- Stage 2: KindSynth (Zero-copy stack-journaled trace graph for quiet leaf venues) ---- */
+  TrjittKind *     kind = NULL;
+  TrjittKindExport kexp;
+  memset( &kexp, 0, sizeof(kexp) );
+  if( trjitt_has_kind_spec_lib() &&
+      s0->quiet && s1->quiet &&
+      s0->regs[ 0 ] == 0UL &&
+      (s0->regs[ 3 ] | s0->regs[ 4 ] | s0->regs[ 5 ] | s0->regs[ 6 ] | s0->regs[ 7 ] | s0->regs[ 8 ] | s0->regs[ 9 ]) == 0UL &&
+      s0->regs[ 10 ] == (FD_VM_MEM_MAP_STACK_REGION_START + FD_VM_STACK_FRAME_SZ) ) {
+    uint64_t * jwords = NULL;
+    ulong      jlen   = 0UL;
+    ulong      jcap   = 0UL;
+    /* Version 3 KindJob header: [3, stack_len, heap_len, n_sysvars=0, n_runs=2] */
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 3UL );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, FD_VM_STACK_MAX );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, s0->heap_max );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 2UL );
+
+    for( uint r = 0U; r < 2U; r++ ) {
+      fd_vm_jitspec_sample_t const * sr = &job->sample[ r ];
+      trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, sr->regs[ 2 ] );
+      trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, sr->cu_entry ? sr->cu_entry : 1400000UL );
+      trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, sr->region_cnt );
+      trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL ); /* input_len = 0 (all regions in exts) */
+      for( uint j = 0U; j < sr->region_cnt; j++ ) {
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, FD_VM_MEM_MAP_INPUT_REGION_START + sr->reg[ j ].vaddr_offset );
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, sr->reg[ j ].region_sz );
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, sr->reg[ j ].is_writable ? 1UL : 0UL );
+        trjitt_jitspec_push_bytes( &jwords, &jlen, &jcap, sr->data + sr->reg_off[ j ], sr->reg[ j ].region_sz );
+      }
+      trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL ); /* 0 inner CPI calls */
+      if( sr->has_clock ) {
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 1UL );
+        trjitt_jitspec_push_bytes( &jwords, &jlen, &jcap, fd_sysvar_clock_id.uc, 32UL );
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 40UL );
+        trjitt_jitspec_push_bytes( &jwords, &jlen, &jcap, sr->clock, 40UL );
+      } else {
+        trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL );
+      }
+    }
+    /* Facts = 0 (read-only trace guards are embedded directly inside synthesized kind_code),
+       changes = [(0x400000000, 2^64 - 0x400000000)] */
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 1UL );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, FD_VM_MEM_MAP_INPUT_REGION_START );
+    trjitt_jitspec_push_u64( &jwords, &jlen, &jcap, 0UL - FD_VM_MEM_MAP_INPUT_REGION_START );
+
+    if( FD_LIKELY( jwords != NULL ) ) {
+      char why[ 96 ] = {0};
+      int64_t krc = g_trjitt.fn_kind_build_reg(
+          prog->text, prog->text_sz,
+          rodata, rodata_sz, s0->rodata_vaddr,
+          prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
+          key_cnt ? keys : NULL, key_cnt,
+          prog->func_pairs, prog->func_pairs_cnt,
+          jwords, jlen, &kind, why, sizeof(why) );
+      free( jwords );
+      if( krc == 0 && kind != NULL &&
+          g_trjitt.fn_kind_export( kind, &kexp ) == 0 &&
+          kexp.copy == 0 && kexp.code_ptr != NULL && kexp.code_len > 0UL ) {
+        hdr.has_kind           = 1U;
+        hdr.kind_solid         = (uint)!!kexp.solid;
+        hdr.kind_code_sz       = kexp.code_len;
+        hdr.kind_ret_off       = kexp.ret_off;
+        hdr.kind_units_off     = kexp.units_off;
+        hdr.kind_jnl_vaddr     = kexp.jnl_vaddr;
+        hdr.kind_jnl_end_vaddr = kexp.jnl_end_vaddr;
+        hdr.kind_fp            = kexp.fp;
+        hdr.kind_stack_reach   = kexp.stack_reach;
+        hdr.kind_heap_reach    = kexp.heap_reach;
+        memcpy( hdr.kind_lines, kexp.lines, sizeof(hdr.kind_lines) );
+        hdr.kind_n_facts       = (uint)kexp.n_facts;
+        hdr.kind_facts_bytes   = (uint)kexp.facts_bytes;
+      }
+    }
+  }
+
+  free( mask_slab );
+
+  if( !hdr.has_fast_prefix && !hdr.has_kind ) {
+    if( kind ) g_trjitt.fn_kind_free( kind );
+    if( fp   ) g_trjitt.fn_fast_prefix_free( fp );
+    trjitt_slot_prog_release( sprog_ref );
+    return NULL;
+  }
+
+  /* Pack contiguous position-independent fd_vm_jitspec_t bundle */
+  ulong cur = fd_ulong_align_up( sizeof(fd_vm_jitspec_t), 64UL );
+  if( hdr.has_kind ) {
+    hdr.kind_code_off = cur;
+    cur = fd_ulong_align_up( cur + hdr.kind_code_sz, 16UL );
+    if( hdr.kind_facts_bytes ) {
+      hdr.kind_facts_off = (uint)cur;
+      cur = fd_ulong_align_up( cur + hdr.kind_facts_bytes, 16UL );
+    }
+  }
+  if( hdr.has_fast_prefix ) {
+    cur = fd_ulong_align_up( cur, 64UL );
+    hdr.resume_code_off = cur;
+    cur = fd_ulong_align_up( cur + resume_code_sz, 16UL );
+    hdr.resume_code_sz  = resume_code_sz;
+    if( n_reg_patches ) {
+      hdr.reg_patches_off = (uint)cur;
+      cur = fd_ulong_align_up( cur + (ulong)n_reg_patches * sizeof(fd_vm_jitspec_rpatch_t), 16UL );
+    }
+    if( n_mem_patches ) {
+      hdr.mem_patches_off = (uint)cur;
+      cur = fd_ulong_align_up( cur + (ulong)n_mem_patches * sizeof(fd_vm_jitspec_mpatch_t), 16UL );
+    }
+    if( const_pool_len ) {
+      hdr.const_pool_off = (uint)cur;
+      cur = fd_ulong_align_up( cur + const_pool_len, 8UL );
+    }
+    if( hdr.skipped_log_len ) {
+      hdr.skipped_log_off = (uint)cur;
+      cur = fd_ulong_align_up( cur + hdr.skipped_log_len, 8UL );
+    }
+  }
+  hdr.total_sz = fd_ulong_align_up( cur, 64UL );
+
+  uchar * out_mem = (uchar *)calloc( 1UL, (size_t)hdr.total_sz );
+  if( FD_LIKELY( out_mem != NULL ) ) {
+    memcpy( out_mem, &hdr, sizeof(hdr) );
+    if( hdr.has_kind ) {
+      memcpy( out_mem + hdr.kind_code_off, kexp.code_ptr, (size_t)hdr.kind_code_sz );
+      if( hdr.kind_facts_bytes && kexp.facts_ptr ) {
+        memcpy( out_mem + hdr.kind_facts_off, kexp.facts_ptr, (size_t)hdr.kind_facts_bytes );
+      }
+    }
+    if( hdr.has_fast_prefix ) {
+      memcpy( out_mem + hdr.resume_code_off, resume_code, (size_t)resume_code_sz );
+      if( n_reg_patches ) {
+        memcpy( out_mem + hdr.reg_patches_off, reg_patches, (size_t)n_reg_patches * sizeof(fd_vm_jitspec_rpatch_t) );
+      }
+      if( n_mem_patches ) {
+        memcpy( out_mem + hdr.mem_patches_off, mem_patches, (size_t)n_mem_patches * sizeof(fd_vm_jitspec_mpatch_t) );
+      }
+      if( const_pool_len && const_pool ) {
+        memcpy( out_mem + hdr.const_pool_off, const_pool, (size_t)const_pool_len );
+      }
+      if( hdr.skipped_log_len ) {
+        memcpy( out_mem + hdr.skipped_log_off, fp_info.skipped_log, (size_t)hdr.skipped_log_len );
+      }
+    }
+  }
+
+  if( kind ) g_trjitt.fn_kind_free( kind );
+  if( fp   ) g_trjitt.fn_fast_prefix_free( fp );
+  trjitt_slot_prog_release( sprog_ref );
+  return (fd_vm_jitspec_t *)out_mem;
+}
+
+static void
+trjitt_free_jitspec( fd_vm_jitspec_t * spec ) {
+  free( spec );
+}
+
+static fd_vm_jitspec_t *
+trjitt_compiler_specialize( void *                       ctx,
+                            fd_vm_jitcode_prog_t const * prog,
+                            uchar const *                rodata,
+                            ulong                        rodata_sz,
+                            uint                         tier,
+                            fd_vm_jitspec_job_t const *  job ) {
+  (void)ctx;
+  return trjitt_build_jitspec( prog, rodata, rodata_sz, tier, job );
+}
+
+static void
+trjitt_compiler_free_spec( void *            ctx,
+                           fd_vm_jitspec_t * spec ) {
+  (void)ctx;
+  trjitt_free_jitspec( spec );
+}
+
+/* Zero-copy < 35 ns read-only pre-guard matching v against spec.
+   Returns 1 iff every frozen (mask == 0) byte of SlotSpecFast's template
+   is guaranteed to match v's input regions. */
+static inline int
+trjitt_jitspec_guard_matches( fd_vm_t const *         v,
+                              fd_vm_jitspec_t const * spec ) {
+  if( FD_UNLIKELY( v->trace || v->dump_syscall_to_pb || v->is_deprecated ) ) return 0;
+  if( FD_UNLIKELY( v->input_mem_regions_cnt != spec->region_cnt ||
+                   v->heap_max != spec->heap_max ) ) return 0;
+  ulong const ro_va = (v->sbpf_version >= 3UL) ? 0UL : FD_VM_MEM_MAP_PROGRAM_REGION_START;
+  if( FD_UNLIKELY( ro_va != spec->rodata_vaddr ) ) return 0;
+  if( FD_UNLIKELY( v->reg[ 1 ]  != FD_VM_MEM_MAP_INPUT_REGION_START ||
+                   v->reg[ 2 ]  != spec->reg_r2  ||
+                   v->reg[ 3 ]  != spec->reg_r3  ||
+                   v->reg[ 4 ]  != spec->reg_r4  ||
+                   v->reg[ 5 ]  != spec->reg_r5  ||
+                   v->reg[ 10 ] != spec->reg_r10 ||
+                   (v->reg[ 0 ] | v->reg[ 6 ] | v->reg[ 7 ] | v->reg[ 8 ] | v->reg[ 9 ]) != 0UL ) ) {
+    return 0;
+  }
+
+  uint const rcnt = spec->region_cnt;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r  = &v->input_mem_regions[ j ];
+    fd_vm_jitspec_reg_t const *  sr = &spec->reg[ j ];
+    if( FD_UNLIKELY( r->vaddr_offset     != sr->vaddr_offset ||
+                     r->region_sz        != sr->region_sz    ||
+                     (uchar)!!r->is_writable != sr->is_writable ||
+                     (r->region_sz && !r->haddr) ) ) {
+      return 0;
+    }
+  }
+
+  if( spec->acct_cnt > 0U ) {
+    fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
+    fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
+    if( FD_UNLIKELY( !instr || !ictx->txn_out || !v->acc_region_metas ||
+                     instr->acct_cnt != spec->acct_cnt ||
+                     instr->data_sz  != spec->instr_data_sz ) ) {
+      return 0;
+    }
+    if( spec->disc_len ) {
+      ulong d = 0UL;
+      memcpy( &d, instr->data, spec->disc_len );
+      if( FD_UNLIKELY( (d & spec->disc_mask) != spec->disc_val ) ) return 0;
+    }
+    if( spec->check_program_id ) {
+      if( FD_UNLIKELY( instr->program_id >= ictx->txn_out->accounts.cnt ||
+                       memcmp( ictx->txn_out->accounts.keys[ instr->program_id ].uc, spec->program_id, 32UL ) != 0 ) ) {
+        return 0;
+      }
+    }
+    uchar first[ FD_TXN_ACCT_ADDR_MAX ];
+    memset( first, 0, sizeof(first) );
+    for( uint i = 0U; i < spec->acct_cnt; i++ ) {
+      fd_vm_jitspec_acct_t const * sa  = &spec->acct[ i ];
+      ushort                       idx = instr->accounts[ i ].index_in_transaction;
+      if( FD_UNLIKELY( idx >= FD_TXN_ACCT_ADDR_MAX ) ) return 0;
+      if( first[ idx ] ) {
+        if( FD_UNLIKELY( !sa->is_dup || sa->dup_of != (uchar)(first[ idx ] - 1U) ) ) return 0;
+        continue;
+      }
+      if( FD_UNLIKELY( sa->is_dup ) ) return 0;
+      first[ idx ] = (uchar)(i + 1U);
+      fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+      if( FD_UNLIKELY( !acc ||
+                       (uchar)!!instr->accounts[ i ].is_signer   != sa->is_signer   ||
+                       (uchar)!!instr->accounts[ i ].is_writable != sa->is_writable ||
+                       (uchar)!!acc->executable                  != sa->executable  ||
+                       acc->data_len                             != sa->data_len ) ) {
+        return 0;
+      }
+      if( sa->check_owner && FD_UNLIKELY( memcmp( acc->owner, sa->expected_owner, 32UL ) != 0 ) ) {
+        return 0;
+      }
+      if( sa->check_key && FD_UNLIKELY( memcmp( ictx->txn_out->accounts.keys[ idx ].uc, sa->expected_key, 32UL ) != 0 ) ) {
+        return 0;
+      }
+      if( sa->check_data_disc ) {
+        if( FD_UNLIKELY( !acc->data || acc->data_len < 8UL ) ) return 0;
+        if( FD_UNLIKELY( fd_exec_payer_tls != NULL ) ) {
+          fd_exec_payer_data_read_range( fd_exec_payer_tls, acc, 0UL, 8UL );
+        }
+        if( FD_UNLIKELY( FD_LOAD( ulong, acc->data ) != sa->expected_data_disc ) ) return 0;
+      }
+    }
+    return 1;
+  }
+
+  /* Standalone VM check */
+  if( FD_UNLIKELY( v->instr_ctx && v->instr_ctx->instr && v->instr_ctx->instr->acct_cnt != 0U ) ) return 0;
+  if( spec->disc_len ) {
+    fd_vm_input_region_t const * r0 = &v->input_mem_regions[ 0 ];
+    if( FD_UNLIKELY( (ulong)spec->reg0_instr_off + (ulong)spec->disc_len > (ulong)r0->region_sz ) ) return 0;
+    ulong d = 0UL;
+    memcpy( &d, (uchar const *)r0->haddr + spec->reg0_instr_off, spec->disc_len );
+    if( FD_UNLIKELY( (d & spec->disc_mask) != spec->disc_val ) ) return 0;
+  }
+  return 1;
+}
+
+static inline uchar const *
+trjitt_jitspec_src_ptr( fd_vm_trjitt_inv_t const * inv,
+                        uint                       src_tag,
+                        ulong                      src_off,
+                        ulong                      len ) {
+  fd_vm_t const * v = inv->vm;
+  uint idx = (src_tag == 0xFFFFFFFFU) ? 0U : src_tag;
+  if( FD_UNLIKELY( idx >= v->input_mem_regions_cnt ) ) return NULL;
+  fd_vm_input_region_t const * r = &v->input_mem_regions[ idx ];
+  if( FD_UNLIKELY( src_off > (ulong)r->region_sz || len > (ulong)r->region_sz - src_off ) ) return NULL;
+  if( FD_UNLIKELY( inv->regions[ idx ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+    ulong m = r->acc_region_meta_idx;
+    if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+      fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, src_off, len );
+    }
+  }
+  return (uchar const *)r->haddr + src_off;
+}
+
+static int
+trjitt_jitspec_kind_facts_hold( fd_vm_jitspec_t const *    spec,
+                                fd_vm_trjitt_inv_t const * inv ) {
+  if( !spec->kind_n_facts ) return 1;
+  fd_vm_t const * v   = inv->vm;
+  uchar const *   p   = (uchar const *)spec + spec->kind_facts_off;
+  uchar const *   end = p + spec->kind_facts_bytes;
+  uint            r   = 0U;
+  ulong           prev = 0UL;
+  for( uint i = 0U; i < spec->kind_n_facts; i++ ) {
+    if( FD_UNLIKELY( (ulong)(end - p) < 16UL ) ) return 0;
+    ulong f_va  = FD_LOAD( ulong, p );
+    ulong f_len = FD_LOAD( ulong, p + 8UL );
+    p += 16UL;
+    if( FD_UNLIKELY( (ulong)(end - p) < f_len || f_va < FD_VM_MEM_MAP_INPUT_REGION_START ) ) return 0;
+    if( f_va < prev ) r = 0U;
+    prev = f_va;
+    ulong rel_in = f_va - FD_VM_MEM_MAP_INPUT_REGION_START;
+    uchar const * host = NULL;
+    for( ; r < v->input_mem_regions_cnt; r++ ) {
+      fd_vm_input_region_t const * reg = &v->input_mem_regions[ r ];
+      if( rel_in >= reg->vaddr_offset &&
+          rel_in - reg->vaddr_offset <= (ulong)reg->region_sz &&
+          f_len <= (ulong)reg->region_sz - (rel_in - reg->vaddr_offset) ) {
+        ulong off = rel_in - reg->vaddr_offset;
+        if( FD_UNLIKELY( inv->regions[ r ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+          ulong m = reg->acc_region_meta_idx;
+          if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+            fd_exec_payer_data_read_range( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, off, f_len );
+          }
+        }
+        host = (uchar const *)reg->haddr + off;
+        break;
+      }
+      if( reg->vaddr_offset > rel_in ) break;
+    }
+    if( FD_UNLIKELY( !host || (f_len && memcmp( host, p, (size_t)f_len ) != 0) ) ) return 0;
+    p += f_len;
+  }
+  return 1;
+}
+
+static int
+trjitt_jitspec_kind_solid_ok( fd_vm_t const * v ) {
+  ulong prev_end = 0UL;
+  for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    if( !r->region_sz ) continue;
+    ulong va = FD_VM_MEM_MAP_INPUT_REGION_START + r->vaddr_offset;
+    if( FD_UNLIKELY( va <= prev_end ) ) return 0;
+    prev_end = va + (ulong)r->region_sz;
+  }
+  return 1;
+}
+
+static int
+trjitt_jitspec_kind_undo( fd_vm_jitspec_t const * spec,
+                          fd_vm_trjitt_inv_t *    inv ) {
+  fd_vm_t *     v   = inv->vm;
+  uchar const * jnl = inv->ctx.stack_ptr + (spec->kind_jnl_vaddr - FD_VM_MEM_MAP_STACK_REGION_START);
+  for( ulong at = spec->kind_jnl_end_vaddr - spec->kind_jnl_vaddr; at != 0UL; ) {
+    at -= 16UL;
+    ulong va = FD_LOAD( ulong, jnl + at );
+    if( !va ) continue;
+    if( FD_UNLIKELY( va < FD_VM_MEM_MAP_INPUT_REGION_START ) ) return 0;
+    ulong rel = va - FD_VM_MEM_MAP_INPUT_REGION_START;
+    int   ok  = 0;
+    for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+      fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+      if( rel >= r->vaddr_offset && rel - r->vaddr_offset <= (ulong)r->region_sz &&
+          (ulong)r->region_sz - (rel - r->vaddr_offset) >= 8UL ) {
+        uchar * dst = (uchar *)r->haddr + (rel - r->vaddr_offset);
+        if( memcmp( dst, jnl + at + 8UL, 8UL ) != 0 ) {
+          if( FD_UNLIKELY( !r->is_writable ) ) return 0;
+          memcpy( dst, jnl + at + 8UL, 8UL );
+        }
+        ok = 1;
+        break;
+      }
+    }
+    if( FD_UNLIKELY( !ok ) ) return 0;
+  }
+  return 1;
+}
+
+static void
+trjitt_jitspec_kind_clean( fd_vm_jitspec_t const *    spec,
+                           fd_vm_trjitt_inv_t const * inv,
+                           uchar *                    stack_ptr,
+                           ulong                      stack_sz,
+                           uchar *                    heap_ptr,
+                           ulong                      heap_sz ) {
+  ulong s_reach = fd_ulong_min( stack_sz, fd_ulong_align_up( inv->kind_stack_reach, 64UL ) );
+  if( s_reach ) (void)trjitt_clean_zero_aligned( stack_ptr, s_reach );
+  if( inv->kind_stack_lo < inv->kind_stack_hi && inv->kind_stack_lo < stack_sz ) {
+    ulong lo = inv->kind_stack_lo & ~63UL;
+    ulong hi = fd_ulong_min( stack_sz, fd_ulong_align_up( inv->kind_stack_hi, 64UL ) );
+    if( hi > lo ) (void)trjitt_clean_zero_aligned( stack_ptr + lo, hi - lo );
+  }
+  if( s_reach < stack_sz ) {
+    for( ulong i = 0UL; i < 64UL; i++ ) {
+      for( ulong l = spec->kind_lines[ i ]; l; l &= l - 1UL ) {
+        ulong off = 64UL * (64UL * i + (ulong)__builtin_ctzll( l ));
+        if( off + 64UL <= stack_sz ) memset( stack_ptr + off, 0, 64UL );
+      }
+    }
+  }
+  if( heap_sz ) {
+    ulong h_reach = fd_ulong_min( heap_sz, fd_ulong_align_up( inv->kind_heap_reach, 64UL ) );
+    if( h_reach ) (void)trjitt_clean_zero_aligned( heap_ptr, h_reach );
+    if( inv->kind_heap_lo < inv->kind_heap_hi && inv->kind_heap_lo < heap_sz ) {
+      ulong lo = inv->kind_heap_lo & ~63UL;
+      ulong hi = fd_ulong_min( heap_sz, fd_ulong_align_up( inv->kind_heap_hi, 64UL ) );
+      if( hi > lo ) (void)trjitt_clean_zero_aligned( heap_ptr + lo, hi - lo );
+    }
+  }
+}
+
+/* Executes spec (Stage 2 KindSynth -> Stage 1 SlotSpecFast -> 1-to-1 base_fn).
+   Returns 1 when handled (VM outcome stored in *out_err), 0 to run base_fn normally. */
+static int
+trjitt_exec_jitspec_once( fd_vm_t *                 v,
+                          fd_vm_jitspec_t const *   spec,
+                          TrjittHostProgram const * base_prog,
+                          trjitt_fn_t               base_fn,
+                          fd_vm_trjitt_tls_t *      tls,
+                          int *                     out_err ) {
+#if !defined(__x86_64__)
+  (void)v; (void)spec; (void)base_prog; (void)base_fn; (void)tls; (void)out_err;
+  return 0;
+#else
+  if( FD_UNLIKELY( v->stack_clean != 0UL || v->heap_clean != 0UL ) ) return 0;
+  if( FD_UNLIKELY( !base_fn && base_prog && g_trjitt.fn_fn_ptr ) ) {
+    base_fn = g_trjitt.fn_fn_ptr( base_prog );
+  }
+  if( FD_UNLIKELY( !base_fn ) ) return 0;
+
+  /* Conservatively delegate fee-payer hidden-lamport-hole runs to 1-to-1 base_fn */
+  if( FD_UNLIKELY( fd_exec_payer_tls != NULL ) ) {
+    uint  h_reg[ FD_EXEC_PAYER_ROOM_MAX ];
+    ulong h_va [ FD_EXEC_PAYER_ROOM_MAX ];
+    uint  h_sl [ FD_EXEC_PAYER_ROOM_MAX ];
+    if( FD_UNLIKELY( fd_exec_payer_hidden_all( fd_exec_payer_tls, h_reg, h_va, h_sl ) > 0U ) ) {
+      return 0;
+    }
+  }
+
+  if( !trjitt_jitspec_guard_matches( v, spec ) ) {
+    TRJITT_COUNT( tls, stat_spec_guard_misses );
+    return 0;
+  }
+
+  ulong const entry_cu = v->cu;
+  if( !spec->has_kind && (!spec->has_fast_prefix || entry_cu < spec->cu_cost) ) {
+    return 0;
+  }
+
+  uint const frame_sz   = base_prog
+                            ? g_trjitt.frame_sz
+                            : (g_trjitt.shared_code ? __atomic_load_n( &g_trjitt.shared_code->frame_sz, __ATOMIC_ACQUIRE ) : 0U);
+  uint const frame_base = base_prog
+                            ? g_trjitt.frame_base
+                            : (g_trjitt.shared_code ? g_trjitt.shared_code->frame_base : 0U);
+  if( FD_UNLIKELY( !frame_sz || FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( v->sbpf_version ) ) ) return 0;
+
+  ulong const stack_sz = FD_VM_STACK_MAX;
+  ulong const heap_sz  = v->heap_max;
+  fd_vm_trjitt_scratch_t * sc = trjitt_acquire_scratch(
+      tls, tls ? tls->depth : 0UL, stack_sz, heap_sz, FD_TRJITT_JSTACK_SZ );
+  if( FD_UNLIKELY( !sc ) ) return 0;
+
+  uchar * const stack_ptr         = sc->stack;
+  uchar * const heap_ptr          = sc->heap;
+  ulong const   saved_stack_haddr = v->region_haddr[ FD_VM_STACK_REGION ];
+  ulong const   saved_heap_haddr  = v->region_haddr[ FD_VM_HEAP_REGION  ];
+
+  v->region_haddr[ FD_VM_STACK_REGION ] = (ulong)stack_ptr;
+  v->region_ld_sz[ FD_VM_STACK_REGION ] = (uint)stack_sz;
+  v->region_st_sz[ FD_VM_STACK_REGION ] = (uint)stack_sz;
+  v->stack_clean                        = stack_sz;
+
+  v->region_haddr[ FD_VM_HEAP_REGION  ] = (ulong)heap_ptr;
+  v->region_ld_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_sz;
+  v->region_st_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_sz;
+  v->heap_clean                         = heap_sz;
+
+  ulong const                open_key   = trjitt_open_key( v );
+  fd_vm_trjitt_open_memo_t * memo       = trjitt_open_memo( tls, open_key );
+  ulong const                stack_open = fd_ulong_min( memo->stack_open, stack_sz );
+  ulong const                heap_open  = fd_ulong_min( memo->heap_open,  heap_sz  );
+  v->region_st_sz[ FD_VM_STACK_REGION ] = (uint)stack_open;
+  v->region_st_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_open;
+
+  fd_exec_payer_t * const payer_tls     = fd_exec_payer_tls;
+  uint const              has_lazy_read = base_prog
+                                            ? g_trjitt.has_lazy_read
+                                            : (g_trjitt.shared_code ? g_trjitt.shared_code->has_lazy_read : 0U);
+  uint const              lazy_read     = (payer_tls && has_lazy_read) ? 1U : 0U;
+  if( FD_UNLIKELY( payer_tls && !lazy_read && v->acc_region_metas ) ) {
+    for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+      if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
+        fd_exec_payer_data_read_all( v->acc_region_metas[ m ].acc );
+      }
+    }
+  }
+
+  fd_vm_trjitt_inv_t inv;
+  inv.vm               = v;
+  inv.kind_spec        = NULL;
+  inv.bounded          = 1U;
+  inv.lazy_read        = lazy_read;
+  inv.syscall_cu_spent = 0UL;
+  inv.cow_cnt          = 0U;
+  inv.region0_in_ext   = 0U;
+  inv.la48_ok          = 1U;
+  inv.mem_direct       = (v->syscall_set & FD_SBPF_SYSCALL_BASE) && !v->dump_syscall_to_pb && !g_trjitt.mem_check;
+  inv.mem_hint[ 0 ]    = inv.mem_hint[ 1 ] = inv.mem_hint[ 2 ] = 0U;
+  inv.hole_cnt         = 0U;
+  inv.regions          = inv.inline_regions + FD_TRJITT_REGION_LEAD;
+
+  memcpy( inv.ctx.regs, v->reg, FD_VM_REG_CNT * sizeof(uint64_t) );
+  inv.ctx.cu                 = (int64_t)entry_cu;
+  inv.ctx.exit_code          = 0U;
+  inv.ctx.syscall_id         = 0U;
+  inv.ctx.rodata_ptr         = (uint8_t *)(uintptr_t)v->rodata;
+  inv.ctx.rodata_len         = v->rodata_sz;
+  inv.ctx.stack_ptr          = stack_ptr;
+  inv.ctx.stack_len          = stack_sz;
+  inv.ctx.heap_ptr           = heap_ptr;
+  inv.ctx.heap_len           = heap_sz;
+  inv.ctx.rodata_vaddr       = spec->rodata_vaddr;
+  inv.ctx.syscall_trampoline = trjitt_callback_on_host_stack;
+  inv.ctx.user_data          = NULL;
+  inv.ctx.halt_pc            = 0UL;
+  inv.ctx.stack_wptr         = stack_ptr;
+  inv.ctx.stack_wlen         = stack_open;
+  inv.ctx.heap_wptr          = heap_ptr;
+  inv.ctx.heap_wlen          = heap_open;
+  inv.ctx.fault_vaddr        = 0UL;
+  inv.ctx.fault_len          = 0U;
+  inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
+
+  trjitt_refresh_all_regions( &inv );
+
+  if( FD_UNLIKELY( !inv.la48_ok ||
+                   !trjitt_ptr_below_la48( &inv.ctx, sizeof(inv.ctx) ) ||
+                   !trjitt_ptr_below_la48( inv.ctx.rodata_ptr, inv.ctx.rodata_len ) ||
+                   !trjitt_ptr_below_la48( stack_ptr, stack_sz ) ||
+                   !trjitt_ptr_below_la48( heap_ptr,  heap_sz  ) ||
+                   (inv.ctx.ext_regions_count > 0UL &&
+                    !trjitt_ptr_below_la48( inv.ctx.ext_regions_ptr,
+                                            inv.ctx.ext_regions_count * sizeof(TrjittExtRegion) )) ) ) {
+    v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
+    v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U; v->region_st_sz[ FD_VM_STACK_REGION ] = 0U; v->stack_clean = 0UL;
+    v->region_haddr[ FD_VM_HEAP_REGION  ] = saved_heap_haddr;
+    v->region_ld_sz[ FD_VM_HEAP_REGION  ] = 0U; v->region_st_sz[ FD_VM_HEAP_REGION  ] = 0U; v->heap_clean  = 0UL;
+    return 0;
+  }
+
+  /* ---- Stage 2: Zero-Copy Stack-Journaled KindSynth Trace Graph ---- */
+  if( spec->has_kind &&
+      (!spec->kind_solid || trjitt_jitspec_kind_solid_ok( v )) &&
+      trjitt_jitspec_kind_facts_hold( spec, &inv ) ) {
+    uchar const * kind_entry = (uchar const *)spec + spec->kind_code_off;
+    trjitt_fn_t   kind_fn;
+    memcpy( &kind_fn, &kind_entry, sizeof(kind_fn) );
+
+    inv.kind_spec            = spec;
+    inv.kind_orig_stack_wlen = stack_sz;
+    inv.kind_orig_heap_wlen  = heap_sz;
+    inv.kind_stack_reach     = fd_ulong_min( stack_sz, spec->kind_stack_reach );
+    inv.kind_stack_lo        = ULONG_MAX;
+    inv.kind_stack_hi        = 0UL;
+    inv.kind_heap_reach      = fd_ulong_min( heap_sz, spec->kind_heap_reach );
+    inv.kind_heap_lo         = ULONG_MAX;
+    inv.kind_heap_hi         = 0UL;
+
+    inv.ctx.stack_wlen = inv.kind_stack_reach;
+    inv.ctx.heap_wlen  = inv.kind_heap_reach;
+    inv.ctx.halt_pc    = 0UL;
+    inv.ctx.regs[ 3 ]  = entry_cu;
+    inv.ctx.regs[ 10 ] = spec->kind_fp;
+    int64_t const k_lim = (1L << 32);
+    inv.ctx.cu = (int64_t)entry_cu < (k_lim - 65536L) / 8L ? (int64_t)entry_cu * 8L + 65536L : k_lim;
+
+    if( FD_LIKELY( tls != NULL ) ) tls->depth++;
+    trjitt_call_on_stack( kind_fn, &inv.ctx, sc->jstack + sc->jstack_sz );
+    if( FD_LIKELY( tls != NULL ) ) tls->depth--;
+
+    (void)trjitt_jstack_used( sc->jstack + sc->jstack_sz, FD_TRJITT_JSTACK_GAP );
+    inv.kind_spec = NULL;
+
+    if( FD_LIKELY( inv.ctx.exit_code == TRJITT_HOST_EXIT_OK && inv.ctx.regs[ 0 ] == 1UL ) ) {
+      uint64_t final_r0 = 0UL;
+      int64_t  final_cu = 0L;
+      memcpy( &final_r0, stack_ptr + spec->kind_ret_off,   8UL );
+      memcpy( &final_cu, stack_ptr + spec->kind_units_off, 8UL );
+
+      long clean_t0 = fd_tickcount();
+      trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz );
+      if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+        ulong stack_at = trjitt_find_nonzero( sc->stack, 0UL, sc->stack_cap );
+        ulong heap_at  = trjitt_find_nonzero( sc->heap,  0UL, sc->heap_cap  );
+        if( FD_UNLIKELY( stack_at < sc->stack_cap || heap_at < sc->heap_cap ) ) {
+          FD_LOG_CRIT(( "kind scratch not zero after clearing: stack %lu/%lu, heap %lu/%lu",
+                        stack_at, sc->stack_cap, heap_at, sc->heap_cap ));
+        }
+      }
+      if( FD_LIKELY( tls != NULL ) ) {
+        tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
+      }
+
+      v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
+      v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U; v->region_st_sz[ FD_VM_STACK_REGION ] = 0U; v->stack_clean = 0UL;
+      v->region_haddr[ FD_VM_HEAP_REGION  ] = saved_heap_haddr;
+      v->region_ld_sz[ FD_VM_HEAP_REGION  ] = 0U; v->region_st_sz[ FD_VM_HEAP_REGION  ] = 0U; v->heap_clean  = 0UL;
+
+      TRJITT_COUNT( tls, stat_native_calls );
+      TRJITT_COUNT( tls, stat_spec_kind_hits );
+
+      v->reg[ 0 ] = final_r0;
+      v->cu       = final_cu > 0L ? (ulong)final_cu : 0UL;
+      v->ic       = (entry_cu >= v->cu + inv.syscall_cu_spent)
+                      ? (entry_cu - v->cu - inv.syscall_cu_spent)
+                      : 0UL;
+      *out_err = FD_VM_SUCCESS;
+      return 1;
+    }
+
+    /* Stage 2 cold-branch miss: undo journaled 8B writes, re-zero dirty stack/heap lines,
+       and hand over monotonically to Stage 1 (SlotSpecFast at resume_pc) or base_fn! */
+    int undone = trjitt_jitspec_kind_undo( spec, &inv );
+    trjitt_jitspec_kind_clean( spec, &inv, stack_ptr, stack_sz, heap_ptr, heap_sz );
+    if( FD_UNLIKELY( !undone ) ) FD_LOG_CRIT(( "kind journal rollback failed" ));
+    TRJITT_COUNT( tls, stat_spec_kind_handovers );
+
+    memcpy( inv.ctx.regs, v->reg, FD_VM_REG_CNT * sizeof(uint64_t) );
+    inv.ctx.cu          = (int64_t)entry_cu;
+    inv.syscall_cu_spent = 0UL;
+    inv.ctx.exit_code   = 0U;
+    inv.ctx.syscall_id  = 0U;
+    inv.ctx.fault_vaddr = 0UL;
+    inv.ctx.fault_len   = 0U;
+    inv.ctx.fault_kind  = TRJITT_FAULT_NONE;
+    inv.ctx.stack_wlen  = stack_open;
+    inv.ctx.heap_wlen   = heap_open;
+    v->region_st_sz[ FD_VM_STACK_REGION ] = (uint)stack_open;
+    v->region_st_sz[ FD_VM_HEAP_REGION  ] = (uint)heap_open;
+  }
+
+  /* ---- Stage 1: SlotSpecFast Sparse Prefix + Native Resume at resume_pc ---- */
+  trjitt_fn_t run_fn = base_fn;
+  if( spec->has_fast_prefix && entry_cu >= spec->cu_cost ) {
+    fd_vm_jitspec_rpatch_t const * rps = (fd_vm_jitspec_rpatch_t const *)((uchar const *)spec + spec->reg_patches_off);
+    fd_vm_jitspec_mpatch_t const * mps = (fd_vm_jitspec_mpatch_t const *)((uchar const *)spec + spec->mem_patches_off);
+    uchar const *                  cp  = (uchar const *)spec + spec->const_pool_off;
+
+    uint64_t regs[ 11 ];
+    memcpy( regs, spec->base_regs, sizeof(regs) );
+    int patch_ok = 1;
+    for( uint i = 0U; i < spec->n_reg_patches; i++ ) {
+      uchar const * sp = trjitt_jitspec_src_ptr( &inv, rps[ i ].src_tag, rps[ i ].src_off, 1UL );
+      if( FD_UNLIKELY( !sp || rps[ i ].reg >= 11U || rps[ i ].byte >= 8U ) ) { patch_ok = 0; break; }
+      uint sh = (uint)rps[ i ].byte * 8U;
+      regs[ rps[ i ].reg ] = (regs[ rps[ i ].reg ] & ~(0xFFUL << sh)) | ((uint64_t)(*sp) << sh);
+    }
+
+    uchar   inline_stage[ 256 ];
+    uchar * heap_stage = NULL;
+    uchar * stage      = inline_stage;
+    ulong   need_stage = 0UL;
+    for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
+      if( mps[ i ].kind == 2U && mps[ i ].dst_tag != 0xFFFFFFFDU && mps[ i ].dst_tag != 0xFFFFFFFEU ) {
+        need_stage += (ulong)mps[ i ].len;
+      }
+    }
+    if( patch_ok && need_stage > sizeof(inline_stage) ) {
+      heap_stage = (uchar *)malloc( (size_t)need_stage );
+      if( FD_UNLIKELY( !heap_stage ) ) patch_ok = 0;
+      else                             stage = heap_stage;
+    }
+
+    ulong soff = 0UL;
+    for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
+      fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
+      if( mp->kind == 2U && mp->dst_tag != 0xFFFFFFFDU && mp->dst_tag != 0xFFFFFFFEU ) {
+        uchar const * sp = trjitt_jitspec_src_ptr( &inv, mp->src_tag, mp->src_or_const_off, mp->len );
+        if( FD_UNLIKELY( !sp ) ) { patch_ok = 0; break; }
+        if( mp->len ) memcpy( stage + soff, sp, mp->len );
+        soff += (ulong)mp->len;
+      }
+    }
+
+    /* Validate all destinations before mutating any state */
+    for( uint i = 0U; patch_ok && i < spec->n_mem_patches; i++ ) {
+      fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
+      if( mp->kind == 1U && mp->src_or_const_off + (ulong)mp->len > (ulong)spec->const_pool_len ) {
+        patch_ok = 0;
+        break;
+      }
+      if( mp->dst_tag == 0xFFFFFFFDU ) {
+        if( mp->dst_off > stack_sz || (ulong)mp->len > stack_sz - mp->dst_off ) patch_ok = 0;
+      } else if( mp->dst_tag == 0xFFFFFFFEU ) {
+        if( mp->dst_off > heap_sz || (ulong)mp->len > heap_sz - mp->dst_off ) patch_ok = 0;
+      } else {
+        uint j = (mp->dst_tag == 0xFFFFFFFFU) ? 0U : mp->dst_tag;
+        if( j >= v->input_mem_regions_cnt || !v->input_mem_regions[ j ].is_writable ||
+            mp->dst_off > (ulong)v->input_mem_regions[ j ].region_sz ||
+            (ulong)mp->len > (ulong)v->input_mem_regions[ j ].region_sz - mp->dst_off ) {
+          patch_ok = 0;
+        }
+      }
+    }
+
+    if( FD_LIKELY( patch_ok ) ) {
+      ulong max_stack_patch = 0UL;
+      ulong max_heap_patch  = 0UL;
+      soff = 0UL;
+      for( uint i = 0U; i < spec->n_mem_patches; i++ ) {
+        fd_vm_jitspec_mpatch_t const * mp = &mps[ i ];
+        uchar const * src_bytes = NULL;
+        if( mp->kind == 1U ) {
+          src_bytes = cp + mp->src_or_const_off;
+        } else if( mp->dst_tag == 0xFFFFFFFDU || mp->dst_tag == 0xFFFFFFFEU ) {
+          src_bytes = trjitt_jitspec_src_ptr( &inv, mp->src_tag, mp->src_or_const_off, mp->len );
+        } else {
+          src_bytes = stage + soff;
+          soff += (ulong)mp->len;
+        }
+
+        if( mp->dst_tag == 0xFFFFFFFDU ) {
+          if( mp->len && src_bytes ) memcpy( stack_ptr + mp->dst_off, src_bytes, mp->len );
+          if( mp->dst_off + mp->len > max_stack_patch ) max_stack_patch = mp->dst_off + mp->len;
+        } else if( mp->dst_tag == 0xFFFFFFFEU ) {
+          if( mp->len && src_bytes ) memcpy( heap_ptr + mp->dst_off, src_bytes, mp->len );
+          if( mp->dst_off + mp->len > max_heap_patch ) max_heap_patch = mp->dst_off + mp->len;
+        } else if( mp->len ) {
+          uint j = (mp->dst_tag == 0xFFFFFFFFU) ? 0U : mp->dst_tag;
+          ulong vaddr_rel = v->input_mem_regions[ j ].vaddr_offset + mp->dst_off;
+          (void)fd_vm_find_input_mem_region( v, vaddr_rel, mp->len, 1U, 0UL );
+          if( FD_UNLIKELY( inv.regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+            ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+            if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+              fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+            }
+          }
+          fd_acc_t * acc = trjitt_tracked_acc( v, j );
+          if( FD_UNLIKELY( acc != NULL ) ) {
+            if( FD_TRJITT_SPLIT ) {
+              fd_accdb_acc_own_range(
+                  acc, mp->dst_off,
+                  fd_ulong_min( (ulong)mp->len + FD_TRJITT_ACCESS_OVER,
+                                (ulong)v->input_mem_regions[ j ].region_sz - mp->dst_off ) );
+            } else {
+              fd_accdb_acc_own( acc );
+            }
+          }
+          trjitt_refresh_one_region( &inv, j );
+          if( src_bytes ) memcpy( (uchar *)v->input_mem_regions[ j ].haddr + mp->dst_off, src_bytes, mp->len );
+        }
+      }
+
+      if( max_stack_patch ) {
+        ulong req = fd_ulong_min( stack_sz, fd_ulong_align_up( max_stack_patch, 64UL ) );
+        if( req > inv.ctx.stack_wlen ) inv.ctx.stack_wlen = req;
+      }
+      if( max_heap_patch ) {
+        ulong req = fd_ulong_min( heap_sz, fd_ulong_align_up( max_heap_patch, 64UL ) );
+        if( req > inv.ctx.heap_wlen ) inv.ctx.heap_wlen = req;
+      }
+
+      if( spec->skipped_log_len && v->instr_ctx && v->instr_ctx->runtime &&
+          v->instr_ctx->runtime->log.log_collector ) {
+        uchar const * lp   = (uchar const *)spec + spec->skipped_log_off;
+        uchar const * lend = lp + spec->skipped_log_len;
+        while( (ulong)(lend - lp) >= 4UL ) {
+          uint msz = FD_LOAD( uint, lp );
+          lp += 4UL;
+          if( FD_UNLIKELY( (ulong)(lend - lp) < (ulong)msz ) ) break;
+          fd_log_collector_program_log( v->instr_ctx, (char const *)lp, (ulong)msz );
+          lp += msz;
+        }
+      }
+
+      memcpy( inv.ctx.regs, regs, sizeof(regs) );
+      inv.ctx.cu = (int64_t)(entry_cu - spec->cu_cost);
+      uchar const * resume_entry = (uchar const *)spec + spec->resume_code_off;
+      memcpy( &run_fn, &resume_entry, sizeof(run_fn) );
+      TRJITT_COUNT( tls, stat_spec_fast_hits );
+    }
+    free( heap_stage );
+  }
+
+  uint const answer_mem_ok = !inv.lazy_read || !!(has_lazy_read & FD_TRJITT_LAZY_READ_ANSWER_MEM);
+  inv.ctx.halt_pc = (inv.mem_direct && answer_mem_ok) ? FD_TRJITT_ANSWER_MEM : 0UL;
+
+  if( FD_LIKELY( tls != NULL ) ) tls->depth++;
+  trjitt_call_on_stack( run_fn, &inv.ctx, sc->jstack + sc->jstack_sz );
+  if( FD_LIKELY( tls != NULL ) ) tls->depth--;
+
+  uint const rc = inv.ctx.exit_code;
+
+  long  clean_t0    = fd_tickcount();
+  uchar * jtop      = sc->jstack + sc->jstack_sz;
+  ulong   used      = trjitt_jstack_used( jtop, FD_TRJITT_JSTACK_GAP );
+  ulong   frames    = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
+  ulong stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
+  stack_dirty       = fd_ulong_min( stack_dirty, stack_sz );
+  ulong heap_dirty  = fd_ulong_max( inv.ctx.heap_wlen, v->region_st_sz[ FD_VM_HEAP_REGION ] );
+  if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+    ulong jstack_at = trjitt_find_nonzero( jtop - FD_TRJITT_JSTACK_WINDOW, 0UL, FD_TRJITT_JSTACK_WINDOW );
+    if( FD_UNLIKELY( jstack_at < FD_TRJITT_JSTACK_WINDOW ) ) FD_LOG_CRIT(( "native stack written %lu bytes down, %lu found", FD_TRJITT_JSTACK_WINDOW - jstack_at, used ));
+    ulong stack_at = trjitt_find_nonzero( sc->stack, stack_dirty, stack_sz );
+    ulong heap_at  = trjitt_find_nonzero( sc->heap,  heap_dirty,  heap_sz  );
+    if( FD_UNLIKELY( stack_at < stack_sz ) ) FD_LOG_CRIT(( "stack byte %lu dirty, bound %lu (%lu frames)", stack_at, stack_dirty, frames ));
+    if( FD_UNLIKELY( heap_at  < heap_sz  ) ) FD_LOG_CRIT(( "heap byte %lu dirty, bound %lu", heap_at, heap_dirty ));
+  }
+  ulong stack_used = trjitt_clean_zero_aligned( sc->stack, stack_dirty );
+  ulong heap_used  = trjitt_clean_zero_aligned( sc->heap,  heap_dirty  );
+  if( FD_LIKELY( memo->key == open_key ) ) {
+    ulong stack_ext = fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] );
+    ulong heap_ext  = fd_ulong_max( inv.ctx.heap_wlen,  v->region_st_sz[ FD_VM_HEAP_REGION  ] );
+    memo->stack_open = trjitt_open_next( stack_used, stack_ext > stack_open ? stack_ext : 0UL );
+    memo->heap_open  = trjitt_open_next( heap_used,  heap_ext  > heap_open  ? heap_ext  : 0UL );
+  }
+  if( FD_UNLIKELY( g_trjitt.scratch_check ) ) {
+    ulong stack_at = trjitt_find_nonzero( sc->stack, 0UL, sc->stack_cap );
+    ulong heap_at  = trjitt_find_nonzero( sc->heap,  0UL, sc->heap_cap  );
+    if( FD_UNLIKELY( stack_at < sc->stack_cap || heap_at < sc->heap_cap ) ) {
+      FD_LOG_CRIT(( "not zero after clearing: stack byte %lu of %lu, heap byte %lu of %lu",
+                    stack_at, sc->stack_cap, heap_at, sc->heap_cap ));
+    }
+  }
+  if( FD_LIKELY( tls != NULL ) ) {
+    tls->stat_scratch_clean_ticks += (ulong)(fd_tickcount() - clean_t0);
+    tls->stat_scratch_bytes       += stack_dirty + heap_dirty;
+  }
+
+  v->region_haddr[ FD_VM_STACK_REGION ] = saved_stack_haddr;
+  v->region_ld_sz[ FD_VM_STACK_REGION ] = 0U; v->region_st_sz[ FD_VM_STACK_REGION ] = 0U; v->stack_clean = 0UL;
+  v->region_haddr[ FD_VM_HEAP_REGION  ] = saved_heap_haddr;
+  v->region_ld_sz[ FD_VM_HEAP_REGION  ] = 0U; v->region_st_sz[ FD_VM_HEAP_REGION  ] = 0U; v->heap_clean  = 0UL;
+
+  TRJITT_COUNT( tls, stat_native_calls );
+
+  memcpy( v->reg, inv.ctx.regs, FD_VM_REG_CNT * sizeof(ulong) );
+  v->cu = inv.ctx.cu > 0L ? (ulong)inv.ctx.cu : 0UL;
+  v->pc = inv.ctx.halt_pc;
+
+  ulong const spent_non_sys = (entry_cu >= v->cu + inv.syscall_cu_spent)
+                                ? (entry_cu - v->cu - inv.syscall_cu_spent)
+                                : 0UL;
+
+  switch( rc ) {
+  case TRJITT_HOST_EXIT_OK:
+    v->ic    = spent_non_sys;
+    *out_err = FD_VM_SUCCESS;
+    return 1;
+  case TRJITT_HOST_EXIT_OOC:
+    v->cu    = 0UL;
+    v->ic    = (entry_cu >= inv.syscall_cu_spent) ? (entry_cu - inv.syscall_cu_spent) : 0UL;
+    *out_err = FD_VM_ERR_EBPF_EXCEEDED_MAX_INSTRUCTIONS;
+    return 1;
+  case TRJITT_HOST_EXIT_DIV_ZERO:
+    v->ic    = spent_non_sys;
+    *out_err = (inv.ctx.fault_kind == TRJITT_FAULT_DIV_OVERFLOW)
+                 ? FD_VM_ERR_EBPF_DIVIDE_OVERFLOW
+                 : FD_VM_ERR_EBPF_DIVIDE_BY_ZERO;
+    return 1;
+  case TRJITT_HOST_EXIT_ACCESS_VIOL:
+    v->ic               = spent_non_sys;
+    v->segv_vaddr       = inv.ctx.fault_vaddr;
+    v->segv_access_len  = inv.ctx.fault_len;
+    v->segv_access_type = (inv.ctx.fault_kind == TRJITT_FAULT_STORE_AV)
+                            ? FD_VM_ACCESS_TYPE_ST
+                            : FD_VM_ACCESS_TYPE_LD;
+    *out_err = fd_vm_generate_access_violation( v->segv_vaddr, v->sbpf_version );
+    return 1;
+  case TRJITT_HOST_EXIT_CALL_DEPTH:
+    v->ic    = spent_non_sys;
+    *out_err = FD_VM_ERR_EBPF_CALL_DEPTH_EXCEEDED;
+    return 1;
+  case TRJITT_HOST_EXIT_INVALID_CALL:
+    v->ic = spent_non_sys;
+    *out_err = (v->pc < v->text_cnt && (v->text[ v->pc ] & 0xFFUL) == 0x8dUL)
+                 ? FD_VM_ERR_EBPF_CALL_OUTSIDE_TEXT_SEGMENT
+                 : FD_VM_ERR_EBPF_UNSUPPORTED_INSTRUCTION;
+    return 1;
+  case TRJITT_HOST_EXIT_OVERRUN:
+    v->ic    = spent_non_sys;
+    *out_err = FD_VM_ERR_EBPF_EXECUTION_OVERRUN;
+    return 1;
+  case TRJITT_HOST_EXIT_SYSCALL_ABORT:
+    v->ic    = spent_non_sys;
+    *out_err = FD_VM_ERR_EBPF_SYSCALL_ERROR;
+    return 1;
+  default:
+    *out_err = FD_VM_ERR_EBPF_VERIFIER_ERROR;
+    return 1;
+  }
+#endif
+}
+
+/* Runs spec, and when --verify (g_trjitt.spec_verify) is active on a non-CPI,
+   non-resizing call outside speculative early mode, re-runs 1-to-1 base_fn
+   from the exact pre-call state and aborts on any divergence. */
+static int
+trjitt_try_jitspec( fd_vm_t *                 v,
+                    fd_vm_jitspec_t const *   spec,
+                    TrjittHostProgram const * base_prog,
+                    trjitt_fn_t               base_fn,
+                    fd_vm_trjitt_tls_t *      tls,
+                    int *                     out_err ) {
+  if( FD_LIKELY( !__atomic_load_n( &g_trjitt.spec_verify, __ATOMIC_RELAXED ) ||
+                 fd_exec_payer_tls != NULL || !tls || tls->in_spec_verify ) ) {
+    return trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, out_err );
+  }
+
+  /* Pre-check guard before allocating any verification snapshot */
+  if( !trjitt_jitspec_guard_matches( v, spec ) ) {
+    TRJITT_COUNT( tls, stat_spec_guard_misses );
+    return 0;
+  }
+  if( !spec->has_kind && (!spec->has_fast_prefix || v->cu < spec->cu_cost) ) {
+    return 0;
+  }
+
+  uint const rcnt = v->input_mem_regions_cnt;
+  ulong      w_sz = 0UL;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    if( v->input_mem_regions[ j ].is_writable ) w_sz += (ulong)v->input_mem_regions[ j ].region_sz;
+  }
+  uchar * snap = (uchar *)malloc( 2UL * w_sz + 16UL );
+  if( FD_UNLIKELY( !snap ) ) {
+    return trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, out_err );
+  }
+  uchar * pre_w  = snap;
+  uchar * spec_w = snap + w_sz;
+
+  ulong saved_regs[ FD_VM_REG_CNT ];
+  memcpy( saved_regs, v->reg, sizeof(saved_regs) );
+  ulong const saved_cu = v->cu;
+  ulong const saved_pc = v->pc;
+  ulong const saved_callee_cu = tls->callee_cu;
+
+  ulong w_off = 0UL;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    if( r->is_writable && r->region_sz ) {
+      memcpy( pre_w + w_off, (uchar const *)r->haddr, r->region_sz );
+      w_off += (ulong)r->region_sz;
+    }
+  }
+
+  fd_log_collector_t * logc = (v->instr_ctx && v->instr_ctx->runtime) ? v->instr_ctx->runtime->log.log_collector : NULL;
+  ushort const pre_log_buf_sz = logc ? logc->buf_sz : 0U;
+  ushort const pre_log_sz     = logc ? logc->log_sz : 0U;
+  uchar  const pre_log_warn   = logc ? logc->warn   : 0U;
+
+  fd_txn_return_data_t pre_ret;
+  int const has_txn_out = (v->instr_ctx && v->instr_ctx->txn_out);
+  if( has_txn_out ) pre_ret = v->instr_ctx->txn_out->details.return_data;
+  else              memset( &pre_ret, 0, sizeof(pre_ret) );
+
+  long  const pre_resize = has_txn_out ? v->instr_ctx->txn_out->details.accounts_resize_delta : 0L;
+  ulong const pre_meter  = has_txn_out ? v->instr_ctx->txn_out->details.compute_budget.compute_meter : 0UL;
+  ulong const pre_cpi    = (v->instr_ctx && v->instr_ctx->runtime) ? v->instr_ctx->runtime->metrics.cpi_cum : 0UL;
+
+  tls->in_spec_verify = 1U;
+  int spec_err = FD_VM_SUCCESS;
+  int ran = trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, &spec_err );
+  if( !ran ) {
+    tls->in_spec_verify = 0U;
+    free( snap );
+    return 0;
+  }
+
+  long  const post_resize = has_txn_out ? v->instr_ctx->txn_out->details.accounts_resize_delta : 0L;
+  ulong const post_cpi    = (v->instr_ctx && v->instr_ctx->runtime) ? v->instr_ctx->runtime->metrics.cpi_cum : 0UL;
+  if( post_cpi != pre_cpi || post_resize != pre_resize ) {
+    /* Call executed child CPIs or resized accounts: transaction-level --early 2 verifies it */
+    tls->in_spec_verify = 0U;
+    free( snap );
+    *out_err = spec_err;
+    return 1;
+  }
+
+  ulong const spec_r0 = v->reg[ 0 ];
+  ulong const spec_cu = v->cu;
+  w_off = 0UL;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    if( r->is_writable && r->region_sz ) {
+      memcpy( spec_w + w_off, (uchar const *)r->haddr, r->region_sz );
+      if( memcmp( (uchar const *)r->haddr, pre_w + w_off, r->region_sz ) != 0 ) {
+        if( FD_UNLIKELY( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX &&
+                         fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) ) {
+          FD_LOG_CRIT(( "online venue specialization mutated unowned CoW region %u (shape=%016lx)", j, spec->shape_key ));
+        }
+        memcpy( (uchar *)r->haddr, pre_w + w_off, r->region_sz );
+      }
+      w_off += (ulong)r->region_sz;
+    }
+  }
+
+  ushort const spec_log_buf_sz = logc ? logc->buf_sz : 0U;
+  ushort const spec_log_sz     = logc ? logc->log_sz : 0U;
+  uchar  const spec_log_warn   = logc ? logc->warn   : 0U;
+  uchar *      spec_log_delta  = NULL;
+  ulong const  log_delta_len   = (logc && spec_log_buf_sz >= pre_log_buf_sz) ? (ulong)(spec_log_buf_sz - pre_log_buf_sz) : 0UL;
+  if( log_delta_len ) {
+    spec_log_delta = (uchar *)malloc( (size_t)log_delta_len );
+    if( spec_log_delta ) memcpy( spec_log_delta, logc->buf + pre_log_buf_sz, (size_t)log_delta_len );
+  }
+  if( logc ) {
+    logc->buf_sz = pre_log_buf_sz;
+    logc->log_sz = pre_log_sz;
+    logc->warn   = pre_log_warn;
+  }
+
+  fd_txn_return_data_t spec_ret;
+  if( has_txn_out ) {
+    spec_ret = v->instr_ctx->txn_out->details.return_data;
+    v->instr_ctx->txn_out->details.return_data                  = pre_ret;
+    v->instr_ctx->txn_out->details.compute_budget.compute_meter = pre_meter;
+  } else {
+    memset( &spec_ret, 0, sizeof(spec_ret) );
+  }
+
+  memcpy( v->reg, saved_regs, sizeof(saved_regs) );
+  v->cu          = saved_cu;
+  v->pc          = saved_pc;
+  tls->callee_cu = saved_callee_cu;
+
+  int base_err = trjitt_exec_native_prog( v, base_prog, base_fn, tls );
+  tls->in_spec_verify = 0U;
+
+  if( FD_UNLIKELY( spec_err != base_err ) ) {
+    FD_LOG_CRIT(( "online venue specialization err mismatch: spec=%d base=%d (shape=%016lx kind=%u fast=%u)",
+                  spec_err, base_err, spec->shape_key, spec->has_kind, spec->has_fast_prefix ));
+  }
+  if( FD_UNLIKELY( v->cu != spec_cu ) ) {
+    FD_LOG_CRIT(( "online venue specialization CU mismatch: spec=%lu base=%lu (err=%d shape=%016lx kind=%u fast=%u)",
+                  spec_cu, v->cu, spec_err, spec->shape_key, spec->has_kind, spec->has_fast_prefix ));
+  }
+  if( spec_err == FD_VM_SUCCESS && FD_UNLIKELY( v->reg[ 0 ] != spec_r0 ) ) {
+    FD_LOG_CRIT(( "online venue specialization r0 mismatch: spec=%lu base=%lu (shape=%016lx kind=%u fast=%u)",
+                  spec_r0, v->reg[ 0 ], spec->shape_key, spec->has_kind, spec->has_fast_prefix ));
+  }
+  w_off = 0UL;
+  for( uint j = 0U; j < rcnt; j++ ) {
+    fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
+    if( r->is_writable && r->region_sz ) {
+      if( spec_err == FD_VM_SUCCESS &&
+          FD_UNLIKELY( memcmp( (uchar const *)r->haddr, spec_w + w_off, r->region_sz ) != 0 ) ) {
+        FD_LOG_CRIT(( "online venue specialization writable region %u byte mismatch (sz=%u shape=%016lx kind=%u fast=%u)",
+                      j, r->region_sz, spec->shape_key, spec->has_kind, spec->has_fast_prefix ));
+      }
+      w_off += (ulong)r->region_sz;
+    }
+  }
+  if( logc ) {
+    if( FD_UNLIKELY( logc->buf_sz != spec_log_buf_sz || logc->log_sz != spec_log_sz || logc->warn != spec_log_warn ||
+                     (spec_log_delta && memcmp( logc->buf + pre_log_buf_sz, spec_log_delta, (size_t)log_delta_len ) != 0) ) ) {
+      FD_LOG_CRIT(( "online venue specialization log mismatch: spec_sz=%u base_sz=%u (shape=%016lx)",
+                    (uint)spec_log_buf_sz, (uint)logc->buf_sz, spec->shape_key ));
+    }
+  }
+  if( has_txn_out && spec_err == FD_VM_SUCCESS ) {
+    fd_txn_return_data_t const * bret = &v->instr_ctx->txn_out->details.return_data;
+    if( FD_UNLIKELY( bret->len != spec_ret.len ||
+                     (bret->len && (memcmp( bret->program_id.uc, spec_ret.program_id.uc, 32UL ) != 0 ||
+                                    memcmp( bret->data, spec_ret.data, bret->len ) != 0)) ) ) {
+      FD_LOG_CRIT(( "online venue specialization return_data mismatch: spec_len=%lu base_len=%lu",
+                    spec_ret.len, bret->len ));
+    }
+  }
+
+  free( spec_log_delta );
+  free( snap );
+  TRJITT_COUNT( tls, stat_spec_verified );
+  *out_err = base_err;
+  return 1;
 }
 
 /* ============================================================================
@@ -3587,21 +5997,216 @@ trjitt_dispatch_keyed( fd_vm_t *                       v,
       return fd_vm_exec_notrace_interp( v );
     }
     if( FD_LIKELY( prog != NULL ) ) {
+      int const spec_on = __atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) &&
+                          g_trjitt.num_workers > 0U &&
+                          !g_trjitt.sealed &&
+                          e->text_sz >= 16UL * 8UL && e->text_sz <= 250000UL * 8UL &&
+                          trjitt_has_online_spec_lib();
+      if( spec_on && __atomic_load_n( &e->spec_armed, __ATOMIC_ACQUIRE ) == 1U ) {
+        ulong skey = trjitt_compute_shape_key( v );
+        if( FD_LIKELY( skey != 0UL ) ) {
+          int matched_way = 0;
+          for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+            fd_vm_jitspec_t const * sp = __atomic_load_n( &e->active_specs[ w ], __ATOMIC_ACQUIRE );
+            if( sp && e->spec_keys[ w ] == skey ) {
+              matched_way = 1;
+              int spec_err = FD_VM_SUCCESS;
+              if( FD_LIKELY( trjitt_try_jitspec( v, sp, prog, NULL, tls, &spec_err ) ) ) {
+                trjitt_rcu_leave_and_maybe_reap( tls );
+                return spec_err;
+              }
+              break;
+            }
+            if( __atomic_load_n( &e->spec_states[ w ], __ATOMIC_ACQUIRE ) != FD_VM_JITSPEC_WAY_FREE &&
+                e->spec_keys[ w ] == skey ) {
+              matched_way = 1;
+            }
+          }
+
+          /* Opportunistic 2-sample capture for hot venue shapes in Private tiered mode */
+          if( fd_exec_payer_tls == NULL ) {
+            uint const e_idx      = (uint)(e - g_trjitt.table);
+            uint       cap_way    = UINT_MAX;
+            int        cap_idx    = -1;
+            int        from_free  = 0;
+            uint       first_free = UINT_MAX;
+            for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+              uint st = __atomic_load_n( &e->spec_states[ w ], __ATOMIC_ACQUIRE );
+              if( st != FD_VM_JITSPEC_WAY_FREE && e->spec_keys[ w ] == skey ) {
+                matched_way = 1;
+                if( st == FD_VM_JITSPEC_WAY_WANT_S1 ) {
+                  if( __atomic_compare_exchange_n( &e->spec_states[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                    cap_way = w; cap_idx = 1;
+                  }
+                } else if( st == FD_VM_JITSPEC_WAY_WANT_S0 ) {
+                  /* Read-only pre-check: avoid CAS thrash when all job slots are READY/TAKEN */
+                  int avail = 0;
+                  for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                    uint qst = __atomic_load_n( &g_trjitt.priv_spec_job[ q ].state, __ATOMIC_RELAXED );
+                    if( qst == FD_VM_JITSPEC_JOB_FREE || qst == FD_VM_JITSPEC_JOB_FILLING ) { avail = 1; break; }
+                  }
+                  if( avail &&
+                      __atomic_compare_exchange_n( &e->spec_states[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                    cap_way = w; cap_idx = 0;
+                  }
+                }
+                break;
+              }
+              if( first_free == UINT_MAX && st == FD_VM_JITSPEC_WAY_FREE ) first_free = w;
+            }
+            if( !matched_way && first_free != UINT_MAX ) {
+              int avail = 0;
+              for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                uint qst = __atomic_load_n( &g_trjitt.priv_spec_job[ q ].state, __ATOMIC_RELAXED );
+                if( qst == FD_VM_JITSPEC_JOB_FREE || qst == FD_VM_JITSPEC_JOB_FILLING ) { avail = 1; break; }
+              }
+              uint exp_free_w = FD_VM_JITSPEC_WAY_FREE;
+              if( avail &&
+                  __atomic_compare_exchange_n( &e->spec_states[ first_free ], &exp_free_w, FD_VM_JITSPEC_WAY_BUSY_S0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                e->spec_keys [ first_free ] = skey;
+                e->spec_tries[ first_free ] = 0U;
+                cap_way   = first_free;
+                cap_idx   = 0;
+                from_free = 1;
+              }
+            }
+            if( cap_way != UINT_MAX ) {
+              uint qslot = UINT_MAX;
+              if( cap_idx == 0 ) {
+                for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                  uint exp_free = FD_VM_JITSPEC_JOB_FREE;
+                  if( __atomic_load_n( &g_trjitt.priv_spec_job[ q ].state, __ATOMIC_RELAXED ) == FD_VM_JITSPEC_JOB_FREE &&
+                      __atomic_compare_exchange_n( &g_trjitt.priv_spec_job[ q ].state, &exp_free, FD_VM_JITSPEC_JOB_FILLING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                    qslot = q;
+                    break;
+                  }
+                }
+                /* Pass 2: reclaim an idle WANT_S1 FILLING slot from a one-hit-wonder shape so
+                   priv_spec_job[16] can never permanently exhaust. */
+                if( qslot == UINT_MAX ) {
+                  for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                    fd_vm_jitspec_job_t * oj = &g_trjitt.priv_spec_job[ q ];
+                    if( __atomic_load_n( &oj->state, __ATOMIC_ACQUIRE ) != FD_VM_JITSPEC_JOB_FILLING ) continue;
+                    uint oidx = oj->entry_idx;
+                    uint ogen = oj->entry_gen;
+                    uint oway = oj->way;
+                    if( oidx >= FD_TRJITT_TABLE_CAP || oway >= FD_VM_JITSPEC_WAYS ) continue;
+                    if( oidx == e_idx && oway == cap_way ) continue;
+                    fd_vm_trjitt_entry_t * oe = &g_trjitt.table[ oidx ];
+                    if( (uint)__atomic_load_n( &oe->generation, __ATOMIC_ACQUIRE ) != ogen ) continue;
+                    uint exp_s1 = FD_VM_JITSPEC_WAY_WANT_S1;
+                    if( __atomic_load_n( &oe->spec_states[ oway ], __ATOMIC_ACQUIRE ) != FD_VM_JITSPEC_WAY_WANT_S1 ) continue;
+                    if( __atomic_add_fetch( &oj->_pad, 1U, __ATOMIC_RELAXED ) < 4U ) continue;
+                    if( __atomic_compare_exchange_n( &oe->spec_states[ oway ], &exp_s1, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                      if( (uint)__atomic_load_n( &oe->generation, __ATOMIC_ACQUIRE ) == ogen &&
+                          __atomic_load_n( &oj->state, __ATOMIC_ACQUIRE ) == FD_VM_JITSPEC_JOB_FILLING &&
+                          oe->spec_qslot[ oway ] == q && oj->entry_idx == oidx && oj->entry_gen == ogen && oj->way == oway ) {
+                        oj->entry_idx = UINT_MAX;
+                        __atomic_store_n( &oj->_pad, 0U, __ATOMIC_RELEASE );
+                        __atomic_store_n( &oe->spec_states[ oway ], FD_VM_JITSPEC_WAY_FREE, __ATOMIC_RELEASE );
+                        qslot = q;
+                        break;
+                      }
+                      if( (uint)__atomic_load_n( &oe->generation, __ATOMIC_ACQUIRE ) == ogen ) {
+                        __atomic_store_n( &oe->spec_states[ oway ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                      }
+                    }
+                  }
+                }
+                if( qslot == UINT_MAX ) {
+                  if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == e_gen ) {
+                    __atomic_store_n( &e->spec_states[ cap_way ],
+                                      from_free ? FD_VM_JITSPEC_WAY_FREE : FD_VM_JITSPEC_WAY_WANT_S0, __ATOMIC_RELEASE );
+                  }
+                  cap_way = UINT_MAX;
+                } else {
+                  e->spec_qslot[ cap_way ] = qslot;
+                  fd_vm_jitspec_job_t * pjob = &g_trjitt.priv_spec_job[ qslot ];
+                  pjob->entry_idx = e_idx;
+                  pjob->entry_gen = (uint)e_gen;
+                  pjob->way       = cap_way;
+                  pjob->shape_key = skey;
+                  __atomic_store_n( &pjob->_pad, 0U, __ATOMIC_RELAXED );
+                }
+              } else {
+                qslot = e->spec_qslot[ cap_way ];
+                if( qslot >= FD_VM_JITSPEC_QUEUE_CNT ||
+                    g_trjitt.priv_spec_job[ qslot ].entry_idx != e_idx ||
+                    g_trjitt.priv_spec_job[ qslot ].entry_gen != (uint)e_gen ||
+                    g_trjitt.priv_spec_job[ qslot ].way       != cap_way ) {
+                  if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == e_gen ) {
+                    __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                  }
+                  cap_way = UINT_MAX;
+                }
+              }
+
+              if( cap_way != UINT_MAX ) {
+                fd_vm_jitspec_sample_t * smp = &g_trjitt.priv_spec_job[ qslot ].sample[ cap_idx ];
+                if( !trjitt_capture_jitspec_sample( v, smp ) ) {
+                  __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                  if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) == e_gen ) {
+                    __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                  }
+                } else {
+                  if( tls ) tls->saw_nonquiet = 0U;
+                  int err = trjitt_exec_native_prog( v, prog, NULL, tls );
+                  if( __atomic_load_n( &e->generation, __ATOMIC_ACQUIRE ) != e_gen ) {
+                    /* Entry evicted/recycled mid-call: free job slot without touching recycled e->spec_*! */
+                    __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                  } else if( err == FD_VM_SUCCESS && v->reg[ 0 ] == 0UL ) {
+                    smp->quiet = !(tls && tls->saw_nonquiet);
+                    if( cap_idx == 0 ) {
+                      __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                    } else {
+                      __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_READY, __ATOMIC_RELEASE );
+                      __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_QUEUED, __ATOMIC_RELEASE );
+                      trjitt_enqueue_spec_nonblocking( e, e_gen, cap_way, qslot );
+                    }
+                  } else {
+                    uint tries = ++e->spec_tries[ cap_way ];
+                    if( cap_idx == 0 ) {
+                      __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                      __atomic_store_n( &e->spec_states[ cap_way ], tries < 8U ? FD_VM_JITSPEC_WAY_WANT_S0 : FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                    } else if( tries >= 8U ) {
+                      __atomic_store_n( &g_trjitt.priv_spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                      __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                    } else {
+                      __atomic_store_n( &e->spec_states[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                    }
+                  }
+                  trjitt_rcu_leave_and_maybe_reap( tls );
+                  return err;
+                }
+              }
+            }
+          }
+        }
+      }
+
       int err = trjitt_exec_native_prog( v, prog, NULL, tls );
 
-      /* Once promoted to Tier-2 FULL_READY, keep the entry cache line 100%
-         MESI-Shared across all worker cores with zero atomic RMW writes! */
-      if( FD_UNLIKELY( __atomic_load_n( &e->compile_state, __ATOMIC_RELAXED ) == FD_TRJITT_CSTATE_QUICK_READY ) ) {
+      /* Once promoted to Tier-2 FULL_READY and online specialization is armed, keep
+         the entry cache line 100% MESI-Shared across all worker cores with zero atomic RMW writes! */
+      uint const cstate_now = __atomic_load_n( &e->compile_state, __ATOMIC_RELAXED );
+      int const  need_heat  = (cstate_now == FD_TRJITT_CSTATE_QUICK_READY) ||
+                              (spec_on && cstate_now == FD_TRJITT_CSTATE_FULL_READY && !__atomic_load_n( &e->spec_armed, __ATOMIC_RELAXED ));
+      if( FD_UNLIKELY( need_heat ) ) {
         ulong used_cu = (entry_cu >= v->cu) ? (entry_cu - v->cu) : entry_cu;
         ulong tot_cu  = __atomic_add_fetch( &e->cum_cu,   used_cu, __ATOMIC_RELAXED );
         ulong calls   = __atomic_add_fetch( &e->call_cnt, 1UL,     __ATOMIC_RELAXED );
         if( g_trjitt.num_workers > 0U &&
             (tot_cu >= g_trjitt.tier2_cu_threshold ||
              calls  >= g_trjitt.tier2_calls_threshold) ) {
-          uint expected = FD_TRJITT_CSTATE_QUICK_READY;
-          if( __atomic_compare_exchange_n( &e->compile_state, &expected, FD_TRJITT_CSTATE_QUEUED_FULL, 0,
-                                           __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
-            trjitt_enqueue_bg_nonblocking( e, e_gen, 1 /* is_full_promo */ );
+          if( cstate_now == FD_TRJITT_CSTATE_QUICK_READY ) {
+            uint expected = FD_TRJITT_CSTATE_QUICK_READY;
+            if( __atomic_compare_exchange_n( &e->compile_state, &expected, FD_TRJITT_CSTATE_QUEUED_FULL, 0,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+              trjitt_enqueue_bg_nonblocking( e, e_gen, 1 /* is_full_promo */ );
+            }
+          }
+          if( spec_on && (calls >= FD_VM_JITSPEC_HEAT_CALLS || tot_cu >= FD_VM_JITSPEC_HEAT_CU) ) {
+            __atomic_store_n( &e->spec_armed, 1U, __ATOMIC_RELEASE );
           }
         }
       }
@@ -3808,6 +6413,198 @@ trjitt_exec_shared( fd_vm_t *                  v,
   }
   trjitt_fn_t fn;
   memcpy( &fn, &entry, sizeof(fn) );
+
+  if( FD_LIKELY( __atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) && !jc->ctl->spec_disabled ) ) {
+    fd_vm_jitspec_dir_t const * sdir = fd_vm_jitcode_lookup_spec( jc, idx );
+    ulong                       skey = 0UL;
+    int                         way_known = 0;
+    if( sdir != NULL ) {
+      skey = trjitt_compute_shape_key( v );
+      if( FD_LIKELY( skey != 0UL ) ) {
+        uint const cnt = fd_uint_min( sdir->cnt, FD_VM_JITSPEC_WAYS );
+        for( uint w = 0U; w < cnt; w++ ) {
+          if( sdir->shape_key[ w ] == skey && sdir->spec_off[ w ] ) {
+            way_known = 1;
+            fd_vm_jitspec_t const * sp = (fd_vm_jitspec_t const *)((uchar const *)jc->code + sdir->spec_off[ w ]);
+            int spec_err = FD_VM_SUCCESS;
+            if( FD_LIKELY( trjitt_try_jitspec( v, sp, NULL, fn, tls, &spec_err ) ) ) {
+              fd_vm_jitcode_ran( jc, idx, trjitt_own_cu( v, tls, cu0, outer ) );
+              fd_vm_jitcode_leave( jc );
+              return spec_err;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    fd_vm_jitcode_heat_t * h = &jc->ctl->heat[ idx ];
+    if( FD_UNLIKELY( !way_known &&
+                     __atomic_load_n( &h->spec_armed, __ATOMIC_ACQUIRE ) == 1U &&
+                     fd_exec_payer_tls == NULL ) ) {
+      if( !skey ) skey = trjitt_compute_shape_key( v );
+      if( FD_LIKELY( skey != 0UL ) ) {
+        uint const e_gen      = __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE );
+        uint const rec_nat    = __atomic_load_n( &rec->native, __ATOMIC_ACQUIRE );
+        uint       cap_way    = UINT_MAX;
+        int        cap_idx    = -1;
+        int        from_free  = 0;
+        uint       first_free = UINT_MAX;
+        for( uint w = 0U; w < FD_VM_JITSPEC_WAYS; w++ ) {
+          uint st = __atomic_load_n( &h->spec_state[ w ], __ATOMIC_ACQUIRE );
+          if( st != FD_VM_JITSPEC_WAY_FREE && __atomic_load_n( &h->spec_key[ w ], __ATOMIC_RELAXED ) == skey ) {
+            way_known = 1;
+            if( st == FD_VM_JITSPEC_WAY_WANT_S1 ) {
+              if( __atomic_compare_exchange_n( &h->spec_state[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                cap_way = w; cap_idx = 1;
+              }
+            } else if( st == FD_VM_JITSPEC_WAY_WANT_S0 ) {
+              int avail = 0;
+              for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                uint qst = __atomic_load_n( &jc->ctl->spec_job[ q ].state, __ATOMIC_RELAXED );
+                if( qst == FD_VM_JITSPEC_JOB_FREE || qst == FD_VM_JITSPEC_JOB_FILLING ) { avail = 1; break; }
+              }
+              if( avail &&
+                  __atomic_compare_exchange_n( &h->spec_state[ w ], &st, FD_VM_JITSPEC_WAY_BUSY_S0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                cap_way = w; cap_idx = 0;
+              }
+            }
+            break;
+          }
+          if( first_free == UINT_MAX && st == FD_VM_JITSPEC_WAY_FREE ) first_free = w;
+        }
+        if( !way_known && first_free != UINT_MAX ) {
+          int avail = 0;
+          for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+            uint qst = __atomic_load_n( &jc->ctl->spec_job[ q ].state, __ATOMIC_RELAXED );
+            if( qst == FD_VM_JITSPEC_JOB_FREE || qst == FD_VM_JITSPEC_JOB_FILLING ) { avail = 1; break; }
+          }
+          uint exp_free_w = FD_VM_JITSPEC_WAY_FREE;
+          if( avail &&
+              __atomic_compare_exchange_n( &h->spec_state[ first_free ], &exp_free_w, FD_VM_JITSPEC_WAY_BUSY_S0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+            __atomic_store_n( &h->spec_key[ first_free ], skey, __ATOMIC_RELAXED );
+            h->spec_tries[ first_free ] = 0U;
+            cap_way   = first_free;
+            cap_idx   = 0;
+            from_free = 1;
+          }
+        }
+
+        if( cap_way != UINT_MAX ) {
+          uint qslot = UINT_MAX;
+          if( cap_idx == 0 ) {
+            for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+              uint exp_free = FD_VM_JITSPEC_JOB_FREE;
+              if( __atomic_load_n( &jc->ctl->spec_job[ q ].state, __ATOMIC_RELAXED ) == FD_VM_JITSPEC_JOB_FREE &&
+                  __atomic_compare_exchange_n( &jc->ctl->spec_job[ q ].state, &exp_free, FD_VM_JITSPEC_JOB_FILLING, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                qslot = q;
+                break;
+              }
+            }
+            /* Pass 2: reclaim an idle WANT_S1 FILLING slot from a one-hit-wonder shape so
+               ctl->spec_job[16] can never permanently exhaust. */
+            if( qslot == UINT_MAX ) {
+              for( uint q = 0U; q < FD_VM_JITSPEC_QUEUE_CNT; q++ ) {
+                fd_vm_jitspec_job_t * oj = &jc->ctl->spec_job[ q ];
+                if( __atomic_load_n( &oj->state, __ATOMIC_ACQUIRE ) != FD_VM_JITSPEC_JOB_FILLING ) continue;
+                uint oidx = oj->entry_idx;
+                uint ogen = oj->entry_gen;
+                uint oway = oj->way;
+                if( oidx >= FD_VM_JITCODE_ENTRY_MAX || oway >= FD_VM_JITSPEC_WAYS ) continue;
+                if( oidx == (uint)idx && oway == cap_way ) continue;
+                if( __atomic_load_n( &jc->code->entry[ oidx ].gen, __ATOMIC_ACQUIRE ) != ogen ) continue;
+                fd_vm_jitcode_heat_t * oh = &jc->ctl->heat[ oidx ];
+                uint exp_s1 = FD_VM_JITSPEC_WAY_WANT_S1;
+                if( __atomic_load_n( &oh->spec_state[ oway ], __ATOMIC_ACQUIRE ) != FD_VM_JITSPEC_WAY_WANT_S1 ) continue;
+                if( __atomic_add_fetch( &oj->_pad, 1U, __ATOMIC_RELAXED ) < 4U ) continue;
+                if( __atomic_compare_exchange_n( &oh->spec_state[ oway ], &exp_s1, FD_VM_JITSPEC_WAY_BUSY_S1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED ) ) {
+                  if( __atomic_load_n( &jc->code->entry[ oidx ].gen, __ATOMIC_ACQUIRE ) == ogen &&
+                      __atomic_load_n( &oj->state, __ATOMIC_ACQUIRE ) == FD_VM_JITSPEC_JOB_FILLING &&
+                      oh->spec_qslot[ oway ] == q && oj->entry_idx == oidx && oj->entry_gen == ogen && oj->way == oway ) {
+                    oj->entry_idx = UINT_MAX;
+                    __atomic_store_n( &oj->_pad, 0U, __ATOMIC_RELEASE );
+                    __atomic_store_n( &oh->spec_state[ oway ], FD_VM_JITSPEC_WAY_FREE, __ATOMIC_RELEASE );
+                    qslot = q;
+                    break;
+                  }
+                  if( __atomic_load_n( &jc->code->entry[ oidx ].gen, __ATOMIC_ACQUIRE ) == ogen ) {
+                    __atomic_store_n( &oh->spec_state[ oway ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                  }
+                }
+              }
+            }
+            if( qslot == UINT_MAX ) {
+              if( __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE ) == e_gen ) {
+                __atomic_store_n( &h->spec_state[ cap_way ],
+                                  from_free ? FD_VM_JITSPEC_WAY_FREE : FD_VM_JITSPEC_WAY_WANT_S0, __ATOMIC_RELEASE );
+              }
+              cap_way = UINT_MAX;
+            } else {
+              h->spec_qslot[ cap_way ] = qslot;
+              fd_vm_jitspec_job_t * job = &jc->ctl->spec_job[ qslot ];
+              job->entry_idx   = (uint)idx;
+              job->entry_gen   = e_gen;
+              job->way         = cap_way;
+              job->native      = rec_nat;
+              job->rec_idx     = (uint)rec_idx;
+              job->syscall_set = v->syscall_set;
+              job->shape_key   = skey;
+              __atomic_store_n( &job->_pad, 0U, __ATOMIC_RELAXED );
+            }
+          } else {
+            qslot = h->spec_qslot[ cap_way ];
+            if( qslot >= FD_VM_JITSPEC_QUEUE_CNT || jc->ctl->spec_job[ qslot ].entry_idx != (uint)idx ||
+                jc->ctl->spec_job[ qslot ].entry_gen != e_gen || jc->ctl->spec_job[ qslot ].way != cap_way ) {
+              if( __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE ) == e_gen ) {
+                __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+              }
+              cap_way = UINT_MAX;
+            }
+          }
+
+          if( cap_way != UINT_MAX ) {
+            fd_vm_jitspec_sample_t * smp = &jc->ctl->spec_job[ qslot ].sample[ cap_idx ];
+            if( !trjitt_capture_jitspec_sample( v, smp ) ) {
+              __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+              if( __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE ) == e_gen ) {
+                __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+              }
+            } else {
+              tls->saw_nonquiet = 0U;
+              err = trjitt_exec_native_prog( v, NULL, fn, tls );
+              if( __atomic_load_n( &jc->code->entry[ idx ].gen, __ATOMIC_ACQUIRE ) != e_gen ) {
+                /* Entry evicted/recycled mid-call: free job slot without corrupting recycled heat[idx]! */
+                __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+              } else if( err == FD_VM_SUCCESS && v->reg[ 0 ] == 0UL ) {
+                smp->quiet = !tls->saw_nonquiet;
+                if( cap_idx == 0 ) {
+                  __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                } else {
+                  __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_QUEUED, __ATOMIC_RELEASE );
+                  fd_vm_jitcode_spec_notify( jc, qslot );
+                }
+              } else {
+                uint tries = ++h->spec_tries[ cap_way ];
+                if( cap_idx == 0 ) {
+                  __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                  __atomic_store_n( &h->spec_state[ cap_way ], tries < 8U ? FD_VM_JITSPEC_WAY_WANT_S0 : FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                } else if( tries >= 8U ) {
+                  __atomic_store_n( &jc->ctl->spec_job[ qslot ].state, FD_VM_JITSPEC_JOB_FREE, __ATOMIC_RELEASE );
+                  __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_DONE, __ATOMIC_RELEASE );
+                } else {
+                  __atomic_store_n( &h->spec_state[ cap_way ], FD_VM_JITSPEC_WAY_WANT_S1, __ATOMIC_RELEASE );
+                }
+              }
+              fd_vm_jitcode_ran( jc, idx, trjitt_own_cu( v, tls, cu0, outer ) );
+              fd_vm_jitcode_leave( jc );
+              return err;
+            }
+          }
+        }
+      }
+    }
+  }
+
   err = trjitt_exec_native_prog( v, NULL, fn, tls );
   fd_vm_jitcode_ran( jc, idx, trjitt_own_cu( v, tls, cu0, outer ) );
   fd_vm_jitcode_leave( jc );
@@ -3879,6 +6676,15 @@ int
 fd_vm_trjitt_attach( fd_vm_jitcode_t const * code,
                      fd_vm_jitcode_ctl_t *   ctl ) {
   pthread_once( &g_trjitt_once, trjitt_init_once );
+  if( !code || !ctl ) {
+    g_trjitt.shared_code = NULL;
+    g_trjitt.shared_ctl  = NULL;
+    for( fd_vm_trjitt_tls_t * t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE ); t; t = t->rcu_next ) {
+      t->jitcode_state = 0;
+      memset( t->jitcode, 0, sizeof(t->jitcode) );
+    }
+    return 0;
+  }
   g_trjitt.shared_code = code;
   g_trjitt.shared_ctl  = ctl;
   trjitt_prealloc_thread( FD_TRJITT_JSTACK_SZ );
@@ -4093,7 +6899,7 @@ static int64_t
 trjitt_probe_lazy_read_callback( TrjittNativeCtx * ctx ) {
   if( ctx->fault_kind == TRJITT_FAULT_LOAD_AV &&
       ctx->fault_vaddr == FD_VM_MEM_MAP_INPUT_REGION_START &&
-      ctx->fault_len == 8U &&
+      ctx->fault_len >= 1U && ctx->fault_len <= 16U &&
       (g_probe_lazy_reg[ 0 ].flags & TRJITT_EXT_REGION_LAZY_READ) ) {
     g_probe_callbacks++;
     g_probe_lazy_reg[ 0 ].len    = 16UL;
@@ -4110,11 +6916,13 @@ trjitt_probe_lazy_read_callback( TrjittNativeCtx * ctx ) {
 
 /* Probes whether the loaded JIT library traps loads on regions tagged
    with TRJITT_EXT_REGION_LAZY_READ (0x8U) via TRJITT_FAULT_LOAD_AV and
-   retries the load once the host clears the flag.  Returns 1 if both
-   Quick and Full tiers (v0 and v3) support it. */
-static int
+   retries the load once the host clears the flag.  Returns bitmask:
+   FD_TRJITT_LAZY_READ_LDX (1U) when direct LDX loads support it across
+   Quick/Full (v0 and v3), ORed with FD_TRJITT_LAZY_READ_ANSWER_MEM (2U)
+   when in-image FD_TRJITT_ANSWER_MEM memory routines also support it. */
+static uint
 trjitt_probe_lazy_read( fd_vm_jitcode_compiler_t const * compiler ) {
-  if( !fd_ed_env_bool( "EMBERDANCER_LAZY_READ", 1 ) ) return 0;
+  if( !fd_ed_env_bool( "EMBERDANCER_LAZY_READ", 1 ) ) return 0U;
   static ulong data[ 2 ] __attribute__((aligned(16))) = { 0x1122334455667788ULL, 0ULL };
   uchar * stack = trjitt_mmap_zero_la48( FD_VM_STACK_MAX );
   int     ok    = !!stack;
@@ -4148,8 +6956,55 @@ trjitt_probe_lazy_read( fd_vm_jitcode_compiler_t const * compiler ) {
     ok = ( rc == TRJITT_HOST_EXIT_OK && ctx.regs[ 0 ] == 0x1122334455667788ULL && g_probe_callbacks == 1U );
     g_trjitt.fn_free( h );
   }
+  uint res = ok ? FD_TRJITT_LAZY_READ_LDX : 0U;
+  if( ok ) {
+    int mem_ok = 1;
+    for( uint variant = 0U; mem_ok && variant < 4U; variant++ ) {
+      uint const tier = (variant & 1U) ? FD_VM_JITCODE_TIER_FULL : FD_VM_JITCODE_TIER_QUICK;
+      int  const v3   = !!(variant & 2U);
+      ulong const text[ 7 ] = {
+        INS( FD_SBPF_OP_MOV64_REG, 2, 1,   0, 0 ),
+        INS( FD_SBPF_OP_MOV64_REG, 1, 10,  0, 0 ),
+        INS( FD_SBPF_OP_ADD64_IMM, 1, 0,   0, -16 ),
+        INS( FD_SBPF_OP_MOV64_IMM, 3, 0,   0, 8 ),
+        INS( FD_SBPF_OP_CALL_IMM,  0, 0,   0, (int)FD_SYSCALL_HASH_MEMCPY ),
+        INS( FD_SBPF_OP_LDXDW,     0, 10, -16, 0 ),
+        INS( FD_SBPF_OP_EXIT,      0, 0,   0, 0 ),
+      };
+      fd_vm_jitcode_prog_t p = {
+        .text         = (uchar const *)text,
+        .text_sz      = sizeof(text),
+        .sbpf_version = v3 ? 3UL : 0UL,
+        .syscall_set  = FD_SBPF_SYSCALL_BASE,
+      };
+      uchar const *       code;
+      ulong               code_sz;
+      TrjittHostProgram * h = trjitt_compiler_compile( compiler->ctx, &p, tier, &code, &code_sz );
+      if( FD_UNLIKELY( !h ) ) { mem_ok = 0; break; }
+      memset( stack, 0, FD_VM_STACK_FRAME_SZ );
+      g_probe_callbacks     = 0U;
+      g_probe_lazy_reg[ 0 ] = (TrjittExtRegion){
+        .vm_addr      = FD_VM_MEM_MAP_INPUT_REGION_START,
+        .len          = 0UL,
+        .host_ptr     = (uint8_t *)data,
+        .flags        = TRJITT_EXT_REGION_LAZY_READ,
+        .region_index = 0U,
+      };
+      TrjittNativeCtx ctx;
+      trjitt_probe_ctx( &ctx, &p, stack );
+      ctx.regs[ 1 ]          = FD_VM_MEM_MAP_INPUT_REGION_START;
+      ctx.halt_pc            = FD_TRJITT_ANSWER_MEM;
+      ctx.syscall_trampoline = trjitt_probe_lazy_read_callback;
+      ctx.ext_regions_ptr    = g_probe_lazy_reg;
+      ctx.ext_regions_count  = 1UL;
+      int64_t rc = g_trjitt.fn_exec( h, &ctx );
+      mem_ok = ( rc == TRJITT_HOST_EXIT_OK && ctx.regs[ 0 ] == 0x1122334455667788ULL && g_probe_callbacks == 1U );
+      g_trjitt.fn_free( h );
+    }
+    if( mem_ok ) res |= FD_TRJITT_LAZY_READ_ANSWER_MEM;
+  }
   if( stack ) trjitt_munmap_la48( stack, FD_VM_STACK_MAX );
-  return ok;
+  return res;
 }
 
 #if defined(__x86_64__)
@@ -4305,9 +7160,11 @@ fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
   out->frame_base    = 0U;
   out->frame_sz      = 0U;
   out->has_lazy_read = 0U;
-  out->compile = trjitt_compiler_compile;
-  out->free    = trjitt_compiler_free;
-  out->ctx     = NULL;
+  out->compile    = trjitt_compiler_compile;
+  out->free       = trjitt_compiler_free;
+  out->specialize = trjitt_has_online_spec_lib() ? trjitt_compiler_specialize : NULL;
+  out->free_spec  = trjitt_has_online_spec_lib() ? trjitt_compiler_free_spec  : NULL;
+  out->ctx        = NULL;
 #define LOAD( field, sym ) do {                                                                         \
     if( FD_UNLIKELY( !trjitt_load_sym( &out->field, sizeof(out->field), g_trjitt.dl_handle, (sym) ) ) ) \
       FD_LOG_ERR(( "this program needs another trjitt library: %s has no %s", lib_path, (sym) ));       \
@@ -4402,24 +7259,41 @@ fd_vm_trjitt_get_stats( fd_vm_trjitt_stats_t * out ) {
   out->store_extends       = TRJITT_STAT_SUM( stat_store_extends );
   out->mem_verified        = TRJITT_STAT_SUM( stat_mem_verified );
   out->mem_refused         = TRJITT_STAT_SUM( stat_mem_refused );
+  out->spec_compiles       = __atomic_load_n( &g_trjitt.stat_spec_compiles, __ATOMIC_RELAXED ) +
+                             (g_trjitt.shared_code ? __atomic_load_n( &g_trjitt.shared_code->stats.spec_compiles, __ATOMIC_RELAXED ) : 0UL);
+  out->spec_fast_hits      = TRJITT_STAT_SUM( stat_spec_fast_hits );
+  out->spec_kind_hits      = TRJITT_STAT_SUM( stat_spec_kind_hits );
+  out->spec_kind_handovers = TRJITT_STAT_SUM( stat_spec_kind_handovers );
+  out->spec_guard_misses   = TRJITT_STAT_SUM( stat_spec_guard_misses );
+  out->spec_verified       = TRJITT_STAT_SUM( stat_spec_verified );
 }
 
 void
 fd_vm_trjitt_reset_stats( void ) {
-  __atomic_store_n( &g_trjitt.stat_total_calls,        0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &g_trjitt.stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &g_trjitt.stat_native_calls,       0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &g_trjitt.stat_lazy_calls,         0UL, __ATOMIC_RELAXED );
-  __atomic_store_n( &g_trjitt.stat_max_exec_stall_ns,  0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_total_calls,         0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_tier0_interp_calls,  0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_native_calls,        0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_lazy_calls,          0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_max_exec_stall_ns,   0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_spec_fast_hits,      0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_spec_kind_hits,      0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_spec_kind_handovers, 0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_spec_guard_misses,   0UL, __ATOMIC_RELAXED );
+  __atomic_store_n( &g_trjitt.stat_spec_verified,       0UL, __ATOMIC_RELAXED );
   /* Racy against a thread that is executing right now, like every other
      reset of a live counter: call it between runs. */
   for( fd_vm_trjitt_tls_t * t = __atomic_load_n( &g_trjitt.tls_head, __ATOMIC_ACQUIRE ); t; t = t->rcu_next ) {
-    __atomic_store_n( &t->stat_total_calls,        0UL, __ATOMIC_RELAXED );
-    __atomic_store_n( &t->stat_tier0_interp_calls, 0UL, __ATOMIC_RELAXED );
-    __atomic_store_n( &t->stat_native_calls,       0UL, __ATOMIC_RELAXED );
-    __atomic_store_n( &t->stat_lazy_calls,         0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_total_calls,         0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_tier0_interp_calls,  0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_native_calls,        0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_lazy_calls,          0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_scratch_clean_ticks, 0UL, __ATOMIC_RELAXED );
     __atomic_store_n( &t->stat_digest_ticks,        0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_spec_fast_hits,      0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_spec_kind_hits,      0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_spec_kind_handovers, 0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_spec_guard_misses,   0UL, __ATOMIC_RELAXED );
+    __atomic_store_n( &t->stat_spec_verified,       0UL, __ATOMIC_RELAXED );
   }
 }
 

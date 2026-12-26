@@ -73,6 +73,12 @@ struct fd_vm_trjitt_stats {
   ulong store_extends;       /* native stores past the part of the stack or heap open to them */
   ulong mem_verified;        /* EMBERDANCER_VERIFY_REGION_MEM: memory syscalls run both ways and compared, */
   ulong mem_refused;         /* and those that only the syscall itself could answer */
+  ulong spec_compiles;       /* online hot-venue specializations published */
+  ulong spec_fast_hits;      /* calls accelerated by Stage 1 SlotSpecFast */
+  ulong spec_kind_hits;      /* calls accelerated by Stage 2 KindSynth */
+  ulong spec_kind_handovers; /* Stage 2 cold-branch misses handed over to Stage 1 / base */
+  ulong spec_guard_misses;   /* pre-guard misses falling through to 1-to-1 base native image */
+  ulong spec_verified;       /* --verify lockstep specialized vs 1-to-1 runs compared */
 };
 typedef struct fd_vm_trjitt_stats fd_vm_trjitt_stats_t;
 
@@ -174,6 +180,14 @@ fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms );
 /* Enable or disable runtime region-memory differential verification. */
 void
 fd_vm_trjitt_set_verify_region_mem( int verify );
+
+/* Enable or disable online hot-venue specialization (Stage 1 SlotSpecFast + Stage 2 KindSynth). */
+void
+fd_vm_trjitt_set_online_specialize( int enable );
+
+/* Enable or disable runtime lockstep verification of specialized venue execution against 1-to-1 execution. */
+void
+fd_vm_trjitt_set_verify_specialize( int verify );
 
 /* Query current mode. */
 int
