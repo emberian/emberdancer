@@ -2457,6 +2457,18 @@ ws_dirty_release_all( fd_accdb_t * accdb ) {
   FD_VOLATILE( ws->dirty_overflow ) = 0U;
 }
 
+static inline ulong
+ws_flush_if_dirty( fd_accdb_t *       accdb,
+                   uint               r,
+                   fd_wavestate_cur_t cur ) {
+  fd_wavestate_rec_t const * rec = fd_wavestate_rec( accdb->ws, r );
+  if( FD_LIKELY( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) ) return 0UL;
+  ws_flush( accdb, r, cur );
+  if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) FD_LOG_CRIT(( "wavestate record %u dirty from step %u, not %u", r, rec->step, cur.step ));
+  return 1UL;
+}
+
 static ulong
 ws_flush_all( fd_accdb_t *       accdb,
               fd_wavestate_cur_t cur ) {
@@ -2466,14 +2478,20 @@ ws_flush_all( fd_accdb_t *       accdb,
   FD_COMPILER_MFENCE();
   ulong found = 0UL;
   ulong init  = fd_ulong_min( FD_VOLATILE_CONST( ws->rec_init ), ws->rec_max );
-  for( uint r=0U; r<(uint)init && found<dirty; r++ ) {
-    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
-    if( FD_LIKELY( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) ) continue;
-    ws_flush( accdb, r, cur );
-    if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
-    if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) FD_LOG_CRIT(( "wavestate record %u dirty from step %u, not %u", r, rec->step, cur.step ));
-    found++;
+
+  /* When few records were written, visit just their IDs.  A settled
+     baseline may still need writeback.  Skip records stored early and
+     stop once we've accounted for every outstanding store.  Overflow
+     (n==ULONG_MAX) and incomplete lists retain the full scan. */
+  if( dirty<init/2UL ) {
+    ulong n = fd_wavestate_dirty_cnt( ws );
+    if( n<init/2UL ) {
+      fd_wavestate_dirty_t const * list = fd_wavestate_dirty( ws );
+      for( ulong i=0UL; i<n && found<dirty; i++ ) found += ws_flush_if_dirty( accdb, list[ i ].rec, cur );
+    }
   }
+  for( uint r=0U; r<(uint)init && found<dirty; r++ ) found += ws_flush_if_dirty( accdb, r, cur );
+
   if( FD_UNLIKELY( found!=dirty ) ) {
     for( uint r=0U; r<(uint)init; r++ ) {
       fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
@@ -7688,7 +7706,6 @@ fd_wavestate_settle_delta( fd_accdb_t *        accdb,
                            fd_lthash_value_t * delta ) {
   fd_wavestate_settle( accdb, fork_id );
 
-  fd_accdb_fork_id_t const fork[ 2 ] = { parent_id, fork_id };
   fd_lthash_adder_t        adder[ 2 ];
   fd_lthash_value_t        sum  [ 2 ];
   for( ulong j=0UL; j<2UL; j++ ) {
@@ -7703,11 +7720,40 @@ fd_wavestate_settle_delta( fd_accdb_t *        accdb,
     ulong                    cnt;
     uint const *             acc   = fd_accdb_chunk_accs( chunk, &cnt );
     for( ulong i=0UL; i<cnt; i++ ) {
-      uchar const * key = accdb->acc_pool[ acc[ i ] ].key.pubkey;
-      for( ulong j=0UL; j<2UL; j++ ) {
-        fd_acc_t ro = fd_accdb_read_one( accdb, fork[ j ], key );
-        if( FD_LIKELY( ro.lamports ) ) fd_lthash_adder_push_solana_account( &adder[ j ], &sum[ j ], key, ro.data, ro.data_len, ro.lamports, (uchar)!!ro.executable, ro.owner );
-        fd_accdb_unread_one( accdb, &ro );
+      /* The chunk already names the final version.  Settlement has
+         flushed it and there are no writers.  Copy small resident
+         versions with the same binding and sequence checks as a
+         nocache read.  This also lets us compare both versions while
+         holding just the parent's line, even on a one-account join. */
+      fd_accdb_accmeta_t const * m   = &accdb->acc_pool[ acc[ i ] ];
+      uchar const *              key = m->key.pubkey;
+      uchar data[ 1024 ];
+      uchar owner[ 32 ];
+      lookup_begin( accdb );
+      ulong lamports = m->lamports;
+      ulong d        = FD_VOLATILE_CONST( m->data );
+      uint  es       = FD_ACCDB_DATA_ES( d );
+      ulong len      = FD_ACCDB_SIZE_DATA( es );
+      int   exec     = FD_ACCDB_SIZE_EXEC( es );
+      FD_COMPILER_MFENCE();
+      int copied = lamports && !accdb->ws_verify && len<=sizeof(data) && FD_ACCDB_SIZE_CACHE_VALID( es ) &&
+                   fd_accdb_line_read_unheld( line_at( accdb, FD_ACCDB_DATA_CIDX( d ) ), &m->data, d, owner, data, len );
+
+      lookup_end( accdb );
+      if( copied ) accdb->metrics->bytes_copied += len;
+
+      fd_acc_t pre = fd_accdb_read_one( accdb, parent_id, key );
+      int same = copied && pre.lamports==lamports && pre.data_len==len && !!pre.executable==exec &&
+                 !memcmp( pre.owner, owner, 32UL ) && ( !len || !memcmp( pre.data, data, len ) );
+      if( !same && pre.lamports ) fd_lthash_adder_push_solana_account( &adder[ 0 ], &sum[ 0 ], key, pre.data, pre.data_len, pre.lamports, (uchar)!!pre.executable, pre.owner );
+      fd_accdb_unread_one( accdb, &pre );
+      if( same || ( !lamports && !accdb->ws_verify ) ) continue;
+      if( FD_LIKELY( copied ) ) {
+        fd_lthash_adder_push_solana_account( &adder[ 1 ], &sum[ 1 ], key, data, len, lamports, (uchar)!!exec, owner );
+      } else {
+        fd_acc_t post = fd_accdb_read_one( accdb, fork_id, key );
+        if( FD_LIKELY( post.lamports ) ) fd_lthash_adder_push_solana_account( &adder[ 1 ], &sum[ 1 ], key, post.data, post.data_len, post.lamports, (uchar)!!post.executable, post.owner );
+        fd_accdb_unread_one( accdb, &post );
       }
     }
     head = chunk->next;

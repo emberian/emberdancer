@@ -2162,6 +2162,51 @@ over_hash( fd_pubkey_t const *  key,
   fd_hashes_account_lthash_simple( key->uc, owner, s->lamports, s->executable, buf, s->data_len, out );
 }
 
+/* Sparse writeback with a stored record, a released baseline, and
+   records whose only change is in bytes, owner, or executable bit. */
+static void
+test_sparse_delta( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  fd_acct_addr_t keys[ 6 ];
+  uchar owner[ 32 ], data[ 1025 ];
+  make_key( owner, 800UL );
+  fill_pattern( data, sizeof(data), 7UL );
+  fd_lthash_value_t ref[ 1 ], h[ 1 ], delta[ 1 ];
+  fd_lthash_zero( ref );
+  for( ulong i=0UL; i<6UL; i++ ) {
+    make_key( keys[ i ].b, i );
+    ulong len = i==5UL ? 1025UL : 1024UL;
+    write_acct_ab( db, parent, keys[ i ].b, 42UL, owner, data, len, 0 );
+    fd_hashes_account_lthash_simple( keys[ i ].b, owner, 42UL, 0, data, len, h );
+    fd_lthash_sub( ref, h );
+  }
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, child, parent );
+  for( ulong i=0UL; i<128UL; i++ ) {
+    uchar key[ 32 ]; make_key( key, 100UL+i );
+    FD_TEST( fd_wavestate_make( e.ws, key, fd_wavestate_metrics( db ) )!=FD_WAVESTATE_REC_NULL );
+  }
+  for( ulong i=0UL; i<6UL; i++ ) {
+    ulong len = i==5UL ? 1025UL : i==4UL ? 1023UL : 1024UL;
+    int exec = i==3UL;
+    make_key( owner, i==2UL ? 801UL : 800UL );
+    fill_pattern( data, sizeof(data), 7UL );
+    if( i==1UL || i==5UL ) data[ len-1UL ] ^= 1U;
+    write_acct_ab( db, child, keys[ i ].b, 42UL, owner, data, len, exec );
+    fd_hashes_account_lthash_simple( keys[ i ].b, owner, 42UL, exec, data, len, h );
+    fd_lthash_add( ref, h );
+  }
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==6UL );
+  fd_wavestate_store( db, child, keys, 1UL );
+  fd_wavestate_dirty_entry_release( db, fd_wavestate_dirty( e.ws )+1 );
+  fd_wavestate_settle_delta( db, child, parent, delta );
+  FD_TEST( fd_lthash_eq( delta, ref ) && !fd_wavestate_dirty_cnt( e.ws ) );
+  env_fini( &e );
+}
+
 static void
 test_table_full_delta( void ) {
   env_t e;
@@ -2262,6 +2307,7 @@ main( int argc, char ** argv ) {
   test_names_wait_for_commit();
   test_dirty_chunks_unseen_commit();
   test_dirty_list_holds_block();
+  test_sparse_delta();
   test_table_full_delta();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
