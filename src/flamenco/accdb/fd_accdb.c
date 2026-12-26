@@ -4,6 +4,7 @@
 #include "fd_accdb_private.h"
 #include "../runtime/trjitt_early.h"
 #include "fd_wavestate.h"
+#include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../util/fd_hash32.h"
 #include <fcntl.h>
 
@@ -7678,6 +7679,46 @@ fd_wavestate_settle( fd_accdb_t *       accdb,
   ulong flushed = ws_flush_all( accdb, cur );
   accdb->ws_metrics->store_late += flushed;
   ws_dirty_release_all( accdb );
+}
+
+void
+fd_wavestate_settle_delta( fd_accdb_t *        accdb,
+                           fd_accdb_fork_id_t  fork_id,
+                           fd_accdb_fork_id_t  parent_id,
+                           fd_lthash_value_t * delta ) {
+  fd_wavestate_settle( accdb, fork_id );
+
+  fd_accdb_fork_id_t const fork[ 2 ] = { parent_id, fork_id };
+  fd_lthash_adder_t        adder[ 2 ];
+  fd_lthash_value_t        sum  [ 2 ];
+  for( ulong j=0UL; j<2UL; j++ ) {
+    FD_TEST( fd_lthash_adder_new( &adder[ j ] ) );
+    fd_lthash_zero( &sum[ j ] );
+  }
+
+  /* An account is in the list once, however often it was written */
+  uint head = FD_VOLATILE_CONST( accdb->fork_pool[ fork_id.val ].shmem->chunk_head );
+  while( head!=UINT_MAX ) {
+    fd_accdb_chunk_t const * chunk = chunk_pool_ele( accdb->chunk_pool, (ulong)head );
+    ulong                    cnt;
+    uint const *             acc   = fd_accdb_chunk_accs( chunk, &cnt );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      uchar const * key = accdb->acc_pool[ acc[ i ] ].key.pubkey;
+      for( ulong j=0UL; j<2UL; j++ ) {
+        fd_acc_t ro = fd_accdb_read_one( accdb, fork[ j ], key );
+        if( FD_LIKELY( ro.lamports ) ) fd_lthash_adder_push_solana_account( &adder[ j ], &sum[ j ], key, ro.data, ro.data_len, ro.lamports, (uchar)!!ro.executable, ro.owner );
+        fd_accdb_unread_one( accdb, &ro );
+      }
+    }
+    head = chunk->next;
+  }
+
+  for( ulong j=0UL; j<2UL; j++ ) {
+    fd_lthash_adder_flush( &adder[ j ], &sum[ j ] );
+    fd_lthash_adder_delete( &adder[ j ] );
+  }
+  *delta = sum[ 1 ];
+  fd_lthash_sub( delta, &sum[ 0 ] );
 }
 
 int

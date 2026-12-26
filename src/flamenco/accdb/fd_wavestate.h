@@ -53,6 +53,7 @@
 #include "fd_accdb_shmem.h"
 #include "fd_accdb.h"
 #include "../fd_flamenco_base.h"
+#include "../runtime/fd_runtime_const.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../ballet/lthash/fd_lthash.h"
 
@@ -81,9 +82,11 @@
 #define FD_WAVESTATE_STAGE_SZ     ((FD_WAVESTATE_STAGE_CNT+1UL)*FD_WAVESTATE_STAGE_STRIDE)
 
 /* Maximum unique modified accounts tracked per block for block-delta
-   LtHash.  If exceeded, dirty_overflow is set and callers fall back to
-   full fork-list / db settlement. */
-#define FD_WAVESTATE_DIRTY_MAX (131072UL)
+   LtHash: all that a block can write.  An account that got no record
+   because the table is full is not in the list either.  In both cases
+   dirty_overflow is set, and the block's delta comes from
+   fd_wavestate_settle_delta. */
+#define FD_WAVESTATE_DIRTY_MAX (FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT)
 
 /* fd_wavestate_rec_t.ver: upper 62 bits are monotonic version */
 #define FD_WAVESTATE_VER_LOCK (1UL)
@@ -694,9 +697,24 @@ void
 fd_wavestate_settle( fd_accdb_t *       accdb,
                      fd_accdb_fork_id_t fork_id );
 
+/* fd_wavestate_settle_delta settles the active fork fork_id and sets
+   delta to the LtHash of all accounts written on it less that of the
+   same accounts on its parent.  It goes by fd_accdb's list of the
+   fork's versions and not by ws->dirty[], so it is for a block with
+   dirty_overflow.  The delta is the whole one: what tiles have hashed
+   early (see fd_wavestate_fold_close) must not be added to it.  No
+   transaction of the fork may be in flight. */
+
+void
+fd_wavestate_settle_delta( fd_accdb_t *        accdb,
+                           fd_accdb_fork_id_t  fork_id,
+                           fd_accdb_fork_id_t  parent_id,
+                           fd_lthash_value_t * delta );
+
 /* Block-delta inspection / settlement helpers for parallel block-end
    LtHash: returns the count of dirty baseline entries (or ULONG_MAX if
-   dirty_overflow occurred and caller must use standard LtHash). */
+   dirty_overflow occurred and caller must use
+   fd_wavestate_settle_delta). */
 
 ulong
 fd_wavestate_dirty_cnt( fd_wavestate_t const * ws );

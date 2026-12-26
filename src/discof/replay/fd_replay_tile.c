@@ -3504,12 +3504,19 @@ try_replay( fd_replay_tile_t *  ctx,
           /* What the tiles have hashed early.  The rest is the delta
              from the baselines they have left in the dirty list. */
           fd_lthash_value_t early_sum[ 1 ];
-          if( FD_LIKELY( fd_wavestate_fold_close( ctx->accdb, early_sum ) ) ) {
+          int   any_early = fd_wavestate_fold_close( ctx->accdb, early_sum );
+          ulong dirty_cnt = fd_wavestate_dirty_cnt( ctx->ws );
+          if( FD_UNLIKELY( dirty_cnt==ULONG_MAX ) ) {
+            /* The list does not have all accounts.  Hash every one that
+               the block wrote, in place of what was hashed early. */
+            fd_wavestate_settle_delta( ctx->accdb, bank->accdb_fork_id, bank->parent_accdb_fork_id, early_sum );
+            any_early = 1;
+            dirty_cnt = 0UL;
+          }
+          if( FD_LIKELY( any_early ) ) {
             fd_lthash_add( fd_bank_lthash_locking_modify( bank ), early_sum );
             fd_bank_lthash_end_locking_modify( bank );
           }
-          ulong dirty_cnt = fd_wavestate_dirty_cnt( ctx->ws );
-          FD_TEST( dirty_cnt!=ULONG_MAX );
           if( FD_LIKELY( dirty_cnt ) ) {
             ulong want        = fd_ulong_min( dirty_cnt, ctx->exec_cnt );
             ulong slice_tiles = fd_sched_footer_dispatch( ctx->sched, bank->idx, want );

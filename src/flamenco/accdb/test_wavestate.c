@@ -52,13 +52,12 @@ typedef struct {
 } env_t;
 
 static void
-env_init( env_t * e, ulong join_cnt ) {
+env_init_sz( env_t * e, ulong join_cnt, ulong max_accounts, ulong rec_max ) {
   memset( e, 0, sizeof(*e) );
   e->join_cnt = join_cnt;
   e->fd = memfd_create( "wavestate_test", 0 );
   FD_TEST( e->fd>=0 );
 
-  ulong max_accounts     = 16384UL;
   ulong max_live_slots   = 64UL;
   ulong max_writes       = 4096UL;
   ulong partition_cnt    = 8UL;
@@ -75,11 +74,11 @@ env_init( env_t * e, ulong join_cnt ) {
   e->shmem = fd_accdb_shmem_join( sh );
   FD_TEST( e->shmem );
 
-  e->ws_sz = fd_wavestate_footprint( 4096UL, 256UL, 8UL );
+  e->ws_sz = fd_wavestate_footprint( rec_max, 256UL, 8UL );
   FD_TEST( e->ws_sz );
   e->ws_mem = mmap( NULL, e->ws_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
   FD_TEST( e->ws_mem!=MAP_FAILED );
-  void * shws = fd_wavestate_new( e->ws_mem, 4096UL, 256UL, 8UL, 67890UL );
+  void * shws = fd_wavestate_new( e->ws_mem, rec_max, 256UL, 8UL, 67890UL );
   FD_TEST( shws );
   e->ws = fd_wavestate_join( shws );
   FD_TEST( e->ws );
@@ -98,6 +97,11 @@ env_init( env_t * e, ulong join_cnt ) {
   }
 
   e->root = fd_accdb_attach_child( e->joins[ 0 ], SENTINEL );
+}
+
+static void
+env_init( env_t * e, ulong join_cnt ) {
+  env_init_sz( e, join_cnt, 16384UL, 4096UL );
 }
 
 static void
@@ -2098,6 +2102,138 @@ test_dirty_chunks_unseen_commit( void ) {
   FD_LOG_NOTICE(( "pass: test_dirty_chunks_unseen_commit" ));
 }
 
+/* A block within the cost limits can write more accounts than fit in a
+   list of 131072.  All that it can write have to fit. */
+
+static void
+test_dirty_list_holds_block( void ) {
+  env_t e;
+  env_init_sz( &e, 1UL, 1UL<<18, 1UL<<18 );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, f, e.root );
+  ulong const cnt = 140000UL;
+  uchar key[ 32 ];
+  for( ulong i=0UL; i<cnt; i++ ) {
+    make_key( key, 20000UL+i );
+    write_acct_ab( db, f, key, 1UL+i, NULL, NULL, 0UL, 0 );
+  }
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==cnt );
+  FD_TEST( FD_WAVESTATE_DIRTY_MAX>=FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_dirty_list_holds_block" ));
+}
+
+/* A block that writes more accounts than there are records.  Its delta
+   has to be that of every account all the same: closed, closed and made
+   again, written without a change, changed and changed back, resized,
+   and some of them hashed early. */
+
+#define OVER_KEY_CNT (6000UL)
+#define OVER_SZ_MAX  (40000UL)
+
+typedef struct {
+  ulong lamports;
+  ulong data_len;
+  ulong tag;
+  int   executable;
+} over_state_t;
+
+static void
+over_write( fd_accdb_t *         db,
+            fd_accdb_fork_id_t   fork_id,
+            fd_pubkey_t const *  key,
+            over_state_t const * s ) {
+  static uchar buf[ OVER_SZ_MAX ];
+  uchar owner[ 32 ];
+  make_key( owner, 9000UL+s->tag );
+  fill_pattern( buf, s->data_len, s->tag );
+  write_acct_ab( db, fork_id, key->uc, s->lamports, owner, buf, s->data_len, s->executable );
+}
+
+static void
+over_hash( fd_pubkey_t const *  key,
+           over_state_t const * s,
+           fd_lthash_value_t *  out ) {
+  static uchar buf[ OVER_SZ_MAX ];
+  uchar owner[ 32 ];
+  make_key( owner, 9000UL+s->tag );
+  fill_pattern( buf, s->data_len, s->tag );
+  fd_hashes_account_lthash_simple( key->uc, owner, s->lamports, s->executable, buf, s->data_len, out );
+}
+
+static void
+test_table_full_delta( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+  static fd_lthash_adder_t adder[ 1 ];
+  FD_TEST( fd_lthash_adder_new( adder ) );
+  static fd_pubkey_t  keys[ OVER_KEY_CNT ];
+  static over_state_t pre [ OVER_KEY_CNT ];
+  static over_state_t post[ OVER_KEY_CNT ];
+  over_state_t const none = {0};
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  for( ulong i=0UL; i<OVER_KEY_CNT; i++ ) {
+    make_key( keys[ i ].uc, 30000UL+i );
+    pre[ i ] = none;
+    if( i%5UL ) {
+      ulong len = i%500UL==1UL ? OVER_SZ_MAX : (ulong[]){ 0UL, 80UL, 165UL, 700UL }[ (i/7UL)&3UL ];
+      pre[ i ] = (over_state_t){ .lamports=1000UL+i, .data_len=len, .tag=i&7UL, .executable=i%11UL==0UL };
+      over_write( db, f1, &keys[ i ], &pre[ i ] );
+    }
+    post[ i ] = pre[ i ];
+  }
+
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, f2, f1 );
+  fd_wavestate_fold_open( db, f2 );
+  for( ulong i=0UL; i<OVER_KEY_CNT; i++ ) {
+    over_state_t other = { .lamports=5000UL+i, .data_len=(i*37UL)%900UL, .tag=8UL+(i&7UL), .executable=0 };
+    switch( i%7UL ) {
+    case 0UL: continue;
+    case 1UL: post[ i ] = none; break;
+    case 2UL: over_write( db, f2, &keys[ i ], &none ); post[ i ] = other; break;
+    case 3UL: break;
+    case 4UL: if( pre[ i ].lamports ) post[ i ].lamports++; else post[ i ] = other; break;
+    case 5UL: post[ i ] = other; break;
+    case 6UL: over_write( db, f2, &keys[ i ], &other ); break;
+    }
+    over_write( db, f2, &keys[ i ], &post[ i ] );
+    if( !(i&15UL) ) fold_once( db, adder, 0L );
+  }
+  FD_TEST( m->full && m->fold_sub && m->fold_add );
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==ULONG_MAX );
+
+  fd_lthash_value_t early[ 1 ], delta[ 1 ], ref[ 1 ], h[ 1 ];
+  FD_TEST( fd_wavestate_fold_close( db, early ) );
+  fd_wavestate_settle_delta( db, f2, f1, delta );
+  fd_lthash_zero( ref );
+  for( ulong i=0UL; i<OVER_KEY_CNT; i++ ) {
+    over_hash( &keys[ i ], &post[ i ], h ); fd_lthash_add( ref, h );
+    over_hash( &keys[ i ], &pre [ i ], h ); fd_lthash_sub( ref, h );
+  }
+  FD_TEST( fd_lthash_eq( delta, ref ) && !fd_lthash_is_zero( ref ) );
+
+  /* The next block starts over */
+  fd_accdb_fork_id_t f3 = fd_accdb_attach_child( db, f2 );
+  fd_wavestate_follow( db, f3, f2 );
+  FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) );
+  over_state_t last = { .lamports=7UL, .data_len=100UL, .tag=20UL };
+  over_write( db, f3, &keys[ 1 ], &last );
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==1UL );
+  fd_wavestate_settle_delta( db, f3, f2, delta );
+  over_hash( &keys[ 1 ], &last,      ref );
+  over_hash( &keys[ 1 ], &post[ 1 ], h   ); fd_lthash_sub( ref, h );
+  FD_TEST( fd_lthash_eq( delta, ref ) );
+
+  ulong full = m->full;
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_table_full_delta (table full %lu times)", full ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -2125,6 +2261,8 @@ main( int argc, char ** argv ) {
   test_names_stay();
   test_names_wait_for_commit();
   test_dirty_chunks_unseen_commit();
+  test_dirty_list_holds_block();
+  test_table_full_delta();
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;
