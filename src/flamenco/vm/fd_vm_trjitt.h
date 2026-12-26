@@ -207,8 +207,9 @@ void
 fd_vm_trjitt_reset_stats( void );
 
 /* Wait for currently queued background compilation jobs to drain (for
-   deterministic promotion unit tests; never called on the runtime path). */
-void
+   deterministic promotion unit tests; never called on the runtime path).
+   Returns 1 if they have, 0 if timeout_ms went by first. */
+int
 fd_vm_trjitt_wait_idle( ulong timeout_ms );
 
 FD_PROTOTYPES_END

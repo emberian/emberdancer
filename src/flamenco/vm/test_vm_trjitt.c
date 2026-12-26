@@ -34,6 +34,33 @@ thread_cpu_ns( void ) {
   return ts.tv_sec*1000000000L + ts.tv_nsec;
 }
 
+/* Waits for the compilers.  On a machine with much else to do they can
+   take many seconds, and a test that goes on without them says nothing. */
+static void
+wait_compilers( void ) {
+  FD_TEST( fd_vm_trjitt_wait_idle( 120000UL ) );
+}
+
+/* A call that finds the queue of the compilers locked does not ask for a
+   compile, and nobody asks in its place.  So a test that needs native
+   code calls until it has some:
+
+     ulong since;
+     for( ulong try=0UL; warming( &since, try ); try++ ) call();
+
+   ends after the first call that ran in native code. */
+static int
+warming( ulong * since,
+         ulong   try ) {
+  fd_vm_trjitt_stats_t st;
+  wait_compilers();
+  fd_vm_trjitt_get_stats( &st );
+  if( try && st.native_calls!=*since ) return 0;
+  if( FD_UNLIKELY( try>=50UL ) ) FD_LOG_ERR(( "a program does not get compiled" ));
+  *since = st.native_calls;
+  return 1;
+}
+
 static void
 make_rec( fd_progcache_rec_t * rec,
           ulong                id_lo,
@@ -132,7 +159,7 @@ test_scratch_stack_and_256k_heap_isolation( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( fd_vm_exec_cached( vm, &rec_b ) == FD_VM_SUCCESS );
     FD_TEST( vm->reg[0] == 0UL );
 
-    if( round == 0UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( round == 0UL ) wait_compilers();
   }
 
   FD_LOG_NOTICE(( "PASS: test_scratch_stack_and_256k_heap_isolation" ));
@@ -233,7 +260,7 @@ test_leftovers( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( fd_vm_exec_cached( vm, &rec_r )==FD_VM_SUCCESS );
     if( FD_UNLIKELY( vm->reg[ 0 ] ) ) FD_LOG_ERR(( "depth %lu stack %lu heap %lu syscall %lu left 0x%lx behind", depth, soff, hoff, i&1UL, vm->reg[ 0 ] ));
     runs += 2UL;
-    if( !( i%200UL ) ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( !( i%200UL ) ) wait_compilers();
   }
   FD_LOG_NOTICE(( "PASS: test_leftovers" ));
   return runs;
@@ -323,7 +350,7 @@ test_heap_ends( fd_exec_instr_ctx_t * instr_ctx ) {
                          0UL, NULL, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
     FD_TEST( fd_vm_exec_cached( vm, &rec_r )==FD_VM_SUCCESS );
     if( FD_UNLIKELY( vm->reg[ 0 ] ) ) FD_LOG_ERR(( "run %lu top %lu off %lu syscall %lu sz %lu left 0x%lx behind", i, top, off, syscall, sz, vm->reg[ 0 ] ));
-    if( !( i%500UL ) ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( !( i%500UL ) ) wait_compilers();
   }
   FD_TEST( fail_cnt );
   FD_LOG_NOTICE(( "PASS: test_heap_ends (%lu runs failed as they should)", fail_cnt ));
@@ -434,7 +461,7 @@ test_cow_region0_and_syscall_account_growth( fd_exec_instr_ctx_t * instr_ctx ) {
     memcpy( &v0, acc0_buf, 8UL );
     FD_TEST( v0 == 0x11223344UL );
 
-    if( round == 0UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( round == 0UL ) wait_compilers();
   }
 
   FD_LOG_NOTICE(( "PASS: test_cow_region0_and_syscall_account_growth" ));
@@ -536,7 +563,7 @@ test_data_moves_at_first_store( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( touched[ 0 ] && touched[ 1 ] && !touched[ 2 ] );
     FD_TEST( acc[ 0 ].data==own[ 0 ] && acc[ 1 ].data==own[ 1 ] && acc[ 2 ].data==shared[ 2 ] && acc[ 3 ].data==own[ 3 ] );
     FD_TEST( FD_LOAD( ulong, own[ 0 ] )==100UL && FD_LOAD( ulong, own[ 0 ]+8UL )==2UL );
-    if( round==1UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( round==1UL ) wait_compilers();
   }
   FD_LOG_NOTICE(( "PASS: test_data_moves_at_first_store" ));
 # undef CNT
@@ -737,7 +764,7 @@ test_tracked_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
         partly += !!end;
       }
     }
-    if( round<=1UL ) fd_vm_trjitt_wait_idle( 60000UL );
+    if( round<=1UL ) wait_compilers();
   }
   fd_vm_trjitt_get_stats( &st1 );
   if( FD_UNLIKELY( ok<=2UL*PROGS || ok>=4UL*PROGS || partly<=PROGS ) ) FD_LOG_ERR(( "%lu of %lu runs without error, %lu accounts written in part", ok, 4UL*PROGS, partly ));
@@ -897,8 +924,10 @@ test_memory_syscalls( fd_exec_instr_ctx_t * instr_ctx ) {
   ulong const E  = MEM_ACCT_SZ;
   ulong const CU = 10000UL;
 
-  for( ulong k=0UL; k<4UL; k++ ) mem_check( instr_ctx, 1UL, ids[ k ], A0, A3, 32UL, A0+64UL, CU, -1 );
-  fd_vm_trjitt_wait_idle( 5000UL ); /* native from here on */
+  int   jit = fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP && !!fd_vm_trjitt_lib_handle();
+  ulong since;
+  for( ulong k=0UL; k<4UL; k++ ) for( ulong try=0UL; jit ? warming( &since, try ) : !try; try++ ) mem_check( instr_ctx, 1UL, ids[ k ], A0, A3, 32UL, A0+64UL, CU, -1 );
+  /* native from here on */
 
 # define T( id, a, b, n, c, cu, direct ) mem_check( instr_ctx, 1UL, (id), (a), (b), (n), (c), (cu), (direct) )
 
@@ -1016,6 +1045,13 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_progcache_rec_t hot_rec;
   make_rec( &hot_rec, 0x3001UL, 0x3UL, 30UL );
 
+  /* Nothing is left to do for the compilers from the tests before, so
+     what is counted from here on is of this program */
+  int const            tiered = fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED;
+  fd_vm_trjitt_stats_t st0;
+  wait_compilers();
+  fd_vm_trjitt_get_stats( &st0 );
+
   ulong init_regs[ FD_VM_REG_CNT ] = { 0UL, 100UL };
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
                        (uchar const *)hot_prog, sizeof(hot_prog),
@@ -1024,29 +1060,35 @@ test_three_tier_promotion_and_cold_burst( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_TEST( fd_vm_exec_cached( vm, &hot_rec ) == FD_VM_SUCCESS );
   FD_TEST( vm->reg[0] == 142UL );
 
-  if( fd_vm_trjitt_mode() == FD_VM_TRJITT_MODE_TIERED ) {
-    fd_vm_trjitt_wait_idle( 5000UL );
+  if( tiered ) {
+    /* A call that finds the queue locked does not ask for a compile, so
+       call until it is there: first the quick one, then the full one,
+       which takes 64 calls by default. */
     fd_vm_trjitt_stats_t st1;
-    fd_vm_trjitt_get_stats( &st1 );
-    FD_TEST( st1.quick_compiles >= 1UL );
-
-    /* Execute 70 warm calls (>= default 64-call Tier-2 promotion threshold) */
-    for( ulong k = 0UL; k < 70UL; k++ ) {
-      init_regs[1] = k;
+    ulong calls = 1UL;
+    ulong quick_at = 0UL, full_at = 0UL;
+    for( ; calls<=2000UL && !full_at; calls++ ) {
+      if( !quick_at || calls-quick_at>=70UL ) wait_compilers();
+      fd_vm_trjitt_get_stats( &st1 );
+      if( !quick_at && st1.quick_compiles>st0.quick_compiles ) {
+        quick_at = calls;
+        FD_TEST( st1.native_calls==st0.native_calls && st1.full_compiles==st0.full_compiles );
+      }
+      if( st1.tier2_promotions>st0.tier2_promotions ) { full_at = calls; break; }
+      init_regs[1] = calls;
       FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 1000UL,
                            (uchar const *)hot_prog, sizeof(hot_prog),
                            hot_prog, sizeof(hot_prog)/8UL, 0UL, sizeof(hot_prog),
                            0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, init_regs ) );
       FD_TEST( fd_vm_exec_cached( vm, &hot_rec ) == FD_VM_SUCCESS );
-      FD_TEST( vm->reg[0] == k + 42UL );
+      FD_TEST( vm->reg[0] == calls + 42UL );
     }
-
-    fd_vm_trjitt_wait_idle( 5000UL );
-    fd_vm_trjitt_stats_t st2;
-    fd_vm_trjitt_get_stats( &st2 );
-    FD_TEST( st2.native_calls >= 70UL );
-    FD_TEST( st2.tier2_promotions >= 1UL );
-    FD_TEST( st2.full_compiles >= 1UL );
+    fd_vm_trjitt_get_stats( &st1 );
+    FD_TEST( quick_at && full_at );
+    FD_TEST( st1.quick_compiles  ==st0.quick_compiles  +1UL );
+    FD_TEST( st1.full_compiles   ==st0.full_compiles   +1UL );
+    FD_TEST( st1.tier2_promotions==st0.tier2_promotions+1UL );
+    FD_TEST( st1.native_calls    ==st0.native_calls+full_at-quick_at ); /* every call since the quick one */
 
     /* Verify promoted Full native code still produces bit-exact results */
     init_regs[1] = 999UL;
@@ -1177,7 +1219,7 @@ test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) 
                        0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
   FD_TEST( fd_vm_exec_notrace( vm ) == FD_VM_SUCCESS );
   FD_TEST( vm->reg[0] == 255UL );
-  fd_vm_trjitt_wait_idle( 5000UL );
+  wait_compilers();
   FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 2000UL,
                        (uchar const *)deep_prog, sizeof(deep_prog),
                        deep_prog, 256UL, 0UL, sizeof(deep_prog),
@@ -1208,7 +1250,7 @@ test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) 
                        churn_prog, 3UL, 0UL, sizeof(churn_prog),
                        0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
   FD_TEST( fd_vm_exec_cached( vm, &churn_rec ) == FD_VM_SUCCESS );
-  fd_vm_trjitt_wait_idle( 5000UL );
+  wait_compilers();
 
   for( ulong t = 0UL; t < 64UL; t++ ) {
     pthread_t th;
@@ -1224,7 +1266,7 @@ test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) 
 
   /* C. P1.3: Overflow 8,192-slot table with 8,500 distinct contracts and verify
      Clock eviction reclaims cold entries so contract #8,500 still JIT-compiles! */
-  fd_vm_trjitt_wait_idle( 5000UL );
+  wait_compilers();
   for( uint k = 0U; k < 8500U; k++ ) {
     ulong ev_prog[3] = {
       fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 0UL, 0UL, 0, 10000U + k ),
@@ -1241,9 +1283,9 @@ test_hardening_hash_churn_and_clock_eviction( fd_exec_instr_ctx_t * instr_ctx ) 
                          0UL, NULL, FD_SBPF_V3, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
     FD_TEST( fd_vm_exec_cached( vm, &ev_rec ) == FD_VM_SUCCESS );
     FD_TEST( vm->reg[0] == (ulong)(10000U + k) + 5UL );
-    if( (k & 1023U) == 1023U ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( (k & 1023U) == 1023U ) wait_compilers();
   }
-  fd_vm_trjitt_wait_idle( 5000UL );
+  wait_compilers();
   fd_vm_trjitt_stats_t st_ev;
   fd_vm_trjitt_get_stats( &st_ev );
   if( fd_vm_trjitt_mode() != FD_VM_TRJITT_MODE_INTERP ) {
@@ -1445,7 +1487,11 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
     struct mem_result want = pay_run( instr_ctx, &w[ 0 ], prog, cnt, id, payer, 0, 0, NULL );
     FD_TEST( want.err==FD_VM_SUCCESS );
     if( !jit ) continue;
-    fd_vm_trjitt_wait_idle( 5000UL );
+    ulong since;
+    for( ulong try=0UL; warming( &since, try ); try++ ) {
+      pay_world_init( &w[ 3 ], payer, lam );
+      pay_run( instr_ctx, &w[ 3 ], prog, cnt, id, payer, 0, 0, NULL );
+    }
     fd_vm_trjitt_stats_t st0, st1;
     fd_vm_trjitt_get_stats( &st0 );
 
@@ -1574,23 +1620,22 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_vm_t     _vm [ 1 ]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
   FD_TEST( sha && vm );
 
-  /* Warm-compile all 3 programs so every watched run below executes natively */
+  /* Every watched run below has to be native */
   ulong const init_regs[ FD_VM_REG_CNT ] = { 0UL, FD_VM_MEM_MAP_INPUT_REGION_START + 96UL };
-  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
-                       (uchar const *)prog_prefix, sizeof(prog_prefix), prog_prefix, 7UL, 0UL, sizeof(prog_prefix),
-                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
-  FD_TEST( fd_vm_exec_cached( vm, &rec_prefix )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_prefix );
-
-  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
-                       (uchar const *)prog_amount, sizeof(prog_amount), prog_amount, 2UL, 0UL, sizeof(prog_amount),
-                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
-  FD_TEST( fd_vm_exec_cached( vm, &rec_amount )==FD_VM_SUCCESS && vm->reg[ 0 ]==tok_amount );
-
-  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
-                       (uchar const *)prog_mint_owner, mo_n*8UL, prog_mint_owner, mo_n, 0UL, mo_n*8UL,
-                       0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
-  FD_TEST( fd_vm_exec_cached( vm, &rec_mo )==FD_VM_SUCCESS && vm->reg[ 0 ]==want_mo );
-  fd_vm_trjitt_wait_idle( 5000UL );
+  struct { ulong const * text; ulong cnt; fd_progcache_rec_t * rec; ulong want; } const warm[ 3 ] = {
+    { prog_prefix,     7UL,  &rec_prefix, want_prefix },
+    { prog_amount,     2UL,  &rec_amount, tok_amount  },
+    { prog_mint_owner, mo_n, &rec_mo,     want_mo     },
+  };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong since;
+    for( ulong try=0UL; warming( &since, try ); try++ ) {
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 50000UL,
+                           (uchar const *)warm[ i ].text, warm[ i ].cnt*8UL, warm[ i ].text, warm[ i ].cnt, 0UL, warm[ i ].cnt*8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, regions, 2U, meta, 0, 0, init_regs ) );
+      FD_TEST( fd_vm_exec_cached( vm, warm[ i ].rec )==FD_VM_SUCCESS && vm->reg[ 0 ]==warm[ i ].want );
+    }
+  }
 
   fd_vm_trjitt_stats_t st0, st1;
   fd_vm_trjitt_get_stats( &st0 );
@@ -1859,7 +1904,7 @@ opn_warm( fd_exec_instr_ctx_t * instr_ctx,
     opn_run( instr_ctx, w, prog, prog_cnt, id, 1, NULL );
     fd_vm_trjitt_get_stats( &st1 );
     if( st1.native_calls!=st0.native_calls ) return;
-    fd_vm_trjitt_wait_idle( 60000UL );
+    wait_compilers();
   }
   FD_LOG_ERR(( "program %lu does not get compiled", id ));
 }
@@ -2551,9 +2596,9 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
     FD_TEST( e1 == FD_VM_SUCCESS && e1 == e2 );
     FD_TEST( vm->reg[ 0 ] == 0UL && vm->reg[ 0 ] == ref->reg[ 0 ] && vm->cu == ref->cu );
     FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
-    if( c == 1UL || c == 65UL || c == 69UL ) fd_vm_trjitt_wait_idle( 5000UL );
+    if( c == 1UL || c == 65UL || c == 69UL ) wait_compilers();
   }
-  fd_vm_trjitt_wait_idle( 5000UL );
+  wait_compilers();
   fd_vm_trjitt_get_stats( &st1 );
   FD_TEST( st1.spec_compiles > st0.spec_compiles );
 
@@ -2835,7 +2880,7 @@ test_online_venue_specialize( fd_exec_instr_ctx_t * instr_ctx ) {
       FD_TEST( memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) == 0 );
       FD_TEST( log_vm->buf_sz == log_ref->buf_sz && log_vm->log_sz == log_ref->log_sz );
       FD_TEST( memcmp( log_vm->buf, log_ref->buf, log_vm->buf_sz ) == 0 );
-      if( c == 1UL || c == 66UL ) fd_vm_trjitt_wait_idle( 5000UL );
+      if( c == 1UL || c == 66UL ) wait_compilers();
     }
     instr_ctx->runtime->log.log_collector = saved_log;
     fd_vm_trjitt_get_stats( &l1 );
@@ -3086,7 +3131,7 @@ test_specialize_handover( fd_exec_instr_ctx_t * instr_ctx ) {
       if( FD_UNLIKELY( e1!=e2 || vm->cu!=ref->cu || ( !e1 && ( vm->reg[ 0 ]!=ref->reg[ 0 ] || memcmp( fx.pool_own, fx_ref.pool_own, VENUE_POOL_DSZ ) ) ) ) ) {
         if( !bad++ ) FD_LOG_WARNING(( "kind %lu call %lu: ends with %d and %lu units left, expected %d and %lu", kind, c, e1, vm->cu, e2, ref->cu ));
       }
-      if( c==1UL || c==65UL || c==69UL || c==80UL ) fd_vm_trjitt_wait_idle( 5000UL );
+      if( c==1UL || c==65UL || c==69UL || c==80UL ) wait_compilers();
     }
     fd_vm_trjitt_get_stats( &s1 );
     FD_LOG_NOTICE(( "kind %lu: %lu calls specialized, %lu handed over, %lu wrong", kind, s1.spec_kind_hits-s0.spec_kind_hits, s1.spec_kind_handovers-s0.spec_kind_handovers, bad ));
@@ -3177,7 +3222,7 @@ test_prefix_unaligned_seeds( fd_exec_instr_ctx_t * instr_ctx ) {
                                        seed, into, c, e1, vm->cu, e2, ref->cu ));
         differ++;
       }
-      if( c == 1UL || c == 65UL || c == 69UL ) fd_vm_trjitt_wait_idle( 5000UL );
+      if( c == 1UL || c == 65UL || c == 69UL ) wait_compilers();
     }
   }
   fd_vm_trjitt_get_stats( &st1 );

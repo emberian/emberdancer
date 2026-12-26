@@ -7584,9 +7584,9 @@ fd_vm_trjitt_seal_for_sandbox( ulong drain_timeout_ms ) {
   g_trjitt.sealed = 1;
 }
 
-void
+int
 fd_vm_trjitt_wait_idle( ulong timeout_ms ) {
-  if( trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || g_trjitt.num_workers == 0U ) return;
+  if( trjitt_mode() != FD_VM_TRJITT_MODE_TIERED || g_trjitt.num_workers == 0U ) return 1;
   struct timespec deadline;
   clock_gettime( CLOCK_REALTIME, &deadline );
   deadline.tv_sec  += (time_t)(timeout_ms / 1000UL);
@@ -7602,5 +7602,7 @@ fd_vm_trjitt_wait_idle( ulong timeout_ms ) {
       break;
     }
   }
+  int idle = !g_trjitt.q_cnt && !g_trjitt.in_flight;
   pthread_mutex_unlock( &g_trjitt.q_lock );
+  return idle;
 }

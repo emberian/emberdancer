@@ -27,13 +27,15 @@
 static fd_progcache_join_t g_pc[1];
 static uchar *             g_data;
 static ulong               g_compile_cnt;
-static uint                g_run_cnt;    /* blocks of the last run a profile was given */
-static uint                g_run_long;   /* runs of 500 blocks that profiles were given */
-static ulong               g_order_cnt;  /* order the last compile was given */
-static uint                g_order[ 8 ];
+/* What the stand-ins saw last, of the thread that called them: test_race
+   has two that compile */
+static FD_TL uint          g_run_cnt;    /* blocks of the last run a profile was given */
+static FD_TL uint          g_run_long;   /* runs of 500 blocks that profiles were given */
+static FD_TL ulong         g_order_cnt;  /* order the last compile was given */
+static FD_TL uint          g_order[ 8 ];
 static int                 g_reject;     /* compiler refuses everything */
 static int                 g_race_on;    /* blocks of a program are numbered from its first word */
-static ulong               g_last;       /* first word of the last program compiled */
+static FD_TL ulong         g_last;       /* first word of the last program compiled */
 
 static ulong
 pattern( ulong text0,

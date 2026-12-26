@@ -68,6 +68,15 @@ run_data( struct step const * step,
   return h;
 }
 
+/* Whether data is prior but for the word at off */
+static int
+rest_same( uchar const * data,
+           uchar const * prior,
+           ulong         sz,
+           ulong         off ) {
+  return !memcmp( data, prior, off ) && !memcmp( data+off+8UL, prior+off+8UL, sz-off-8UL );
+}
+
 static void
 data_acc_init( fd_acc_t *    acc,
                uchar *       data,
@@ -188,6 +197,7 @@ test_data_rooms( fd_rng_t * rng ) {
     fd_exec_payer_data_room_t const * r = &p->data_room[ 0 ];
     ulong left = FD_LOAD( ulong, data+off );
     FD_TEST( !r->seen && r->start==start && r->left==left && r->least<=start && start<=r->most );
+    FD_TEST( rest_same( data, prior, sz, off ) && acc->data_len==sz && acc->lamports==1000000UL );
 
     for( ulong k=0UL; k<4UL; k++ ) {
       ulong span = r->most-r->least;
@@ -195,6 +205,7 @@ test_data_rooms( fd_rng_t * rng ) {
       FD_STORE( ulong, data+off, s2 );
       FD_TEST( run_data( step, cnt, acc, off )==h );
       FD_TEST( FD_LOAD( ulong, data+off )==trjitt_early_balance( start, left, s2 ) );
+      FD_TEST( rest_same( data, prior, sz, off ) );
       moved += s2!=start;
     }
     for( ulong k=0UL; k<2UL; k++ ) {

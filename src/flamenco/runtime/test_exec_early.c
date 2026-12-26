@@ -672,15 +672,29 @@ data_reset( ulong supply ) {
   return root;
 }
 
+/* All of an account that a block can change */
+struct data_acct {
+  ulong lamports;
+  ulong data_len;
+  int   executable;
+  uchar owner[ 32 ];
+  uchar data[ 512 ];
+};
+typedef struct data_acct data_acct_t;
+
 static void
 data_get( fd_bank_t const * bank,
           ulong             i,
-          uchar             out[ 512 ] ) {
+          data_acct_t *     out ) {
   fd_pubkey_t k  = key_of( i );
   fd_acc_t    ro = fd_accdb_read_one( g_mini->runtime->accdb, bank->accdb_fork_id, k.uc );
   FD_TEST( ro.lamports && ro.data_len<=512UL );
-  memset( out, 0, 512UL );
-  memcpy( out, ro.data, ro.data_len );
+  memset( out, 0, sizeof(data_acct_t) );
+  out->lamports   = ro.lamports;
+  out->data_len   = ro.data_len;
+  out->executable = ro.executable;
+  memcpy( out->owner, ro.owner, 32UL );
+  memcpy( out->data,  ro.data,  ro.data_len );
   fd_accdb_unread_one( g_mini->runtime->accdb, &ro );
 }
 
@@ -690,11 +704,13 @@ data_same( fd_bank_t const * a,
            fd_bank_t const * b,
            ulong             i,
            ulong             off ) {
-  uchar x[ 512 ], y[ 512 ];
+  data_acct_t x[ 1 ], y[ 1 ];
   data_get( a, i, x );
   data_get( b, i, y );
-  FD_TEST( !memcmp( x, y, 512UL ) );
-  return FD_LOAD( ulong, x+off );
+  FD_TEST( x->lamports==y->lamports && x->data_len==y->data_len && x->executable==y->executable );
+  FD_TEST( !memcmp( x->owner, y->owner, 32UL ) && !memcmp( x->data, y->data, x->data_len ) );
+  FD_TEST( off+8UL<=x->data_len );
+  return FD_LOAD( ulong, x->data+off );
 }
 
 /* Transaction 0 is not run early, so what it changes moves under all the
