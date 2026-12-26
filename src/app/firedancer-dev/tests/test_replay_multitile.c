@@ -1534,7 +1534,9 @@ tile_metric( char const * name,
 }
 
 /* A line per tile and counter: tile, name, value, and unit "ms" for
-   what is counted in ticks.  Of a histogram the sum. */
+   durations.  Of a histogram the sum.  Most durations are counted in
+   ticks.  Those of disk accesses and threads are in nanoseconds already,
+   which their converter tells. */
 static void
 metrics_write_all( FILE *                    f,
                    fd_topo_tile_t const *    tile,
@@ -1544,10 +1546,13 @@ metrics_write_all( FILE *                    f,
   for( ulong i=0UL; i<cnt; i++ ) {
     ulong off = meta[ i ].offset + ( meta[ i ].type==FD_METRICS_TYPE_HISTOGRAM ? FD_HISTF_BUCKET_CNT : 0UL );
     ulong v   = FD_VOLATILE_CONST( fd_metrics_tile( tile->metrics )[ off ] );
-    int   ms  = meta[ i ].converter==FD_METRICS_CONVERTER_NANOSECONDS;
+    int   ticks = meta[ i ].converter==FD_METRICS_CONVERTER_NANOSECONDS;
+    ulong len   = strlen( meta[ i ].name );
+    int   nanos = len>=6UL && !strcmp( meta[ i ].name+len-6UL, "_nanos" );
     fprintf( f, "%s:%lu %s%s%s ", tile->name, tile->kind_id, meta[ i ].name, meta[ i ].enum_variant ? "." : "", meta[ i ].enum_variant ? meta[ i ].enum_variant : "" );
-    if( ms ) fprintf( f, "%.3f ms\n", (double)v*ns_per_tick/1e6 );
-    else     fprintf( f, "%lu\n", v );
+    if(      ticks ) fprintf( f, "%.3f ms\n", (double)v*ns_per_tick/1e6 );
+    else if( nanos ) fprintf( f, "%.3f ms\n", (double)v/1e6 );
+    else             fprintf( f, "%lu\n", v );
   }
 }
 
