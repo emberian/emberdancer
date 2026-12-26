@@ -900,20 +900,22 @@ test_token22( int          mode,
   FD_TEST( st1->token_fastpath_verified-st0->token_fastpath_verified>=16UL );
   fd_exec_early_close( early, bank->idx );
 
-  /* MintTo runs in the VM, which reads the supply and could store
-     anything there, before a Burn or after it.  Such a result needs the
-     supply that it saw. */
+  /* Native MintTo (tag=7), MintToChecked (tag=14), Burn (tag=8), and
+     BurnChecked (tag=15) on Token-2022 emit [least, most] data_rooms on
+     mint supply @ 36 and token amount @ 64, so multi-ix MintTo+Burn /
+     Burn+MintTo txns take early results under verify mode! */
   bank = bank_new( root, 2UL, &bh );
   ref  = bank_new( root, 2UL, &bh );
   memset( early->wprob, 0, sizeof(early->wprob) );
+  fd_exec_conveyor_get_stats( st0 );
   for( ulong i=0UL; i<3UL; i++ ) {
     ulong const w = i ? 1UL : 0UL;
-    uchar burn[ 9 ] = { 8U }, make[ 9 ] = { 7U };
-    FD_STORE( ulong, burn+1UL, 5UL+i );
-    FD_STORE( ulong, make+1UL, 50UL+i );
+    uchar burn[ 10 ] = { i==2UL ? 15U : 8U }, make[ 10 ] = { i==1UL ? 14U : 7U };
+    FD_STORE( ulong, burn+1UL, 5UL+i ); burn[ 9 ] = 6U;
+    FD_STORE( ulong, make+1UL, 50UL+i ); make[ 9 ] = 6U;
     fd_pubkey_t const keys[ 4 ] = { who[ w ].pub, acct[ w ], mint, prog };
-    test_ix_t const b = { .prog_idx = 3U, .acct_cnt = 3U, .acct_idxs = { 1U, 2U, 0U }, .data = burn, .data_sz = sizeof(burn) };
-    test_ix_t const m = { .prog_idx = 3U, .acct_cnt = 3U, .acct_idxs = { 2U, 1U, 0U }, .data = make, .data_sz = sizeof(make) };
+    test_ix_t const b = { .prog_idx = 3U, .acct_cnt = 3U, .acct_idxs = { 1U, 2U, 0U }, .data = burn, .data_sz = i==2UL ? 10U : 9U };
+    test_ix_t const m = { .prog_idx = 3U, .acct_cnt = 3U, .acct_idxs = { 2U, 1U, 0U }, .data = make, .data_sz = i==1UL ? 10U : 9U };
     test_ix_t const ixs[ 2 ] = { i==1UL ? m : b, i==1UL ? b : m };
     build_signed_legacy_txn_multi( &g_txn[ i ], &who[ w ], 1U, 4U, keys, &bh, ixs, i ? 2U : 1U, sha );
     fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
@@ -929,11 +931,338 @@ test_token22( int          mode,
   same_state( bank, ref );
   FD_TEST( data_same( bank, ref, 200UL, 36UL )==1000000UL-5UL-6UL-7UL+51UL+52UL );
   data_same( bank, ref, 211UL, 0UL );
+  fd_exec_conveyor_get_stats( st1 );
+  FD_TEST( T->metrics.data_moved_taken-m0==2UL && T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==s0 );
+  FD_TEST( st1->token_fastpath_verified-st0->token_fastpath_verified>=5UL );
+  fd_exec_early_close( early, bank->idx );
+
+  /* A VM-executed instruction touching mint (MintTo with extra 4th
+     account so the native fastpath declines to the VM) reads the supply
+     and could store anything there, so early results MUST go stale. */
+  bank = bank_new( root, 2UL, &bh );
+  ref  = bank_new( root, 2UL, &bh );
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong const w = i ? 1UL : 0UL;
+    uchar burn[ 9 ] = { 8U }, make[ 9 ] = { 7U };
+    FD_STORE( ulong, burn+1UL, 5UL+i );
+    FD_STORE( ulong, make+1UL, 50UL+i );
+    fd_pubkey_t const keys[ 5 ] = { who[ w ].pub, acct[ w ], mint, vault, prog };
+    test_ix_t const b = { .prog_idx = 4U, .acct_cnt = 3U, .acct_idxs = { 1U, 2U, 0U }, .data = burn, .data_sz = sizeof(burn) };
+    test_ix_t const m = { .prog_idx = 4U, .acct_cnt = 4U, .acct_idxs = { 2U, 1U, 0U, 3U }, .data = make, .data_sz = sizeof(make) };
+    test_ix_t const ixs[ 2 ] = { i==1UL ? m : b, i==1UL ? b : m };
+    build_signed_legacy_txn_multi( &g_txn[ i ], &who[ w ], 1U, 5U, keys, &bh, ixs, i ? 2U : 1U, sha );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  m0 = T->metrics.data_moved_taken;
+  s0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+  for( ulong i=0UL; i<3UL; i++ ) {
+    turn( T,    bank, i ); FD_TEST( !g_out.err.txn_err );
+    turn( NULL, ref,  i ); FD_TEST( !g_out.err.txn_err );
+  }
+  same_state( bank, ref );
+  FD_TEST( data_same( bank, ref, 200UL, 36UL )==1000000UL-5UL-6UL-7UL+51UL+52UL );
+  data_same( bank, ref, 211UL, 0UL );
   FD_TEST( T->metrics.data_moved_taken==m0 && T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]>s0 );
   fd_exec_early_close( early, bank->idx );
 
   fd_exec_conveyor_set_verify_token_fastpath( 0 );
   fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_OFF );
+}
+
+/* WaveState-attached zero-copy O(1) data_rooms: verifies chunk_exact==1,
+   zero prior_data copies (seen_sz==0), Tier-3 validation of read-only
+   ignored words (Mint supply @ 36), and O(1) fd_wavestate_read_words
+   validation of mutated words (Mint supply @ 36, Token amount @ 64). */
+static void
+test_wavestate_data_rooms( int mode ) {
+  fd_accdb_t * accdb;
+  ulong        ws_sz = fd_wavestate_footprint( 4096UL, 256UL, 8UL );
+  void *       ws_m  = aligned_alloc( fd_wavestate_align(), ws_sz );
+  FD_TEST( ws_m );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_m, 4096UL, 256UL, 8UL, 12345UL ) );
+  FD_TEST( ws );
+
+  fd_exec_early_tile_t * T = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
+  fd_exec_early_t *      early = g_early[ mode ];
+  ulong root = data_reset( 1000UL );
+  accdb = g_mini->runtime->accdb;
+  uchar tok[ 165 ];
+  for( ulong i=0UL; i<sizeof(tok); i++ ) tok[ i ] = (uchar)( 11UL*i );
+  FD_STORE( ulong, tok+64UL, 5000UL );
+  data_put( POOL, tok, sizeof(tok) ); /* 165 B aligned account @ offset 64 */
+
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  fd_wavestate_attach( accdb, ws );
+  fd_wavestate_follow( accdb, bank->accdb_fork_id, fd_svm_mini_fork_id( g_mini, root ) );
+
+  /* Pre-fill MINT and POOL into WaveState so early runs stage them with
+     WaveState names (chunk_exact == 1, seen_sz == 0). */
+  fd_pubkey_t const k_mint = key_of( MINT ), k_pool = key_of( POOL );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_mint.uc, fd_wavestate_metrics( accdb ) ) );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_pool.uc, fd_wavestate_metrics( accdb ) ) );
+
+  /* Put read-only ignored MINT @ 36 FIRST (i=1) and first writer SECOND
+     (i=2) so both read MINT/POOL directly from WaveState (not overlay);
+     i=3 chains onto i=2's overlay and exercises the non-exact fallback. */
+  static data_op_t const ops[ 5 ][ OP_MAX ] = {
+    { { .acct=MINT, .off=SUPPLY, .ask=10UL, .delta=-10L }, { .acct=POOL, .off=64UL, .delta=100L } },
+    { { .acct=MINT, .off=SUPPLY                         } }, /* read-only ignored word -> Tier 3, 0 data_rooms! */
+    { { .acct=MINT, .off=SUPPLY, .ask=20UL, .delta=-20L }, { .acct=POOL, .off=64UL, .delta=200L } },
+    { { .acct=MINT, .off=SUPPLY, .delta=500L            }, { .acct=POOL, .off=64UL, .ask=50UL, .delta=-50L } },
+    { { .acct=MINT, .off=SUPPLY+8UL, .put=1, .byte=0x77 } }, /* unrelated byte mutation -> invalidates cleanly */
+  };
+  ulong const more[ 2 ] = { MINT, POOL };
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    memcpy( g_op[ i ], ops[ i ], sizeof(g_op[ i ]) );
+    transfer_more( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0, more, 2UL );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+
+  /* Verify zero-copy: txn 1 (read-only ignored MINT @ 36) has
+     data_room_cnt==0; txn 2 (WaveState-backed writer) has chunk_exact==1
+     and seen_sz==0; txn 3 (overlay-backed writer) uses fallback. */
+  for( ulong i=1UL; i<4UL; i++ ) {
+    ulong word = FD_VOLATILE_CONST( early->block[ 0 ].ent[ i ].state );
+    FD_TEST( ENT_ST( word )==ENT_DONE );
+    early_tile_shm_t * shm = tile_shm( early, ENT_TILE( word ) );
+    early_res_t * res = &shm->res[ ENT_ID( word )%RES_MAX ];
+    early_out_t const * ro = (early_out_t const *)( shm->mem+res->off%RES_MEM_SZ );
+    if( i==1UL ) {
+      FD_TEST( ro->data_room_cnt==0U );
+    } else if( i==2UL ) {
+      FD_TEST( ro->data_room_cnt==2U );
+      early_data_room_t const * dr = (early_data_room_t const *)( (uchar const *)ro+ro->data_room_off );
+      FD_TEST( dr[ 0 ].chunk_exact==1U && dr[ 0 ].seen_off==0U && dr[ 0 ].non_room_chunks!=0UL );
+      FD_TEST( dr[ 1 ].chunk_exact==1U && dr[ 1 ].seen_off==0U && dr[ 1 ].non_room_chunks!=0UL );
+      /* Confirm seen_sz == 0: nonce_off directly follows data_room array */
+      FD_TEST( ro->nonce_off==ro->data_room_off+ro->data_room_cnt*sizeof(early_data_room_t) );
+    } else {
+      FD_TEST( ro->data_room_cnt==2U );
+    }
+  }
+
+  ulong m0  = T->metrics.data_moved_taken;
+  ulong t30 = T->metrics.tier3_taken;
+  ulong s0  = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+  for( ulong i=0UL; i<4UL; i++ ) turn( T, bank, i );
+  FD_TEST( T->metrics.data_moved_taken-m0==2UL );
+  FD_TEST( T->metrics.tier3_taken-t30==1UL );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==s0 );
+  fd_wavestate_settle( accdb, bank->accdb_fork_id );
+  fd_wavestate_attach( accdb, NULL );
+  for( ulong i=0UL; i<4UL; i++ ) turn( NULL, ref, i );
+  same_state( bank, ref );
+  FD_TEST( data_same( bank, ref, MINT, SUPPLY )==1000UL-10UL-20UL+500UL );
+  FD_TEST( data_same( bank, ref, POOL, 64UL   )==5000UL+100UL+200UL-50UL );
+  fd_exec_early_close( early, bank->idx );
+
+  /* Second block: a non-room byte mutation (MINT @ SUPPLY+8 = 44, chunk
+     bit 11) must invalidate BOTH read-only Tier-3 complement chunks
+     (txn 1) AND chunk_exact==1 data_rooms (txn 2). */
+  root = data_reset( 1000UL );
+  accdb = g_mini->runtime->accdb;
+  ws = fd_wavestate_join( fd_wavestate_new( ws_m, 4096UL, 256UL, 8UL, 12346UL ) );
+  FD_TEST( ws );
+  data_put( POOL, tok, sizeof(tok) );
+  bank = bank_new( root, 2UL, &bh );
+  ref  = bank_new( root, 2UL, &bh );
+  fd_wavestate_attach( accdb, ws );
+  fd_wavestate_follow( accdb, bank->accdb_fork_id, fd_svm_mini_fork_id( g_mini, root ) );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_mint.uc, fd_wavestate_metrics( accdb ) ) );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_pool.uc, fd_wavestate_metrics( accdb ) ) );
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  ulong const idx_map[ 3 ] = { 4UL, 1UL, 2UL };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    memcpy( g_op[ i ], ops[ idx_map[ i ] ], sizeof(g_op[ i ]) );
+    transfer_more( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0, more, 2UL );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  m0  = T->metrics.data_moved_taken;
+  t30 = T->metrics.tier3_taken;
+  s0  = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+  for( ulong i=0UL; i<3UL; i++ ) turn( T, bank, i );
+  FD_TEST( T->metrics.data_moved_taken==m0 );
+  FD_TEST( T->metrics.tier3_taken==t30 );
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-s0==2UL );
+  fd_wavestate_settle( accdb, bank->accdb_fork_id );
+  fd_wavestate_attach( accdb, NULL );
+  for( ulong i=0UL; i<3UL; i++ ) turn( NULL, ref, i );
+  same_state( bank, ref );
+  FD_TEST( data_same( bank, ref, MINT, SUPPLY )==1000UL-20UL );
+  FD_TEST( data_same( bank, ref, POOL, 64UL   )==5000UL+200UL );
+  fd_exec_early_close( early, bank->idx );
+  free( ws_m );
+  g_op_on = 0;
+}
+
+/* SPL Token Burn (8), BurnChecked (15), MintTo (7), MintToChecked (14),
+   and TransferChecked (12) against the real deployed spl_token.so ELF,
+   with WaveState attached and EMBERDANCER_VERIFY_TOKEN_FASTPATH=1. */
+static void
+test_spl_token( int          mode,
+                char const * path ) {
+  FILE * f = fopen( path, "rb" );
+  if( FD_UNLIKELY( !f ) ) FD_LOG_ERR(( "cannot read %s", path ));
+  static uchar elf[ 1UL<<20 ];
+  ulong elf_sz = fread( elf, 1UL, sizeof(elf), f );
+  FD_TEST( elf_sz && elf_sz<sizeof(elf) && !fclose( f ) );
+
+  fd_accdb_t * accdb = g_mini->runtime->accdb;
+  ulong        ws_sz = fd_wavestate_footprint( 4096UL, 256UL, 8UL );
+  void *       ws_m  = aligned_alloc( fd_wavestate_align(), ws_sz );
+  FD_TEST( ws_m );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_m, 4096UL, 256UL, 8UL, 54321UL ) );
+  FD_TEST( ws );
+
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_sha512_t _sha[ 1 ]; fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( _sha ) );
+  fd_pubkey_t prog; FD_TEST( fd_base58_decode_32( "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", prog.uc ) );
+
+  ulong              root      = reset();
+  fd_bank_t *        root_bank = fd_svm_mini_bank( g_mini, root );
+  fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( g_mini, root );
+  put_acct( accdb, root_fk, root_bank, &prog, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, elf, elf_sz );
+
+  fd_pubkey_t mint = key_of( 250UL ), vault = key_of( 251UL );
+  uchar md[ 82 ] = {0};
+  test_kp_t who[ 8 ];
+  for( ulong i=0UL; i<8UL; i++ ) make_kp( &who[ i ], "spltok", (uint)i, sha );
+  FD_STORE( uint, md, 1U ); memcpy( md+4UL, who[ 0 ].pub.uc, 32UL ); /* mint authority = who[0] */
+  FD_STORE( ulong, md+36UL, 1000000UL ); md[ 44 ] = 6U; md[ 45 ] = 1U;
+  put_acct( accdb, root_fk, root_bank, &mint, &prog, 100000000UL, 0, md, sizeof(md) );
+  fd_pubkey_t acct[ 9 ];
+  for( ulong i=0UL; i<9UL; i++ ) {
+    uchar ad[ 165 ] = {0};
+    memcpy( ad, mint.uc, 32UL );
+    memcpy( ad+32UL, i<8UL ? who[ i ].pub.uc : key_of( 252UL ).uc, 32UL );
+    FD_STORE( ulong, ad+64UL, 1000UL );
+    if( i==6UL ) { FD_STORE( uint, ad+72UL, 1U ); memcpy( ad+76UL, key_of( 253UL ).uc, 32UL ); } /* delegate != owner */
+    ad[ 108 ] = 1U;
+    acct[ i ] = i<8UL ? key_of( 260UL+i ) : vault;
+    put_acct( accdb, root_fk, root_bank, &acct[ i ], &prog, 100000000UL, 0, ad, sizeof(ad) );
+    if( i<8UL ) put_acct( accdb, root_fk, root_bank, &who[ i ].pub, &fd_solana_system_program_id, FUNDS, 0, NULL, 0UL );
+  }
+
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  fd_wavestate_attach( accdb, ws );
+  fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, mint.uc,  fd_wavestate_metrics( accdb ) ) );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, vault.uc, fd_wavestate_metrics( accdb ) ) );
+  for( ulong i=0UL; i<8UL; i++ ) {
+    fd_wavestate_fill( accdb, fd_wavestate_make( ws, acct[ i ].uc,   fd_wavestate_metrics( accdb ) ) );
+    fd_wavestate_fill( accdb, fd_wavestate_make( ws, who[ i ].pub.uc, fd_wavestate_metrics( accdb ) ) );
+  }
+
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_ALL );
+  fd_exec_conveyor_set_verify_token_fastpath( 1 );
+  fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
+  fd_exec_conveyor_get_stats( st0 );
+
+  /* 0: MintTo (not early; moves mint supply + who[0] payer)
+     1: TransferChecked (early, who[1] -> vault; mint supply moved -> read_except -> Tier 3!)
+     2: Burn amt=0 (early, who[2]; mint supply moved -> read_except -> Tier 3!)
+     3: MintToChecked amt=0 (early, who[0]; mint supply moved -> read_except -> Tier 3!)
+     4: MintToChecked nonzero (early, who[0] -> acct[4]; WaveState chunk_exact==1 data_room!)
+     5: Burn nonzero (early, who[5])
+     6: BurnChecked nonzero with delegate (early, who[6])
+     7: TransferChecked (early, who[7] -> vault) */
+  for( ulong i=0UL; i<8UL; i++ ) {
+    if( i==0UL || i==3UL || i==4UL ) {
+      ulong amt = i==3UL ? 0UL : ( 100UL+i );
+      uchar data[ 10 ] = { i==0UL ? 7U : 14U };
+      FD_STORE( ulong, data+1UL, amt ); data[ 9 ] = 6U;
+      fd_pubkey_t const keys[ 4 ] = { who[ 0 ].pub, mint, acct[ i ], prog };
+      uchar const idxs[ 3 ] = { 1U, 2U, 0U };
+      build_signed_legacy_txn( &g_txn[ i ], &who[ 0 ], 1U, 4U, keys, &bh, 3U, 3U, idxs, data, i==0UL ? 9U : 10U, sha );
+    } else if( i==2UL || i==5UL || i==6UL ) {
+      ulong amt = i==2UL ? 0UL : ( 10UL+i );
+      uchar data[ 10 ] = { i==6UL ? 15U : 8U };
+      FD_STORE( ulong, data+1UL, amt ); data[ 9 ] = 6U;
+      fd_pubkey_t const keys[ 4 ] = { who[ i ].pub, acct[ i ], mint, prog };
+      uchar const idxs[ 3 ] = { 1U, 2U, 0U };
+      build_signed_legacy_txn( &g_txn[ i ], &who[ i ], 1U, 4U, keys, &bh, 3U, 3U, idxs, data, i==6UL ? 10U : 9U, sha );
+    } else {
+      uchar data[ 10 ] = { 12U };
+      FD_STORE( ulong, data+1UL, 50UL+i ); data[ 9 ] = 6U;
+      fd_pubkey_t const keys[ 5 ] = { who[ i ].pub, acct[ i ], vault, mint, prog };
+      uchar const idxs[ 4 ] = { 1U, 3U, 2U, 0U };
+      build_signed_legacy_txn( &g_txn[ i ], &who[ i ], 2U, 5U, keys, &bh, 4U, 4U, idxs, data, 10U, sha );
+    }
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i==0UL ? -1 : 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+
+  /* Verify txn 1 (TransferChecked), txn 2 (Burn amt=0), txn 3
+     (MintToChecked amt=0) have zero data_rooms on mint, and txn 4
+     (MintToChecked nonzero) has chunk_exact==1, seen_sz==0! */
+  for( ulong i=1UL; i<=4UL; i++ ) {
+    ulong word = FD_VOLATILE_CONST( early->block[ 0 ].ent[ i ].state );
+    FD_TEST( ENT_ST( word )==ENT_DONE );
+    early_tile_shm_t * shm = tile_shm( early, ENT_TILE( word ) );
+    early_res_t * res = &shm->res[ ENT_ID( word )%RES_MAX ];
+    early_out_t const * ro = (early_out_t const *)( shm->mem+res->off%RES_MEM_SZ );
+    if( i==2UL || i==3UL ) {
+      FD_TEST( ro->data_room_cnt==0U );
+    } else if( i==1UL ) {
+      /* TransferChecked has data_rooms for src & vault @ 64 (chunk_exact==1),
+         and ZERO data_room for mint! */
+      FD_TEST( ro->data_room_cnt==2U );
+      early_data_room_t const * dr = (early_data_room_t const *)( (uchar const *)ro+ro->data_room_off );
+      FD_TEST( dr[ 0 ].chunk_exact==1U && dr[ 1 ].chunk_exact==1U );
+      FD_TEST( ro->nonce_off==ro->data_room_off+ro->data_room_cnt*sizeof(early_data_room_t) );
+    } else {
+      FD_TEST( ro->data_room_cnt==2U );
+      early_data_room_t const * dr = (early_data_room_t const *)( (uchar const *)ro+ro->data_room_off );
+      FD_TEST( dr[ 0 ].chunk_exact==1U && dr[ 1 ].chunk_exact==1U );
+      FD_TEST( ro->nonce_off==ro->data_room_off+ro->data_room_cnt*sizeof(early_data_room_t) );
+    }
+  }
+
+  ulong m0  = T->metrics.data_moved_taken;
+  ulong t30 = T->metrics.tier3_taken;
+  ulong s0  = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+  for( ulong i=0UL; i<8UL; i++ ) {
+    turn( T, bank, i ); FD_TEST( !g_out.err.txn_err );
+  }
+  fd_wavestate_settle( accdb, bank->accdb_fork_id );
+  fd_wavestate_attach( accdb, NULL );
+  for( ulong i=0UL; i<8UL; i++ ) {
+    turn( NULL, ref, i ); FD_TEST( !g_out.err.txn_err );
+  }
+  same_state( bank, ref );
+  FD_TEST( data_same( bank, ref, 250UL, 36UL )==1000000UL+100UL+104UL-15UL-16UL );
+  FD_TEST( data_same( bank, ref, 251UL, 64UL )==1000UL+51UL+57UL );
+  fd_exec_conveyor_get_stats( st1 );
+  FD_LOG_NOTICE(( "mode %d: SPL Token + WaveState: data_moved=%lu tier3=%lu stale=%lu verified=%lu",
+                  mode, T->metrics.data_moved_taken-m0, T->metrics.tier3_taken-t30,
+                  T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-s0,
+                  st1->token_fastpath_verified-st0->token_fastpath_verified ));
+  FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==s0 );
+  FD_TEST( T->metrics.data_moved_taken-m0==4UL );
+  FD_TEST( T->metrics.tier3_taken-t30==3UL );
+  FD_TEST( st1->token_fastpath_verified-st0->token_fastpath_verified>=15UL );
+  fd_exec_early_close( early, bank->idx );
+
+  fd_exec_conveyor_set_verify_token_fastpath( 0 );
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_OFF );
+  free( ws_m );
 }
 
 /* A result that is not what the turn gives stops verify mode */
@@ -1246,6 +1575,7 @@ main( int     argc,
   limits->max_live_slots   = 8UL;
   limits->max_txn_per_slot = 2UL*TXNS;
   char const * token22 = fd_env_strip_cmdline_cstr( &argc, &argv, "--token22", NULL, NULL );
+  char const * spl_elf = fd_env_strip_cmdline_cstr( &argc, &argv, "--spl",     NULL, NULL );
   g_mini = fd_svm_test_boot( &argc, &argv, limits );
   fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1U, 0UL ) );
 
@@ -1277,11 +1607,17 @@ main( int     argc,
   for( int mode=0; mode<3; mode++ ) test_random( rng, mode );
   test_data_rooms( FD_EXEC_EARLY_ON     );
   test_data_rooms( FD_EXEC_EARLY_VERIFY );
+  test_wavestate_data_rooms( FD_EXEC_EARLY_ON     );
+  test_wavestate_data_rooms( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_data_random( rng, mode );
   if( token22 ) {
     test_token22( FD_EXEC_EARLY_ON,     token22 );
     test_token22( FD_EXEC_EARLY_VERIFY, token22 );
   } else FD_LOG_NOTICE(( "skip: Token-2022 (--token22 ELF)" ));
+  if( spl_elf ) {
+    test_spl_token( FD_EXEC_EARLY_ON,     spl_elf );
+    test_spl_token( FD_EXEC_EARLY_VERIFY, spl_elf );
+  } else FD_LOG_NOTICE(( "skip: SPL Token (--spl ELF)" ));
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( g_mini );

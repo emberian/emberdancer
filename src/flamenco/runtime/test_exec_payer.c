@@ -296,17 +296,18 @@ main( int     argc,
   FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 0 ].data_read_touched,
                                       10000UL, 10000UL, 10000UL,
                                       p->track[ 0 ].read_chunks, ~0UL )==2U );
-  /* Exact memcpy range read on account 1 marks only chunk 2 ([128,192)), keeps lazy armed */
+  /* Exact memcpy range read on account 1 (1024 B -> shift=4, 16 B/chunk):
+     [128,192) marks chunks 8..11 (0xFUL<<8), keeping lazy armed */
   fd_exec_payer_data_read_range( p, &data_acc[ 1 ], 128UL, 64UL );
   FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==1 );
-  FD_TEST( p->track[ 1 ].data_read_touched==1U && p->track[ 1 ].read_chunks==( 1UL<<2 ) );
-  /* Disjoint dirty chunk 0 validates as Tier 3 (3); overlapping chunk 2 is Stale (0) */
+  FD_TEST( p->track[ 1 ].data_read_touched==1U && p->track[ 1 ].read_chunks==( 0xFUL<<8 ) );
+  /* Disjoint dirty chunk 0 validates as Tier 3 (3); overlapping chunk 8 is Stale (0) */
   FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
                                       20000UL, 20000UL, 20000UL,
                                       p->track[ 1 ].read_chunks, ( 1UL<<0 ) )==3U );
   FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
                                       20000UL, 20000UL, 20000UL,
-                                      p->track[ 1 ].read_chunks, ( 1UL<<2 ) )==0U );
+                                      p->track[ 1 ].read_chunks, ( 1UL<<8 ) )==0U );
   /* Scalar load trap opens region[1] completely (read_chunks = ~0UL, is_lazy = 0) */
   fd_exec_payer_data_lazy_open( p, &data_acc[ 1 ] );
   FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==0 );
@@ -314,6 +315,70 @@ main( int     argc,
   FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
                                       20000UL, 20000UL, 20000UL,
                                       p->track[ 1 ].read_chunks, ( 1UL<<0 ) )==0U );
+  fd_exec_payer_end();
+
+  /* Sub-account 4 B read_except on 82 B Mint (supply @ 36..43 = bits 9..10):
+     zero data_room slots consumed, Tier 3 accepts supply mutations in O(1),
+     subsequent data_ask at 36 succeeds while data_ask at 0 is blocked. */
+  uchar mint_buf[ 82 ] = {0};
+  fd_acc_t mint_acc[ 1 ];
+  data_acc_init( mint_acc, mint_buf, mint_buf, sizeof(mint_buf) );
+  mint_acc->_rec = 7U;
+  fd_acc_t * mint_ptrs[ 1 ] = { mint_acc };
+  fd_exec_payer_begin_mask( p, 0U );
+  p->ws_chunks_ok = 1U;
+  fd_exec_payer_track_init( p, 1UL, mint_ptrs );
+  fd_exec_payer_data_read_except( mint_acc, 36UL, 8UL );
+  FD_TEST( p->data_room_cnt==0UL );
+  FD_TEST( p->track[ 0 ].data_read_touched==1U );
+  ulong want_non_supply = fd_wavestate_chunk_range_mask( 0UL, 82UL, 2U ) & ~( 3UL<<9 );
+  FD_TEST( p->track[ 0 ].read_chunks==want_non_supply );
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, 1U, 1000000UL, 1000000UL, 1000000UL,
+                                      p->track[ 0 ].read_chunks, 3UL<<9 )==3U );
+  FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, 1U, 1000000UL, 1000000UL, 1000000UL,
+                                      p->track[ 0 ].read_chunks, 1UL<<0 )==0U );
+  FD_TEST( fd_exec_payer_data_room( mint_acc,  0UL )==NULL );
+  FD_TEST( fd_exec_payer_data_room( mint_acc, 36UL )!=NULL );
+  fd_exec_payer_end();
+
+  /* Without WaveState (ws_chunks_ok==0), read_except falls back to data_room */
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 1UL, mint_ptrs );
+  fd_exec_payer_data_read_except( mint_acc, 36UL, 8UL );
+  FD_TEST( p->data_room_cnt==1UL && p->data_room[ 0 ].off==36U && p->track[ 0 ].read_rest==1U );
+  fd_exec_payer_end();
+
+  /* Progressive LAZY_READ prefix opening preserves exact struct size (48 B)
+     and leaves trailing u64 rooms (token amount @ 64, mint supply @ 36) open. */
+  FD_STATIC_ASSERT( sizeof(fd_exec_read_track_t)==48UL, read_track_size );
+  uchar tok_buf[ 165 ] = {0};
+  FD_STORE( ulong, tok_buf + 64UL, 500000UL );
+  fd_acc_t tok_acc[ 1 ];
+  data_acc_init( tok_acc, tok_buf, tok_buf, sizeof(tok_buf) );
+  fd_acc_t * tok_ptrs[ 1 ] = { tok_acc };
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 1UL, tok_ptrs );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, tok_acc, 165U )==0U );
+  fd_exec_payer_data_lazy_step( p, tok_acc, 8UL );
+  FD_TEST( p->track[ 0 ].lazy_opened==0U && p->track[ 0 ].lazy_steps==1U && p->track[ 0 ].lazy_open_len==8U );
+  fd_exec_payer_data_lazy_step( p, tok_acc, 40UL );
+  FD_TEST( p->track[ 0 ].lazy_opened==0U && p->track[ 0 ].lazy_steps==2U && p->track[ 0 ].lazy_open_len==40U && p->track[ 0 ].read_hi==40UL );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, tok_acc, 165U )==40U );
+  /* Repeat within already-open prefix consumes no extra step */
+  fd_exec_payer_data_lazy_step( p, tok_acc, 24UL );
+  FD_TEST( p->track[ 0 ].lazy_steps==2U && p->track[ 0 ].lazy_open_len==40U );
+  fd_exec_payer_data_room_t * tok_room = fd_exec_payer_data_room( tok_acc, 64UL );
+  FD_TEST( tok_room!=NULL && !tok_room->seen );
+  fd_exec_payer_data_lazy_step( p, tok_acc, 72UL );
+  FD_TEST( p->track[ 0 ].lazy_open_len==72U && tok_room->seen==1U );
+  fd_exec_payer_end();
+
+  /* 4 B alignment also preserves 82 B Mint supply @ [36..44) after reading [0..36) */
+  fd_exec_payer_begin_mask( p, 0U );
+  fd_exec_payer_track_init( p, 1UL, mint_ptrs );
+  fd_exec_payer_data_lazy_step( p, mint_acc, 36UL );
+  FD_TEST( p->track[ 0 ].lazy_opened==0U && p->track[ 0 ].lazy_open_len==36U && p->track[ 0 ].read_hi==36UL );
+  FD_TEST( fd_exec_payer_data_room( mint_acc, 36UL )!=NULL );
   fd_exec_payer_end();
 
   test_data_rooms( rng );

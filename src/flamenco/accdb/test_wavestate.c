@@ -597,9 +597,17 @@ test_dirty_chunks_and_read_meta_tier( void ) {
   memcpy( d2, d1, 512UL );
   d2[ 200 ] ^= 0xAAU; /* chunk 3 (bytes 192..255) */
 
+  uchar km[ 32 ], kt[ 32 ], md[ 82 ], td[ 165 ];
+  make_key( km, 902UL ); make_key( kt, 903UL );
+  fill_pattern( md, sizeof(md), 5UL ); fill_pattern( td, sizeof(td), 7UL );
+  FD_STORE( ulong, md+36UL, 1000000UL );
+  FD_STORE( ulong, td+64UL, 5000UL );
+
   fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
   fd_wavestate_follow( db, f1, e.root );
-  write_acct_ab( db, f1, k, 500UL, owner, d0, 512UL, 0 );
+  write_acct_ab( db, f1, k,  500UL, owner, d0, 512UL, 0 );
+  write_acct_ab( db, f1, km, 100UL, owner, md, sizeof(md), 0 );
+  write_acct_ab( db, f1, kt, 100UL, owner, td, sizeof(td), 0 );
   fd_wavestate_settle( db, f1 );
 
   fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
@@ -611,7 +619,15 @@ test_dirty_chunks_and_read_meta_tier( void ) {
   fd_accdb_names( db, f2, 1UL, &pk, &n0, &own );
   FD_TEST( n0!=FD_ACCDB_NAME_NONE && !own );
 
-  /* First commit in f2: only chunk 0 modified */
+  /* 512 B account -> shift = 3 (8 B chunks): byte 8 is chunk 1, byte 200 is chunk 25 */
+  FD_TEST( fd_wavestate_chunk_shift( 512UL )==3U );
+  FD_TEST( fd_wavestate_chunk_shift(  82UL )==2U );
+  FD_TEST( fd_wavestate_chunk_shift( 165UL )==2U );
+  FD_TEST( fd_wavestate_chunk_shift( 256UL )==2U );
+  FD_TEST( fd_wavestate_chunk_shift( 513UL )==4U );
+  FD_TEST( fd_wavestate_chunk_shift( 4096UL )==6U );
+
+  /* First commit in f2: only chunk 1 (byte 8) modified */
   write_acct_ab( db, f2, k, 500UL, owner, d1, 512UL, 0 );
   fd_accdb_names( db, f2, 1UL, &pk, &n1, &own );
   FD_TEST( n1!=n0 && own );
@@ -621,20 +637,57 @@ test_dirty_chunks_and_read_meta_tier( void ) {
   uchar got_owner[ 32 ];
   FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n0, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
   FD_TEST( got_name==n1 && lamp==500UL && dlen==512UL && !exec && !memcmp( got_owner, owner, 32UL ) );
-  FD_TEST( dirty_since==( 1UL<<0 ) );
+  FD_TEST( dirty_since==( 1UL<<1 ) );
 
-  /* Second commit in f2: only chunk 3 modified */
+  /* Second commit in f2: only chunk 25 (byte 200) modified */
   write_acct_ab( db, f2, k, 500UL, owner, d2, 512UL, 0 );
   fd_accdb_names( db, f2, 1UL, &pk, &n2, &own );
   FD_TEST( n2!=n1 );
 
-  /* Relative to n1 (single commit): exact last_dirty_chunks == bit 3 */
+  /* Relative to n1 (single commit): exact last_dirty_chunks == bit 25 */
   FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n1, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
-  FD_TEST( got_name==n2 && dirty_since==( 1UL<<3 ) );
+  FD_TEST( got_name==n2 && dirty_since==( 1UL<<25 ) );
 
-  /* Relative to n0 (two commits): exact block union == bit 0 | bit 3 */
+  /* Relative to n0 (two commits): exact block union == bit 1 | bit 25 */
   FD_TEST( fd_accdb_read_meta_tier( db, f2, k, n0, &got_name, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
-  FD_TEST( got_name==n2 && dirty_since==( ( 1UL<<0 ) | ( 1UL<<3 ) ) );
+  FD_TEST( got_name==n2 && dirty_since==( ( 1UL<<1 ) | ( 1UL<<25 ) ) );
+
+  /* Sub-account 4 B chunk disjointness on 82 B Mint (supply @ 36..43 = bits 9..10)
+     and 165 B SPL Token account (amount @ 64..71 = bits 16..17), plus lock-free
+     fd_wavestate_read_words. */
+  fd_pubkey_t pkm; memcpy( pkm.uc, km, 32UL );
+  fd_pubkey_t pkt; memcpy( pkt.uc, kt, 32UL );
+  ulong nm0 = 0UL, nm1 = 0UL, nt0 = 0UL, nt1 = 0UL;
+  fd_accdb_names( db, f2, 1UL, &pkm, &nm0, &own );
+  fd_accdb_names( db, f2, 1UL, &pkt, &nt0, &own );
+  FD_TEST( fd_wavestate_is_name( nm0 ) && fd_wavestate_is_name( nt0 ) );
+
+  /* Low-32-bit supply change dirties ONLY bit 9 (bytes 36..39);
+     full-64-bit supply change dirties BOTH bits 9..10 (bytes 36..43). */
+  FD_STORE( ulong, md+36UL, 1000777UL );
+  write_acct_ab( db, f2, km, 100UL, owner, md, sizeof(md), 0 );
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, km, nm0, &nm1, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( nm1!=nm0 && dlen==82UL && dirty_since==( 1UL<<9 ) );
+  FD_STORE( ulong, md+36UL, (1UL<<33) + 1000777UL );
+  write_acct_ab( db, f2, km, 100UL, owner, md, sizeof(md), 0 );
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, km, nm0, &nm1, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( nm1!=nm0 && dlen==82UL && dirty_since==( 3UL<<9 ) );
+  ulong non_supply = fd_wavestate_chunk_range_mask( 0UL, 82UL, 2U ) & ~fd_wavestate_chunk_range_mask( 36UL, 8UL, 2U );
+  FD_TEST( ( non_supply & dirty_since )==0UL );
+  uint  moff[ 1 ] = { 36U };
+  ulong mval[ 1 ] = { 0UL };
+  FD_TEST( fd_wavestate_read_words( db, f2, nm1, 82UL, moff, mval, 1UL )==1 && mval[ 0 ]==( (1UL<<33) + 1000777UL ) );
+  FD_TEST( fd_wavestate_read_words( db, f2, nm0, 82UL, moff, mval, 1UL )==0 ); /* stale name rejected */
+
+  FD_STORE( ulong, td+64UL, (1UL<<33) + 5123UL );
+  write_acct_ab( db, f2, kt, 100UL, owner, td, sizeof(td), 0 );
+  FD_TEST( fd_accdb_read_meta_tier( db, f2, kt, nt0, &nt1, &lamp, &exec, got_owner, &dlen, &dirty_since )==1 );
+  FD_TEST( nt1!=nt0 && dlen==165UL && dirty_since==( 3UL<<16 ) );
+  ulong non_amount = fd_wavestate_chunk_range_mask( 0UL, 165UL, 2U ) & ~fd_wavestate_chunk_range_mask( 64UL, 8UL, 2U );
+  FD_TEST( ( non_amount & dirty_since )==0UL );
+  uint  toff[ 1 ] = { 64U };
+  ulong tval[ 1 ] = { 0UL };
+  FD_TEST( fd_wavestate_read_words( db, f2, nt1, 165UL, toff, tval, 1UL )==1 && tval[ 0 ]==( (1UL<<33) + 5123UL ) );
 
   fd_wavestate_settle( db, f2 );
   env_fini( &e );
@@ -802,8 +855,8 @@ test_guard_stamps( void ) {
   ulong T = fd_wavestate_schema_intern( e.ws, reserve, 1UL );
   FD_TEST( S && T && S!=T );
   FD_TEST( fd_wavestate_schema_intern( e.ws, head, 5UL )==S );
-  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, S ), POOL_SZ )==1UL );
-  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, T ), POOL_SZ )==2UL );
+  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, S ), POOL_SZ )==( ( 1UL<<10 )-1UL ) );
+  FD_TEST( fd_wavestate_schema_chunks( fd_wavestate_schema_query( e.ws, T ), POOL_SZ )==( 3UL<<16 ) );
   fd_wavestate_guard_t bad = head[ 0 ]; bad.off = 1U;
   FD_TEST( !fd_wavestate_schema_intern( e.ws, &bad, 1UL ) );
   bad = reserve[ 0 ]; bad.sz = 9U;
@@ -894,13 +947,20 @@ test_guard_stamps( void ) {
   FD_STORE( ulong, d+64UL, 77UL );
   write_acct_ab( db, f, k, 501UL, owner, d, POOL_SZ, 0 );
   BASE( 1 );
-  FD_TEST( base[ 1 ]==base[ 0 ] && dirty[ 0 ]==0UL && dirty[ 1 ]==2UL );
+  FD_TEST( base[ 1 ]==base[ 0 ] && dirty[ 0 ]==0UL && dirty[ 1 ]==( 1UL<<16 ) );
   for( ulong i=0UL; i<2000UL; i++ ) write_acct_ab( db, f, k, 502UL+i, owner, d, POOL_SZ, 0 );
   BASE( 2 );
   FD_TEST( base[ 2 ]!=base[ 0 ] && dirty[ 2 ]==0UL );
   write_acct_ab( db, f, k, 502UL, other, d, POOL_SZ, 0 );
   BASE( 3 );
   FD_TEST( base[ 3 ]!=base[ 2 ] && dirty[ 3 ]==0UL );
+  /* Pure lock-free acc_base must work even when rec->flags is not stamped
+     and must never touch guard stamp ways or bump rec->ver. */
+  ulong ver_before = fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, k ) )->ver;
+  ulong stamped_before = m->guard_stamped;
+  BASE( 0 );
+  FD_TEST( fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, k ) )->ver==ver_before );
+  FD_TEST( m->guard_stamped==stamped_before );
 # undef BASE
 
   /* Another fork, where the account is what it was a block ago */

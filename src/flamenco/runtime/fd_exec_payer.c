@@ -54,9 +54,10 @@ fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
   payer->show       = !!( show_mask & 1U );
   payer->fault      = 0;
   payer->seen       = 0;
-  payer->show_mask  = show_mask;
-  payer->fault_mask = 0U;
-  payer->start      = 0UL;
+  payer->show_mask    = show_mask;
+  payer->fault_mask   = 0U;
+  payer->ws_chunks_ok = 0U;
+  payer->start        = 0UL;
   payer->least      = 1UL; /* no balance will do, until it is watched */
   payer->most       = 0UL;
   payer->extra_cnt  = 0UL;

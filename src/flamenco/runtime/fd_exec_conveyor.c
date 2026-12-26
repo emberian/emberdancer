@@ -570,8 +570,10 @@ conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
   fd_instr_info_t const * instr   = instr_ctx->instr;
   fd_txn_out_t *          txn_out = instr_ctx->txn_out;
   uchar const             tag     = instr->data[ 0 ];
-  int const               burn    = tag==8U;
-  if( FD_UNLIKELY( instr->acct_cnt!=3U || instr->data_sz!=( burn ? 9U : 1U ) ) ) return 0;
+  int const               burn    = tag==8U || tag==15U;
+  int const               checked = tag==15U;
+  ushort const            want_sz = checked ? 10U : burn ? 9U : 1U;
+  if( FD_UNLIKELY( instr->acct_cnt!=3U || instr->data_sz!=want_sz ) ) return 0;
 
   ulong const heap_size = txn_out->details.compute_budget.heap_size;
   if( FD_UNLIKELY( heap_size>FD_VM_HEAP_MAX ) ) return 0;
@@ -608,16 +610,17 @@ conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
   char const * name   = NULL;
   if( burn ) {
     amount = FD_LOAD( ulong, instr->data+1UL );
+    if( FD_UNLIKELY( checked && md[ 44 ]!=instr->data[ 9 ] ) ) return 0;
     if( FD_UNLIKELY( !fd_borrowed_account_can_data_be_changed( &mint, &werr ) || werr ) ) return 0;
     if( FD_UNLIKELY( FD_LOAD( uint, ad+72UL ) || conveyor_ownerless( ad+32UL ) || FD_LOAD( ulong, ad+64UL )<amount || FD_LOAD( ulong, md+36UL )<amount ) ) return 0;
     uchar const * paused = t22_ext( mt, FD_T22_EXT_PAUSABLE  );
     uchar const * guard  = t22_ext( at, FD_T22_EXT_CPI_GUARD );
     int           perm   = t22_authority( ad, mt, auth.acc->pubkey );
     if( FD_UNLIKELY( perm<0 || ( paused && paused[ 32 ] ) || ( guard && guard[ 0 ] ) ) ) return 0;
-    cu = 1385UL+7UL*(ulong)perm;
+    cu = ( checked ? 1392UL : 1385UL )+7UL*(ulong)perm;
     if( mt->cnt ) cu += 517UL+2UL*FD_T22_CU_STEP*(ulong)mt->cnt+t22_look( mt, FD_T22_EXT_PAUSABLE, 68UL )+t22_look( mt, FD_T22_EXT_PERM_DELEGATE, 80UL );
     if( at->cnt ) cu += 9UL+t22_look( at, FD_T22_EXT_CPI_GUARD, perm ? 71UL : 86UL );
-    name = "Instruction: Burn";
+    name = checked ? "Instruction: BurnChecked" : "Instruction: Burn";
   } else {
     if( FD_UNLIKELY( FD_LOAD( uint, md+46UL )!=1U || memcmp( md+50UL, auth.acc->pubkey, 32UL ) ) ) return 0;
     cu   = ( mt->cnt ? 1663UL : 1157UL )+( at->cnt ? 2UL : 0UL );
@@ -627,9 +630,13 @@ conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
   if( FD_UNLIKELY( pre_insn_cus<heap_cost+cu ) ) return 0;
 
   uchar * out = NULL; ulong out_len = 0UL;
-  conveyor_tell( mint.acc, FD_TOKEN_SUPPLY_OFF, amount );
-  if( burn ) conveyor_tell( acct.acc, FD_TOKEN_AMOUNT_OFF, amount );
-  else       fd_exec_payer_data_read_all( acct.acc );
+  if( burn ) {
+    conveyor_tell( mint.acc, FD_TOKEN_SUPPLY_OFF, amount );
+    conveyor_tell( acct.acc, FD_TOKEN_AMOUNT_OFF, amount );
+  } else {
+    fd_exec_payer_data_read_except( mint.acc, FD_TOKEN_SUPPLY_OFF, 8UL );
+    fd_exec_payer_data_read_all( acct.acc );
+  }
   FD_TEST( !fd_borrowed_account_get_data_mut_told( &acct, &out, &out_len ) );
   if( burn ) {
     uchar * mout = NULL;
@@ -652,6 +659,178 @@ conveyor_try_t22_burn_thaw( fd_exec_instr_ctx_t * instr_ctx,
   fd_log_collector_program_log( instr_ctx, name, strlen( name ) );
   fd_log_collector_program_consumed( instr_ctx, cu, pre_insn_cus );
   __atomic_fetch_add( &g_conveyor_stats.token_fastpath_lifecycle_hits, 1UL, __ATOMIC_RELAXED );
+  *out_instr_err = FD_EXECUTOR_INSTR_SUCCESS;
+  return 1;
+}
+
+/* MintTo (tag=7) and MintToChecked (tag=14) of Token-2022: a mint, a
+   destination token account, and the mint authority.  Returns 1 if
+   handled, 0 with nothing changed if not. */
+static int
+conveyor_try_t22_mint_to( fd_exec_instr_ctx_t * instr_ctx,
+                          int *                 out_instr_err ) {
+  fd_instr_info_t const * instr   = instr_ctx->instr;
+  fd_txn_out_t *          txn_out = instr_ctx->txn_out;
+  uchar const             tag     = instr->data[ 0 ];
+  int const               checked = tag==14U;
+  if( FD_UNLIKELY( instr->acct_cnt!=3U || instr->data_sz!=( checked ? 10U : 9U ) ) ) return 0;
+
+  ulong const heap_size = txn_out->details.compute_budget.heap_size;
+  if( FD_UNLIKELY( heap_size>FD_VM_HEAP_MAX ) ) return 0;
+  ulong const pre_insn_cus = txn_out->details.compute_budget.compute_meter;
+  ulong const heap_cost    = conveyor_calculate_heap_cost( heap_size, FD_VM_HEAP_COST );
+
+  ushort const t0 = instr->accounts[ 0 ].index_in_transaction;
+  ushort const t1 = instr->accounts[ 1 ].index_in_transaction;
+  ushort const t2 = instr->accounts[ 2 ].index_in_transaction;
+  if( FD_UNLIKELY( t0==t1 || t0==t2 || t1==t2 ) ) return 0;
+  if( FD_UNLIKELY( fd_instr_acc_is_signer_idx( instr, 0U, NULL ) || fd_instr_acc_is_signer_idx( instr, 1U, NULL ) ||
+                   !fd_instr_acc_is_signer_idx( instr, 2U, NULL ) ) ) return 0;
+
+  fd_guarded_borrowed_account_t mint = {0};
+  fd_guarded_borrowed_account_t acct = {0};
+  fd_guarded_borrowed_account_t auth = {0};
+  if( FD_UNLIKELY( fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 0U, &mint ) ||
+                   fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 1U, &acct ) ||
+                   fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 2U, &auth ) ) ) return 0;
+  if( FD_UNLIKELY( mint.acc->executable || acct.acc->executable || auth.acc->executable || conveyor_maybe_multisig( auth.acc ) ) ) return 0;
+
+  uchar const * md   = mint.acc->data;
+  uchar const * ad   = acct.acc->data;
+  int           werr = 0;
+  t22_tlv_t     mt[1], at[1];
+  if( FD_UNLIKELY( !fd_borrowed_account_can_data_be_changed( &mint, &werr ) || werr ||
+                   !fd_borrowed_account_can_data_be_changed( &acct, &werr ) || werr ||
+                   !t22_tlv_parse( mt, md, mint.acc->data_len, 1 ) || !t22_tlv_parse( at, ad, acct.acc->data_len, 0 ) ) ) return 0;
+  if( FD_UNLIKELY( md[ 45 ]!=1U || FD_LOAD( uint, md )!=1U || memcmp( md+4UL, auth.acc->pubkey, 32UL ) ||
+                   ad[ 108 ]!=1U || FD_LOAD( uint, ad+109UL ) || memcmp( ad, mint.acc->pubkey, 32UL ) ) ) return 0;
+  if( FD_UNLIKELY( checked && md[ 44 ]!=instr->data[ 9 ] ) ) return 0;
+  if( FD_UNLIKELY( t22_ext( mt, FD_T22_EXT_NON_TRANSFERABLE ) ) ) return 0;
+  uchar const * paused = t22_ext( mt, FD_T22_EXT_PAUSABLE );
+  if( FD_UNLIKELY( paused && paused[ 32 ] ) ) return 0;
+
+  ulong const amount   = FD_LOAD( ulong, instr->data+1UL );
+  ulong const supply   = FD_LOAD( ulong, md+36UL );
+  ulong const dest_amt = FD_LOAD( ulong, ad+64UL );
+  if( FD_UNLIKELY( supply+amount<supply || dest_amt+amount<dest_amt ) ) return 0;
+
+  ulong cu = ( checked ? 1289UL : 1282UL )-(ulong)!!fd_instr_acc_is_writable_idx( instr, 2U );
+  if( mt->cnt ) cu += 513UL+2UL*FD_T22_CU_STEP*(ulong)mt->cnt+t22_look( mt, FD_T22_EXT_PAUSABLE, 68UL );
+  if( at->cnt ) cu += 7UL;
+  if( FD_UNLIKELY( pre_insn_cus<heap_cost+cu ) ) return 0;
+
+  conveyor_tell( mint.acc, FD_TOKEN_SUPPLY_OFF, amount ? 0UL-amount : 0UL );
+  conveyor_tell( acct.acc, FD_TOKEN_AMOUNT_OFF, amount ? 0UL-amount : 0UL );
+  uchar * mout = NULL; ulong mout_len = 0UL;
+  uchar * aout = NULL; ulong aout_len = 0UL;
+  FD_TEST( !fd_borrowed_account_get_data_mut_told( &mint, &mout, &mout_len ) );
+  FD_TEST( !fd_borrowed_account_get_data_mut_told( &acct, &aout, &aout_len ) );
+  fd_exec_payer_data_store( mint.acc, FD_TOKEN_SUPPLY_OFF, supply  +amount );
+  fd_exec_payer_data_store( acct.acc, FD_TOKEN_AMOUNT_OFF, dest_amt+amount );
+  if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook ) ) {
+    fd_vm_mvcc_tls_access_hook( (ulong)( mout+36UL ), 8UL, 1U );
+    fd_vm_mvcc_tls_access_hook( (ulong)( aout+64UL ), 8UL, 1U );
+  }
+  fd_borrowed_account_drop( &auth );
+  fd_borrowed_account_drop( &acct );
+  fd_borrowed_account_drop( &mint );
+
+  char const * name = checked ? "Instruction: MintToChecked" : "Instruction: MintTo";
+  FD_TEST( !fd_executor_consume_cus( txn_out, heap_cost+cu ) );
+  fd_log_collector_program_log( instr_ctx, name, strlen( name ) );
+  fd_log_collector_program_consumed( instr_ctx, cu, pre_insn_cus );
+  __atomic_fetch_add( &g_conveyor_stats.token_fastpath_lifecycle_hits, 1UL, __ATOMIC_RELAXED );
+  *out_instr_err = FD_EXECUTOR_INSTR_SUCCESS;
+  return 1;
+}
+
+/* SPL Token Burn (tag=8), BurnChecked (tag=15), MintTo (tag=7), and
+   MintToChecked (tag=14) via the Lean-AST-proved decision kernels in
+   trjitt_token_kernel.h.  Returns 1 if handled, 0 with nothing changed. */
+static int
+conveyor_try_spl_burn_mint( fd_exec_instr_ctx_t * instr_ctx,
+                            int *                 out_instr_err ) {
+  fd_instr_info_t const * instr   = instr_ctx->instr;
+  fd_txn_out_t *          txn_out = instr_ctx->txn_out;
+  uchar const             tag     = instr->data[ 0 ];
+  int const               is_burn = tag==8U || tag==15U;
+  int const               checked = tag==14U || tag==15U;
+  if( FD_UNLIKELY( instr->acct_cnt!=3U || instr->data_sz<( checked ? 10U : 9U ) ) ) return 0;
+
+  ulong const heap_size = txn_out->details.compute_budget.heap_size;
+  if( FD_UNLIKELY( heap_size>FD_VM_HEAP_MAX ) ) return 0;
+  ulong const pre_insn_cus = txn_out->details.compute_budget.compute_meter;
+  ulong const heap_cost    = conveyor_calculate_heap_cost( heap_size, FD_VM_HEAP_COST );
+
+  ushort const t0 = instr->accounts[ 0 ].index_in_transaction;
+  ushort const t1 = instr->accounts[ 1 ].index_in_transaction;
+  ushort const t2 = instr->accounts[ 2 ].index_in_transaction;
+  if( FD_UNLIKELY( t0==t1 || t0==t2 || t1==t2 ) ) return 0;
+
+  fd_guarded_borrowed_account_t b0 = {0};
+  fd_guarded_borrowed_account_t b1 = {0};
+  fd_guarded_borrowed_account_t b2 = {0};
+  if( FD_UNLIKELY( fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 0U, &b0 ) ||
+                   fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 1U, &b1 ) ||
+                   fd_exec_instr_ctx_try_borrow_instr_account( instr_ctx, 2U, &b2 ) ) ) return 0;
+  if( FD_UNLIKELY( b0.acc->executable || b1.acc->executable || b2.acc->executable ) ) return 0;
+
+  int werr0 = 0, werr1 = 0;
+  if( FD_UNLIKELY( !fd_borrowed_account_can_data_be_changed( &b0, &werr0 ) || werr0 ||
+                   !fd_borrowed_account_can_data_be_changed( &b1, &werr1 ) || werr1 ) ) return 0;
+
+  TrjittTokenAccount t[ 3 ];
+  fd_acc_t const *   a[ 3 ] = { b0.acc, b1.acc, b2.acc };
+  for( ushort i=0U; i<3U; i++ ) {
+    t[ i ] = (TrjittTokenAccount){ .key         = a[ i ]->pubkey,
+                                   .owner       = a[ i ]->owner,
+                                   .data        = a[ i ]->data,
+                                   .data_len    = a[ i ]->data_len,
+                                   .lamports    = a[ i ]->lamports,
+                                   .is_signer   = (uchar)!!fd_instr_acc_is_signer_idx  ( instr, i, NULL ),
+                                   .is_writable = (uchar)!!fd_instr_acc_is_writable_idx( instr, i ) };
+  }
+  ulong vm_cus = is_burn
+               ? trjitt_token_burn_answer   ( t, 3U, instr->data, instr->data_sz )
+               : trjitt_token_mint_to_answer( t, 3U, instr->data, instr->data_sz );
+  if( FD_UNLIKELY( !vm_cus || pre_insn_cus<heap_cost+vm_cus ) ) return 0;
+
+  ulong const amount = FD_LOAD( ulong, instr->data+1UL );
+  fd_borrowed_account_t * acct_b = is_burn ? &b0 : &b1;
+  fd_borrowed_account_t * mint_b = is_burn ? &b1 : &b0;
+  uchar * aout = NULL; ulong alen = 0UL;
+  uchar * mout = NULL; ulong mlen = 0UL;
+
+  if( amount ) {
+    if( is_burn ) {
+      conveyor_tell( acct_b->acc, FD_TOKEN_AMOUNT_OFF, amount );
+      conveyor_tell( mint_b->acc, FD_TOKEN_SUPPLY_OFF, amount );
+    } else {
+      conveyor_tell( mint_b->acc, FD_TOKEN_SUPPLY_OFF, 0UL-amount );
+      conveyor_tell( acct_b->acc, FD_TOKEN_AMOUNT_OFF, 0UL ); /* p-token wraps dest.amount mod 2^64 */
+    }
+    FD_TEST( !fd_borrowed_account_get_data_mut_told( acct_b, &aout, &alen ) );
+    FD_TEST( !fd_borrowed_account_get_data_mut_told( mint_b, &mout, &mlen ) );
+    ulong cur_amt = FD_LOAD( ulong, aout+64UL );
+    ulong cur_sup = FD_LOAD( ulong, mout+36UL );
+    fd_exec_payer_data_store( acct_b->acc, FD_TOKEN_AMOUNT_OFF, is_burn ? cur_amt-amount : cur_amt+amount );
+    fd_exec_payer_data_store( mint_b->acc, FD_TOKEN_SUPPLY_OFF, is_burn ? cur_sup-amount : cur_sup+amount );
+    if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook ) ) {
+      fd_vm_mvcc_tls_access_hook( (ulong)( aout+64UL ), 8UL, 1U );
+      fd_vm_mvcc_tls_access_hook( (ulong)( mout+36UL ), 8UL, 1U );
+    }
+  } else {
+    fd_exec_payer_data_read_except( acct_b->acc, FD_TOKEN_AMOUNT_OFF, 8UL );
+    fd_exec_payer_data_read_except( mint_b->acc, FD_TOKEN_SUPPLY_OFF, 8UL );
+  }
+
+  fd_borrowed_account_drop( &b2 );
+  fd_borrowed_account_drop( &b1 );
+  fd_borrowed_account_drop( &b0 );
+
+  FD_TEST( !fd_executor_consume_cus( txn_out, heap_cost+vm_cus ) );
+  fd_log_collector_program_consumed( instr_ctx, vm_cus, pre_insn_cus );
+  __atomic_fetch_add( &g_conveyor_stats.token_fastpath_spl_hits, 1UL, __ATOMIC_RELAXED );
   *out_instr_err = FD_EXECUTOR_INSTR_SUCCESS;
   return 1;
 }
@@ -902,12 +1081,14 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     for( ushort i=0U; i<instr->acct_cnt; i++ ) {
       ushort ti = instr->accounts[ i ].index_in_transaction;
       if( FD_UNLIKELY( ti>=txn_out->accounts.cnt || !txn_out->accounts.account[ ti ] ) ) continue;
-      if( i==mint_at ) conveyor_tell( txn_out->accounts.account[ ti ], FD_TOKEN_SUPPLY_OFF, 0UL );
+      if( i==mint_at ) fd_exec_payer_data_read_except( txn_out->accounts.account[ ti ], FD_TOKEN_SUPPLY_OFF, 8UL );
       else             fd_exec_payer_data_read_all( txn_out->accounts.account[ ti ] );
     }
   }
   if( tag == 9U || tag == 17U || tag == 18U || tag == 21U || tag == 22U ) return conveyor_try_token_lifecycle( instr_ctx, prog_kind, out_instr_err );
-  if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 8U || tag == 10U || tag == 11U ) ) return conveyor_try_t22_burn_thaw( instr_ctx, out_instr_err );
+  if( prog_kind == FD_TOKEN_KIND_SPL && ( tag == 7U || tag == 8U || tag == 14U || tag == 15U ) ) return conveyor_try_spl_burn_mint( instr_ctx, out_instr_err );
+  if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 8U || tag == 10U || tag == 11U || tag == 15U ) ) return conveyor_try_t22_burn_thaw( instr_ctx, out_instr_err );
+  if( prog_kind == FD_TOKEN_KIND_TOKEN2022 && ( tag == 7U || tag == 14U ) ) return conveyor_try_t22_mint_to( instr_ctx, out_instr_err );
   if( FD_UNLIKELY( instr->data_sz < 9U ) ) return 0;
   if( tag != 3U && tag != 12U ) return 0;
 
@@ -1041,9 +1222,14 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
     if( FD_UNLIKELY( pre_insn_cus < heap_cost + vm_cus ) ) return 0;
 
     /* All guards satisfied: apply balance update, mark touched, bill exact CUs & log! */
-    conveyor_tell( src_b.acc, FD_TOKEN_AMOUNT_OFF, amount );
-    conveyor_tell( dst_b.acc, FD_TOKEN_AMOUNT_OFF, 0UL    ); /* the sum wraps */
-    if( tag == 12U )           conveyor_tell( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 0UL );
+    if( amount ) {
+      conveyor_tell( src_b.acc, FD_TOKEN_AMOUNT_OFF, amount );
+      conveyor_tell( dst_b.acc, FD_TOKEN_AMOUNT_OFF, 0UL    ); /* the sum wraps */
+    } else {
+      fd_exec_payer_data_read_except( src_b.acc, FD_TOKEN_AMOUNT_OFF, 8UL );
+      fd_exec_payer_data_read_except( dst_b.acc, FD_TOKEN_AMOUNT_OFF, 8UL );
+    }
+    if( tag == 12U )           fd_exec_payer_data_read_except( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 8UL );
     if( !auth_dup )            fd_exec_payer_data_read_all( auth_b.acc  );
     if( extra && !extra_dup )  fd_exec_payer_data_read_all( extra_b.acc );
     uchar * src_mut = NULL; ulong slen_mut = 0UL;
@@ -1154,7 +1340,7 @@ conveyor_try_token_fastpath_core( fd_exec_instr_ctx_t *           instr_ctx,
   conveyor_tell( src_b.acc,  FD_TOKEN_AMOUNT_OFF, amount );
   conveyor_tell( dst_b.acc,  FD_TOKEN_AMOUNT_OFF, amount ? 0UL-amount : 0UL ); /* with that much it overflows */
   if( fee ) conveyor_tell( dst_b.acc, withheld_off, 0UL-fee );
-  conveyor_tell( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 0UL );
+  fd_exec_payer_data_read_except( mint_b.acc, FD_TOKEN_SUPPLY_OFF, 8UL );
   fd_exec_payer_data_read_all( auth_b.acc );
   uchar * src_mut = NULL; ulong slen_mut = 0UL;
   uchar * dst_mut = NULL; ulong dlen_mut = 0UL;

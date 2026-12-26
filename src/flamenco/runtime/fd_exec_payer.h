@@ -63,8 +63,9 @@
 /* Words of account data that are watched per transaction, and how long
    an account may be to have any: the rest of its data is kept with the
    result and compared at the turn. */
-#define FD_EXEC_PAYER_DATA_ROOM_MAX (16UL)
-#define FD_EXEC_PAYER_DATA_ACCT_MAX (4096UL)
+#define FD_EXEC_PAYER_DATA_ROOM_MAX  (16UL)
+#define FD_EXEC_PAYER_DATA_ACCT_MAX  (4096UL)
+#define FD_EXEC_PAYER_LAZY_STEP_MAX  (8U)
 
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
@@ -76,7 +77,10 @@ struct fd_exec_read_track {
   uchar            chunk_shift;        /* fd_wavestate_chunk_shift(data_len) */
   uchar            data_read_touched;  /* 1 iff any byte of account.data was read */
   uchar            lazy_opened;        /* 1 once scalar load trap opened region[1] */
-  uchar            pad_[ 5 ];
+  uchar            read_rest;          /* 1 once fd_exec_payer_data_read_rest was called */
+  uchar            read_except;        /* 1 once fd_exec_payer_data_read_except marked complement chunks */
+  uchar            lazy_steps;         /* progressive LAZY_READ prefix expansions so far */
+  ushort           lazy_open_len;      /* prefix [0, lazy_open_len) open when !lazy_opened */
   ulong            read_lo;            /* reads that name no word are in [read_lo,read_hi) */
   ulong            read_hi;
 };
@@ -112,6 +116,8 @@ struct fd_exec_payer {
   int              seen;  /* out: FD_EXEC_PAYER_SEEN_*, for counting (slot 0) */
   uint             show_mask;  /* bit 0 = payer, bit (1+e) = extra[e] */
   uint             fault_mask; /* out: bitmask of slots that faulted in native code */
+  uchar            ws_chunks_ok; /* 1 iff WaveState exact chunk tracking backs this run */
+  uchar            pad_ws_[ 7 ];
   ulong            start; /* out: the balance before the fee */
   ulong            least; /* out: the result stands for balances from least to most */
   ulong            most;
@@ -289,6 +295,10 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
     p->track[ i ].chunk_shift       = (uchar)fd_wavestate_chunk_shift( dlen );
     p->track[ i ].data_read_touched = 0U;
     p->track[ i ].lazy_opened       = (uchar)( !dlen );
+    p->track[ i ].read_rest         = 0U;
+    p->track[ i ].read_except       = 0U;
+    p->track[ i ].lazy_steps        = 0U;
+    p->track[ i ].lazy_open_len     = 0U;
     p->track[ i ].read_lo           = ULONG_MAX;
     p->track[ i ].read_hi           = 0UL;
   }
@@ -323,6 +333,7 @@ fd_exec_payer_track_opaque( fd_exec_payer_t * p,
   p->track[ ti ].data_read_touched = 1U;
   p->track[ ti ].read_chunks       = ~0UL;
   p->track[ ti ].lazy_opened       = 1U;
+  p->track[ ti ].lazy_open_len     = (ushort)fd_ulong_min( p->track[ ti ].data_len, (ulong)USHRT_MAX );
   fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
 }
 
@@ -375,6 +386,55 @@ fd_exec_payer_data_lazy_open( fd_exec_payer_t * p,
   if( FD_LIKELY( t ) ) fd_exec_payer_track_opaque( p, (ulong)( t-p->track ) );
 }
 
+/* fd_exec_payer_data_lazy_len returns the currently open readable prefix
+   length of acc's data region for TRJITT_EXT_REGION_LAZY_READ: full_len
+   once opened (or untracked), else min(lazy_open_len, full_len). */
+
+static inline uint
+fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
+                             fd_acc_t const *        acc,
+                             uint                    full_len ) {
+  if( FD_LIKELY( !p || !acc ) ) return full_len;
+  for( ulong i=0UL; i<p->track_cnt; i++ ) {
+    if( p->track[ i ].acc==acc ) {
+      return p->track[ i ].lazy_opened ? full_len : fd_uint_min( (uint)p->track[ i ].lazy_open_len, full_len );
+    }
+  }
+  return full_len;
+}
+
+/* fd_exec_payer_data_lazy_step advances the progressive LAZY_READ prefix
+   for a scalar load ending at end_off (aligned up to 4 bytes, matching
+   WaveState's 4 B minimum chunk granularity for <= 256 B accounts so
+   outer-router reads of mint [0..32) + owner [32..64) or mint_authority
+   [0..36) leave token amount [64..72) and mint supply [36..44) guarded
+   and unpoisoned).  After FD_EXEC_PAYER_LAZY_STEP_MAX steps, or when the
+   load reaches data_len or the account exceeds FD_EXEC_PAYER_DATA_ACCT_MAX,
+   promotes to opaque full-region open. */
+
+static inline void
+fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
+                              fd_acc_t const *  acc,
+                              ulong             end_off ) {
+  if( FD_LIKELY( !p || !acc ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_UNLIKELY( !t || t->lazy_opened ) ) return;
+  ulong ti = (ulong)( t-p->track );
+  if( FD_LIKELY( t->data_len<=FD_EXEC_PAYER_DATA_ACCT_MAX && end_off<t->data_len ) ) {
+    ulong hi = fd_ulong_min( t->data_len, fd_ulong_align_up( end_off, 4UL ) );
+    if( FD_LIKELY( hi<t->data_len ) ) {
+      if( FD_UNLIKELY( hi<=(ulong)t->lazy_open_len ) ) return;
+      if( FD_LIKELY( t->lazy_steps<FD_EXEC_PAYER_LAZY_STEP_MAX ) ) {
+        t->lazy_steps++;
+        t->lazy_open_len = (ushort)hi;
+        fd_exec_payer_track_range( p, ti, 0UL, (ulong)t->lazy_open_len );
+        return;
+      }
+    }
+  }
+  fd_exec_payer_track_opaque( p, ti );
+}
+
 /* fd_exec_payer_data_room returns the room of the u64 at byte offset off
    of the data of acc, or NULL if it has none: nothing is watched, the
    account is too long, or somebody saw the word or could have written
@@ -399,6 +459,8 @@ fd_exec_payer_data_room( fd_acc_t const * acc,
   if( FD_UNLIKELY( !acc->lamports || !acc->prior_data || acc->data_len!=t->data_len || t->data_len>FD_EXEC_PAYER_DATA_ACCT_MAX ) ) return NULL;
   if( FD_UNLIKELY( off>t->data_len || t->data_len-off<8UL ) ) return NULL;
   if( FD_UNLIKELY( t->read_lo<off+8UL && off<t->read_hi ) ) return NULL;
+  if( FD_UNLIKELY( t->read_except &&
+                   ( t->read_chunks & fd_wavestate_chunk_range_mask( off, 8UL, (uint)t->chunk_shift ) ) ) ) return NULL;
   ulong start = FD_LOAD( ulong, (uchar const *)acc->prior_data+off );
   if( FD_UNLIKELY( FD_LOAD( ulong, acc->data+off )!=start ) ) return NULL;
   fd_exec_payer_data_room_t * r = &p->data_room[ p->data_room_cnt++ ];
@@ -454,7 +516,57 @@ fd_exec_payer_data_read_rest( fd_acc_t const * acc ) {
   fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
   if( FD_UNLIKELY( !t ) ) return;
   t->data_read_touched = 1U;
-  t->read_chunks       = ~0UL;
+  t->read_rest         = 1U;
+}
+
+/* fd_exec_payer_data_read_except says that all of acc was read except
+   the ignored byte range [skip_off, skip_off+skip_sz), on which nothing
+   depended and to which nothing is stored (e.g. a Mint's supply during
+   TransferChecked / InitializeAccount3 / GetAccountDataSize).  When
+   WaveState backs acc and the skipped range aligns cleanly to WaveState
+   chunks, marks only the complement chunks in read_chunks (0 data_room
+   slots, 0 prior_data copies, O(1) Tier-3 validation).  Otherwise falls
+   back to a data_room (for 8-byte words) or opaque read_all. */
+
+static inline void
+fd_exec_payer_data_read_except( fd_acc_t const * acc,
+                                ulong            skip_off,
+                                ulong            skip_sz ) {
+  fd_exec_payer_t * p = fd_exec_payer_tls;
+  if( FD_LIKELY( !p || !acc ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_UNLIKELY( !t ) ) return;
+  ulong dlen  = t->data_len;
+  uint  shift = (uint)t->chunk_shift;
+  ulong cmask = ( 1UL << shift ) - 1UL;
+  int   exact = p->ws_chunks_ok && acc->_rec!=FD_WAVESTATE_REC_NULL &&
+                dlen>0UL && dlen<=( 64UL << shift ) &&
+                skip_off<=dlen && skip_sz<=dlen-skip_off &&
+                ( ( skip_off & cmask )==0UL ) &&
+                ( ( ( skip_off+skip_sz ) & cmask )==0UL );
+  if( FD_LIKELY( exact ) ) {
+    ulong all_chunks  = fd_wavestate_chunk_range_mask( 0UL, dlen, shift );
+    ulong skip_chunks = fd_wavestate_chunk_range_mask( skip_off, skip_sz, shift );
+    t->data_read_touched = 1U;
+    t->read_except       = 1U;
+    t->read_chunks      |= ( all_chunks & ~skip_chunks );
+    ulong ti = (ulong)( t-p->track );
+    for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+      fd_exec_payer_data_room_t * r = &p->data_room[ e ];
+      if( FD_LIKELY( (ulong)r->track!=ti ) ) continue;
+      if( (ulong)r->off<skip_off || (ulong)r->off+8UL>skip_off+skip_sz ) {
+        r->least = r->most = r->start;
+        r->seen  = 1U;
+      }
+    }
+    return;
+  }
+  if( skip_sz==8UL ) {
+    fd_exec_payer_data_ask( acc, skip_off, 0UL );
+    fd_exec_payer_data_read_rest( acc );
+  } else {
+    fd_exec_payer_track_opaque( p, (ulong)( t-p->track ) );
+  }
 }
 
 static inline int

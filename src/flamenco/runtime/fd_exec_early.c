@@ -248,15 +248,22 @@ struct early_acct_meta {
 typedef struct early_acct_meta early_acct_meta_t;
 
 /* The same for a u64 at byte offset off of the data of account idx.
-   seen_off: the account's data as the run found it, from early_out_t,
-   zero up to a multiple of 8.  All of it but the words with a room has
-   to be so at the turn. */
+   When chunk_exact==1, every kept room on account idx is aligned to
+   WaveState's chunk grid with data_len <= (64<<shift), so
+   non_room_chunks covers every byte outside the room(s) with zero
+   overlap: 0 bytes of prior_data are copied (seen_off==0), and
+   data_rooms_hold validates in O(1) via WaveState dirty_chunks_since +
+   fd_wavestate_read_words.  When chunk_exact==0, seen_off points to the
+   account's prior_data copy inside early_out_t (zero-padded to 8 B) for
+   byte-level trjitt_early_differ_rest fallback. */
 struct early_data_room {
   ushort idx;
-  uchar  pad_[ 2 ];
+  uchar  chunk_exact;
+  uchar  pad_;
   uint   off;
   uint   seen_off;
   uint   data_len;
+  ulong  non_room_chunks;
   ulong  start;
   ulong  least;
   ulong  most;
@@ -1138,6 +1145,7 @@ acct_stage_bind( fd_exec_early_tile_t * tile,
   acc->_acc             = UINT_MAX;
   acc->_cidx            = UINT_MAX;
   acc->_staging         = UINT_MAX;
+  acc->_rec             = FD_WAVESTATE_REC_NULL;
   acc->_own             = own;
   if( acc->data_len>=LAZY_SZ_MIN ) {
     acc->data  = was;
@@ -1421,16 +1429,20 @@ data_how( fd_acc_t const * acc,
 
 /* data_rooms_of finds the words of account data that may be other than
    they were when the run began, and returns how many.  seen_sz is set to
-   the bytes that their accounts take. */
+   the bytes needed for non-chunk-exact accounts (0 for WaveState-backed
+   chunk-aligned accounts). */
 static uint
 data_rooms_of( fd_exec_early_tile_t const * tile,
+               fd_accdb_t *                 accdb,
                fd_txn_out_t const *         out,
+               int                          is_guess,
                early_data_room_t            room[ FD_EXEC_PAYER_DATA_ROOM_MAX ],
                ulong *                      seen_sz ) {
   fd_exec_payer_t const * p   = &tile->payer;
   uint                    cnt = 0U;
   *seen_sz = 0UL;
   if( FD_LIKELY( !p->data_room_cnt || p->track_cnt!=out->accounts.cnt ) ) return 0U;
+  int const ws_on = !is_guess && fd_wavestate_attached( accdb )!=NULL;
   for( ulong i=0UL; i<p->track_cnt; i++ ) {
     uint             first = cnt;
     fd_acc_t const * acc   = p->track[ i ].acc;
@@ -1444,10 +1456,52 @@ data_rooms_of( fd_exec_early_tile_t const * tile,
       ulong lo   = trjitt_early_least_end( r->least, r->start, left );
       ulong hi   = trjitt_early_most_end ( r->most,  r->start, left );
       if( FD_UNLIKELY( lo>hi || ( lo==r->start && hi==r->start ) ) ) continue;
-      room[ cnt++ ] = (early_data_room_t){ .idx = (ushort)i, .off = r->off, .seen_off = (uint)*seen_sz, .data_len = (uint)acc->data_len,
+      room[ cnt++ ] = (early_data_room_t){ .idx = (ushort)i, .chunk_exact = 0U, .off = r->off, .seen_off = 0U,
+                                           .data_len = (uint)acc->data_len, .non_room_chunks = 0UL,
                                            .start = r->start, .least = lo, .most = hi, .left = left };
     }
-    if( cnt!=first ) *seen_sz += fd_ulong_align_up( acc->data_len, 8UL );
+    if( cnt==first ) continue;
+
+    ulong dlen  = acc->data_len;
+    uint  shift = (uint)p->track[ i ].chunk_shift;
+    ulong cmask = ( 1UL << shift ) - 1UL;
+    int   exact = ws_on && fd_wavestate_is_name( tile->name[ i ] ) &&
+                  dlen>0UL && dlen<=( 64UL << shift );
+    ulong rooms_chunks = 0UL;
+    if( exact ) {
+      for( uint m=first; m<cnt; m++ ) {
+        ulong off = room[ m ].off;
+        if( ( off & cmask ) || ( ( off+8UL ) & cmask ) ) { exact = 0; break; }
+        rooms_chunks |= fd_wavestate_chunk_range_mask( off, 8UL, shift );
+      }
+    }
+    if( exact ) {
+      ulong all_chunks = fd_wavestate_chunk_range_mask( 0UL, dlen, shift );
+      ulong non_room   = all_chunks & ~rooms_chunks;
+      /* Pure read-only unconstrained rooms on an unwritten account are
+         validated directly by Tier 3 ((read_chunks & dirty) == 0) with
+         zero early_data_room_t entries and zero prior_data bytes. */
+      int ro_only = ( acc->data==acc->prior_data || !memcmp( acc->data, acc->prior_data, dlen ) );
+      if( ro_only ) {
+        for( uint m=first; m<cnt; m++ ) {
+          if( room[ m ].least!=0UL || room[ m ].most!=ULONG_MAX || room[ m ].left!=room[ m ].start ) {
+            ro_only = 0;
+            break;
+          }
+        }
+      }
+      if( ro_only ) {
+        cnt = first;
+        continue;
+      }
+      for( uint m=first; m<cnt; m++ ) {
+        room[ m ].chunk_exact     = 1U;
+        room[ m ].non_room_chunks = non_room;
+      }
+    } else {
+      for( uint m=first; m<cnt; m++ ) room[ m ].seen_off = (uint)*seen_sz;
+      *seen_sz += fd_ulong_align_up( dlen, 8UL );
+    }
   }
   return cnt;
 }
@@ -1470,6 +1524,7 @@ data_moved( early_out_t const * r,
    ULONG_MAX and a reason.  The accounts are still held. */
 static ulong
 result_keep( fd_exec_early_tile_t * tile,
+             fd_accdb_t *           accdb,
              fd_bank_t const *      bank,
              ulong                  index_in_slot,
              fd_txn_out_t *         out,
@@ -1500,7 +1555,7 @@ result_keep( fd_exec_early_tile_t * tile,
   for( uint m=0U; m<tile->ov_in_cnt; m++ ) sz += fd_ulong_align_up( tile->ov_in[ m ].data_len, 8UL );
   early_data_room_t data_room[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
   ulong  seen_sz;
-  uint   data_room_cnt = data_rooms_of( tile, out, data_room, &seen_sz );
+  uint   data_room_cnt = data_rooms_of( tile, accdb, out, is_guess, data_room, &seen_sz );
   ulong  data_room_off = sz; sz += data_room_cnt*sizeof(early_data_room_t);
   ulong  seen_off      = sz; sz += seen_sz;
   ulong  nonce_off = sz; sz += fd_ulong_align_up( out->accounts.nonce_rollback_data_len, 8UL );
@@ -1607,8 +1662,35 @@ result_keep( fd_exec_early_tile_t * tile,
     if( acc && lam ) memcpy( meta[ i ].owner, acc->prior_owner, 32UL );
     else             memset( meta[ i ].owner, 0,                32UL );
     if( FD_LIKELY( track_ok && acc && tile->payer.track[ i ].acc==acc ) ) {
-      meta[ i ].data_read_touched = tile->payer.track[ i ].data_read_touched;
-      meta[ i ].read_chunks       = tile->payer.track[ i ].read_chunks;
+      fd_exec_read_track_t const * trk = &tile->payer.track[ i ];
+      meta[ i ].data_read_touched = trk->data_read_touched;
+      if( FD_LIKELY( !trk->read_rest ) ) {
+        meta[ i ].read_chunks = trk->read_chunks;
+      } else {
+        ulong dlen  = trk->data_len;
+        uint  shift = (uint)trk->chunk_shift;
+        ulong cmask = ( 1UL << shift ) - 1UL;
+        ulong rmask = 0UL;
+        int   exact = ( dlen>0UL && dlen<=( 64UL << shift ) );
+        int   any   = 0;
+        for( ulong e=0UL; exact && e<tile->payer.data_room_cnt; e++ ) {
+          fd_exec_payer_data_room_t const * dr = &tile->payer.data_room[ e ];
+          if( (ulong)dr->track!=i || dr->seen ) continue;
+          /* Only unconstrained read-only rooms may be excluded from
+             read_chunks for Tier 3; bounded or mutated rooms MUST be
+             validated in data_rooms_hold. */
+          ulong left = out->err.txn_err ? dr->start : dr->left;
+          ulong lo   = trjitt_early_least_end( dr->least, dr->start, left );
+          ulong hi   = trjitt_early_most_end ( dr->most,  dr->start, left );
+          if( lo!=0UL || hi!=ULONG_MAX || left!=dr->start ) { exact = 0; break; }
+          if( ( (ulong)dr->off & cmask ) || ( ( (ulong)dr->off+8UL ) & cmask ) ) { exact = 0; break; }
+          any = 1;
+          rmask |= fd_wavestate_chunk_range_mask( dr->off, 8UL, shift );
+        }
+        ulong all_chunks = dlen ? fd_wavestate_chunk_range_mask( 0UL, dlen, shift ) : 0UL;
+        meta[ i ].read_chunks = ( exact && any ) ? ( trk->read_chunks | ( all_chunks & ~rmask ) )
+                              : ( dlen ? ( trk->read_chunks | all_chunks ) : ~0UL );
+      }
     } else {
       meta[ i ].data_read_touched = (uchar)( meta[ i ].data_len>0U );
       meta[ i ].read_chunks       = meta[ i ].data_len>0U ? ~0UL : 0UL;
@@ -1640,6 +1722,7 @@ result_keep( fd_exec_early_tile_t * tile,
   r->data_room_off = (uint)data_room_off;
   for( uint m=0U; m<data_room_cnt; m++ ) {
     early_data_room_t * d = &data_room[ m ];
+    if( d->chunk_exact ) continue;
     d->seen_off += (uint)seen_off;
     if( !m || d->idx!=data_room[ m-1U ].idx ) {
       ulong pad_at = fd_ulong_align_dn( (ulong)d->data_len, 8UL );
@@ -1889,6 +1972,7 @@ early_run_once( fd_exec_early_tile_t * tile,
   out->err.is_committable = 1;
   fd_exec_spec_tls_bind = &tile->bind;
   fd_exec_payer_begin_mask( &tile->payer, show_mask );
+  tile->payer.ws_chunks_ok = (uchar)( !is_guess && fd_wavestate_attached( rt->accdb )!=NULL );
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
   fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
@@ -1924,7 +2008,7 @@ early_run_once( fd_exec_early_tile_t * tile,
         if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) pd_cnt += alt_cnt;
       }
     }
-    if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) id = result_keep( tile, bank, in->index_in_slot, out, pd_cnt, is_guess, is_guess ? guess->guess_seq : 0UL, why );
+    if( FD_LIKELY( pd_cnt!=ULONG_MAX ) ) id = result_keep( tile, rt->accdb, bank, in->index_in_slot, out, pd_cnt, is_guess, is_guess ? guess->guess_seq : 0UL, why );
     else                                 *why = FD_EXEC_EARLY_RUN_LOADER;
   }
 
@@ -2032,7 +2116,11 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
 
 /* data_rooms_hold returns whether account i, whose data changed, has
    words with a room, each has now a value in it, and all else of the
-   account is as the run found it.  The words are left in now. */
+   account is as the run found it.  The words are left in now.  When
+   chunk_exact==1, validates in O(1) using WaveState dirty_chunks_since
+   and lock-free 8-byte word reads with zero prior_data copy or full
+   account scan; otherwise falls back to fd_accdb_read_named +
+   trjitt_early_differ_rest. */
 static int
 data_rooms_hold( fd_exec_early_tile_t *    tile,
                  fd_accdb_t *              accdb,
@@ -2041,11 +2129,41 @@ data_rooms_hold( fd_exec_early_tile_t *    tile,
                  ulong                     i,
                  fd_pubkey_t const *       key,
                  early_acct_meta_t const * am,
+                 ulong                     got_name,
+                 ulong                     got_lamports,
+                 int                       got_executable,
+                 uchar const               got_owner[ 32UL ],
+                 ulong                     got_data_len,
+                 ulong                     dirty_chunks_since,
                  early_now_t *             now ) {
   early_data_room_t const * room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
   uint m0 = 0U;
   while( m0<r->data_room_cnt && room[ m0 ].idx!=(ushort)i ) m0++;
   if( FD_LIKELY( m0==r->data_room_cnt ) ) return 0;
+
+  if( FD_LIKELY( room[ m0 ].chunk_exact ) ) {
+    if( FD_UNLIKELY( !got_lamports || got_lamports!=am->lamports || got_data_len!=(ulong)room[ m0 ].data_len ||
+                     !!got_executable!=!!am->executable || memcmp( got_owner, am->owner, 32UL ) ) ) return 0;
+    if( FD_UNLIKELY( ( room[ m0 ].non_room_chunks & dirty_chunks_since )!=0UL ) ) return 0;
+    uint  offs[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+    ulong vals[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
+    ulong wcnt = 0UL;
+    for( uint m=m0; m<r->data_room_cnt && room[ m ].idx==(ushort)i; m++ ) offs[ wcnt++ ] = room[ m ].off;
+    if( FD_UNLIKELY( !fd_wavestate_read_words( accdb, fork_id, got_name, got_data_len, offs, vals, wcnt ) ) ) {
+      ulong n2, lam2, dlen2;
+      int   ex2;
+      uchar own2[ 32UL ];
+      if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, room[ m0 ].data_len, &n2, &lam2, &ex2, own2, tile->ov_cmp_buf, &dlen2 ) ) ) return 0;
+      if( FD_UNLIKELY( n2!=got_name || !lam2 || lam2!=am->lamports || dlen2!=got_data_len || !!ex2!=!!am->executable || memcmp( own2, am->owner, 32UL ) ) ) return 0;
+      for( ulong k=0UL; k<wcnt; k++ ) vals[ k ] = FD_LOAD( ulong, tile->ov_cmp_buf+offs[ k ] );
+    }
+    for( ulong k=0UL; k<wcnt; k++ ) {
+      early_data_room_t const * rm = &room[ m0+(uint)k ];
+      if( FD_UNLIKELY( !trjitt_early_room_ok( rm->least, rm->most, vals[ k ] ) ) ) return 0;
+      now->data[ m0+(uint)k ] = vals[ k ];
+    }
+    return 1;
+  }
 
   ulong name, lamports, data_len;
   int   executable;
@@ -2096,8 +2214,10 @@ result_holds( fd_exec_early_tile_t * tile,
   uchar own[ 2UL*ACCT_MAX ];
   if( out_tier_flags ) *out_tier_flags = 0U;
   for( uchar m=0; m<r->room_cnt; m++ ) room_now->lam[ m ] = r->room[ m ].start;
-  early_data_room_t const * data_room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
-  for( uint m=0U; m<r->data_room_cnt; m++ ) room_now->data[ m ] = data_room[ m ].start;
+  if( FD_UNLIKELY( r->data_room_cnt ) ) {
+    early_data_room_t const * data_room = (early_data_room_t const *)( (uchar const *)r+r->data_room_off );
+    for( uint m=0U; m<r->data_room_cnt; m++ ) room_now->data[ m ] = data_room[ m ].start;
+  }
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
 
   ulong ov_eq[ 2UL*ACCT_MAX ];
@@ -2150,7 +2270,9 @@ result_holds( fd_exec_early_tile_t * tile,
         hdr_same, am->data_read_touched,
         lam_lo, lam_hi, lamports,
         am->read_chunks, dirty_chunks_since );
-    if( !tier && data_rooms_hold( tile, accdb, fork_id, r, i, &key[ i ], am, room_now ) ) {
+    if( !tier && r->data_room_cnt &&
+        data_rooms_hold( tile, accdb, fork_id, r, i, &key[ i ], am,
+                         got, lamports, executable, owner, data_len, dirty_chunks_since, room_now ) ) {
       tier_flags |= 4U;
       continue;
     }

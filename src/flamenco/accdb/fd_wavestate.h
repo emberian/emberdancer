@@ -62,8 +62,9 @@
 /* fd_wavestate_rec_t.flags */
 #define FD_WAVESTATE_REC_EXECUTABLE ((uchar)1)
 #define FD_WAVESTATE_REC_DIRTY      ((uchar)2) /* fd_accdb index does not have this version yet */
-#define FD_WAVESTATE_REC_PD_WRITE   ((uchar)4) /* sticky within block step; see fd_acc_t.pd_write */
-#define FD_WAVESTATE_REC_STAMPED    ((uchar)8) /* the record's fd_wavestate_stamp_t line counts */
+#define FD_WAVESTATE_REC_PD_WRITE   ((uchar)4)  /* sticky within block step; see fd_acc_t.pd_write */
+#define FD_WAVESTATE_REC_STAMPED    ((uchar)8)  /* the record's fd_wavestate_stamp_t way[] counts */
+#define FD_WAVESTATE_REC_BASE_DIRTY ((uchar)16) /* fd_wavestate_stamp_t.base_dirty != 0 */
 
 /* Accounts below this size commit to WaveState and flush once at block
    end (or on demand); larger writable accounts commit directly to
@@ -164,20 +165,25 @@ struct __attribute__((aligned(64))) fd_wavestate_schema {
 };
 typedef struct fd_wavestate_schema fd_wavestate_schema_t;
 
-/* One cache line per record, valid iff the record is REC_STAMPED: which
-   schemas held on it, at which version, which data chunks their guards
-   read, and which were written since.  Written under rec->ver LOCK and
-   read inside the rec->ver seqlock.  A stamp makes no new version, so a
-   way's schema is taken away before its other words change.  See Rec in trjitt's
+/* One cache line per record: base_ver/base_dirty track the lock-free
+   account base for external memos (updated on fill/commit under rec->ver
+   LOCK, valid whenever rec->era==cur.era); way[] holds guard stamps
+   valid iff the record is REC_STAMPED (which schemas held on it, whether
+   any commit happened since, which data chunks their guards read, and
+   which were written since).  Written under rec->ver LOCK and read
+   inside the rec->ver seqlock.  A stamp makes no new version, so a way's
+   schema is taken away before its other words change.  See Rec in trjitt's
    Trjitt/Decompile/VersionGuardMemo.lean for why a hit means that the
    guards hold for the account as it is now. */
 
 #define FD_WAVESTATE_STAMP_WAYS (2UL)
 
 struct __attribute__((aligned(64))) fd_wavestate_stamp {
+  ulong base_ver;   /* version at which base_dirty was reset (0 until filled/committed) */
+  ulong base_dirty; /* union of data chunks modified since base_ver (same owner/len/exec/era) */
   struct {
-    ulong schema; /* 0 if none */
-    ulong ver;
+    uint  schema;   /* 0 if none (1..FD_WAVESTATE_SCHEMA_MAX) */
+    uint  same_ver; /* 1 iff stamped at current rec->ver; cleared to 0 on every commit */
     ulong guard_chunks;
     ulong dirty_since;
   } way[ FD_WAVESTATE_STAMP_WAYS ];
@@ -423,6 +429,11 @@ fd_wavestate_name_of( uint  r,
   return ( (ulong)r<<32 ) | (ulong)( v ? v : 1U );
 }
 
+static inline int
+fd_wavestate_is_name( ulong name ) {
+  return ( (name & 0x80000000UL)==0UL ) && ( (name & 0x7FFFFFFFUL)!=0UL );
+}
+
 /* Lock-free hash index operations (fd_wavestate.c). */
 
 uint
@@ -565,14 +576,31 @@ fd_wavestate_guards_hold( fd_accdb_t *     accdb,
    to know of acc, which was read through WaveState and is still held:
    *out_base names an earlier version of the account, and *out_dirty has
    the data chunks written since.  Owner, flags and length are those of
-   that version; the balance may be another.  Returns 0 if acc is not the
-   record's current version, or somebody else is at the record. */
+   that version; the balance may be another.  Pure lock-free seqlock
+   read (zero atomics, zero VER_LOCK CAS, zero writes).  Returns 0 if
+   acc is not the record's current version, or a writer holds LOCK. */
 
 int
 fd_wavestate_acc_base( fd_accdb_t *     accdb,
                        fd_acc_t const * acc,
                        ulong *          out_base,
                        ulong *          out_dirty );
+
+/* fd_wavestate_read_words reads word_cnt 8-byte little-endian words at
+   byte offsets offs[0..word_cnt-1] directly from the pinned cache line
+   of the WaveState record named by expected_name (returned by
+   fd_accdb_read_meta_tier), using a pure lock-free seqlock without
+   copying the account.  Returns 1 iff the record is still at
+   expected_name with matching data_len and a pinned cache line. */
+
+int
+fd_wavestate_read_words( fd_accdb_t *       accdb,
+                         fd_accdb_fork_id_t fork_id,
+                         ulong              expected_name,
+                         ulong              data_len,
+                         uint const *       offs,
+                         ulong *            out_vals,
+                         ulong              word_cnt );
 
 void
 fd_wavestate_set_stage( fd_accdb_t * accdb,
@@ -710,11 +738,12 @@ fd_wavestate_fold_close( fd_accdb_t *        accdb,
    (NULL when cidx==FD_WAVESTATE_REC_NOLINE). */
 
 /* Canonical power-of-two chunk shift mapping [0, data_len) across 64
-   chunks (minimum 64 B per chunk for data_len <= 4 KiB). */
+   chunks (minimum 4 B per chunk for data_len <= 256 B; 8 B for <= 512 B;
+   16 B for <= 1024 B; 32 B for <= 2048 B; 64 B for <= 4096 B; ...). */
 
 static inline uint
 fd_wavestate_chunk_shift( ulong data_len ) {
-  uint shift = 6U;
+  uint shift = 2U;
   while( data_len > ( 64UL << shift ) && shift < 24U ) shift++;
   return shift;
 }
