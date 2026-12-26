@@ -1668,6 +1668,356 @@ test_lazy_read_progressive_prefix( fd_exec_instr_ctx_t * instr_ctx ) {
   FD_LOG_NOTICE(( "PASS: test_lazy_read_progressive_prefix (165B token mint+owner prefix preserves [64..72) room; load [64..72) traps & cancels)" ));
 }
 
+/* 6c. Accounts that an early run opens chunk by chunk (fd_exec_payer.h).
+   Programs load and store around chunk ends of accounts of several sizes,
+   with memory syscalls in between.  A run that is watched has to do what
+   the interpreter does.  And whatever is in the chunks that it neither
+   says it read nor stored to, it has to do the same, and store the same:
+   that is what its result is taken for when others wrote there. */
+
+#define OPN_ACCT_CNT (3UL)
+#define OPN_PROG_MAX (256UL)
+#define OPN_ROOM     (16384UL)
+#define OPN_SZ_MAX   (40000UL)
+
+static ulong const opn_off[ OPN_ACCT_CNT ] = { 64UL, 1UL<<17, 1UL<<18 };
+
+struct opn_world {
+  ulong                   sz[ OPN_ACCT_CNT ];
+  uchar                   head[ 64 ] __attribute__((aligned(16)));
+  uchar                   data [ OPN_ACCT_CNT ][ OPN_SZ_MAX+OPN_ROOM ] __attribute__((aligned(64)));
+  uchar                   prior[ OPN_ACCT_CNT ][ OPN_SZ_MAX+OPN_ROOM ] __attribute__((aligned(64)));
+  uchar                   touched[ OPN_ACCT_CNT ];
+  fd_acc_t                acc[ OPN_ACCT_CNT ];
+  fd_vm_acc_region_meta_t metas[ OPN_ACCT_CNT ];
+  fd_vm_input_region_t    regions[ OPN_ACCT_CNT+1UL ];
+};
+typedef struct opn_world opn_world_t;
+
+/* w->sz and w->prior are set */
+static void
+opn_world_init( opn_world_t * w,
+                int           lazy ) {
+  memset( w->head, 0x5A, sizeof(w->head) );
+  w->regions[ 0 ] = (fd_vm_input_region_t){ .haddr = (ulong)w->head, .region_sz = 64U, .address_space_reserved = 64UL, .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+  for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) {
+    ulong sz = w->sz[ a ];
+    int   wr = a<2UL;
+    lazy     = lazy && wr;
+    memcpy( w->data[ a ], w->prior[ a ], sz );
+    memset( w->data[ a ]+sz, 0, OPN_ROOM );
+    fd_acc_t * acc = &w->acc[ a ];
+    memset( acc, 0, sizeof(fd_acc_t) );
+    acc->lamports       = acc->prior_lamports = 1000000UL;
+    acc->prior_data     = w->prior[ a ];
+    acc->data           = lazy ? w->prior[ a ] : w->data[ a ];
+    acc->_own           = w->data[ a ];
+    acc->_lazy          = lazy ? FD_ACCDB_LAZY_UNOWN : FD_ACCDB_LAZY_NONE;
+    acc->data_len       = acc->prior_data_len = sz;
+    acc->_dirty_shift   = !lazy ? 0U : sz>=32768UL ? 12U : fd_wavestate_chunk_shift( sz ); /* as fd_exec_early.c */
+    w->touched[ a ]     = 0;
+    w->metas  [ a ]     = (fd_vm_acc_region_meta_t){ .region_idx = (uint)a, .original_data_len = (uint)sz, .acc = acc, .touched = &w->touched[ a ] };
+    w->regions[ a+1UL ] = (fd_vm_input_region_t){ .vaddr_offset = opn_off[ a ], .haddr = (ulong)acc->data, .region_sz = (uint)sz,
+                                                  .address_space_reserved = a==1UL ? sz+10240UL : sz, .is_writable = (uchar)wr, .acc_region_meta_idx = a };
+  }
+}
+
+/* An offset in the input region: mostly near the end of one of the first
+   chunks or of one far behind, or near the end of an account */
+static ulong
+opn_addr( fd_rng_t *    rng,
+          ulong const * sz,
+          int           store ) {
+  static ulong const chunk[ 8 ] = { 1UL, 2UL, 3UL, 4UL, 20UL, 21UL, 48UL, 63UL };
+  ulong a  = fd_rng_ulong_roll( rng, store ? 2UL : OPN_ACCT_CNT );
+  ulong cs = 1UL<<fd_wavestate_chunk_shift( sz[ a ] );
+  ulong at = ( cs*chunk[ fd_rng_ulong_roll( rng, 8UL ) ] )%( sz[ a ]-40UL )+fd_rng_ulong_roll( rng, 20UL );
+  if( !fd_rng_uint_roll( rng, 12U  ) ) at = sz[ a ]-60UL+fd_rng_ulong_roll( rng, 24UL );
+  if( !fd_rng_uint_roll( rng, 150U ) ) at = sz[ a ]-10UL+fd_rng_ulong_roll( rng, 20UL );
+  return opn_off[ a ]+fd_ulong_max( at, 28UL )-10UL;
+}
+
+static ulong
+opn_prog( fd_rng_t *    rng,
+          ulong const * sz,
+          ulong *       p ) {
+  static uchar const ldx[ 4 ] = { FD_SBPF_OP_LDXB, FD_SBPF_OP_LDXH, FD_SBPF_OP_LDXW, FD_SBPF_OP_LDXDW };
+  static uchar const stx[ 4 ] = { FD_SBPF_OP_STXB, FD_SBPF_OP_STXH, FD_SBPF_OP_STXW, FD_SBPF_OP_STXDW };
+  ulong n = 0UL;
+# define I( op, d, s, o, i ) p[ n++ ] = fd_vm_instr( (op), (d), (s), (short)(o), (uint)(i) )
+  I( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U  );
+  I( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U );
+  I( FD_SBPF_OP_MOV64_IMM, 9UL, 0UL, 0, 1U  ); /* r9 depends on everything loaded */
+  ulong ops = 1UL+fd_rng_ulong_roll( rng, 12UL );
+  int   sys = !fd_rng_uint_roll( rng, 2U );
+  for( ulong k=0UL; k<ops; k++ ) {
+    if( !sys || fd_rng_uint_roll( rng, 4U ) ) {
+      ulong cnt = 1UL+fd_rng_ulong_roll( rng, 4UL );
+      int   st  = fd_rng_uint_roll( rng, 200U ) ? 1 : 0;
+      ulong at  = opn_addr( rng, sz, st );
+      I( FD_SBPF_OP_MOV64_REG, 7UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 7UL, 0UL, 0, at );
+      for( ulong i=0UL; i<cnt; i++ ) {
+        ulong w   = fd_rng_ulong_roll( rng, 4UL );
+        long  off = (long)fd_rng_ulong_roll( rng, 20UL )-10L;
+        if( fd_rng_uint_roll( rng, 2U ) ) {
+          I( ldx[ w ],             1UL, 7UL, off, 0U );
+          I( FD_SBPF_OP_ADD64_REG, 9UL, 9UL, 0,   0U );
+          I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0,   0U );
+        } else {
+          I( FD_SBPF_OP_ADD64_IMM, 9UL, 0UL, 0, 1U+fd_rng_uint_roll( rng, 1000000U ) );
+          I( stx[ w ],             7UL, 9UL, off, 0U );
+        }
+      }
+    } else {
+      uint  which = fd_rng_uint_roll( rng, 3U ); /* sol_memset_, sol_memmove_, sol_memcmp_ */
+      ulong len   = 1UL+fd_rng_ulong_roll( rng, fd_rng_uint_roll( rng, 6U ) ? 60UL : 400UL );
+      I( FD_SBPF_OP_MOV64_REG, 1UL, 6UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 1UL, 0UL, 0, opn_addr( rng, sz, which<2U ) );
+      I( FD_SBPF_OP_MOV64_REG, 2UL, which ? 6UL : 9UL, 0, 0U );
+      if( which ) I( FD_SBPF_OP_ADD64_IMM, 2UL, 0UL, 0, opn_addr( rng, sz, 0 ) );
+      I( FD_SBPF_OP_MOV64_IMM, 3UL, 0UL, 0, len );
+      I( FD_SBPF_OP_MOV64_REG, 4UL, 10UL, 0, 0U );
+      I( FD_SBPF_OP_ADD64_IMM, 4UL, 0UL, 0, -8 );
+      I( FD_SBPF_OP_CALL_IMM,  0UL, 0UL, 0, which==0U ? 0x3770fb22U : which==1U ? 0x434371f8U : 0x5fdcde31U );
+      I( FD_SBPF_OP_LDXW,      1UL, 10UL, -8, 0U );
+      I( FD_SBPF_OP_ADD64_REG, 9UL, 1UL, 0, 0U );
+    }
+  }
+  I( FD_SBPF_OP_MOV64_REG, 0UL, 9UL, 0, 0U );
+  I( FD_SBPF_OP_EXIT,      0UL, 0UL, 0, 0U );
+# undef I
+  FD_TEST( n<=OPN_PROG_MAX );
+  return n;
+}
+
+/* p: watch the run, else NULL */
+static struct mem_result
+opn_run( fd_exec_instr_ctx_t * instr_ctx,
+         opn_world_t *         w,
+         ulong const *         prog,
+         ulong                 prog_cnt,
+         ulong                 id,
+         int                   native,
+         fd_exec_payer_t *     p ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  fd_progcache_rec_t rec;
+  make_rec( &rec, 0xAB0000UL+id, 0xBUL, 40UL );
+  fd_txn_out_t * out = instr_ctx->txn_out;
+  out->details.accounts_resize_delta = 0L;
+  out->err.exec_err      = 0;
+  out->err.exec_err_kind = FD_EXECUTOR_ERR_KIND_NONE;
+  ulong regs[ FD_VM_REG_CNT ] = {0};
+  if( p ) {
+    fd_acc_t * accs[ OPN_ACCT_CNT ] = { &w->acc[ 0 ], &w->acc[ 1 ], &w->acc[ 2 ] };
+    fd_exec_payer_begin_mask( p, 0U );
+    fd_exec_payer_track_init( p, OPN_ACCT_CNT, accs );
+  }
+  FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100000UL, (uchar const *)prog, prog_cnt*8UL, prog, prog_cnt, 0UL, prog_cnt*8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, (uint)( OPN_ACCT_CNT+1UL ), w->metas, 0, 0, regs ) );
+  if( p ) fd_exec_payer_vm_enter( p, vm );
+  struct mem_result r;
+  r.err = native ? fd_vm_exec_cached( vm, &rec ) : fd_vm_exec_notrace_interp( vm );
+  if( p ) {
+    fd_exec_payer_vm_leave( p );
+    fd_exec_payer_end();
+  }
+  r.exec_err = out->err.exec_err;
+  r.r0       = vm->reg[ 0 ];
+  r.cu       = vm->cu;
+  return r;
+}
+
+/* The chunks of an account that a run stored to, as fd_exec_early.c */
+static ulong
+opn_written( fd_acc_t const * acc ) {
+  if( acc->data_len!=acc->prior_data_len ) return ~0UL;
+  if( acc->data==acc->prior_data ) return 0UL;
+  if( !acc->_dirty_shift ) return ~0UL;
+  ulong mask = 0UL;
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) mask |= fd_wavestate_chunk_range_mask( lo, hi-lo, fd_wavestate_chunk_shift( acc->data_len ) );
+  return mask;
+}
+
+/* Calls the program until it runs in native code: a call that finds the
+   compiler busy does not ask for it */
+static void
+opn_warm( fd_exec_instr_ctx_t * instr_ctx,
+          opn_world_t *         w,
+          ulong const *         prog,
+          ulong                 prog_cnt,
+          ulong                 id ) {
+  for( ulong k=0UL; k<50UL; k++ ) {
+    fd_vm_trjitt_stats_t st0, st1;
+    opn_world_init( w, 1 );
+    fd_vm_trjitt_get_stats( &st0 );
+    opn_run( instr_ctx, w, prog, prog_cnt, id, 1, NULL );
+    fd_vm_trjitt_get_stats( &st1 );
+    if( st1.native_calls!=st0.native_calls ) return;
+    fd_vm_trjitt_wait_idle( 60000UL );
+  }
+  FD_LOG_ERR(( "program %lu does not get compiled", id ));
+}
+
+static int
+opn_same( struct mem_result const * a,
+          struct mem_result const * b ) {
+  return a->err==b->err && a->exec_err==b->exec_err && ( a->err || ( a->r0==b->r0 && a->cu==b->cu ) );
+}
+
+static void
+test_open_chunks( fd_exec_instr_ctx_t * instr_ctx ) {
+  if( fd_vm_trjitt_mode()==FD_VM_TRJITT_MODE_INTERP || !fd_vm_trjitt_lib_handle() ) return;
+# define PROGS (1536UL)
+# define BATCH (64UL)
+  static ulong       prog[ PROGS ][ OPN_PROG_MAX ];
+  static ulong       cnt [ PROGS ];
+  static ulong       sz  [ PROGS ][ OPN_ACCT_CNT ];
+  static opn_world_t w[ 3 ];
+  static ulong const sizes[ 8 ] = { 513UL, 1024UL, 1700UL, 4096UL, 8192UL, 10240UL, 20001UL, OPN_SZ_MAX };
+  static fd_instr_info_t instr[ 1 ];
+  __typeof__(instr_ctx->instr) was = instr_ctx->instr;
+  instr->acct_cnt  = (ushort)OPN_ACCT_CNT;
+  instr_ctx->instr = instr;
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 78U, 0UL ) );
+
+  /* A load and a store past the first 4096 bytes open one chunk, next to
+     an open one too, and a store at a chunk's end does not open the next */
+  {
+    ulong * q = prog[ 0 ];
+    ulong   n = 0UL;
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6, 0, 0, 4 );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6, 0, 0, 32 );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 6, 0, 0, (uint)opn_off[ 0 ]+6144U );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     0, 6, 0, 0 );      /* chunk 48 */
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 0, 0, 0, 1 );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     6, 0, 0, 0 );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     6, 0, 120, 0 );    /* its last 8 bytes */
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     6, 0, -5632, 0 );  /* chunk 4 */
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     0, 6, -5500, 0 );  /* from chunk 4 into 5 */
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     1, 6, -5508, 0 );
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     6, 0, -5512, 0 );  /* chunk 4 again: 5 is open now */
+    q[ n++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+    {
+      for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) w[ 0 ].sz[ a ] = 8192UL;
+      for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) for( ulong i=0UL; i<8192UL; i++ ) w[ 0 ].prior[ a ][ i ] = (uchar)( fd_ulong_hash( i+(a<<32) )>>7 );
+      opn_warm( instr_ctx, &w[ 0 ], q, n, 0xFFFFUL );
+      opn_world_init( &w[ 0 ], 1 );
+      fd_exec_payer_t p[ 1 ];
+      struct mem_result r = opn_run( instr_ctx, &w[ 0 ], q, n, 0xFFFFUL, 1, p );
+      FD_TEST( !r.err );
+      fd_exec_read_track_t const * t = &p->track[ 0 ];
+      if( FD_UNLIKELY( t->read_chunks!=( 1UL<<48 | 3UL<<4 ) || t->open_chunks!=t->read_chunks || t->lazy_opened ) ) FD_LOG_ERR(( "read %016lx, open %016lx", t->read_chunks, t->open_chunks ));
+      FD_TEST( ( opn_written( &w[ 0 ].acc[ 0 ] ) & ~( 1UL<<5 ) )==( 1UL<<48 | 1UL<<4 ) );
+      FD_TEST( !p->track[ 1 ].read_chunks && !p->track[ 2 ].read_chunks && !opn_written( &w[ 0 ].acc[ 1 ] ) );
+    }
+  }
+
+  /* Chunks of 4 bytes are too short for entries of their own, whoever
+     marked them.  Nobody does while a program runs. */
+  {
+    static ulong tiny[ 9 ];
+    ulong n = 0UL;
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6, 0, 0, 4 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6, 0, 0, 32 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 6, 0, 0, (uint)opn_off[ 0 ] );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     0, 6, 2, 0 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXDW,     6, 0, 8, 0 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_STXW,      6, 0, 1, 0 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     1, 6, 157, 0 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_ADD64_REG, 0, 1, 0, 0 );
+    tiny[ n++ ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+    for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) for( ulong k=0UL; k<2UL; k++ ) w[ k ].sz[ a ] = 165UL;
+    for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) for( ulong i=0UL; i<165UL; i++ ) w[ 0 ].prior[ a ][ i ] = w[ 1 ].prior[ a ][ i ] = (uchar)( 7UL*i+a );
+    opn_warm( instr_ctx, &w[ 1 ], tiny, n, 0xFFFEUL );
+    for( ulong marked=0UL; marked<16UL; marked++ ) {
+      opn_world_init( &w[ 0 ], 0 );
+      opn_world_init( &w[ 1 ], 1 );
+      fd_acc_t * acc = &w[ 1 ].acc[ 0 ];
+      FD_TEST( acc->_dirty_shift==2U );
+      w[ 1 ].touched[ 0 ] = 1;
+      fd_accdb_acc_own_range( acc, 0UL, 0UL );
+      w[ 1 ].regions[ 1 ].haddr = (ulong)acc->data;
+      acc->_dirty[ 0 ] = marked;
+      struct mem_result want = opn_run( instr_ctx, &w[ 0 ], tiny, n, 0xFFFEUL, 0, NULL );
+      struct mem_result got  = opn_run( instr_ctx, &w[ 1 ], tiny, n, 0xFFFEUL, 1, NULL );
+      FD_TEST( !want.err && opn_same( &want, &got ) && !memcmp( w[ 0 ].acc[ 0 ].data, acc->data, 165UL ) );
+    }
+  }
+
+  for( ulong i=0UL; i<PROGS; i++ ) {
+    for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) sz[ i ][ a ] = sizes[ fd_rng_ulong_roll( rng, 8UL ) ];
+    cnt[ i ] = opn_prog( rng, sz[ i ], prog[ i ] );
+  }
+  /* Some at a time, as there is only so much room to wait for a compiler */
+  fd_vm_trjitt_stats_t st0, st1;
+  ulong ok = 0UL, opaque = 0UL, seen = 0UL, chunks = 0UL, moved = 0UL;
+  for( ulong round=0UL; round<3UL*( PROGS/BATCH ); round++ ) {
+    fd_vm_trjitt_get_stats( &st0 );
+    for( ulong i=( round/3UL )*BATCH; i<( round/3UL+1UL )*BATCH; i++ ) {
+      for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) {
+        for( ulong k=0UL; k<3UL; k++ ) w[ k ].sz[ a ] = sz[ i ][ a ];
+        for( ulong j=0UL; j<sz[ i ][ a ]; j++ ) w[ 0 ].prior[ a ][ j ] = (uchar)( ( j*0x9E3779B1UL+(a<<7) )>>11 );
+        memcpy( w[ 1 ].prior[ a ], w[ 0 ].prior[ a ], sz[ i ][ a ] );
+      }
+      opn_world_init( &w[ 0 ], 0 );
+      opn_world_init( &w[ 1 ], 1 );
+      if( !( round%3UL ) ) { opn_warm( instr_ctx, &w[ 1 ], prog[ i ], cnt[ i ], i ); continue; }
+      fd_exec_payer_t p[ 1 ];
+      struct mem_result want = opn_run( instr_ctx, &w[ 0 ], prog[ i ], cnt[ i ], i, 0, NULL );
+      struct mem_result got  = opn_run( instr_ctx, &w[ 1 ], prog[ i ], cnt[ i ], i, 1, p );
+      if( FD_UNLIKELY( !opn_same( &want, &got ) ) ) FD_LOG_ERR(( "program %lu: err %d and %d, r0 %lx and %lx, left %lu and %lu", i, want.err, got.err, want.r0, got.r0, want.cu, got.cu ));
+      ok += !want.err;
+      ulong written[ OPN_ACCT_CNT ], same[ OPN_ACCT_CNT ];
+      for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) {
+        fd_acc_t const * x = &w[ 0 ].acc[ a ];
+        fd_acc_t const * y = &w[ 1 ].acc[ a ];
+        if( FD_UNLIKELY( x->data_len!=y->data_len || memcmp( x->data, y->data, x->data_len ) ) ) FD_LOG_ERR(( "program %lu: account %lu differs", i, a ));
+        FD_TEST( !memcmp( w[ 1 ].prior[ a ], w[ 0 ].prior[ a ], sz[ i ][ a ] ) );
+        fd_exec_read_track_t const * t = &p->track[ a ];
+        FD_TEST( !( t->open_chunks & ~t->read_chunks ) && ( !t->read_chunks || t->data_read_touched ) );
+        written[ a ] = a<2UL ? opn_written( y ) : 0UL;
+        /* An error keeps no stores, so only what was read has to be there */
+        same[ a ] = t->read_chunks | ( want.err ? 0UL : written[ a ] );
+        ulong all = fd_wavestate_chunk_range_mask( 0UL, sz[ i ][ a ], t->chunk_shift );
+        if( t->data_read_touched ) { seen++; opaque += !( all & ~t->read_chunks ); chunks += (ulong)fd_ulong_popcnt( all & t->read_chunks ); }
+
+        /* Others write everywhere else */
+        memcpy( w[ 2 ].prior[ a ], w[ 0 ].prior[ a ], sz[ i ][ a ] );
+        for( ulong j=0UL; j<sz[ i ][ a ]; j++ ) {
+          if( ( same[ a ]>>fd_ulong_min( j>>t->chunk_shift, 63UL ) ) & 1UL ) continue;
+          w[ 2 ].prior[ a ][ j ] ^= (uchar)( 1U+( j*7U )%255U );
+          moved++;
+        }
+      }
+      opn_world_init( &w[ 2 ], 0 );
+      struct mem_result other = opn_run( instr_ctx, &w[ 2 ], prog[ i ], cnt[ i ], i, 0, NULL );
+      if( FD_UNLIKELY( !opn_same( &want, &other ) ) ) FD_LOG_ERR(( "program %lu: something it did not say it read matters: err %d and %d, r0 %lx and %lx, left %lu and %lu", i, want.err, other.err, want.r0, other.r0, want.cu, other.cu ));
+      if( want.err ) continue;
+      for( ulong a=0UL; a<OPN_ACCT_CNT; a++ ) {
+        FD_TEST( w[ 2 ].acc[ a ].data_len==w[ 1 ].acc[ a ].data_len );
+        for( ulong j=0UL; j<sz[ i ][ a ]; j++ ) {
+          int by_run = (int)( ( written[ a ]>>fd_ulong_min( j>>p->track[ a ].chunk_shift, 63UL ) ) & 1UL );
+          uchar merged = by_run ? w[ 1 ].acc[ a ].data[ j ] : w[ 2 ].prior[ a ][ j ];
+          if( FD_UNLIKELY( merged!=w[ 2 ].acc[ a ].data[ j ] ) ) FD_LOG_ERR(( "program %lu: byte %lu of account %lu is wrong once merged", i, j, a ));
+        }
+      }
+    }
+    if( round%3UL ) {
+      fd_vm_trjitt_get_stats( &st1 );
+      FD_TEST( st1.native_calls-st0.native_calls>=BATCH );
+    }
+  }
+  fd_rng_delete( fd_rng_leave( rng ) );
+  instr_ctx->instr = was;
+  FD_TEST( ok>PROGS && ok<2UL*PROGS && opaque<seen/4UL && moved );
+  FD_LOG_NOTICE(( "PASS: test_open_chunks (%lu of %lu runs without error; of %lu accounts that were read %lu had all of it opened, and %lu chunks on average)",
+                  ok, 2UL*PROGS, seen, opaque, chunks/seen ));
+# undef BATCH
+# undef PROGS
+}
+
 /* 10. Mega-ELF (>= 100,000 sBPF slots) per-tile CabiLazy auto-tiering:
        builds a 120,000-slot sBPF v3 program (~960 KiB .text) where < 2% of
        basic blocks execute, runs 8 concurrent worker threads (simulating 8
@@ -2593,6 +2943,7 @@ main( int     argc,
   test_tracked_chunks( instr_ctx );
   test_payer( instr_ctx );
   test_lazy_read_progressive_prefix( instr_ctx );
+  test_open_chunks( instr_ctx );
   test_mega_elf_lazy_autotier_multithread();
   test_online_venue_specialize( instr_ctx );
   test_three_tier_promotion_and_cold_burst( instr_ctx );

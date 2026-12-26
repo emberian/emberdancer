@@ -67,11 +67,15 @@
 #define FD_EXEC_PAYER_DATA_ACCT_MAX  (4096UL)
 #define FD_EXEC_PAYER_LAZY_STEP_MAX  (8U)
 
-/* The VM can tell which chunks of an account a program stores to
-   (fd_acc_t._dirty_shift) if chunks have at least this size.  Accounts
-   with smaller chunks are not tracked any more once a program that may
-   write to them runs (fd_exec_payer_vm_enter). */
-#define FD_EXEC_PAYER_VM_SHIFT_MIN   (12U)
+/* The VM shows a program an account chunk by chunk, as it loads and
+   stores, if chunks have at least 1<<FD_EXEC_PAYER_VM_SHIFT_MIN bytes:
+   they have to be longer than the 7 bytes that a load may reach past the
+   chunk it starts in.  These are accounts of more than 512 bytes.  Of
+   smaller ones a prefix is opened for loads, and all of it at the first
+   store.  A program that asks for more than FD_EXEC_PAYER_CHUNK_STEP_MAX
+   times gets to see the rest at once. */
+#define FD_EXEC_PAYER_VM_SHIFT_MIN   (4U)
+#define FD_EXEC_PAYER_CHUNK_STEP_MAX (12U)
 
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
@@ -79,13 +83,16 @@ typedef struct fd_vm fd_vm_t;
 struct fd_exec_read_track {
   fd_acc_t const * acc;
   ulong            read_chunks;        /* 64-bit chunk mask of account.data bytes read */
+  ulong            open_chunks;        /* those of them that native code may load from without asking.  A syscall
+                                          that reads a part of a chunk does not open it: nobody would know what
+                                          else of it is loaded (see read_lo and the data rooms) */
   ulong            data_len;           /* initial data_len when registered */
   uchar            chunk_shift;        /* fd_wavestate_chunk_shift(data_len) */
   uchar            data_read_touched;  /* 1 iff any byte of account.data was read */
   uchar            lazy_opened;        /* 1 once scalar load trap opened region[1] */
   uchar            read_rest;          /* 1 once fd_exec_payer_data_read_rest was called */
   uchar            read_except;        /* 1 once fd_exec_payer_data_read_except marked complement chunks */
-  uchar            lazy_steps;         /* progressive LAZY_READ prefix expansions so far */
+  uchar            lazy_steps;         /* times that LAZY_READ opened more so far */
   ushort           lazy_open_len;      /* prefix [0, lazy_open_len) open when !lazy_opened */
   ulong            read_lo;            /* reads that name no word are in [read_lo,read_hi) */
   ulong            read_hi;
@@ -297,6 +304,7 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
     ulong            dlen = a ? a->prior_data_len : 0UL;
     p->track[ i ].acc               = a;
     p->track[ i ].read_chunks       = 0UL;
+    p->track[ i ].open_chunks       = 0UL;
     p->track[ i ].data_len          = dlen;
     p->track[ i ].chunk_shift       = (uchar)fd_wavestate_chunk_shift( dlen );
     p->track[ i ].data_read_touched = 0U;
@@ -338,6 +346,7 @@ fd_exec_payer_track_opaque( fd_exec_payer_t * p,
                             ulong             ti ) {
   p->track[ ti ].data_read_touched = 1U;
   p->track[ ti ].read_chunks       = ~0UL;
+  p->track[ ti ].open_chunks       = ~0UL;
   p->track[ ti ].lazy_opened       = 1U;
   p->track[ ti ].lazy_open_len     = (ushort)fd_ulong_min( p->track[ ti ].data_len, (ulong)USHRT_MAX );
   fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
@@ -392,9 +401,17 @@ fd_exec_payer_data_lazy_open( fd_exec_payer_t * p,
   if( FD_LIKELY( t ) ) fd_exec_payer_track_opaque( p, (ulong)( t-p->track ) );
 }
 
+/* fd_exec_payer_data_chunked returns whether the account is opened chunk
+   by chunk, and not all of it is open for sure */
+
+static inline int
+fd_exec_payer_data_chunked( fd_exec_read_track_t const * t ) {
+  return !t->lazy_opened && t->chunk_shift>=FD_EXEC_PAYER_VM_SHIFT_MIN;
+}
+
 /* fd_exec_payer_data_lazy_len returns the currently open readable prefix
    length of acc's data region for TRJITT_EXT_REGION_LAZY_READ: full_len
-   once opened (or untracked), else min(lazy_open_len, full_len). */
+   once opened (or untracked), else what is open from the start on. */
 
 static inline uint
 fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
@@ -403,6 +420,11 @@ fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
   if( FD_LIKELY( !p || !acc ) ) return full_len;
   for( ulong i=0UL; i<p->track_cnt; i++ ) {
     if( p->track[ i ].acc==acc ) {
+      if( fd_exec_payer_data_chunked( &p->track[ i ] ) ) {
+        uint  shift = (uint)p->track[ i ].chunk_shift;
+        ulong shut  = fd_wavestate_chunk_range_mask( 0UL, (ulong)full_len, shift ) & ~p->track[ i ].open_chunks;
+        return shut ? (uint)fd_ulong_min( (ulong)fd_ulong_find_lsb( shut )<<shift, (ulong)full_len ) : full_len;
+      }
       return p->track[ i ].lazy_opened ? full_len : fd_uint_min( (uint)p->track[ i ].lazy_open_len, full_len );
     }
   }
@@ -439,6 +461,32 @@ fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
     }
   }
   fd_exec_payer_track_opaque( p, ti );
+}
+
+/* fd_exec_payer_data_lazy_load opens at least the sz bytes at off of
+   acc's data for loads, sz>0: the chunks they are in and no others, or
+   what fd_exec_payer_data_lazy_step does if chunks are too small. */
+
+static inline void
+fd_exec_payer_data_lazy_load( fd_exec_payer_t * p,
+                              fd_acc_t const *  acc,
+                              ulong             off,
+                              ulong             sz ) {
+  if( FD_LIKELY( !p || !acc ) ) return;
+  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
+  if( FD_UNLIKELY( !t || t->lazy_opened ) ) return;
+  if( !fd_exec_payer_data_chunked( t ) ) { fd_exec_payer_data_lazy_step( p, acc, off+sz ); return; }
+  ulong ti    = (ulong)( t-p->track );
+  uint  shift = (uint)t->chunk_shift;
+  ulong mask  = fd_wavestate_chunk_range_mask( off, sz, shift );
+  if( FD_UNLIKELY( !( mask & ~t->open_chunks ) ) ) return;
+  if( FD_UNLIKELY( t->lazy_steps>=FD_EXEC_PAYER_CHUNK_STEP_MAX ) ) { fd_exec_payer_track_opaque( p, ti ); return; }
+  t->lazy_steps++;
+  t->open_chunks |= mask;
+  /* All of the chunks count as read.  The last one has no end. */
+  ulong lo = (ulong)fd_ulong_find_lsb( mask )<<shift;
+  ulong hi = mask>>63 ? ULONG_MAX : ( (ulong)fd_ulong_find_msb( mask )+1UL )<<shift;
+  fd_exec_payer_track_range( p, ti, lo, hi-lo );
 }
 
 /* fd_exec_payer_data_room returns the room of the u64 at byte offset off

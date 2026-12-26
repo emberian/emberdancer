@@ -308,7 +308,23 @@ main( int     argc,
   FD_TEST( trjitt_early_account_tier( 1UL, 2UL, 0U, 1U, p->track[ 1 ].data_read_touched,
                                       20000UL, 20000UL, 20000UL,
                                       p->track[ 1 ].read_chunks, ( 1UL<<8 ) )==0U );
-  /* Scalar load trap opens region[1] completely (read_chunks = ~0UL, is_lazy = 0) */
+  /* A syscall that read a part of a chunk did not open it.  A load opens
+     the chunks it is in, and all of them count as read. */
+  FD_TEST( !p->track[ 1 ].open_chunks && !fd_exec_payer_data_lazy_len( p, &data_acc[ 1 ], 1024U ) );
+  fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 1000UL, 8UL );
+  FD_TEST( p->track[ 1 ].open_chunks==( 1UL<<62 ) && p->track[ 1 ].read_chunks==( 1UL<<62 | 0xFUL<<8 ) && p->track[ 1 ].lazy_steps==1U );
+  fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 1006UL, 4UL );
+  FD_TEST( p->track[ 1 ].open_chunks==( 3UL<<62 ) && p->track[ 1 ].read_hi==ULONG_MAX );
+  fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 1015UL, 9UL ); /* open already */
+  FD_TEST( p->track[ 1 ].lazy_steps==2U && fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==1 );
+  fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 0UL, 17UL );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, &data_acc[ 1 ], 1024U )==32U );
+  for( ulong c=4UL; c<4UL+2UL*(ulong)( FD_EXEC_PAYER_CHUNK_STEP_MAX-3U ); c+=2UL ) fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 16UL*c, 1UL );
+  FD_TEST( p->track[ 1 ].lazy_steps==FD_EXEC_PAYER_CHUNK_STEP_MAX && !p->track[ 1 ].lazy_opened );
+  fd_exec_payer_data_lazy_load( p, &data_acc[ 1 ], 800UL, 1UL ); /* one too many */
+  FD_TEST( p->track[ 1 ].lazy_opened && p->track[ 1 ].open_chunks==~0UL && fd_exec_payer_data_lazy_len( p, &data_acc[ 1 ], 1024U )==1024U );
+
+  /* Opened completely (read_chunks = ~0UL, is_lazy = 0) */
   fd_exec_payer_data_lazy_open( p, &data_acc[ 1 ] );
   FD_TEST( fd_exec_payer_data_is_lazy( p, &data_acc[ 1 ] )==0 );
   FD_TEST( p->track[ 1 ].read_chunks==~0UL );
@@ -348,9 +364,9 @@ main( int     argc,
   FD_TEST( p->data_room_cnt==1UL && p->data_room[ 0 ].off==36U && p->track[ 0 ].read_rest==1U );
   fd_exec_payer_end();
 
-  /* Progressive LAZY_READ prefix opening preserves exact struct size (48 B)
+  /* Progressive LAZY_READ prefix opening keeps the struct small (56 B)
      and leaves trailing u64 rooms (token amount @ 64, mint supply @ 36) open. */
-  FD_STATIC_ASSERT( sizeof(fd_exec_read_track_t)==48UL, read_track_size );
+  FD_STATIC_ASSERT( sizeof(fd_exec_read_track_t)==56UL, read_track_size );
   uchar tok_buf[ 165 ] = {0};
   FD_STORE( ulong, tok_buf + 64UL, 500000UL );
   fd_acc_t tok_acc[ 1 ];

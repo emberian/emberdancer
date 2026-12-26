@@ -12,9 +12,11 @@ exec_txn( fd_runtime_t *      runtime,
           fd_txn_in_t const * txn_in,
           fd_txn_out_t *      txn_out );
 #define fd_runtime_prepare_and_execute_txn exec_txn
+#define TRACK_CHECK 1
 #include "fd_exec_early.c"
 #undef fd_runtime_prepare_and_execute_txn
 #include "fd_exec_conveyor.h"
+#include "../vm/fd_vm_trjitt.h"
 #include "test_exec_spec_util.h"
 #include "tests/fd_svm_mini.h"
 #include "../../ballet/txn/fd_txn_build.h"
@@ -742,12 +744,12 @@ test_data_rooms( int mode ) {
     { { .acct=POOL, .off=COUNTER_A, .delta=4L } },
     { { .acct=MINT, .off=SUPPLY } }, /* only names it */
   };
-  ulong m0 = *moved, s0 = *stale;
+  ulong m0 = *moved, s0 = *stale, t0 = T->metrics.tier3_taken;
   data_block( mode, 1000UL, 6UL, T, &bank, &ref, all );
   FD_TEST( data_same( bank, ref, MINT, SUPPLY    )==1000UL-5UL-30UL+700UL-1UL );
   FD_TEST( data_same( bank, ref, POOL, COUNTER_A )==10UL+100UL+1UL+3UL+4UL );
   FD_TEST( data_same( bank, ref, POOL, COUNTER_B )==ULONG_MAX-1000UL+2UL-9UL );
-  FD_TEST( *moved-m0==5UL && *stale==s0 );
+  FD_TEST( *moved-m0==4UL && T->metrics.tier3_taken-t0==1UL && *stale==s0 ); /* to the last one it does not matter what moved */
 
   /* The first one leaves too little to burn, or too little room to mint */
   static data_op_t const low[ 3 ][ OP_MAX ] = {
@@ -1348,6 +1350,208 @@ test_chunk_random( fd_rng_t * rng,
   FD_TEST( mode==FD_EXEC_EARLY_SELF || ( merged>20UL && stale>20UL ) );
 }
 
+/* A program that changes one word of an account of 8 KiB, as order books
+   and tick arrays are: it adds to the u64 at off what is in the u64 at
+   from, and add.  Runs in native code, which is shown the account chunk by
+   chunk (fd_vm_trjitt.c). */
+#define BOOK       (300UL)
+#define BOOK_PROG  (301UL)
+#define BOOK_SZ    (8192UL)
+
+struct book_op { ulong off; ulong from; ulong add; };
+typedef struct book_op book_op_t;
+
+static uchar *
+book_elf( ulong * elf_sz ) {
+  static mini_sbpf_asm_t a[ 1 ];
+  short const data  = 96;                             /* of the only account in the program's input */
+  short const instr = (short)( 96UL+BOOK_SZ+10240UL+16UL ); /* after its rent epoch and the length of what comes here */
+  memset( a, 0, sizeof(a) );
+  masm_emit( a, FD_SBPF_OP_LDXDW,     2, 1, instr,                0 );
+  masm_emit( a, FD_SBPF_OP_LDXDW,     3, 1, (short)( instr+8 ),   0 );
+  masm_emit( a, FD_SBPF_OP_LDXDW,     4, 1, (short)( instr+16 ),  0 );
+  masm_emit( a, FD_SBPF_OP_ADD64_REG, 2, 1, 0,                    0 );
+  masm_emit( a, FD_SBPF_OP_ADD64_REG, 3, 1, 0,                    0 );
+  masm_emit( a, FD_SBPF_OP_LDXDW,     5, 2, data,                 0 );
+  masm_emit( a, FD_SBPF_OP_LDXDW,     0, 3, data,                 0 );
+  masm_emit( a, FD_SBPF_OP_ADD64_REG, 5, 0, 0,                    0 );
+  masm_emit( a, FD_SBPF_OP_ADD64_REG, 5, 4, 0,                    0 );
+  masm_emit( a, FD_SBPF_OP_STXDW,     2, 5, data,                 0 );
+  masm_emit( a, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,                    0 );
+  masm_emit( a, FD_SBPF_OP_EXIT,      0, 0, 0,                    0 );
+  return build_test_sbpf_elf( a, elf_sz );
+}
+
+static void
+book_txn( fd_txn_p_t *      out,
+          fd_hash_t const * blockhash,
+          ulong             payer,
+          book_op_t         op ) {
+  fd_pubkey_t a = key_of( payer ), b = key_of( BOOK ), p = key_of( BOOK_PROG );
+  fd_txn_builder_t builder[ 1 ];
+  FD_TEST( fd_txn_builder_new( builder, 2UL ) );
+  FD_TEST( fd_txn_builder_fee_payer_set( builder, &a ) );
+  fd_txn_builder_blockhash_set( builder, blockhash );
+  FD_TEST( fd_txn_builder_instr_open( builder, &p, (uchar const *)&op, sizeof(op) ) );
+  FD_TEST( fd_txn_builder_instr_account_push( builder, &b, FD_TXN_ACCT_CAT_WRITABLE ) );
+  fd_txn_builder_instr_close( builder );
+  memset( out, 0, sizeof(fd_txn_p_t) );
+  FD_TEST( fd_txn_build_p( builder, out ) );
+  fd_txn_builder_delete( builder );
+}
+
+static void
+book_get( fd_bank_t const * bank,
+          uchar             out[ BOOK_SZ ] ) {
+  fd_pubkey_t k  = key_of( BOOK );
+  fd_acc_t    ro = fd_accdb_read_one( g_mini->runtime->accdb, bank->accdb_fork_id, k.uc );
+  FD_TEST( ro.data_len==BOOK_SZ );
+  memcpy( out, ro.data, BOOK_SZ );
+  fd_accdb_unread_one( g_mini->runtime->accdb, &ro );
+}
+
+/* Runs cnt transactions.  All of them ran early before the first one had
+   its turn, but for the first itself.  took says whose result was good,
+   and dirty in which chunks the account then was not as the run saw it:
+   each ran on what the one before it left, and none saw what the first
+   one does. */
+static void
+book_block( int               mode,
+            void *            ws_mem,
+            uchar const *     elf,
+            ulong             elf_sz,
+            book_op_t const * op,
+            ulong             cnt,
+            int *             took,
+            ulong *           dirty ) {
+  static ulong seed = 1000UL;
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  static uchar was[ BOOK_SZ ], book[ BOOK_SZ ], seen[ BOOK_SZ ], x[ BOOK_SZ ];
+  for( ulong j=0UL; j<BOOK_SZ; j++ ) was[ j ] = (uchar)( 11UL*j+( j>>8 ) );
+  ulong              root    = reset();
+  fd_accdb_t *       accdb   = g_mini->runtime->accdb;
+  fd_accdb_fork_id_t root_fk = fd_svm_mini_fork_id( g_mini, root );
+  fd_pubkey_t key = key_of( BOOK ), prog = key_of( BOOK_PROG );
+  put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &prog, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, elf, elf_sz );
+  put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &key,  &prog,                            10000000000UL, 0, was, BOOK_SZ );
+
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<cnt; i++ ) book_txn( &g_txn[ i ], &bh, i%ACCTS, op[ i ] );
+
+  /* What the runtime makes of it alone */
+  memcpy( book, was, BOOK_SZ );
+  memcpy( seen, was, BOOK_SZ );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    turn( NULL, ref, i ); FD_TEST( !g_out.err.txn_err );
+    dirty[ i ] = 0UL;
+    for( ulong j=0UL; j<BOOK_SZ; j++ ) dirty[ i ] |= (ulong)( seen[ j ]!=book[ j ] )<<( j>>7 );
+    if( i ) FD_STORE( ulong, seen+op[ i ].off, FD_LOAD( ulong, seen+op[ i ].off )+FD_LOAD( ulong, seen+op[ i ].from )+op[ i ].add );
+    FD_STORE( ulong, book+op[ i ].off, FD_LOAD( ulong, book+op[ i ].off )+FD_LOAD( ulong, book+op[ i ].from )+op[ i ].add );
+  }
+  book_get( ref, x ); FD_TEST( !memcmp( x, book, BOOK_SZ ) );
+
+  /* A call that finds the compiler busy does not get the program compiled */
+  fd_vm_trjitt_stats_t st0[ 1 ], st1[ 1 ];
+  for( ulong k=0UL; ; k++ ) {
+    FD_TEST( k<50UL );
+    fd_txn_in_t in = { .txn = &g_txn[ 0 ] };
+    fd_vm_trjitt_wait_idle( 60000UL );
+    fd_vm_trjitt_get_stats( st0 );
+    g_out.err.is_committable = 1;
+    exec_txn( g_mini->runtime, bank, &in, &g_out );
+    g_out.err.is_committable = 0;
+    fd_runtime_cancel_txn( g_mini->runtime, bank, &in, &g_out );
+    fd_vm_trjitt_get_stats( st1 );
+    if( st1->native_calls!=st0->native_calls ) break;
+  }
+
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_mem, 4096UL, 256UL, 8UL, seed++ ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( accdb, ws );
+  fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+  fd_wavestate_fill( accdb, fd_wavestate_make( ws, key.uc, fd_wavestate_metrics( accdb ) ) );
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  for( ulong i=0UL; i<cnt; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  fd_vm_trjitt_get_stats( st0 );
+  while( poll( H ) ) {}
+  fd_vm_trjitt_get_stats( st1 );
+  FD_TEST( st1->native_calls-st0->native_calls==cnt-1UL && st1->tier0_interp_calls==st0->tier0_interp_calls );
+  early_block_t * b = block_query( early, bank->idx );
+  for( ulong i=1UL; i<cnt; i++ ) FD_TEST( ENT_ST( b->ent[ i ].state )==ENT_DONE );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong moved = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ], stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ], merged = T->metrics.merged_taken;
+    int   used  = turn( T, bank, i );
+    FD_TEST( !g_out.err.txn_err );
+    took[ i ] = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]!=moved;
+    if( !i ) continue;
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-moved+T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-stale==1UL );
+    FD_TEST( T->metrics.merged_taken-merged==(ulong)took[ i ] );
+    FD_TEST( used==( took[ i ] && mode!=FD_EXEC_EARLY_VERIFY ) );
+  }
+  fd_wavestate_settle( accdb, bank->accdb_fork_id );
+  fd_wavestate_attach( accdb, NULL );
+  same_state( bank, ref );
+  book_get( bank, x ); FD_TEST( !memcmp( x, book, BOOK_SZ ) );
+  fd_exec_early_close( early, bank->idx );
+}
+
+static void
+test_book( fd_rng_t * rng,
+           int        mode ) {
+  static struct { char const * name; int takes; book_op_t op[ 2 ]; } const c[] = {
+    { "another chunk",                    1, { {  512UL,  512UL, 5UL }, { 6144UL, 6144UL, 7UL } } },
+    { "another chunk, the other way",     1, { { 6144UL, 6144UL, 5UL }, {  512UL,  512UL, 7UL } } },
+    { "the same word",                    0, { { 6144UL, 6144UL, 5UL }, { 6144UL, 6144UL, 7UL } } },
+    { "the same chunk",                   0, { { 6152UL, 6152UL, 5UL }, { 6144UL, 6144UL, 7UL } } },
+    { "a chunk that it read",             0, { {  512UL,  512UL, 5UL }, { 6144UL,  520UL, 7UL } } },
+    { "read elsewhere",                   1, { {  512UL,  512UL, 5UL }, { 6144UL, 4096UL, 7UL } } },
+    { "the chunk after its last word",    1, { { 6272UL, 6272UL, 5UL }, { 6264UL, 6264UL, 7UL } } },
+    { "the chunk before its first word",  1, { { 6136UL, 6136UL, 5UL }, { 6144UL, 6144UL, 7UL } } },
+    { "over the end of a chunk",          1, { {  512UL,  512UL, 5UL }, { 6268UL, 6268UL, 7UL } } },
+    { "over the end of a chunk, into it", 0, { { 6272UL, 6272UL, 5UL }, { 6268UL, 6268UL, 7UL } } },
+    { "the last chunk",                   1, { { 8056UL, 8056UL, 5UL }, { 8184UL, 8184UL, 7UL } } },
+  };
+  void * ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) );
+  FD_TEST( ws_mem && fd_wavestate_chunk_shift( BOOK_SZ )==7U );
+  ulong   elf_sz;
+  uchar * elf = book_elf( &elf_sz );
+  int     took [ TXNS ];
+  ulong   dirty[ TXNS ];
+  for( ulong k=0UL; k<sizeof(c)/sizeof(c[ 0 ]); k++ ) {
+    book_block( mode, ws_mem, elf, elf_sz, c[ k ].op, 2UL, took, dirty );
+    if( FD_UNLIKELY( took[ 1 ]!=c[ k ].takes ) ) FD_LOG_ERR(( "mode %d: %s: expected takes %d", mode, c[ k ].name, c[ k ].takes ));
+  }
+
+  /* Blocks of them: a result is good exactly if the chunks it is about are
+     as it saw them */
+  ulong n = 0UL, good = 0UL;
+  for( ulong rep=0UL; rep<20UL; rep++ ) {
+    book_op_t op[ 24 ];
+    for( ulong i=0UL; i<24UL; i++ ) {
+      op[ i ].off  = fd_rng_ulong_roll( rng, BOOK_SZ-7UL );
+      op[ i ].from = fd_rng_uint_roll( rng, 2U ) ? op[ i ].off : fd_rng_ulong_roll( rng, BOOK_SZ-7UL );
+      op[ i ].add  = fd_rng_ulong( rng );
+    }
+    book_block( mode, ws_mem, elf, elf_sz, op, 24UL, took, dirty );
+    for( ulong i=1UL; i<24UL; i++ ) {
+      ulong stores = fd_wavestate_chunk_range_mask( op[ i ].off,  8UL, 7U );
+      ulong loads  = fd_wavestate_chunk_range_mask( op[ i ].from, 8UL, 7U );
+      if( FD_UNLIKELY( took[ i ]!=!( ( stores|loads )&dirty[ i ] ) ) ) FD_LOG_ERR(( "mode %d: block %lu, transaction %lu: took %d, stores %016lx loads %016lx dirty %016lx", mode, rep, i, took[ i ], stores, loads, dirty[ i ] ));
+      good  += (ulong)took[ i ];
+      n++;
+    }
+  }
+  free( elf );
+  free( ws_mem );
+  FD_LOG_NOTICE(( "mode %d: a program that stores to one account of %lu bytes: %lu of %lu early results were good", mode, BOOK_SZ, good, n ));
+  FD_TEST( good>n/3UL && good<n );
+}
+
 /* Transactions far into a block, and some that use one bit of the tags */
 static void
 test_far( void ) {
@@ -1624,8 +1828,8 @@ test_spl_token( int          mode,
                   T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-s0,
                   st1->token_fastpath_verified-st0->token_fastpath_verified ));
   FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==s0 );
-  FD_TEST( T->metrics.data_moved_taken-m0==4UL );
-  FD_TEST( T->metrics.tier3_taken-t30==3UL );
+  FD_TEST( T->metrics.data_moved_taken-m0==3UL );
+  FD_TEST( T->metrics.tier3_taken-t30==4UL );
   FD_TEST( st1->token_fastpath_verified-st0->token_fastpath_verified>=15UL );
   fd_exec_early_close( early, bank->idx );
 
@@ -1992,6 +2196,12 @@ main( int     argc,
     test_spl_token( FD_EXEC_EARLY_ON,     spl_elf );
     test_spl_token( FD_EXEC_EARLY_VERIFY, spl_elf );
   } else FD_LOG_NOTICE(( "skip: SPL Token (--spl ELF)" ));
+
+  /* Last, as from here on programs run in native code */
+  if( !fd_vm_trjitt_init_from_env() && fd_vm_trjitt_lib_handle() ) {
+    test_book( rng, FD_EXEC_EARLY_ON     );
+    test_book( rng, FD_EXEC_EARLY_VERIFY );
+  } else FD_LOG_NOTICE(( "skip: programs that store to one account (no JIT library: EMBERDANCER_TRJITT_LIB)" ));
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( g_mini );

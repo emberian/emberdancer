@@ -89,7 +89,7 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
   p->vm[ k ].cnt      = 0U;
   p->vm[ k ].data_cnt = 0U;
 
-  /* Nobody says which small chunks a program stores to */
+  /* Nobody says which very small chunks a program stores to */
   if( FD_LIKELY( vm->acc_region_metas ) ) {
     for( ulong i=0UL; i<vm->instr_ctx->instr->acct_cnt; i++ ) {
       fd_acc_t * acc = vm->acc_region_metas[ i ].acc;

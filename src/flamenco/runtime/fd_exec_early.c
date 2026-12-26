@@ -52,6 +52,9 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=ACCT_MAX, bind );
 #define TRACK_SZ_MIN    (32768UL)
 #define TRACK_SHIFT_MIN (12U)
 FD_STATIC_ASSERT( TRACK_SHIFT_MIN>=FD_EXEC_PAYER_VM_SHIFT_MIN, track );
+#ifndef TRACK_CHECK
+#define TRACK_CHECK FD_TMPL_USE_HANDHOLDING
+#endif
 
 /* Overlay chaining & cross-block sysvar bounds.  NAME_OVERLAY matches
    EarlyKernel.overlay_ in Trjitt/Decompile/EarlyKernel.lean. */
@@ -1220,7 +1223,19 @@ written_chunks_of( fd_acc_t const * acc ) {
   if( !acc->_dirty_shift ) return ~0UL;
   uint  shift = fd_wavestate_chunk_shift( acc->data_len );
   ulong mask  = 0UL;
-  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) mask |= fd_wavestate_chunk_range_mask( lo, hi-lo, shift );
+  ulong at    = 0UL; /* where the last run ended */
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) {
+    mask |= fd_wavestate_chunk_range_mask( lo, hi-lo, shift );
+#if TRACK_CHECK
+    FD_TEST( !memcmp( acc->data+at, acc->prior_data+at, lo-at ) );
+#endif
+    at = hi;
+  }
+#if TRACK_CHECK
+  FD_TEST( !memcmp( acc->data+at, acc->prior_data+at, acc->data_len-at ) );
+#else
+  (void)at;
+#endif
   return mask;
 }
 
@@ -2175,7 +2190,11 @@ txn_unpack( fd_exec_early_tile_t * tile,
 
 /* Exact byte-for-byte comparison of overlay witness ov against either
    committed accdb (always when at_turn!=0) or the newest uncommitted
-   predecessor overlay in b (when at_turn==0 during find_suspect). */
+   predecessor overlay in b (when at_turn==0 during find_suspect).  If it
+   does not, *out_dirty has the chunks of its data that differ from what
+   the run was given (all if it is not known), and *out_name is the name
+   of the version that was compared, or FD_ACCDB_NAME_NONE if that was not
+   a committed one. */
 static int
 ov_witness_matches( fd_exec_early_tile_t * tile,
                     fd_accdb_t *           accdb,
@@ -2184,7 +2203,11 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
                     early_out_t const *    r,
                     early_ov_in_t const *  ov,
                     fd_pubkey_t const *    key,
-                    int                    at_turn ) {
+                    int                    at_turn,
+                    ulong *                out_name,
+                    ulong *                out_dirty ) {
+  *out_name  = FD_ACCDB_NAME_NONE;
+  *out_dirty = ~0UL;
   uchar const * expected_data = (uchar const *)r+ov->data_off;
   ulong         lamports, data_len;
   int           executable;
@@ -2208,16 +2231,26 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
                              NULL, NULL, NULL );
   }
   if( !got_ov ) {
-    ulong got_name;
-    if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, ov->data_len, &got_name, &lamports, &executable, owner, tile->ov_cmp_buf, &data_len ) ) ) return 0;
+    if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, ov->data_len, out_name, &lamports, &executable, owner, tile->ov_cmp_buf, &data_len ) ) ) return 0;
+  }
+
+  int same_data = data_len==ov->data_len && ( !data_len || !memcmp( tile->ov_cmp_buf, expected_data, data_len ) );
+  if( same_data ) *out_dirty = 0UL;
+  else if( FD_LIKELY( lamports && data_len==ov->data_len && !ov->is_sysvar ) ) { /* who asks for a sysvar does not say what it read of it */
+    uint shift = fd_wavestate_chunk_shift( data_len );
+    *out_dirty = 0UL;
+    for( ulong c=0UL; c<64UL && ( c<<shift )<data_len; c++ ) {
+      ulong lo = c<<shift;
+      ulong hi = c==63UL ? data_len : fd_ulong_min( lo+( 1UL<<shift ), data_len );
+      if( memcmp( tile->ov_cmp_buf+lo, expected_data+lo, hi-lo ) ) *out_dirty |= 1UL<<c;
+    }
   }
 
   if( lamports!=ov->lamports ) return 0;
   if( !lamports ) return 1; /* closed/absent accounts have zero data/owner/exec */
   if( !!executable!=!!ov->executable || data_len!=ov->data_len ) return 0;
   if( memcmp( owner, ov->owner, 32UL ) ) return 0;
-  if( data_len && memcmp( tile->ov_cmp_buf, expected_data, data_len ) ) return 0;
-  return 1;
+  return same_data;
 }
 
 /* data_rooms_hold returns whether account i, whose data changed, has
@@ -2327,7 +2360,9 @@ result_holds( fd_exec_early_tile_t * tile,
   }
   fd_accdb_names( accdb, fork_id, cnt, key, now, own );
 
-  ulong ov_eq[ 2UL*ACCT_MAX ];
+  ulong ov_eq   [ 2UL*ACCT_MAX ];
+  ulong ov_name [ 2UL*ACCT_MAX ]; /* see ov_witness_matches */
+  ulong ov_dirty[ 2UL*ACCT_MAX ];
   ulong changed;
   if( FD_LIKELY( !r->ov_in_cnt ) ) {
     changed = trjitt_early_changed( name, now, cnt );
@@ -2335,7 +2370,7 @@ result_holds( fd_exec_early_tile_t * tile,
     early_ov_in_t const * ovs = (early_ov_in_t const *)( (uchar const *)r+r->ov_in_off );
     for( ushort m=0; m<r->ov_in_cnt; m++ ) {
       ulong i = ovs[ m ].idx;
-      ov_eq[ i ] = (ulong)ov_witness_matches( tile, accdb, fork_id, b, r, &ovs[ m ], &key[ i ], at_turn );
+      ov_eq[ i ] = (ulong)ov_witness_matches( tile, accdb, fork_id, b, r, &ovs[ m ], &key[ i ], at_turn, &ov_name[ i ], &ov_dirty[ i ] );
     }
     changed = trjitt_early_changed_ov( name, now, ov_eq, cnt );
   }
@@ -2361,7 +2396,14 @@ result_holds( fd_exec_early_tile_t * tile,
                                                &data_len, &dirty_chunks_since ) ) ) {
       return only_payer_changed ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_STALE;
     }
-    if( FD_UNLIKELY( r->is_guess || name[ i ]==NAME_OVERLAY ) ) dirty_chunks_since = ~0UL;
+    if( name[ i ]!=NAME_OVERLAY ) {
+      if( FD_UNLIKELY( r->is_guess ) ) dirty_chunks_since = ~0UL;
+    } else {
+      /* It saw what another run left there, not a version: what matters is
+         where the data differs from that.  At its turn it has to be the
+         version that is there now that was compared. */
+      dirty_chunks_since = r->ov_in_cnt && ( !at_turn || ov_name[ i ]==got ) ? ov_dirty[ i ] : ~0UL;
+    }
     uchar m = 0U;
     for( ; m<r->room_cnt; m++ ) if( r->room[ m ].idx==(ushort)i ) break;
     ulong lam_lo = ( m<r->room_cnt ) ? r->room[ m ].least : am->lamports;

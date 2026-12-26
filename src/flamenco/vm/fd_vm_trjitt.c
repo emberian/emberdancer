@@ -2660,51 +2660,119 @@ trjitt_tracked_acc( fd_vm_t const * v,
 /* A load or store native code makes at once has at most 8 bytes */
 #define FD_TRJITT_ACCESS_OVER (7UL)
 
-/* Writes the entries of input region j, whose account is acc, to out,
-   which has room for max.  Returns how many, or 0 if there are more.
+/* The size of the chunks that fd_accdb.c marks.  Only early runs mark
+   smaller ones (fd_exec_early.c). */
+#define FD_TRJITT_TRACK_SHIFT_MIN (12U)
+
+/* If input region j is an account that is opened for loads chunk by chunk
+   (fd_exec_payer_data_lazy_load) and is not all open, sets *open to the
+   chunks that are and *shift to their size, and returns 1. */
+static inline int
+trjitt_open_chunks( fd_vm_trjitt_inv_t const * inv,
+                    uint                       j,
+                    ulong *                    open,
+                    uint *                     shift ) {
+  if( FD_LIKELY( !FD_TRJITT_SPLIT || !(inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ) ) ) return 0;
+  fd_vm_t const * v = inv->vm;
+  fd_exec_read_track_t const * t = fd_exec_payer_track_find( fd_exec_payer_tls, v->acc_region_metas[ v->input_mem_regions[ j ].acc_region_meta_idx ].acc );
+  if( FD_UNLIKELY( !t || !fd_exec_payer_data_chunked( t ) ) ) return 0;
+  *open  = t->open_chunks;
+  *shift = (uint)t->chunk_shift;
+  return 1;
+}
+
+/* Whether one entry is not enough for input region j */
+static inline int
+trjitt_in_pieces( fd_vm_trjitt_inv_t const * inv,
+                  uint                       j ) {
+  if( !FD_TRJITT_SPLIT ) return 0;
+  ulong open;
+  uint  shift;
+  if( inv->regions[ j ].flags & TRJITT_EXT_REGION_COW ) {
+    /* Chunks have to be longer than what an access may reach over an end.
+       An early run does not track smaller ones (fd_exec_payer_vm_enter).
+       If somebody does, all stores go to the host until the first one it
+       gets (trjitt_open_store_at). */
+    fd_acc_t const * acc = trjitt_tracked_acc( inv->vm, j );
+    if( acc ) return acc->_dirty_shift >= FD_EXEC_PAYER_VM_SHIFT_MIN;
+  }
+  return trjitt_open_chunks( inv, j, &open, &shift ) && ( open & ( open+1UL ) ); /* more than a prefix */
+}
+
+/* Writes the entries of input region j to out, which has room for max.
+   Returns how many, or 0 if there are more.  acc is its account if the
+   stores to it are tracked, else NULL.
 
    inv->regions has a tracked account in one entry that sends every store
    to the host.  Here each run of chunks that are marked already gets an
    entry that can be stored to directly, so that only the first store to
-   a chunk goes to the host.  Native code uses the last entry that starts
-   at or below an address, and needs all of the access to be inside it.
-   There is no callback for a load that is not, so no load may cross the
-   end of its entry:
+   a chunk goes to the host.  Likewise only what is open of an account
+   with LAZY_READ is in an entry, so that a load from anywhere else goes
+   to the host.
 
-     - Entries that cannot be stored to go on to the end of the account,
-       over what follows.  All entries map an address to the same place.
+   Native code uses the last entry that starts at or below an address, and
+   needs all of the access to be inside it (or any other entry that holds
+   the access: all of them map an address to the same place, and none has
+   bytes that are not open).  If it is not, a load goes to the host if the
+   entry has LAZY_READ, and a store if it has COW or GROWABLE.  So:
 
-     - The last bytes of a run, where an access may cross its end, are in
-       an entry that cannot be stored to.  A store there marks the next
-       chunk too (trjitt_callback_general), which moves the end. */
+     - What is not open needs no entry.  It is behind an open run, or
+       behind the empty entry that the account starts with, and these have
+       LAZY_READ.
+
+     - Within an open run no load may cross the end of its entry, unless
+       it crosses the end of the run.  So entries that cannot be stored to
+       go on to the end of the run, over what follows.  And if the chunks
+       that can be stored to end within the run, their last bytes, where
+       an access may cross the end, are in an entry that cannot be stored
+       to.  A store there marks the next chunk too (trjitt_open_store_at),
+       which moves the end. */
 static uint
 trjitt_split_region( fd_vm_trjitt_inv_t const * inv,
                      uint                       j,
                      fd_acc_t const *           acc,
                      TrjittExtRegion *          out,
                      uint                       max ) {
-  fd_vm_input_region_t const * in  = &inv->vm->input_mem_regions[ j ];
-  TrjittExtRegion const *      r   = &inv->regions[ j ];
-  ulong const                  len = r->len;
-  if( FD_UNLIKELY( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+  fd_vm_input_region_t const * in    = &inv->vm->input_mem_regions[ j ];
+  TrjittExtRegion const *      r     = &inv->regions[ j ];
+  ulong const                  len   = (ulong)in->region_sz;
+  uint const                   trap  = in->is_writable ? TRJITT_EXT_REGION_COW : 0U;
+  uint const                   grow  = in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U;
+  uint                         n     = 0U;
+  ulong                        open  = ~0UL;
+  uint                         shift = 63U; /* all is one chunk */
+  if( FD_UNLIKELY( !trjitt_open_chunks( inv, j, &open, &shift ) && (r->flags & TRJITT_EXT_REGION_LAZY_READ) ) ) {
     if( FD_UNLIKELY( !max ) ) return 0U;
     out[ 0 ] = *r;
     return 1U;
   }
-  uint const                   wr  = TRJITT_EXT_REGION_WRITABLE | ( in->address_space_reserved > len ? TRJITT_EXT_REGION_GROWABLE : 0U );
-  uint                         n   = 0U;
 # define PUT( at, end, fl ) do {                                                                                                    \
     if( FD_UNLIKELY( n >= max ) ) return 0U;                                                                                        \
     out[ n++ ] = (TrjittExtRegion){ .vm_addr = r->vm_addr + (at), .len = (end) - (at), .host_ptr = r->host_ptr + (at), .flags = (fl), .region_index = j }; \
   } while(0)
-  ulong at = 0UL; /* where the next entry that cannot be stored to starts */
-  for( ulong lo, hi = 0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ) && lo < len; ) {
-    ulong end = fd_ulong_min( hi, len );
-    if( lo > at ) PUT( at, len, TRJITT_EXT_REGION_COW );
-    PUT( lo, end, end == len ? wr : TRJITT_EXT_REGION_WRITABLE );
-    at = end == len ? len : end - FD_TRJITT_ACCESS_OVER;
+  if( !( open & 1UL ) ) PUT( 0UL, 0UL, trap | TRJITT_EXT_REGION_LAZY_READ );
+  for( ulong c = 0UL; c < 64UL && ( open >> c ); ) {
+    c += (ulong)fd_ulong_find_lsb( open >> c );
+    ulong run  = ~( open >> c );
+    ulong next = run ? c + (ulong)fd_ulong_find_lsb( run ) : 64UL;
+    ulong lo   = shift == 63U ? 0UL : c << shift; /* the run is [lo,hi) */
+    ulong hi   = next >= 64UL ? len : fd_ulong_min( next << shift, len );
+    c = next;
+    if( FD_UNLIKELY( lo >= len ) ) break;
+    uint  lazy = hi < len ? TRJITT_EXT_REGION_LAZY_READ : 0U;
+    ulong at   = lo; /* where the next entry that cannot be stored to starts */
+    if( acc ) {
+      ulong w1 = lo & ~( ( 1UL << acc->_dirty_shift ) - 1UL );
+      for( ulong w0; fd_accdb_acc_dirty_next( acc, &w0, &w1 ) && w0 < hi; ) {
+        ulong beg = fd_ulong_max( w0, lo );
+        ulong end = fd_ulong_min( w1, hi );
+        if( beg > at ) PUT( at, hi, trap | lazy );
+        PUT( beg, end, TRJITT_EXT_REGION_WRITABLE | ( end < hi ? 0U : lazy ? lazy | TRJITT_EXT_REGION_GROWABLE : grow ) );
+        at = end == hi ? hi : end - FD_TRJITT_ACCESS_OVER;
+      }
+    }
+    if( at < hi ) PUT( at, hi, trap | lazy );
   }
-  if( at < len ) PUT( at, len, TRJITT_EXT_REGION_COW );
 # undef PUT
   return n;
 }
@@ -2811,8 +2879,71 @@ trjitt_find_hole_hit( fd_vm_trjitt_inv_t const * inv,
   return UINT_MAX;
 }
 
+/* Makes the entry of input region j again */
+static inline void
+trjitt_remake_region( fd_vm_trjitt_inv_t * inv,
+                      uint                 j ) {
+  fd_vm_t const * v = inv->vm;
+  uint was_cow = (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) != 0U;
+  uint new_cow = 0U;
+  inv->regions[ j ] = trjitt_make_ext_region(
+      v, &v->input_mem_regions[ j ], j, inv->lazy_read, &new_cow, &inv->la48_ok );
+  if( was_cow && !new_cow && inv->cow_cnt > 0U ) inv->cow_cnt--;
+  else if( !was_cow && new_cow )                 inv->cow_cnt++;
+}
+
+/* EMBERDANCER_JIT_SCRATCH_CHECK=1: aborts unless the table that was just
+   published is one that native code can work with.  These are the
+   conditions of entryB in the compiler library's RegionTableCheck.lean,
+   but that an access may leave its entry if the entry sends it to the
+   host.  And no entry may have bytes that are not open, or that can be
+   stored to without a mark. */
+static __attribute__((noinline,cold)) void
+trjitt_check_table( fd_vm_trjitt_inv_t const * inv ) {
+  TrjittNativeCtx const * c    = &inv->ctx;
+  fd_vm_t const *         v    = inv->vm;
+  uint                    lead = inv->bounded ? FD_TRJITT_REGION_LEAD : 0U;
+  uint                    prev = UINT_MAX;
+# define CHECK( x ) do {                                                                                                           \
+    if( FD_UNLIKELY( !(x) ) ) FD_LOG_CRIT(( "entry %lu of the region table (region %u, at %lx, %lu bytes, flags %x): not %s", i, j, r->vm_addr, r->len, r->flags, #x )); \
+  } while(0)
+  for( ulong i = lead; i < c->ext_regions_count; i++ ) {
+    TrjittExtRegion const *      r    = &c->ext_regions_ptr[ i ];
+    uint                         j    = r->region_index;
+    CHECK( j < v->input_mem_regions_cnt && ( prev == UINT_MAX || j == prev || j == prev + 1U ) );
+    fd_vm_input_region_t const * in   = &v->input_mem_regions[ j ];
+    ulong                        base = FD_VM_MEM_MAP_INPUT_REGION_START + in->vaddr_offset;
+    ulong                        stop = base + (ulong)in->region_sz;
+    ulong                        end  = r->vm_addr + r->len;
+    ulong                        next = i + 1UL < c->ext_regions_count ? c->ext_regions_ptr[ i + 1UL ].vm_addr : ULONG_MAX - 7UL;
+    CHECK( j == prev ? r->vm_addr >= base : r->vm_addr == base );
+    CHECK( end <= stop && r->vm_addr <= next );
+    CHECK( r->host_ptr == (uint8_t *)in->haddr + ( r->vm_addr - base ) );
+    CHECK( ( r->flags & 3U ) == TRJITT_EXT_REGION_WRITABLE || ( r->flags & 3U ) == TRJITT_EXT_REGION_COW ? in->is_writable : !( r->flags & 3U ) && !in->is_writable );
+    prev = j;
+    if( FD_UNLIKELY( trjitt_has_hole_in_region( inv, j ) ) ) continue;
+    if( r->vm_addr < next && end < fd_ulong_min( stop, next + FD_TRJITT_ACCESS_OVER ) ) {
+      CHECK( r->flags & TRJITT_EXT_REGION_LAZY_READ );
+      CHECK( !in->is_writable || ( r->flags & ( TRJITT_EXT_REGION_COW | TRJITT_EXT_REGION_GROWABLE ) ) );
+    }
+    ulong open;
+    uint  shift;
+    if( r->len && trjitt_open_chunks( inv, j, &open, &shift ) ) {
+      CHECK( !( fd_wavestate_chunk_range_mask( r->vm_addr - base, r->len, shift ) & ~open ) );
+    }
+    fd_acc_t const * acc = trjitt_tracked_acc( v, j );
+    if( acc && r->len && ( r->flags & TRJITT_EXT_REGION_WRITABLE ) ) {
+      for( ulong k = ( r->vm_addr - base ) >> acc->_dirty_shift; k <= ( end - 1UL - base ) >> acc->_dirty_shift; k++ ) {
+        CHECK( ( acc->_dirty[ k >> 6 ] >> ( k & 63UL ) ) & 1UL );
+      }
+    }
+  }
+# undef CHECK
+}
+
 /* Points native code at the region table: inv->regions, or a copy of it
-   that has accounts of which some chunks can be stored to in pieces */
+   that has accounts of which some chunks are open or can be stored to in
+   pieces */
 static void
 trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
   TrjittNativeCtx * c    = &inv->ctx;
@@ -2869,19 +3000,20 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
           inv->hole_region[ h ] = UINT_MAX;
         }
       }
-      fd_acc_t * acc = trjitt_tracked_acc( v, j );
-      if( FD_LIKELY( !acc ) ) {
+      if( FD_LIKELY( !trjitt_in_pieces( inv, j ) ) ) {
         if( FD_LIKELY( fits ) ) inv->split[ cnt++ ] = inv->regions[ j ];
         continue;
       }
+      fd_acc_t * acc = trjitt_tracked_acc( v, j );
       uint k = 0U;
       if( FD_LIKELY( fits ) ) k = trjitt_split_region( inv, j, acc, inv->split + cnt, FD_TRJITT_SPLIT_MAX - cnt - ( n - j - 1U ) );
       if( FD_UNLIKELY( !k ) ) {
-        /* No room: give up on tracking it */
-        fd_accdb_acc_own( acc );
-        uint cow = 0U;
-        inv->regions[ j ] = trjitt_make_ext_region( v, &v->input_mem_regions[ j ], j, inv->lazy_read, &cow, &inv->la48_ok );
-        if( FD_LIKELY( inv->cow_cnt ) ) inv->cow_cnt--;
+        /* No room: open all of it, and give up on tracking it */
+        if( inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) {
+          fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ v->input_mem_regions[ j ].acc_region_meta_idx ].acc );
+        }
+        if( acc ) fd_accdb_acc_own( acc );
+        trjitt_remake_region( inv, j );
         if( FD_LIKELY( fits ) ) inv->split[ cnt++ ] = inv->regions[ j ];
         continue;
       }
@@ -2892,6 +3024,7 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
       c->ext_regions_ptr   = inv->split;
       c->ext_regions_count = cnt;
       trjitt_guess_regions( c, lead );
+      if( FD_UNLIKELY( g_trjitt.scratch_check ) ) trjitt_check_table( inv );
       return;
     }
   }
@@ -2899,6 +3032,7 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
   c->ext_regions_count = lead ? (uint64_t)n + lead : (uint64_t)( n > skip ? n - skip : 0U );
   c->ext_regions_ptr   = c->ext_regions_count ? inv->regions + skip - lead : NULL;
   trjitt_guess_regions( c, lead );
+  if( FD_UNLIKELY( g_trjitt.scratch_check ) ) trjitt_check_table( inv );
 }
 
 static void
@@ -2913,7 +3047,7 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
         v, &v->input_mem_regions[ j ], j, inv->lazy_read, &inv->cow_cnt, &inv->la48_ok );
-    if( FD_UNLIKELY( FD_TRJITT_SPLIT && (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
+    if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
   }
 
   if( FD_UNLIKELY( inv->hole_cnt ) ) inv->has_split = 1U;
@@ -2959,13 +3093,8 @@ trjitt_refresh_one_region( fd_vm_trjitt_inv_t * inv,
     trjitt_refresh_all_regions( inv );
     return;
   }
-  uint was_cow = (inv->regions[ j ].flags & TRJITT_EXT_REGION_COW) != 0U;
-  uint new_cow = 0U;
-  inv->regions[ j ] = trjitt_make_ext_region(
-      v, &v->input_mem_regions[ j ], j, inv->lazy_read, &new_cow, &inv->la48_ok );
-  if( was_cow && !new_cow && inv->cow_cnt > 0U ) inv->cow_cnt--;
-  else if( !was_cow && new_cow )                 inv->cow_cnt++;
-  if( FD_UNLIKELY( FD_TRJITT_SPLIT && new_cow && trjitt_tracked_acc( v, j ) ) ) inv->has_split = 1U;
+  trjitt_remake_region( inv, j );
+  if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
   if( FD_UNLIKELY( inv->has_split ) ) trjitt_publish_regions( inv );
 
   if( FD_UNLIKELY( j == 0U && !inv->region0_in_ext ) ) {
@@ -3379,6 +3508,63 @@ trjitt_syscall_callback( TrjittNativeCtx * c ) {
   return rc;
 }
 
+/* Opens the sz bytes at off of input region j for loads.  They are inside
+   of it, and it has LAZY_READ. */
+static void
+trjitt_open_load_at( fd_vm_trjitt_inv_t * inv,
+                     uint                 j,
+                     ulong                off,
+                     ulong                sz ) {
+  fd_vm_t const * v = inv->vm;
+  ulong           m = v->input_mem_regions[ j ].acc_region_meta_idx;
+  if( FD_UNLIKELY( !v->acc_region_metas || m == ULONG_MAX ) ) return;
+  fd_acc_t const * acc = v->acc_region_metas[ m ].acc;
+  if( FD_TRJITT_SPLIT ) fd_exec_payer_data_lazy_load( fd_exec_payer_tls, acc, off, sz );
+  else                  fd_exec_payer_data_lazy_open( fd_exec_payer_tls, acc );
+}
+
+/* Makes the sz bytes at off of input region j ones that native code can
+   store to directly, once fd_vm_find_input_mem_region has found them for
+   a write.  An entry that can be stored to can be loaded from, so the
+   chunks count as read, but no others do.  The region's entry has to be
+   made again after this. */
+static void
+trjitt_open_store_at( fd_vm_trjitt_inv_t * inv,
+                      uint                 j,
+                      ulong                off,
+                      ulong                sz ) {
+  fd_vm_t const * v    = inv->vm;
+  ulong           len  = (ulong)v->input_mem_regions[ j ].region_sz;
+  ulong           m    = v->input_mem_regions[ j ].acc_region_meta_idx;
+  fd_acc_t *      acc  = trjitt_tracked_acc( v, j );
+  ulong           end  = fd_ulong_min( off + sz + FD_TRJITT_ACCESS_OVER, len ); /* see trjitt_split_region */
+  ulong           open = 0UL;
+  uint            shift;
+  if( FD_UNLIKELY( inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
+    if( FD_LIKELY( acc && trjitt_open_chunks( inv, j, &open, &shift ) ) ) {
+      /* All of a chunk that is stored to: whether others wrote elsewhere
+         in it matters already */
+      ulong chunk = 1UL << acc->_dirty_shift;
+      ulong lo    = fd_ulong_align_dn( off, chunk );
+      ulong hi    = fd_ulong_min( fd_ulong_align_up( off + sz, chunk ), len );
+      fd_exec_payer_data_lazy_load( fd_exec_payer_tls, acc, lo, hi - lo );
+      if( trjitt_open_chunks( inv, j, &open, &shift ) ) {
+        /* The next chunk is only in the way of this store if it is open */
+        if( end > hi && !( open & fd_wavestate_chunk_range_mask( hi, 1UL, shift ) ) ) end = hi;
+        fd_accdb_acc_own_range( acc, off, end - off );
+        return;
+      }
+    } else if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+      fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
+    }
+  }
+  if( FD_LIKELY( !acc ) ) return;
+  /* If all of it counts as read, it does not matter to an early run which
+     chunks it stores to.  With small ones it would only ask often. */
+  if( !FD_TRJITT_SPLIT || acc->_dirty_shift < ( fd_exec_payer_tls ? FD_TRJITT_TRACK_SHIFT_MIN : FD_EXEC_PAYER_VM_SHIFT_MIN ) ) fd_accdb_acc_own( acc );
+  else                                                                                                                        fd_accdb_acc_own_range( acc, off, end - off );
+}
+
 static int64_t
 trjitt_callback_general( TrjittNativeCtx * c ) {
   fd_vm_trjitt_inv_t * inv = (fd_vm_trjitt_inv_t *)c;
@@ -3415,32 +3601,15 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
         c->exit_code = TRJITT_HOST_EXIT_ACCESS_VIOL;
         return (int64_t)TRJITT_HOST_EXIT_ACCESS_VIOL;
       }
-      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
-      if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-        ulong end_off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset + (ulong)c->fault_len;
-        fd_exec_payer_data_lazy_step( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, end_off );
-      }
+      trjitt_open_load_at( inv, j, (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset, (ulong)c->fault_len );
     } else {
-      /* See trjitt_split_region for the bytes past the store */
-      uint       j   = v->input_cur_idx;
-      if( FD_UNLIKELY( inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
-        /* Opening len for a store also enables untracked loads on this region */
-        ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
-        if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-          fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
-        }
-      }
-      fd_acc_t * acc = trjitt_tracked_acc( v, j );
-      if( FD_UNLIKELY( acc ) ) {
-        ulong off = (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset;
-        if( FD_TRJITT_SPLIT ) fd_accdb_acc_own_range( acc, off, fd_ulong_min( (ulong)c->fault_len + FD_TRJITT_ACCESS_OVER, (ulong)v->input_mem_regions[ j ].region_sz - off ) );
-        else                  fd_accdb_acc_own( acc );
-      }
+      uint j = v->input_cur_idx;
+      trjitt_open_store_at( inv, j, (ulong)(uint)c->fault_vaddr - v->input_mem_regions[ j ].vaddr_offset, (ulong)c->fault_len );
     }
     if( FD_UNLIKELY( g_trjitt.layout_log ) ) {
       /* The store made the account longer: a run that those theorems do not speak of */
       uint j = v->input_cur_idx;
-      if( v->input_mem_regions[ j ].region_sz != inv->regions[ j ].len ) {
+      if( !(inv->regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ) && v->input_mem_regions[ j ].region_sz != inv->regions[ j ].len ) {
         fprintf( g_trjitt.layout_log, "G %lx store %lx %lx\n", (ulong)c, (ulong)inv->regions[ j ].len, (ulong)v->input_mem_regions[ j ].region_sz );
       }
     }
@@ -5408,23 +5577,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
           uint j = (mp->dst_tag == 0xFFFFFFFFU) ? 0U : mp->dst_tag;
           ulong vaddr_rel = v->input_mem_regions[ j ].vaddr_offset + mp->dst_off;
           (void)fd_vm_find_input_mem_region( v, vaddr_rel, mp->len, 1U, 0UL );
-          if( FD_UNLIKELY( inv.regions[ j ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
-            ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
-            if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
-              fd_exec_payer_data_lazy_open( fd_exec_payer_tls, v->acc_region_metas[ m ].acc );
-            }
-          }
-          fd_acc_t * acc = trjitt_tracked_acc( v, j );
-          if( FD_UNLIKELY( acc != NULL ) ) {
-            if( FD_TRJITT_SPLIT ) {
-              fd_accdb_acc_own_range(
-                  acc, mp->dst_off,
-                  fd_ulong_min( (ulong)mp->len + FD_TRJITT_ACCESS_OVER,
-                                (ulong)v->input_mem_regions[ j ].region_sz - mp->dst_off ) );
-            } else {
-              fd_accdb_acc_own( acc );
-            }
-          }
+          trjitt_open_store_at( &inv, j, mp->dst_off, (ulong)mp->len );
           trjitt_refresh_one_region( &inv, j );
           if( src_bytes ) memcpy( (uchar *)v->input_mem_regions[ j ].haddr + mp->dst_off, src_bytes, mp->len );
         }
