@@ -104,7 +104,7 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
   fd_vm_mvcc_tls_filter_hook = filter_hook;
 
   uint  found_mask = 0U;
-  ulong data_mask  = 0UL;
+  ulong data_mask[ (FD_EXEC_PAYER_TRACK_MAX+63UL)/64UL ] = {0};
   for( ulong i=0UL; i<vm->instr_ctx->instr->acct_cnt; i++ ) {
     fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ i ];
     if( FD_UNLIKELY( !meta->acc ) ) continue;
@@ -114,18 +114,14 @@ fd_exec_payer_vm_enter( fd_exec_payer_t * p,
     uint dr = meta->region_idx + 1U;
     if( FD_LIKELY( dr<vm->input_mem_regions_cnt &&
                    vm->input_mem_regions[ dr ].acc_region_meta_idx==i ) ) {
-      for( ulong ti=0UL; ti<p->track_cnt; ti++ ) {
-        if( p->track[ ti ].acc==meta->acc ) {
-          if( !( ( data_mask>>ti ) & 1UL ) && p->vm[ k ].data_cnt<FD_EXEC_PAYER_TRACK_MAX ) {
-            data_mask |= ( 1UL<<ti );
-            uint dpos = p->vm[ k ].data_cnt++;
-            p->vm[ k ].data_region[ dpos ] = dr;
-            p->vm[ k ].data_track [ dpos ] = (uchar)ti;
-            /* It may store to any of it, whatever was there */
-            if( vm->input_mem_regions[ dr ].is_writable ) fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
-          }
-          break;
-        }
+      ulong ti = fd_exec_payer_track_idx( p, meta->acc );
+      if( ti!=ULONG_MAX && !( data_mask[ ti>>6 ] & ( 1UL<<( ti&63UL ) ) ) ) {
+        data_mask[ ti>>6 ] |= 1UL<<( ti&63UL );
+        uint dpos = p->vm[ k ].data_cnt++;
+        p->vm[ k ].data_region[ dpos ] = dr;
+        p->vm[ k ].data_track [ dpos ] = (uchar)ti;
+        /* It may store to any of it, whatever was there */
+        if( vm->input_mem_regions[ dr ].is_writable ) fd_exec_payer_track_saw( p, ti, 0UL, ULONG_MAX );
       }
     }
 

@@ -318,7 +318,7 @@ struct __attribute__((aligned(128))) early_out {
   ulong  nonce_rollback_data_len;
   ulong  fee_payer_rollback_lamports;
   early_room_t room[ FD_EXEC_PAYER_ROOM_MAX ];
-  uint   key_off;   /* offsets from this struct; [0, nonce_off) has everything result_holds needs */
+  uint   key_off;   /* offsets from this struct.  result_holds uses [bank_seq, nonce_off). */
   uint   name_off;
   uint   meta_off;
   uint   ov_in_off;
@@ -419,7 +419,7 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
   fd_txn_p_t          txn;
   fd_exec_spec_bind_t bind;
   fd_exec_payer_t     payer;
-  fd_acc_t            staged[ ACCT_MAX ];
+  fd_acc_t            staged[ ACCT_MAX ]; /* transaction index, unlike bind.acct and own */
   uchar *             copy;       /* COPY_SZ */
   uchar *             own;        /* ACCT_MAX times OWN_SZ */
   uchar *             look_ov;    /* LOOK_OV_SZ: snapshot of another tile's result header + ov_in */
@@ -438,6 +438,7 @@ struct __attribute__((aligned(128))) fd_exec_early_tile_private {
 
   /* Synthetic shadow bank for cross-block guess execution */
   fd_bank_t           guess_bank;
+  ulong               sysvar_guess_seq; /* valid only with matching runtime sysvar_bank_seq */
 
   fd_exec_early_metrics_t metrics;
 };
@@ -1162,6 +1163,7 @@ fd_exec_early_stats_sum( fd_exec_early_t const *   early,
     out->overlay_taken    += m->overlay_taken;
     out->gated_waits      += m->gated_waits;
     out->cross_runs       += m->cross_runs;
+    out->cross_sysvar_copies += m->cross_sysvar_copies;
     out->cross_taken      += m->cross_taken;
     out->tier1_taken      += m->tier1_taken;
     out->tier3_taken      += m->tier3_taken;
@@ -1239,6 +1241,32 @@ written_chunks_of( fd_acc_t const * acc ) {
   return mask;
 }
 
+/* WaveState fills descriptors by transaction index.  Only bound accounts
+   need a private write buffer, so those and bind.acct stay dense. */
+static void
+acct_bind( fd_exec_early_tile_t * tile,
+           ulong                  i ) {
+  uint       s   = tile->bind.cnt;
+  fd_acc_t * acc = &tile->staged[ i ];
+  acc->_writable = 1;
+  acc->_own      = tile->own+(ulong)s*OWN_SZ;
+  if( acc->data_len && acc->prior_data ) {
+    acc->data  = acc->prior_data;
+    acc->_lazy = FD_ACCDB_LAZY_UNOWN;
+    track_begin( acc );
+  } else {
+    acc->data  = acc->_own;
+    acc->_lazy = FD_ACCDB_LAZY_NONE;
+  }
+
+  fd_exec_spec_acct_t * bnd = &tile->bind.acct[ s ];
+  bnd->key         = tile->key[ i ];
+  bnd->staged      = acc;
+  bnd->idx_in_txn  = -1;
+  bnd->lamports_lo = acc->lamports;
+  tile->bind.cnt = s+1U;
+}
+
 /* Binds an already-populated copy buffer was[0..data_len) into tile->bind. */
 static void
 acct_stage_bind( fd_exec_early_tile_t * tile,
@@ -1248,10 +1276,7 @@ acct_stage_bind( fd_exec_early_tile_t * tile,
                  int                    executable,
                  uchar const            owner[ 32UL ],
                  ulong                  data_len ) {
-  uint       s   = tile->bind.cnt;
-  fd_acc_t * acc = &tile->staged[ s ];
-  uchar *    own = tile->own+(ulong)s*OWN_SZ;
-
+  fd_acc_t * acc = &tile->staged[ i ];
   memset( acc, 0, sizeof(fd_acc_t) );
   acc->lamports         = lamports;
   acc->executable       = executable;
@@ -1263,27 +1288,11 @@ acct_stage_bind( fd_exec_early_tile_t * tile,
   acc->prior_executable = acc->executable;
   acc->prior_data_len   = acc->data_len;
   acc->prior_data       = acc->lamports ? was : NULL;
-  acc->_writable        = 1;
   acc->_acc             = UINT_MAX;
   acc->_cidx            = UINT_MAX;
   acc->_staging         = UINT_MAX;
   acc->_rec             = FD_WAVESTATE_REC_NULL;
-  acc->_own             = own;
-  if( acc->data_len && acc->prior_data ) {
-    acc->data  = was;
-    acc->_lazy = FD_ACCDB_LAZY_UNOWN;
-    track_begin( acc );
-  } else {
-    acc->data  = own;
-    acc->_lazy = FD_ACCDB_LAZY_NONE;
-  }
-
-  fd_exec_spec_acct_t * b = &tile->bind.acct[ s ];
-  b->key         = tile->key[ i ];
-  b->staged      = acc;
-  b->idx_in_txn  = -1;
-  b->lamports_lo = acc->lamports;
-  tile->bind.cnt = s+1U;
+  acct_bind( tile, i );
 }
 
 /* acct_stage gives the run account i as it is on the bank's fork, in
@@ -1537,9 +1546,13 @@ data_how( fd_acc_t const * acc,
     if( acc->data_len<=OVERLAY_SMALL_ALL_MAX ) { *sz = acc->data_len; return STORE_DATA_SAME_OV; }
     return STORE_DATA_SAME;
   }
-  if( acc->_dirty_shift>=TRACK_SHIFT_MIN && acc->data_len<=acc->prior_data_len ) { /* smaller ones are kept whole, for ov_publish */
+  /* Keep overlay candidates whole.  Between the overlay and large
+     account thresholds, count the run headers and padding too. */
+  int large = acc->_dirty_shift>=TRACK_SHIFT_MIN && acc->data_len<=acc->prior_data_len;
+  if( large || ( acc->_dirty_shift && acc->data_len>OVERLAY_ACCT_MAX_SZ && acc->data_len==acc->prior_data_len ) ) {
     for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) { ++*run_cnt; *sz += 8UL+fd_ulong_align_up( hi-lo, 8UL ); }
-    return STORE_DATA_RUNS;
+    if( large || *sz<acc->data_len ) return STORE_DATA_RUNS;
+    *run_cnt = 0U;
   }
   *sz = acc->data_len;
   return STORE_DATA_ALL;
@@ -1564,9 +1577,11 @@ data_rooms_of( fd_exec_early_tile_t const * tile,
   for( ulong i=0UL; i<p->track_cnt; i++ ) {
     uint             first = cnt;
     fd_acc_t const * acc   = p->track[ i ].acc;
-    for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+    if( !p->room_bits[ i ] || i==out->accounts.nonce_idx_in_txn || out->accounts.account[ i ]!=acc ) continue;
+    for( uint bits=p->room_bits[ i ]; bits; bits &= bits-1U ) {
+      uint e = (uint)fd_uint_find_lsb( bits );
       fd_exec_payer_data_room_t const * r = &p->data_room[ e ];
-      if( FD_LIKELY( (ulong)r->track!=i || r->seen || i==out->accounts.nonce_idx_in_txn || out->accounts.account[ i ]!=acc ) ) continue;
+      if( r->seen ) continue;
       if( FD_UNLIKELY( !acc->lamports || !acc->prior_lamports || !acc->prior_data || acc->data_len!=acc->prior_data_len ||
                        acc->executable!=acc->prior_executable || memcmp( acc->owner, acc->prior_owner, 32UL ) ||
                        FD_LOAD( ulong, acc->data+r->off )!=r->left ) ) continue;
@@ -1786,9 +1801,9 @@ result_keep( fd_exec_early_tile_t * tile,
         /* A word it asked about has to be as it was, unless the answer
            never mattered: a room is only looked at in data_rooms_hold. */
         ulong asked = 0UL;
-        for( ulong e=0UL; e<tile->payer.data_room_cnt; e++ ) {
+        for( uint bits=tile->payer.room_bits[ i ]; bits; bits &= bits-1U ) {
+          uint e = (uint)fd_uint_find_lsb( bits );
           fd_exec_payer_data_room_t const * dr = &tile->payer.data_room[ e ];
-          if( FD_LIKELY( (ulong)dr->track!=i ) ) continue;
           if( !dr->seen && !dr->least && dr->most==ULONG_MAX && dr->left==dr->start ) continue;
           asked |= fd_wavestate_chunk_range_mask( dr->off, 8UL, (uint)trk->chunk_shift );
         }
@@ -1801,9 +1816,10 @@ result_keep( fd_exec_early_tile_t * tile,
         ulong rmask = 0UL;
         int   exact = ( dlen>0UL && dlen<=( 64UL << shift ) );
         int   any   = 0;
-        for( ulong e=0UL; exact && e<tile->payer.data_room_cnt; e++ ) {
+        for( uint bits=tile->payer.room_bits[ i ]; exact && bits; bits &= bits-1U ) {
+          uint e = (uint)fd_uint_find_lsb( bits );
           fd_exec_payer_data_room_t const * dr = &tile->payer.data_room[ e ];
-          if( (ulong)dr->track!=i || dr->seen ) continue;
+          if( dr->seen ) continue;
           /* Only unconstrained read-only rooms may be excluded from
              read_chunks for Tier 3; bounded or mutated rooms MUST be
              validated in data_rooms_hold. */
@@ -1898,6 +1914,21 @@ pred_sysvar_idx( fd_pubkey_t const * key ) {
   return -1;
 }
 
+/* Each arming publishes one immutable cache under a fresh guess_seq.
+   A turn or ordinary execution can replace the runtime cache between
+   polls, invalidating its synthetic bank tag even on the same tile. */
+static inline void
+install_guess_sysvars( fd_exec_early_tile_t * tile,
+                       fd_runtime_t *         rt,
+                       fd_bank_t const *      bank,
+                       early_guess_t const *  guess ) {
+  if( FD_LIKELY( rt->sysvar_bank_seq==bank->bank_seq && tile->sysvar_guess_seq==guess->guess_seq ) ) return;
+  memcpy( rt->sysvar_cache, &guess->sysvar_cache, sizeof(fd_sysvar_cache_t) );
+  rt->sysvar_bank_seq    = bank->bank_seq;
+  tile->sysvar_guess_seq = guess->guess_seq;
+  tile->metrics.cross_sysvar_copies++;
+}
+
 /* early_run_once executes the transaction on what is there now (with
    uncommitted predecessor overlays when b!=NULL, and predicted next-slot
    sysvars when guess!=NULL).  Returns the id of its result, or ULONG_MAX
@@ -1918,12 +1949,9 @@ early_run_once( fd_exec_early_tile_t * tile,
   int                is_guess = guess!=NULL;
 
   if( FD_UNLIKELY( is_guess ) ) {
-    /* Inject predicted sysvar cache for this cross-block run; setting
-       sysvar_bank_seq to the synthetic guess bank_seq causes
-       fd_runtime_sysvar_cache_refresh to keep it intact. */
-    memcpy( rt->sysvar_cache, &guess->sysvar_cache, sizeof(fd_sysvar_cache_t) );
-    rt->sysvar_bank_seq = bank->bank_seq;
+    install_guess_sysvars( tile, rt, bank, guess );
   } else {
+    tile->sysvar_guess_seq = 0UL;
     fd_runtime_sysvar_cache_refresh( rt, bank );
   }
 
@@ -1957,20 +1985,20 @@ early_run_once( fd_exec_early_tile_t * tile,
      copies of read-only and untouched writable accounts), and own-fork
      accdb copies for any uncached fallback accounts. */
   *why = FD_EXEC_EARLY_RUN_COPY;
-  fd_acc_t ws_staged[ MAX_TX_ACCOUNT_LOCKS ];
-  ulong    ws_mask = 0UL;
+  ulong ws_mask = 0UL;
   if( FD_LIKELY( !is_guess && fd_wavestate_attached( rt->accdb ) ) ) {
-    ws_mask = fd_wavestate_stage_batch( rt->accdb, fork_id, cnt, tile->key, NULL,
-                                        tile->name, tile->is_own, ws_staged, NULL, 0UL );
-    ulong full_mask = cnt==64UL ? ULONG_MAX : ( ( 1UL<<cnt )-1UL );
-    if( FD_UNLIKELY( ws_mask!=full_mask ) ) {
+    /* A single hazard batch holds at most 64 accounts.  Resolve any
+       remaining keys together with the misses. */
+    ws_mask = fd_wavestate_stage_batch( rt->accdb, fork_id, fd_ulong_min( cnt, 64UL ), tile->key, NULL,
+                                        tile->name, tile->is_own, tile->staged, NULL, 0UL );
+    if( FD_UNLIKELY( (ulong)fd_ulong_popcnt( ws_mask )!=cnt ) ) {
       fd_pubkey_t miss_key[ MAX_TX_ACCOUNT_LOCKS ];
       ulong       miss_idx[ MAX_TX_ACCOUNT_LOCKS ];
       ulong       miss_nam[ MAX_TX_ACCOUNT_LOCKS ];
       uchar       miss_own[ MAX_TX_ACCOUNT_LOCKS ];
       ulong       miss_cnt = 0UL;
       for( ulong i=0UL; i<cnt; i++ ) {
-        if( !( ( ws_mask>>i ) & 1UL ) ) {
+        if( i>=64UL || !( ( ws_mask>>i ) & 1UL ) ) {
           miss_key[ miss_cnt ] = tile->key[ i ];
           miss_idx[ miss_cnt ] = i;
           miss_cnt++;
@@ -2008,8 +2036,8 @@ early_run_once( fd_exec_early_tile_t * tile,
         if( FD_UNLIKELY( !sd || ssz>COPY_SZ-used ) ) goto stage_fail;
         uchar * was = tile->copy+used;
         memcpy( was, sd, ssz );
-        acct_stage_bind( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz );
         if( FD_UNLIKELY( !ov_in_record( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz, 1U, UINT_MAX, 0U, 0UL ) ) ) goto stage_fail;
+        acct_stage_bind( tile, i, was, guess->sysvar_lamports[ ps ], guess->sysvar_exec[ ps ], guess->sysvar_owner[ ps ], ssz );
         used += fd_ulong_align_up( ssz, 64UL );
         continue;
       }
@@ -2027,41 +2055,20 @@ early_run_once( fd_exec_early_tile_t * tile,
                           was, fd_ulong_min( OVERLAY_ACCT_MAX_SZ, COPY_SZ-used ),
                           &ov_lam, &ov_exe, ov_own, &ov_dlen,
                           &pred_idx, &pred_tile, &pred_res_id ) ) {
-        acct_stage_bind( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen );
+        /* Keep any staged WaveState descriptor until the witness fits. */
         if( FD_LIKELY( ov_in_record( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen, 0U, pred_idx, pred_tile, pred_res_id ) ) ) {
+          acct_stage_bind( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen );
           tile->metrics.overlay_reads++;
           used += fd_ulong_align_up( ov_dlen, 64UL );
           continue;
         }
-        /* ov_in full: undo bind and fall through to accdb */
-        tile->bind.cnt--;
       }
     }
 
     /* 3. WaveState zero-copy binding (CoW-on-first-store: 0 bytes copied
        for read-only and untouched writable accounts). */
-    if( FD_LIKELY( ( ws_mask>>i ) & 1UL ) ) {
-      uint       s   = tile->bind.cnt;
-      fd_acc_t * acc = &tile->staged[ s ];
-      uchar *    own = tile->own + (ulong)s*OWN_SZ;
-      *acc = ws_staged[ i ];
-      acc->_writable = 1;
-      acc->_own      = own;
-      if( acc->data_len && acc->prior_data ) {
-        acc->data  = acc->prior_data;
-        acc->_lazy = FD_ACCDB_LAZY_UNOWN;
-        track_begin( acc );
-      } else {
-        acc->prior_data = acc->lamports ? acc->prior_owner : NULL;
-        acc->data       = own;
-        acc->_lazy      = FD_ACCDB_LAZY_NONE;
-      }
-      fd_exec_spec_acct_t * bnd = &tile->bind.acct[ s ];
-      bnd->key         = tile->key[ i ];
-      bnd->staged      = acc;
-      bnd->idx_in_txn  = -1;
-      bnd->lamports_lo = acc->lamports;
-      tile->bind.cnt   = s + 1U;
+    if( FD_LIKELY( i<64UL && ( ( ws_mask>>i ) & 1UL ) ) ) {
+      acct_bind( tile, i );
       continue;
     }
 
@@ -2074,7 +2081,7 @@ early_run_once( fd_exec_early_tile_t * tile,
     ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used, SPEC_COPY_ACCT_MAX_SZ );
     if( FD_UNLIKELY( sz==ULONG_MAX ) ) goto stage_fail;
     if( FD_UNLIKELY( is_guess ) ) {
-      fd_acc_t const * acc = &tile->staged[ tile->bind.cnt-1U ];
+      fd_acc_t const * acc = &tile->staged[ i ];
       if( FD_UNLIKELY( !ov_in_record( tile, i, tile->copy+used, acc->prior_lamports, acc->prior_executable, acc->prior_owner, acc->prior_data_len, 0U, UINT_MAX, 0U, 0UL ) ) ) goto stage_fail;
     }
     used += fd_ulong_align_up( sz, 64UL );
@@ -2562,7 +2569,9 @@ find_suspect( fd_exec_early_tile_t * tile,
     early_out_t const * from  = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
     ulong               sz    = FD_VOLATILE_CONST( from->nonce_off );
     if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>LOOK_OV_SZ ) ) continue;
-    memcpy( r, from, sz );
+    /* Keep offsets relative to the original base, skipping err and details. */
+    ulong const begin = offsetof( early_out_t, bank_seq );
+    memcpy( (uchar *)r+begin, (uchar const *)from+begin, sz-begin );
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept || r->index_in_slot!=(uint)idx ) ) continue;
     int match = (!r->is_guess && r->bank_seq==bank->bank_seq) ||
@@ -2711,20 +2720,19 @@ find_new( fd_exec_early_tile_t * tile,
     while( cand_cnt ) {
       ulong best = 0UL;
       for( ulong k=1UL; k<cand_cnt; k++ ) if( score[ k ]>score[ best ] ) best = k;
-      ulong at    = cand[ best ];
-      int   ahead = best!=0UL;
-      cand_cnt--;
-      for( ulong k=best; k<cand_cnt; k++ ) { cand[ k ] = cand[ k+1UL ]; score[ k ] = score[ k+1UL ]; } /* stays in order */
+      ulong at = cand[ best ];
       if( FD_UNLIKELY( should_wait_for( early, b, at, cfirst ) ) ) {
         tile->metrics.gated_waits++;
-        continue;
-      }
-      if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ at ].state, ENT_NONE, run )==ENT_NONE ) ) {
-        tile->metrics.pull_ahead += (ulong)ahead;
+      } else if( FD_LIKELY( FD_ATOMIC_CAS( &b->ent[ at ].state, ENT_NONE, run )==ENT_NONE ) ) {
+        tile->metrics.pull_ahead += (ulong)( best!=0UL );
         return at;
+      } else {
+        ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ at ].state ) );
+        left -= (ulong)( left && ( st==ENT_NONE || st==ENT_RUN ) );
       }
-      ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ at ].state ) );
-      left -= (ulong)( left && ( st==ENT_NONE || st==ENT_RUN ) );
+      /* Only a rejected candidate needs removing.  Preserve tie order. */
+      cand_cnt--;
+      for( ulong k=best; k<cand_cnt; k++ ) { cand[ k ] = cand[ k+1UL ]; score[ k ] = score[ k+1UL ]; }
     }
   }
   return ULONG_MAX;
@@ -2983,24 +2991,23 @@ is_merged( early_now_t const * room_now,
   return (int)( ( room_now->merged[ i/64UL ]>>( i%64UL ) )&1UL );
 }
 
-/* chunk_next finds the next chunk of an account of data_len bytes that
-   the run stored to, from chunk *c on.  Sets [*lo,*hi) to its bytes and
-   *c to the chunk after it, or returns 0 if there is none. */
-static int
-chunk_next( ulong   written_chunks,
-            ulong   data_len,
-            ulong * c,
-            ulong * lo,
-            ulong * hi ) {
-  uint shift = fd_wavestate_chunk_shift( data_len );
-  for( ; *c<64UL && ( *c<<shift )<data_len; ++*c ) {
-    if( !trjitt_early_chunk_select( written_chunks, 1UL<<*c, 1UL, 0UL ) ) continue;
-    *lo = *c<<shift;
-    *hi = *c==63UL ? data_len : fd_ulong_min( *lo+( 1UL<<shift ), data_len );
-    ++*c;
-    return 1;
-  }
-  return 0;
+/* Consume one contiguous run of selected chunks.  Adding the low bit
+   carries through the run to the first clear bit, or wraps to zero
+   when the run includes chunk 63, which extends to the end. */
+static inline int
+written_run_next( ulong * bits,
+                  ulong   data_len,
+                  uint    shift,
+                  ulong * lo,
+                  ulong * hi ) {
+  ulong mask = *bits;
+  if( !mask ) return 0;
+  *lo = (ulong)fd_ulong_find_lsb( mask )<<shift;
+  if( *lo>=data_len ) return 0;
+  ulong next = mask+fd_ulong_lsb( mask );
+  *bits = mask & next;
+  *hi   = next ? fd_ulong_min( (ulong)fd_ulong_find_lsb( next )<<shift, data_len ) : data_len;
+  return 1;
 }
 
 /* result_apply leaves in rt and out what the execution would have left
@@ -3073,7 +3080,10 @@ result_apply( fd_runtime_t *      rt,
       /* Words with a room are as the run found them, or it did not store
          to them: no data_moved */
       fd_accdb_acc_own( acc );
-      for( ulong c=0UL, lo, hi; chunk_next( meta[ i ].written_chunks, st[ k ].data_len, &c, &lo, &hi ); ) memcpy( acc->data+lo, data+lo, hi-lo );
+      uint shift = fd_wavestate_chunk_shift( st[ k ].data_len );
+      for( ulong bits=meta[ i ].written_chunks, lo, hi; written_run_next( &bits, st[ k ].data_len, shift, &lo, &hi ); ) {
+        memcpy( acc->data+lo, data+lo, hi-lo );
+      }
     } else if( st[ k ].how==STORE_DATA_ALL && st[ k ].data_len ) {
       if( FD_LIKELY( acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) {
         acc->data  = acc->_own;
@@ -3143,7 +3153,8 @@ result_differs( early_out_t const * r,
     ulong         at   = 0UL; /* everything before is equal */
     int           eq   = 1;
     if( s->how==STORE_DATA_ALL && is_merged( room_now, i ) ) {
-      for( ulong c=0UL, lo, hi; eq && chunk_next( meta[ i ].written_chunks, s->data_len, &c, &lo, &hi ); ) {
+      uint shift = fd_wavestate_chunk_shift( s->data_len );
+      for( ulong bits=meta[ i ].written_chunks, lo, hi; eq && written_run_next( &bits, s->data_len, shift, &lo, &hi ); ) {
         eq = !memcmp( acc->data+at, acc->prior_data+at, lo-at ) && !memcmp( acc->data+lo, data+lo, hi-lo );
         at = hi;
       }

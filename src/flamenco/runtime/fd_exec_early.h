@@ -31,8 +31,9 @@
                                 so it is named, and a run that finds a
                                 version of this block is not kept.
      lookup tables              read from the parent's fork, as always
-     sysvars                    the tile's sysvar cache of the bank,
-                                filled at the start of the block
+     sysvars                    the tile's cache for this bank, or the
+                                predicted cache for a child, verified
+                                when that child opens
      slot, features, rent,      fields of the bank that are set at the
      fees, epoch stakes,        start of the block and not written until
      blockhash queue            its last transaction is done
@@ -147,6 +148,7 @@ struct fd_exec_early_metrics {
   ulong overlay_taken;    /* overlay-chained results taken at their turn */
   ulong gated_waits;      /* candidate runs deferred by write-probability gating */
   ulong cross_runs;       /* cross-block speculative runs kept */
+  ulong cross_sysvar_copies; /* predicted sysvar caches installed on the runtime */
   ulong cross_taken;      /* cross-block results taken at their turn */
   ulong cross_mispredict; /* cross-block guess batches discarded at block open */
   ulong tier1_taken;      /* results validated via Tier-1 unread account.data severing */

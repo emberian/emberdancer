@@ -5,6 +5,8 @@
    (or the room would be smaller than it could be). */
 
 #include "fd_borrowed_account.h"
+#include "context/fd_exec_instr_ctx.h"
+#include "../vm/fd_vm.h"
 
 #define STEP_MAX (12UL)
 
@@ -77,6 +79,81 @@ data_acc_init( fd_acc_t *    acc,
   acc->prior_data_len = sz;
   acc->data       = data;
   acc->prior_data = (uchar *)prior;
+}
+
+static void
+test_track_map( void ) {
+  static fd_exec_payer_t p[ 1 ];
+  static fd_acc_t        acc[ FD_EXEC_PAYER_TRACK_MAX+1UL ];
+  fd_acc_t *             ptr[ FD_EXEC_PAYER_TRACK_MAX ];
+  uchar                  data[ 1024 ] = {0};
+  ulong const n = FD_EXEC_PAYER_TRACK_MAX;
+  for( ulong i=0UL; i<n; i++ ) {
+    data_acc_init( &acc[ i ], data, data, i==64UL ? sizeof(data) : 256UL );
+    ptr[ i ] = &acc[ i ];
+  }
+  ptr[ 2 ] = NULL;
+  ptr[ n-1UL ] = ptr[ 64 ];
+  fd_exec_payer_begin( p, 0 );
+  fd_exec_payer_track_init( p, n, ptr );
+  for( ulong i=0UL; i<n-1UL; i++ ) {
+    FD_TEST( fd_exec_payer_track_find( p, ptr[ i ] )==( ptr[ i ] ? &p->track[ i ] : NULL ) );
+  }
+  FD_TEST( fd_exec_payer_track_idx( p, &acc[ n ] )==ULONG_MAX );
+  FD_TEST( !fd_exec_payer_data_is_lazy( p, &acc[ n ] ) );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, &acc[ n ], 19U )==19U );
+
+  /* Alternate accounts at identical offsets, including room 15. */
+  for( ulong e=0UL; e<16UL; e++ ) {
+    ulong ti = ( e&1UL ) ? 64UL : 0UL;
+    FD_TEST( fd_exec_payer_data_room( ptr[ ti ], ( e>>1 )*8UL )==&p->data_room[ e ] );
+  }
+  FD_TEST( p->room_bits[ 0 ]==0x5555U && p->room_bits[ 64 ]==0xAAAAU && !p->room_bits[ n-1UL ] );
+  FD_TEST( !fd_exec_payer_data_room( ptr[ 1 ], 0UL ) );
+  FD_TEST( fd_exec_payer_data_room( ptr[ n-1UL ], 56UL )==&p->data_room[ 15 ] );
+
+  fd_exec_payer_data_lazy_load( p, ptr[ 0 ], 0UL, 5UL );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, ptr[ 0 ], 256U )==8U );
+  FD_TEST( p->data_room[ 0 ].seen && !p->data_room[ 1 ].seen && !p->data_room[ 2 ].seen );
+  fd_exec_payer_data_lazy_load( p, ptr[ 64 ], 63UL, 2UL );
+  FD_TEST( p->track[ 64 ].open_chunks==( 3UL<<3 ) && p->data_room[ 15 ].seen && !p->data_room[ 14 ].seen );
+  FD_TEST( !fd_exec_payer_data_lazy_len( p, ptr[ 64 ], 1024U ) );
+  fd_exec_payer_data_lazy_load( p, ptr[ 64 ], 0UL, 48UL );
+  FD_TEST( fd_exec_payer_data_lazy_len( p, ptr[ 64 ], 1024U )==80U );
+  fd_exec_payer_data_lazy_load( p, ptr[ 0 ], 255UL, 1UL );
+  FD_TEST( !fd_exec_payer_data_is_lazy( p, ptr[ 0 ] ) && fd_exec_payer_data_is_lazy( p, ptr[ 64 ] ) );
+  for( ulong c=5UL; c<16UL; c++ ) fd_exec_payer_data_lazy_load( p, ptr[ 64 ], c<<4, 1UL );
+  FD_TEST( p->track[ 64 ].lazy_steps==FD_EXEC_PAYER_CHUNK_STEP_MAX && p->track[ 64 ].lazy_opened );
+
+  /* A VM can see both 0 and 64, and the same account twice. */
+  static fd_vm_t vm[ 1 ];
+  fd_instr_info_t instr[ 1 ] = {{ .acct_cnt = 3U }};
+  fd_exec_instr_ctx_t ctx[ 1 ] = {{ .instr = instr }};
+  fd_vm_acc_region_meta_t meta[ 3 ] = {
+    { .region_idx = 0U, .acc = ptr[ 0 ] },
+    { .region_idx = 2U, .acc = ptr[ 64 ] },
+    { .region_idx = 4U, .acc = ptr[ n-1UL ] }
+  };
+  fd_vm_input_region_t reg[ 6 ] = {
+    [1] = { .acc_region_meta_idx = 0U },
+    [3] = { .acc_region_meta_idx = 1U, .is_writable = 1U },
+    [5] = { .acc_region_meta_idx = 2U }
+  };
+  vm->instr_ctx             = ctx;
+  vm->acc_region_metas      = meta;
+  vm->input_mem_regions     = reg;
+  vm->input_mem_regions_cnt = 6U;
+  fd_exec_payer_track_init( p, n, ptr );
+  FD_TEST( !p->data_room_cnt && !p->room_bits[ 0 ] && !p->room_bits[ 64 ] );
+  fd_exec_payer_vm_enter( p, vm );
+  FD_TEST( p->vm[ 0 ].data_cnt==2U && p->vm[ 0 ].data_track[ 0 ]==0U && p->vm[ 0 ].data_track[ 1 ]==64U );
+  FD_TEST( !p->track[ 0 ].read_hi && p->track[ 64 ].read_hi==ULONG_MAX );
+  fd_exec_payer_vm_leave( p );
+  fd_exec_payer_track_init( p, 0UL, NULL );
+  FD_TEST( !fd_exec_payer_track_find( p, ptr[ 64 ] ) );
+  fd_exec_payer_track_init( p, 1UL, ptr );
+  FD_TEST( !fd_exec_payer_track_find( p, ptr[ 64 ] ) && fd_exec_payer_track_find( p, ptr[ 0 ] )==p->track );
+  fd_exec_payer_end();
 }
 
 static void
@@ -397,6 +474,7 @@ main( int     argc,
   FD_TEST( fd_exec_payer_data_room( mint_acc, 36UL )!=NULL );
   fd_exec_payer_end();
 
+  test_track_map();
   test_data_rooms( rng );
 
   FD_LOG_NOTICE(( "%lu other balances in the room, %lu next to it", moved, edges ));

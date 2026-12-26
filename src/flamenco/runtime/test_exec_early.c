@@ -52,6 +52,7 @@ typedef struct data_op data_op_t;
 #define OP_MAX (4UL)
 static data_op_t g_op[ TXNS ][ OP_MAX ];
 static int       g_op_on;
+static int       g_retry_guess;
 
 static fd_pubkey_t key_of( ulong i );
 
@@ -79,6 +80,11 @@ exec_txn( fd_runtime_t *      runtime,
           fd_txn_in_t const * txn_in,
           fd_txn_out_t *      txn_out ) {
   fd_runtime_prepare_and_execute_txn( runtime, bank, txn_in, txn_out );
+  if( g_retry_guess && ( bank->bank_seq & GUESS_BANK_SEQ_BASE ) ) {
+    FD_TEST( fd_exec_payer_tls );
+    fd_exec_payer_tls->fault = 1;
+    g_retry_guess = 0;
+  }
   if( FD_LIKELY( !g_op_on || !txn_out->err.is_committable || txn_out->err.txn_err ) ) return;
   for( ulong o=0UL; o<OP_MAX; o++ ) {
     data_op_t const * op = &g_op[ txn_in->index_in_slot ][ o ];
@@ -534,8 +540,10 @@ test_window_and_suspect_fallthrough( void ) {
   T->quiet_until = H->quiet_until = 0L;
   fd_exec_early_publish( early, bank->idx, 2UL, &g_txn[ 2 ], 1 );
   ulong looked0 = H->metrics.looked;
+  memset( H->look_ov, 0xA5, offsetof( early_out_t, bank_seq ) );
   FD_TEST( poll( H ) );
   FD_TEST( H->metrics.looked==looked0+1UL && ENT_ST( b->ent[ 2 ].state )==ENT_DONE );
+  for( ulong j=0UL; j<offsetof( early_out_t, bank_seq ); j++ ) FD_TEST( H->look_ov[ j ]==0xA5 );
 
   FD_TEST( turn( T, bank, 1UL ) && turn( T, bank, 2UL ) );
   turn( NULL, ref, 1UL ); turn( NULL, ref, 2UL );
@@ -1145,9 +1153,86 @@ test_wavestate_data_rooms( int mode ) {
   g_op_on = 0;
 }
 
+/* Reference iterator, one call to the selection kernel per chunk. */
+static int
+chunk_next( ulong   written_chunks,
+            ulong   data_len,
+            ulong * c,
+            ulong * lo,
+            ulong * hi ) {
+  uint shift = fd_wavestate_chunk_shift( data_len );
+  for( ; *c<64UL && ( *c<<shift )<data_len; ++*c ) {
+    if( !trjitt_early_chunk_select( written_chunks, 1UL<<*c, 1UL, 0UL ) ) continue;
+    *lo = *c<<shift;
+    *hi = *c==63UL ? data_len : fd_ulong_min( *lo+( 1UL<<shift ), data_len );
+    ++*c;
+    return 1;
+  }
+  return 0;
+}
+
+static void
+check_written_runs( ulong mask,
+                    ulong len ) {
+  uint  shift = fd_wavestate_chunk_shift( len );
+  ulong bits  = mask;
+  ulong lo, hi, end = 0UL, prev = 0UL;
+  for( ulong c=0UL, a, b; chunk_next( mask, len, &c, &a, &b ); ) {
+    if( !prev || a!=prev ) {
+      FD_TEST( end==prev );
+      FD_TEST( written_run_next( &bits, len, shift, &lo, &hi ) );
+      FD_TEST( lo==a );
+      end = hi;
+    }
+    FD_TEST( b<=end );
+    prev = b;
+  }
+  FD_TEST( end==prev && !written_run_next( &bits, len, shift, &lo, &hi ) );
+}
+
+static void
+test_written_runs( fd_rng_t * rng ) {
+  ulong const lengths[] = { 0UL, 1UL, 253UL, 256UL, 257UL, 512UL, 513UL, 32767UL, 32768UL, (1UL<<30)+7UL };
+  for( ulong i=0UL; i<sizeof(lengths)/sizeof(ulong); i++ ) {
+    check_written_runs( 0UL,                  lengths[ i ] );
+    check_written_runs( ~0UL,                 lengths[ i ] );
+    check_written_runs( 1UL<<63,              lengths[ i ] );
+    check_written_runs( 0xAAAAAAAAAAAAAAAAUL, lengths[ i ] );
+  }
+  for( ulong i=0UL; i<50000UL; i++ ) {
+    ulong mask = fd_rng_ulong( rng );
+    ulong len  = fd_rng_ulong_roll( rng, 1UL<<fd_rng_uint_roll( rng, 25U ) );
+    check_written_runs( mask, len );
+  }
+}
+
+static void
+test_sparse_runs( void ) {
+  static uchar data[ TRACK_SZ_MIN ], prior[ TRACK_SZ_MIN ];
+  fd_acc_t acc[ 1 ] = {{ .lamports = 1UL, .data = data, .prior_data = prior }};
+  ulong sz;
+  uint  runs;
+  acc->data_len = acc->prior_data_len = OVERLAY_ACCT_MAX_SZ;
+  track_begin( acc );
+  fd_accdb_acc_own_range( acc, 0UL, 1UL );
+  FD_TEST( data_how( acc, &runs, &sz )==STORE_DATA_ALL && sz==acc->data_len && !runs );
+  acc->data_len = acc->prior_data_len = TRACK_SZ_MIN-1UL;
+  track_begin( acc );
+  fd_accdb_acc_own_range( acc, 0UL, 1UL );
+  FD_TEST( data_how( acc, &runs, &sz )==STORE_DATA_RUNS && sz==520UL && runs==1U );
+  fd_accdb_acc_own_range( acc, 1024UL, 513UL );
+  FD_TEST( data_how( acc, &runs, &sz )==STORE_DATA_RUNS && sz==1552UL && runs==2U );
+  acc->data_len--;
+  FD_TEST( data_how( acc, &runs, &sz )==STORE_DATA_ALL && sz==acc->data_len && !runs );
+  acc->data_len++;
+  fd_accdb_acc_own_range( acc, 0UL, acc->data_len );
+  FD_TEST( data_how( acc, &runs, &sz )==STORE_DATA_ALL && sz==acc->data_len && !runs );
+}
+
 /* A block of transactions on MINT, POOL and SLAB, with WaveState */
 struct chunk_env {
   void *           ws_mem;
+  ulong            slab_sz;
   ulong            root;
   fd_bank_t *      bank;
   fd_bank_t *      ref;
@@ -1162,9 +1247,9 @@ chunk_begin( chunk_env_t *   env,
   static ulong seed = 1UL;
   fd_exec_early_t * early = g_early[ mode ];
   static uchar slab[ SLAB_SZ ];
-  for( ulong j=0UL; j<SLAB_SZ; j++ ) slab[ j ] = data_at( SLAB, j );
+  for( ulong j=0UL; j<env->slab_sz; j++ ) slab[ j ] = data_at( SLAB, j );
   env->root = data_reset( 1000UL );
-  data_put( SLAB, slab, SLAB_SZ );
+  data_put( SLAB, slab, env->slab_sz );
   fd_accdb_t *     accdb = g_mini->runtime->accdb;
   fd_wavestate_t * ws    = fd_wavestate_join( fd_wavestate_new( env->ws_mem, 4096UL, 256UL, 8UL, seed++ ) );
   FD_TEST( ws );
@@ -1201,11 +1286,11 @@ chunk_end( chunk_env_t * env,
   static uchar x[ SLAB_SZ ];
   fd_pubkey_t key = key_of( SLAB );
   fd_acc_t    ro  = fd_accdb_read_one( accdb, env->bank->accdb_fork_id, key.uc );
-  FD_TEST( ro.data_len==SLAB_SZ );
-  memcpy( x, ro.data, SLAB_SZ );
+  FD_TEST( ro.data_len==env->slab_sz );
+  memcpy( x, ro.data, env->slab_sz );
   fd_accdb_unread_one( accdb, &ro );
   ro = fd_accdb_read_one( accdb, env->ref->accdb_fork_id, key.uc );
-  FD_TEST( ro.data_len==SLAB_SZ && !memcmp( x, ro.data, SLAB_SZ ) );
+  FD_TEST( ro.data_len==env->slab_sz && !memcmp( x, ro.data, env->slab_sz ) );
   fd_accdb_unread_one( accdb, &ro );
   fd_exec_early_close( g_early[ mode ], env->bank->idx );
   g_op_on = 0;
@@ -1279,6 +1364,7 @@ test_chunk_merge( int mode ) {
   chunk_env_t env[ 1 ];
   FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
   for( ulong k=0UL; k<sizeof(c)/sizeof(c[ 0 ]); k++ ) {
+    env->slab_sz = SLAB_SZ;
     chunk_begin( env, mode, c[ k ].ops, 2UL );
     fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
     fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
@@ -1296,6 +1382,30 @@ test_chunk_merge( int mode ) {
     FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ]-stale==(ulong)!c[ k ].takes );
     chunk_end( env, mode, 2UL );
   }
+
+  /* One 512-byte run in a non-overlay account.  Preserve a concurrent
+     write to its short final chunk, even in the same 4 KiB page. */
+  static data_op_t const sparse[ 2 ][ OP_MAX ] = {
+    { { .acct=SLAB, .off=28000UL, .store=1UL, .byte=0xA1 } },
+    { { .acct=SLAB, .off=27000UL, .store=1UL, .byte=0xB2 } }
+  };
+  env->slab_sz = 28001UL;
+  chunk_begin( env, mode, sparse, 2UL );
+  fd_exec_early_publish( g_early[ mode ], env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+  fd_exec_early_publish( g_early[ mode ], env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+  ulong kept = H->metrics.kept_bytes;
+  FD_TEST( poll( H ) && H->metrics.kept_bytes-kept==520UL );
+  FD_TEST( H->bind.cnt && H->bind.acct[ 0 ].idx_in_txn>0 );
+  for( uint s=0U; s<H->bind.cnt; s++ ) {
+    fd_exec_spec_acct_t const * bnd = &H->bind.acct[ s ];
+    FD_TEST( bnd->idx_in_txn>=0 && bnd->staged==&H->staged[ bnd->idx_in_txn ] );
+    FD_TEST( bnd->staged->_own==H->own+(ulong)s*OWN_SZ );
+  }
+  ulong merged = T->metrics.merged_taken;
+  turn( T, env->bank, 0UL );
+  FD_TEST( turn( T, env->bank, 1UL )==( mode!=FD_EXEC_EARLY_VERIFY ) );
+  FD_TEST( T->metrics.merged_taken==merged+1UL );
+  chunk_end( env, mode, 2UL );
   free( env->ws_mem );
 }
 
@@ -1307,6 +1417,7 @@ test_chunk_random( fd_rng_t * rng,
   fd_exec_early_tile_t * H = g_tile[ mode ][ 1 ];
   chunk_env_t env[ 1 ];
   FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  env->slab_sz = SLAB_SZ;
   ulong merged = T->metrics.merged_taken, stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ], n = 0UL;
   for( ulong rep=0UL; rep<60UL; rep++ ) {
     static data_op_t ops[ TXNS ][ OP_MAX ];
@@ -1982,6 +2093,21 @@ test_wprob_gating( void ) {
   FD_TEST( should_wait_for( early, b, 1UL, 0UL )==0 );
   FD_TEST( find_new( H, early, b )==1UL );
 
+  /* Beyond the urgent window, the best score has to wait for tx 1.
+     The remaining two tie.  The earlier one is now first in line. */
+  ulong const u = FD_EXEC_EARLY_URGENT;
+  for( ulong j=4UL; j<u; j++ ) fd_exec_early_publish( early, bank->idx, j, &g_txn[ 2 ], -1 );
+  fd_exec_early_publish( early, bank->idx, u,     &g_txn[ 1 ], 1 );
+  fd_exec_early_publish( early, bank->idx, u+1UL, &g_txn[ 2 ], 1 );
+  fd_exec_early_publish( early, bank->idx, u+2UL, &g_txn[ 3 ], 1 );
+  b->hint[ u     ].cu = 1400000U;
+  b->hint[ u+1UL ].cu = 1000U;
+  b->hint[ u+2UL ].cu = 1000U+(uint)PULL_PER_TURN;
+  ulong ahead = H->metrics.pull_ahead;
+  gw0 = H->metrics.gated_waits;
+  FD_TEST( find_new( H, early, b )==u+1UL );
+  FD_TEST( H->metrics.gated_waits==gw0+1UL && H->metrics.pull_ahead==ahead );
+
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -2036,20 +2162,47 @@ test_cross_block_guess( int mode ) {
   turn( T, parent, 0UL );
   T->quiet_until = H->quiet_until = 0L;
 
-  /* Arm cross-block guess for child slot 3 using parent's footer & poh */
+  /* Run parent tx 1 before installing a prediction.  Re-arm the same
+     child with a corrected time, reusing the same guess_state address. */
+  FD_TEST( poll( H ) );
+  fd_runtime_t * rt = g_mini->runtime;
+  early_guess_t const * g = &early->guess_state;
+  fd_sol_sysvar_clock_t clk;
   fd_block_footer_t footer;
   memset( &footer, 0, sizeof(footer) );
   footer.bank_hash                 = expected_bank_hash;
   footer.block_producer_time_nanos = (ulong)ref_clk.unix_timestamp * 1000000000UL;
-  fd_exec_early_guess_arm( early, g_mini->runtime->accdb, parent, predicted_child_idx, 3UL, &footer, &expected_poh );
+  footer.block_producer_time_nanos += 5000000000UL;
+  fd_exec_early_guess_arm( early, rt->accdb, parent, predicted_child_idx, 3UL, &footer, &expected_poh );
+  FD_TEST( early->guess );
+  H->guess_bank.bank_seq = GUESS_BANK_SEQ_BASE | g->guess_seq;
+  install_guess_sysvars( H, rt, &H->guess_bank, g );
+  FD_TEST( fd_sysvar_cache_clock_read( rt->sysvar_cache, &clk ) && clk.unix_timestamp==ref_clk.unix_timestamp+5L );
+  guess_close( early );
+  footer.block_producer_time_nanos -= 5000000000UL;
+  fd_exec_early_guess_arm( early, rt->accdb, parent, predicted_child_idx, 3UL, &footer, &expected_poh );
+  FD_TEST( early->guess && H->sysvar_guess_seq!=g->guess_seq );
 
+  ulong copies = H->metrics.cross_sysvar_copies;
+  ulong again  = H->metrics.payer_again;
   ulong cr0 = H->metrics.cross_runs;
   ulong ct0 = T->metrics.cross_taken;
   ulong mp0 = fd_exec_early_guess_mispredicts( early );
 
-  /* Drain remaining parent early run + run child guesses while parent is open */
+  /* The corrected cache must be visible on the first run.  A payer
+     retry and the next three transactions reuse that installation. */
+  g_retry_guess = 1;
+  FD_TEST( poll( H ) && !g_retry_guess && H->metrics.payer_again==again+1UL );
+  FD_TEST( fd_sysvar_cache_clock_read( rt->sysvar_cache, &clk ) && clk.unix_timestamp==ref_clk.unix_timestamp );
   while( poll( H ) ) {}
-  FD_TEST( H->metrics.cross_runs-cr0==4UL );
+  FD_TEST( H->metrics.cross_runs-cr0==4UL && H->metrics.cross_sysvar_copies==copies+1UL );
+
+  /* An intervening ordinary runtime refresh invalidates the cache. */
+  fd_runtime_sysvar_cache_refresh( rt, parent );
+  FD_TEST( fd_sysvar_cache_clock_read( rt->sysvar_cache, &clk ) && clk.slot==2UL );
+  install_guess_sysvars( H, rt, &H->guess_bank, g );
+  FD_TEST( H->metrics.cross_sysvar_copies==copies+2UL );
+  FD_TEST( fd_sysvar_cache_clock_read( rt->sysvar_cache, &clk ) && clk.slot==3UL );
 
   /* Finish parent tx 1 and close parent at BLOCK_END (guess stays armed!) */
   turn( T, parent, 1UL );
@@ -2183,6 +2336,7 @@ main( int     argc,
   test_wavestate_data_rooms( FD_EXEC_EARLY_ON     );
   test_wavestate_data_rooms( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_data_random( rng, mode );
+  test_sparse_runs();
   test_chunk_merge( FD_EXEC_EARLY_ON     );
   test_chunk_merge( FD_EXEC_EARLY_VERIFY );
   for( int mode=0; mode<3; mode++ ) test_chunk_random( rng, mode );
@@ -2203,6 +2357,7 @@ main( int     argc,
     test_book( rng, FD_EXEC_EARLY_VERIFY );
   } else FD_LOG_NOTICE(( "skip: programs that store to one account (no JIT library: EMBERDANCER_TRJITT_LIB)" ));
 
+  test_written_runs( rng );
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( g_mini );
   return 0;

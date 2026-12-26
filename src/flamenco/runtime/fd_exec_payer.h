@@ -58,12 +58,16 @@
 #define FD_EXEC_PAYER_VM_MAX    (16UL) /* programs that call each other */
 #define FD_EXEC_PAYER_EXTRA_MAX (7UL)  /* additional plain zero-data accounts watched per txn */
 #define FD_EXEC_PAYER_ROOM_MAX  (1UL + FD_EXEC_PAYER_EXTRA_MAX)
-#define FD_EXEC_PAYER_TRACK_MAX (MAX_TX_ACCOUNT_LOCKS)
+#define FD_EXEC_PAYER_TRACK_MAX     (MAX_TX_ACCOUNT_LOCKS)
+#define FD_EXEC_PAYER_TRACK_MAP_CNT (256UL)
+FD_STATIC_ASSERT( FD_EXEC_PAYER_TRACK_MAX < UCHAR_MAX, payer_track_idx );
+FD_STATIC_ASSERT( FD_EXEC_PAYER_TRACK_MAX*2UL <= FD_EXEC_PAYER_TRACK_MAP_CNT, payer_track_cap );
 
 /* Words of account data that are watched per transaction, and how long
    an account may be to have any: the rest of its data is kept with the
    result and compared at the turn. */
 #define FD_EXEC_PAYER_DATA_ROOM_MAX  (16UL)
+FD_STATIC_ASSERT( FD_EXEC_PAYER_DATA_ROOM_MAX <= 16UL, payer_room_bits );
 #define FD_EXEC_PAYER_DATA_ACCT_MAX  (4096UL)
 #define FD_EXEC_PAYER_LAZY_STEP_MAX  (8U)
 
@@ -142,6 +146,8 @@ struct fd_exec_payer {
      + Tier-3 64-bit read_chunks).  Indexed by txn account index. */
   ulong                 track_cnt;
   fd_exec_read_track_t  track[ FD_EXEC_PAYER_TRACK_MAX ];
+  uchar                 track_map[ FD_EXEC_PAYER_TRACK_MAP_CNT ]; /* first index + 1, zero if empty */
+  ushort                room_bits[ FD_EXEC_PAYER_TRACK_MAX ];    /* bit e names data_room[e] */
 
   ulong                     data_room_cnt;
   fd_exec_payer_data_room_t data_room[ FD_EXEC_PAYER_DATA_ROOM_MAX ];
@@ -292,13 +298,36 @@ fd_exec_payer_watch_extra( fd_acc_t const * acc,
 
 /* Per-account data read tracking helpers */
 
+/* First matching or empty slot.  There are no deletions and at most
+   half the slots are occupied. */
+static inline ulong
+fd_exec_payer_track_slot( fd_exec_payer_t const * p,
+                          fd_acc_t const *        acc ) {
+  ulong mask = FD_EXEC_PAYER_TRACK_MAP_CNT-1UL;
+  ulong slot = fd_ulong_hash( (ulong)acc>>3 ) & mask;
+  while( p->track_map[ slot ] && p->track[ p->track_map[ slot ]-1UL ].acc!=acc ) slot = ( slot+1UL ) & mask;
+  return slot;
+}
+
+/* track_map is initialized only for non-empty transactions. */
+static inline ulong
+fd_exec_payer_track_idx( fd_exec_payer_t const * p,
+                         fd_acc_t const *        acc ) {
+  if( FD_UNLIKELY( !p || !acc || !p->track_cnt ) ) return ULONG_MAX;
+  return (ulong)p->track_map[ fd_exec_payer_track_slot( p, acc ) ]-1UL;
+}
+
 static inline void
 fd_exec_payer_track_init( fd_exec_payer_t *  p,
                           ulong              cnt,
                           fd_acc_t * const * accs ) {
   if( FD_LIKELY( !p ) ) return;
   ulong n = cnt<FD_EXEC_PAYER_TRACK_MAX ? cnt : FD_EXEC_PAYER_TRACK_MAX;
-  p->track_cnt = n;
+  p->track_cnt     = n;
+  p->data_room_cnt = 0UL;
+  if( FD_UNLIKELY( !n ) ) return;
+  memset( p->track_map, 0, sizeof(p->track_map) );
+  memset( p->room_bits, 0, n*sizeof(ushort) );
   for( ulong i=0UL; i<n; i++ ) {
     fd_acc_t const * a    = accs[ i ];
     ulong            dlen = a ? a->prior_data_len : 0UL;
@@ -315,8 +344,11 @@ fd_exec_payer_track_init( fd_exec_payer_t *  p,
     p->track[ i ].lazy_open_len     = 0U;
     p->track[ i ].read_lo           = ULONG_MAX;
     p->track[ i ].read_hi           = 0UL;
+    if( FD_LIKELY( a ) ) {
+      ulong slot = fd_exec_payer_track_slot( p, a );
+      if( !p->track_map[ slot ] ) p->track_map[ slot ] = (uchar)( i+1UL );
+    }
   }
-  p->data_room_cnt = 0UL;
 }
 
 /* fd_exec_payer_track_saw is called when bytes [lo,hi) of account ti
@@ -331,9 +363,10 @@ fd_exec_payer_track_saw( fd_exec_payer_t * p,
   fd_exec_read_track_t * t = &p->track[ ti ];
   t->read_lo = fd_ulong_min( t->read_lo, lo );
   t->read_hi = fd_ulong_max( t->read_hi, hi );
-  for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+  for( uint bits=p->room_bits[ ti ]; bits; bits &= bits-1U ) {
+    uint e = (uint)fd_uint_find_lsb( bits );
     fd_exec_payer_data_room_t * r = &p->data_room[ e ];
-    if( FD_LIKELY( (ulong)r->track!=ti || hi<=(ulong)r->off || (ulong)r->off+8UL<=lo ) ) continue;
+    if( FD_LIKELY( hi<=(ulong)r->off || (ulong)r->off+8UL<=lo ) ) continue;
     r->least = r->most = r->start;
     r->seen  = 1U;
   }
@@ -368,11 +401,8 @@ fd_exec_payer_track_range( fd_exec_payer_t * p,
 static inline fd_exec_read_track_t *
 fd_exec_payer_track_find( fd_exec_payer_t * p,
                           fd_acc_t const *  acc ) {
-  if( FD_LIKELY( !p || !acc ) ) return NULL;
-  for( ulong i=0UL; i<p->track_cnt; i++ ) {
-    if( p->track[ i ].acc==acc ) return &p->track[ i ];
-  }
-  return NULL;
+  ulong ti = fd_exec_payer_track_idx( p, acc );
+  return ti==ULONG_MAX ? NULL : &p->track[ ti ];
 }
 
 static inline void
@@ -417,18 +447,15 @@ static inline uint
 fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
                              fd_acc_t const *        acc,
                              uint                    full_len ) {
-  if( FD_LIKELY( !p || !acc ) ) return full_len;
-  for( ulong i=0UL; i<p->track_cnt; i++ ) {
-    if( p->track[ i ].acc==acc ) {
-      if( fd_exec_payer_data_chunked( &p->track[ i ] ) ) {
-        uint  shift = (uint)p->track[ i ].chunk_shift;
-        ulong shut  = fd_wavestate_chunk_range_mask( 0UL, (ulong)full_len, shift ) & ~p->track[ i ].open_chunks;
-        return shut ? (uint)fd_ulong_min( (ulong)fd_ulong_find_lsb( shut )<<shift, (ulong)full_len ) : full_len;
-      }
-      return p->track[ i ].lazy_opened ? full_len : fd_uint_min( (uint)p->track[ i ].lazy_open_len, full_len );
-    }
+  ulong ti = fd_exec_payer_track_idx( p, acc );
+  if( FD_UNLIKELY( ti==ULONG_MAX ) ) return full_len;
+  fd_exec_read_track_t const * t = &p->track[ ti ];
+  if( fd_exec_payer_data_chunked( t ) ) {
+    uint  shift = (uint)t->chunk_shift;
+    ulong shut  = fd_wavestate_chunk_range_mask( 0UL, (ulong)full_len, shift ) & ~t->open_chunks;
+    return shut ? (uint)fd_ulong_min( (ulong)fd_ulong_find_lsb( shut )<<shift, (ulong)full_len ) : full_len;
   }
-  return full_len;
+  return t->lazy_opened ? full_len : fd_uint_min( (uint)t->lazy_open_len, full_len );
 }
 
 /* fd_exec_payer_data_lazy_step advances the progressive LAZY_READ prefix
@@ -441,13 +468,11 @@ fd_exec_payer_data_lazy_len( fd_exec_payer_t const * p,
    promotes to opaque full-region open. */
 
 static inline void
-fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
-                              fd_acc_t const *  acc,
-                              ulong             end_off ) {
-  if( FD_LIKELY( !p || !acc ) ) return;
-  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
-  if( FD_UNLIKELY( !t || t->lazy_opened ) ) return;
-  ulong ti = (ulong)( t-p->track );
+fd_exec_payer_data_lazy_step_idx( fd_exec_payer_t * p,
+                                  ulong             ti,
+                                  ulong             end_off ) {
+  fd_exec_read_track_t * t = &p->track[ ti ];
+  if( FD_UNLIKELY( t->lazy_opened ) ) return;
   if( FD_LIKELY( t->data_len<=FD_EXEC_PAYER_DATA_ACCT_MAX && end_off<t->data_len ) ) {
     ulong hi = fd_ulong_min( t->data_len, fd_ulong_align_up( end_off, 4UL ) );
     if( FD_LIKELY( hi<t->data_len ) ) {
@@ -463,6 +488,14 @@ fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
   fd_exec_payer_track_opaque( p, ti );
 }
 
+static inline void
+fd_exec_payer_data_lazy_step( fd_exec_payer_t * p,
+                              fd_acc_t const *  acc,
+                              ulong             end_off ) {
+  ulong ti = fd_exec_payer_track_idx( p, acc );
+  if( FD_LIKELY( ti!=ULONG_MAX ) ) fd_exec_payer_data_lazy_step_idx( p, ti, end_off );
+}
+
 /* fd_exec_payer_data_lazy_load opens at least the sz bytes at off of
    acc's data for loads, sz>0: the chunks they are in and no others, or
    what fd_exec_payer_data_lazy_step does if chunks are too small. */
@@ -472,11 +505,11 @@ fd_exec_payer_data_lazy_load( fd_exec_payer_t * p,
                               fd_acc_t const *  acc,
                               ulong             off,
                               ulong             sz ) {
-  if( FD_LIKELY( !p || !acc ) ) return;
-  fd_exec_read_track_t * t = fd_exec_payer_track_find( p, acc );
-  if( FD_UNLIKELY( !t || t->lazy_opened ) ) return;
-  if( !fd_exec_payer_data_chunked( t ) ) { fd_exec_payer_data_lazy_step( p, acc, off+sz ); return; }
-  ulong ti    = (ulong)( t-p->track );
+  ulong ti = fd_exec_payer_track_idx( p, acc );
+  if( FD_UNLIKELY( ti==ULONG_MAX ) ) return;
+  fd_exec_read_track_t * t = &p->track[ ti ];
+  if( FD_UNLIKELY( t->lazy_opened ) ) return;
+  if( !fd_exec_payer_data_chunked( t ) ) { fd_exec_payer_data_lazy_step_idx( p, ti, off+sz ); return; }
   uint  shift = (uint)t->chunk_shift;
   ulong mask  = fd_wavestate_chunk_range_mask( off, sz, shift );
   if( FD_UNLIKELY( !( mask & ~t->open_chunks ) ) ) return;
@@ -503,9 +536,9 @@ fd_exec_payer_data_room( fd_acc_t const * acc,
   if( FD_UNLIKELY( !t ) ) return NULL;
   ulong ti   = (ulong)( t-p->track );
   int   over = 0;
-  for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+  for( uint bits=p->room_bits[ ti ]; bits; bits &= bits-1U ) {
+    uint e = (uint)fd_uint_find_lsb( bits );
     fd_exec_payer_data_room_t * r = &p->data_room[ e ];
-    if( (ulong)r->track!=ti ) continue;
     if( (ulong)r->off==off ) return r;
     over |= ( off<(ulong)r->off+8UL ) & ( (ulong)r->off<off+8UL );
   }
@@ -517,7 +550,9 @@ fd_exec_payer_data_room( fd_acc_t const * acc,
                    ( t->read_chunks & fd_wavestate_chunk_range_mask( off, 8UL, (uint)t->chunk_shift ) ) ) ) return NULL;
   ulong start = FD_LOAD( ulong, (uchar const *)acc->prior_data+off );
   if( FD_UNLIKELY( FD_LOAD( ulong, acc->data+off )!=start ) ) return NULL;
-  fd_exec_payer_data_room_t * r = &p->data_room[ p->data_room_cnt++ ];
+  ulong e = p->data_room_cnt++;
+  p->room_bits[ ti ] |= (ushort)( 1U<<e );
+  fd_exec_payer_data_room_t * r = &p->data_room[ e ];
   r->track = (uchar)ti;
   r->seen  = 0U;
   r->off   = (uint)off;
@@ -605,9 +640,9 @@ fd_exec_payer_data_read_except( fd_acc_t const * acc,
     t->read_except       = 1U;
     t->read_chunks      |= ( all_chunks & ~skip_chunks );
     ulong ti = (ulong)( t-p->track );
-    for( ulong e=0UL; e<p->data_room_cnt; e++ ) {
+    for( uint bits=p->room_bits[ ti ]; bits; bits &= bits-1U ) {
+      uint e = (uint)fd_uint_find_lsb( bits );
       fd_exec_payer_data_room_t * r = &p->data_room[ e ];
-      if( FD_LIKELY( (ulong)r->track!=ti ) ) continue;
       if( (ulong)r->off<skip_off || (ulong)r->off+8UL>skip_off+skip_sz ) {
         r->least = r->most = r->start;
         r->seen  = 1U;
@@ -626,11 +661,8 @@ fd_exec_payer_data_read_except( fd_acc_t const * acc,
 static inline int
 fd_exec_payer_data_is_lazy( fd_exec_payer_t const * p,
                             fd_acc_t const *        acc ) {
-  if( FD_LIKELY( !p || !acc ) ) return 0;
-  for( ulong i=0UL; i<p->track_cnt; i++ ) {
-    if( p->track[ i ].acc==acc ) return !p->track[ i ].lazy_opened;
-  }
-  return 0;
+  ulong ti = fd_exec_payer_track_idx( p, acc );
+  return ti!=ULONG_MAX && !p->track[ ti ].lazy_opened;
 }
 
 /* fd_exec_payer_vm_enter and _leave enclose the execution of a program
