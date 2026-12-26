@@ -119,6 +119,8 @@ $(call make-unit-test,test_exec_call,test_exec_call,fd_flamenco_test fd_flamenco
 $(call run-unit-test,test_exec_call)
 $(call make-unit-test,test_exec_early,test_exec_early,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_exec_early)
+$(call make-unit-test,test_token_direct,test_token_direct,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)
+$(call run-unit-test,test_token_direct)
 $(call make-unit-test,test_txn_memo,test_txn_memo,fd_flamenco fd_tango fd_ballet fd_util fd_disco)
 $(call run-unit-test,test_txn_memo)
 $(call make-unit-test,test_opt_vault,test_opt_vault,fd_flamenco_test fd_flamenco fd_tango fd_ballet fd_util fd_disco)

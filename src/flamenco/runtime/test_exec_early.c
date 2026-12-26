@@ -18,6 +18,7 @@ exec_txn( fd_runtime_t *      runtime,
 #include "fd_exec_conveyor.h"
 #include "../vm/fd_vm_trjitt.h"
 #include "test_exec_spec_util.h"
+#include "test_token_txns.h"
 #include "tests/fd_svm_mini.h"
 #include "../../ballet/txn/fd_txn_build.h"
 #include "program/fd_system_program.h"
@@ -2575,6 +2576,178 @@ test_spl_burn_owner( char const * path ) {
   FD_TEST( direct[ 0 ]==8UL && !wrong );
 }
 
+/* Blocks of random token transactions over a few accounts (see
+   test_token_txns.h), each run early while the ones before it are not
+   committed yet, or only some of them.  What a transaction then reads
+   has changed by its turn more often than not: amounts, supplies, fees
+   withheld, balances, accounts opened and closed.  Each direct
+   instruction has to have said all it looked at, or a result is taken
+   that is not what the turn gives.  With direct off the program runs in
+   the VM, which says it for itself. */
+static void
+test_token_blocks( int          mode,
+                   char const * path,
+                   int          t22,
+                   int          direct,
+                   ulong        block_cnt ) {
+  FILE * f = fopen( path, "rb" );
+  if( FD_UNLIKELY( !f ) ) FD_LOG_ERR(( "cannot read %s", path ));
+  static uchar elf[ 4UL<<20 ];
+  ulong elf_sz = fread( elf, 1UL, sizeof(elf), f );
+  FD_TEST( elf_sz && elf_sz<sizeof(elf) && !fclose( f ) );
+
+  fd_accdb_t *           accdb = g_mini->runtime->accdb;
+  ulong                  ws_sz = fd_wavestate_footprint( 4096UL, 256UL, 8UL );
+  void *                 ws_m  = aligned_alloc( fd_wavestate_align(), ws_sz );
+  FD_TEST( ws_m );
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 77U+(uint)( 4*mode+2*t22+direct ), 0UL ) );
+  tt_keys( t22 );
+  fd_exec_conveyor_set_token_fastpath( direct ? FD_EXEC_TOKEN_FASTPATH_ALL : FD_EXEC_TOKEN_FASTPATH_OFF );
+  fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
+  fd_exec_conveyor_get_stats( st0 );
+
+  ulong wrong = 0UL, txns = 0UL, ok = 0UL;
+  ulong turn0[ FD_EXEC_EARLY_TURN_CNT ];
+  memcpy( turn0, T->metrics.turn, sizeof(turn0) );
+  for( ulong blk=0UL; blk<block_cnt; blk++ ) {
+    /* The direct instructions that ask about rent are for a threshold of 1 */
+    fd_rent_t const rent = { .lamports_per_uint8_year=6960UL, .exemption_threshold=1.0, .burn_percent=50 };
+    fd_svm_mini_params_t params[ 1 ];
+    fd_svm_mini_params_default( params );
+    params->rent = &rent;
+    ulong              root      = fd_svm_mini_reset( g_mini, params );
+    g_mini->runtime->status_cache = NULL;
+    fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( g_mini, root );
+    tt_setup( accdb, fd_svm_mini_bank( g_mini, root ), root_fk, elf, elf_sz, 0 );
+
+    fd_hash_t   bh;
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    int with_ws = !!fd_rng_uint_roll( rng, 4U );
+    if( with_ws ) {
+      fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_m, 4096UL, 256UL, 8UL, 54321UL+blk ) );
+      FD_TEST( ws );
+      fd_wavestate_attach( accdb, ws );
+      fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+      for( ulong k=0UL; k<K_PROG; k++ ) {
+        if( k!=K_EMPTY ) fd_wavestate_fill( accdb, fd_wavestate_make( ws, tt_key[ k ].uc, fd_wavestate_metrics( accdb ) ) );
+      }
+    }
+
+    ulong n = 4UL+fd_rng_ulong_roll( rng, 21UL );
+    memset( early->wprob, 0, sizeof(early->wprob) );
+    if( blk ) {
+      for( ulong i=0UL; i<n; i++ ) {
+        uchar payer = fd_rng_uint_roll( rng, 4U ) ? K_PAYER : K_B;
+        tt_mild = !!fd_rng_uint_roll( rng, 4U );
+        do tt_seed = fd_rng_ulong( rng ); while( !tt_build_random( &g_txn[ i ], &bh, payer ) );
+        fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], fd_rng_uint_roll( rng, 8U ) ? 1 : -1 );
+      }
+    } else {
+      /* The first block is not random.  Its first transaction burns all
+         but 50 of an account, paid for by somebody else than the owner,
+         whose balance the others would otherwise find changed.  The
+         others take 100 out of it and put 60 back, which the 1000 that
+         their early runs find allow, and the 50 at their turn do not,
+         although 40 less than 50 could be stored: an instruction asks for
+         more than the transaction takes in the end. */
+      n = 3UL;
+      for( ulong i=0UL; i<n; i++ ) {
+        static fd_txn_builder_t b[ 1 ];
+        FD_TEST( fd_txn_builder_new( b, 7UL ) && fd_txn_builder_fee_payer_set( b, &tt_key[ K_B ] ) );
+        fd_txn_builder_blockhash_set( b, &bh );
+        if( i==0UL ) tt_burn( b, K_TA, K_MINT, K_PAYER, 950UL, -1 );
+        if( i==1UL ) { tt_transfer( b, K_TA, K_MINT, K_TC, K_PAYER, 100UL, 6, TT_SG ); tt_transfer( b, K_TC, K_MINT, K_TA, K_PAYER, 60UL, 6, TT_SG ); }
+        if( i==2UL ) { tt_burn( b, K_TA, K_MINT, K_PAYER, 100UL, -1 ); tt_mint_to( b, K_MINT, K_TA, K_PAYER, 60UL, -1 ); }
+        memset( &g_txn[ i ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( b, &g_txn[ i ] ) );
+        fd_txn_builder_delete( b );
+        fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+      }
+    }
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+
+    /* Either all of them run early before the first turn, or the early
+       runs go on between the turns */
+    struct { int txn_err; int exec_err; ulong left; } res[ TXNS ];
+    int   all_first = !blk || !fd_rng_uint_roll( rng, 3U );
+    if( all_first ) while( poll( H ) ) {}
+    for( ulong i=0UL; i<n; i++ ) {
+      if( !all_first ) for( ulong k=fd_rng_ulong_roll( rng, 4UL ); k; k-- ) poll( H );
+      turn( T, bank, i );
+      res[ i ].txn_err  = g_out.err.txn_err;
+      res[ i ].exec_err = g_out.err.txn_err ? g_out.err.exec_err : 0;
+      res[ i ].left     = g_out.details.compute_budget.compute_meter;
+    }
+    while( poll( H ) ) {}
+    if( with_ws ) {
+      fd_wavestate_settle( accdb, bank->accdb_fork_id );
+      fd_wavestate_attach( accdb, NULL );
+    }
+    for( ulong i=0UL; i<n; i++ ) {
+      turn( NULL, ref, i );
+      int exec_err = g_out.err.txn_err ? g_out.err.exec_err : 0;
+      if( FD_UNLIKELY( res[ i ].txn_err!=g_out.err.txn_err || res[ i ].exec_err!=exec_err || res[ i ].left!=g_out.details.compute_budget.compute_meter ) ) {
+        wrong++;
+        FD_LOG_WARNING(( "block %lu transaction %lu of %lu: err %d/%d, %lu units left; expected %d/%d, %lu", blk, i, n,
+                         res[ i ].txn_err, res[ i ].exec_err, res[ i ].left, g_out.err.txn_err, exec_err, g_out.details.compute_budget.compute_meter ));
+      }
+      ok += (ulong)!g_out.err.txn_err;
+      if( !blk ) FD_TEST( !g_out.err.txn_err==!i ); /* the two that go there and back fail */
+    }
+    txns += n;
+
+    for( ulong k=0UL; k<K_PROG; k++ ) {
+      struct { ulong lamports; ulong data_len; uchar owner[ 32 ]; uchar data[ 384 ]; } x[ 2 ];
+      memset( x, 0, sizeof(x) );
+      for( ulong j=0UL; j<2UL; j++ ) {
+        fd_acc_t acc = fd_accdb_read_one( accdb, ( j ? ref : bank )->accdb_fork_id, tt_key[ k ].uc );
+        if( acc.lamports ) {
+          FD_TEST( acc.data_len<=sizeof(x[ j ].data) );
+          x[ j ].lamports = acc.lamports;
+          x[ j ].data_len = acc.data_len;
+          memcpy( x[ j ].owner, acc.owner, 32UL );
+          if( acc.data_len ) memcpy( x[ j ].data, acc.data, acc.data_len );
+        }
+        fd_accdb_unread_one( accdb, &acc );
+      }
+      if( FD_UNLIKELY( memcmp( &x[ 0 ], &x[ 1 ], sizeof(x[ 0 ]) ) ) ) {
+        wrong++;
+        ulong at = 0UL; while( at<sizeof(x[ 0 ].data) && x[ 0 ].data[ at ]==x[ 1 ].data[ at ] ) at++;
+        FD_LOG_WARNING(( "block %lu of %lu transactions%s, account %lu: %lu lamports, %lu bytes; expected %lu, %lu; first other byte %lu", blk, n,
+                         with_ws ? ", WaveState" : "", k, x[ 0 ].lamports, x[ 0 ].data_len, x[ 1 ].lamports, x[ 1 ].data_len, at ));
+      }
+    }
+    FD_TEST( bank->f.txn_count==ref->f.txn_count && bank->f.failed_txn_count==ref->f.failed_txn_count );
+    FD_TEST( bank->f.execution_fees==ref->f.execution_fees && bank->f.total_compute_units_used==ref->f.total_compute_units_used );
+    fd_exec_early_close( early, bank->idx );
+    if( FD_UNLIKELY( wrong>=8UL ) ) break;
+  }
+  fd_exec_conveyor_get_stats( st1 );
+  ulong const * t1 = T->metrics.turn;
+  FD_LOG_NOTICE(( "mode %d: %s%s, %lu blocks of %lu random token transactions, %lu succeed, %lu instructions direct: "
+                  "%lu early results taken, %lu with another balance, %lu stale, %lu stale by the payer, %lu refused, %lu not run early; %lu differ",
+                  mode, t22 ? "Token-2022" : "SPL Token", direct ? "" : " in the VM", block_cnt, txns, ok,
+                  ( st1->token_fastpath_spl_hits-st0->token_fastpath_spl_hits )+( st1->token_fastpath_t22_hits-st0->token_fastpath_t22_hits )+
+                  ( st1->token_fastpath_lifecycle_hits-st0->token_fastpath_lifecycle_hits ),
+                  t1[ FD_EXEC_EARLY_TURN_TAKEN ]-turn0[ FD_EXEC_EARLY_TURN_TAKEN ], t1[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-turn0[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
+                  t1[ FD_EXEC_EARLY_TURN_STALE ]-turn0[ FD_EXEC_EARLY_TURN_STALE ], t1[ FD_EXEC_EARLY_TURN_STALE_PAYER ]-turn0[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
+                  t1[ FD_EXEC_EARLY_TURN_REFUSED ]-turn0[ FD_EXEC_EARLY_TURN_REFUSED ],
+                  ( t1[ FD_EXEC_EARLY_TURN_NONE ]-turn0[ FD_EXEC_EARLY_TURN_NONE ] )+( t1[ FD_EXEC_EARLY_TURN_RUNNING ]-turn0[ FD_EXEC_EARLY_TURN_RUNNING ] ), wrong ));
+  tt_mild = 0;
+  fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_OFF );
+  free( ws_m );
+  FD_TEST( !wrong );
+  /* Worth nothing unless results are taken, and some of them after what they read had moved */
+  if( block_cnt>=100UL ) {
+    FD_TEST( t1[ FD_EXEC_EARLY_TURN_TAKEN ]-turn0[ FD_EXEC_EARLY_TURN_TAKEN ]>=block_cnt );
+    FD_TEST( t1[ FD_EXEC_EARLY_TURN_STALE ]-turn0[ FD_EXEC_EARLY_TURN_STALE ]>=block_cnt/4UL );
+  }
+}
+
 /* A result that is not what the turn gives stops verify mode */
 static void
 test_differs( void ) {
@@ -3004,6 +3177,7 @@ main( int     argc,
   limits->max_txn_per_slot = 2UL*TXNS;
   char const * token22 = fd_env_strip_cmdline_cstr( &argc, &argv, "--token22", NULL, NULL );
   char const * spl_elf = fd_env_strip_cmdline_cstr( &argc, &argv, "--spl",     NULL, NULL );
+  ulong token_blocks   = fd_env_strip_cmdline_ulong( &argc, &argv, "--token-blocks", NULL, 300UL );
   g_mini = fd_svm_test_boot( &argc, &argv, limits );
   fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1U, 0UL ) );
 
@@ -3073,6 +3247,10 @@ main( int     argc,
   if( token22 ) {
     test_token22( FD_EXEC_EARLY_ON,     token22 );
     test_token22( FD_EXEC_EARLY_VERIFY, token22 );
+    for( int direct=0; direct<2; direct++ ) {
+      test_token_blocks( FD_EXEC_EARLY_ON,     token22, 1, direct, token_blocks );
+      test_token_blocks( FD_EXEC_EARLY_VERIFY, token22, 1, direct, token_blocks );
+    }
   } else FD_LOG_NOTICE(( "skip: Token-2022 (--token22 ELF)" ));
   if( spl_elf ) {
     test_spl_token( FD_EXEC_EARLY_ON,     spl_elf );
@@ -3080,6 +3258,10 @@ main( int     argc,
     test_spl_lifecycle( FD_EXEC_EARLY_ON,     spl_elf );
     test_spl_lifecycle( FD_EXEC_EARLY_VERIFY, spl_elf );
     test_spl_burn_owner( spl_elf );
+    for( int direct=0; direct<2; direct++ ) {
+      test_token_blocks( FD_EXEC_EARLY_ON,     spl_elf, 0, direct, token_blocks );
+      test_token_blocks( FD_EXEC_EARLY_VERIFY, spl_elf, 0, direct, token_blocks );
+    }
   } else FD_LOG_NOTICE(( "skip: SPL Token (--spl ELF)" ));
 
   /* Last, as from here on programs run in native code */
