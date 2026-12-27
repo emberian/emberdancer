@@ -1094,13 +1094,17 @@ topo_pick_bg_cpu( topo_core_t const * cores,
       if( !used[ c ][ t ] ) { used[ c ][ t ]++; return cores[ c ].threads[ t ]; }
     }
   }
-  /* 4. Least-loaded thread on a non-protected core (or any core). */
-  ulong lo_c = core_cnt>protect_cores ? protect_cores : 0UL;
+  /* 4. The background tiles share a thread, the least loaded one, and
+     take that of another tile only if there is no thread without. */
   ulong best_c = core_cnt-1UL, best_t = cores[ best_c ].thread_cnt-1UL;
   uchar best_u = 255U;
-  for( ulong c=core_cnt; c-->lo_c; ) {
-    for( ulong t=cores[ c ].thread_cnt; t-->0UL; ) {
-      if( used[ c ][ t ]<best_u ) { best_u = used[ c ][ t ]; best_c = c; best_t = t; }
+  for( int any=0; any<2 && best_u==255U; any++ ) {
+    for( ulong c=core_cnt; c-->0UL; ) {
+      for( ulong t=cores[ c ].thread_cnt; t-->0UL; ) {
+        int taken = cores[ c ].threads[ t ]==topo_plan.replay_cpu;
+        for( ulong e=0UL; e<CHILD_MAX; e++ ) taken |= cores[ c ].threads[ t ]==topo_plan.execrp_cpu[ e ];
+        if( ( any || !taken ) && used[ c ][ t ]<best_u ) { best_u = used[ c ][ t ]; best_c = c; best_t = t; }
+      }
     }
   }
   used[ best_c ][ best_t ]++;
