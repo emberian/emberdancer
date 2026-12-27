@@ -2687,6 +2687,20 @@ trjitt_region_read_all( fd_vm_t const * v,
   if( FD_LIKELY( ti!=ULONG_MAX ) ) fd_exec_payer_track_opaque( fd_exec_payer_tls, ti );
 }
 
+/* What native code may do itself in input region r, with all of it open */
+static inline uint
+trjitt_region_flags( fd_vm_t const *              v,
+                     fd_vm_input_region_t const * r,
+                     uint *                       inout_cow_cnt ) {
+  if( !r->is_writable ) return 0U;
+  if( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX &&
+      fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
+    (*inout_cow_cnt)++;
+    return TRJITT_EXT_REGION_COW;
+  }
+  return TRJITT_EXT_REGION_WRITABLE | ( r->address_space_reserved > (ulong)r->region_sz ? TRJITT_EXT_REGION_GROWABLE : 0U );
+}
+
 static inline TrjittExtRegion
 trjitt_make_ext_region( fd_vm_t const *              v,
                         fd_vm_input_region_t const * r,
@@ -2694,16 +2708,7 @@ trjitt_make_ext_region( fd_vm_t const *              v,
                         uint                         lazy_read,
                         uint *                       inout_cow_cnt,
                         uint *                       inout_la48_ok ) {
-  uint flags = r->is_writable ? TRJITT_EXT_REGION_WRITABLE : 0U;
-  if( flags && r->address_space_reserved > (ulong)r->region_sz ) {
-    flags |= TRJITT_EXT_REGION_GROWABLE;
-  }
-  if( flags && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-    if( fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
-      flags = TRJITT_EXT_REGION_COW;
-      (*inout_cow_cnt)++;
-    }
-  }
+  uint flags = trjitt_region_flags( v, r, inout_cow_cnt );
   /* Arm TRJITT_EXT_REGION_LAZY_READ exclusively on region[1]
      (account.data, acc_region_meta_idx != ULONG_MAX), never on
      region[0] header, so entrypoint::deserialize pays 0 traps.
@@ -3128,6 +3133,66 @@ trjitt_publish_regions( fd_vm_trjitt_inv_t * inv ) {
   if( FD_UNLIKELY( g_trjitt.scratch_check ) ) trjitt_check_table( inv );
 }
 
+/* trjitt_refresh_all_regions for a table with an entry for each input
+   region, as nearly all are: writes the entries, and notes in the same
+   pass which of them come first in each 8 KiB (trjitt_guess_regions).
+   Returns 0 if a region needs more than one entry or the notes have to
+   be made the other way.  The entries are right in any case. */
+static inline int
+trjitt_refresh_plain( fd_vm_trjitt_inv_t * inv ) {
+  TrjittNativeCtx *            c     = &inv->ctx;
+  fd_vm_t const *              v     = inv->vm;
+  fd_vm_input_region_t const * in    = v->input_mem_regions;
+  TrjittExtRegion *            out   = inv->regions;
+  uint                         n     = v->input_mem_regions_cnt;
+  uint                         cow   = 0U;
+  uint                         split = 0U;
+  ulong                        high  = 0UL;       /* has bit 47 or a higher one if a region is not below 2^47 */
+  int                          plain = 1;
+  ulong                        first = ULONG_MAX; /* 8 KiB page of the first region that is not empty */
+  ulong                        page  = ULONG_MAX; /* the one that guess is for */
+  uint                         guess = 0U;
+
+  for( uint j = 0U; j < n; j++ ) {
+    ulong haddr = in[ j ].haddr;
+    ulong sz    = (ulong)in[ j ].region_sz;
+    ulong va    = FD_VM_MEM_MAP_INPUT_REGION_START + in[ j ].vaddr_offset;
+    uint  flags = trjitt_region_flags( v, &in[ j ], &cow );
+    out[ j ].vm_addr      = va;
+    out[ j ].len          = sz;
+    out[ j ].host_ptr     = (uint8_t *)haddr;
+    out[ j ].flags        = flags;
+    out[ j ].region_index = j;
+    if( flags & TRJITT_EXT_REGION_COW ) split |= (uint)trjitt_in_pieces( inv, j );
+    if( FD_UNLIKELY( !sz ) ) continue;
+    high |= ( haddr - 1UL ) | ( haddr + sz - 1UL );
+
+    uint  i   = j + FD_TRJITT_REGION_LEAD;
+    ulong at  = va >> 13;
+    ulong end = fd_ulong_min( ( va + sz - 1UL ) >> 13, at + 1UL );
+    if( at != page ) {
+      if( page != ULONG_MAX ) c->region_guess[ page & 511UL ] = guess;
+      else                    first = at;
+      plain &= page == ULONG_MAX || at > page;
+      page   = at;
+      guess  = ( 0xFFFFU << 16 ) | i;
+    } else if( ( guess >> 16 ) == 0xFFFFU ) {
+      guess  = ( i << 16 ) | ( guess & 0xFFFFU );
+    }
+    if( end != at ) {
+      c->region_guess[ page & 511UL ] = guess;
+      page  = end;
+      guess = ( 0xFFFFU << 16 ) | i;
+    }
+  }
+  if( FD_LIKELY( page != ULONG_MAX ) ) c->region_guess[ page & 511UL ] = guess;
+
+  inv->cow_cnt   = cow;
+  inv->has_split = split;
+  if( FD_UNLIKELY( high >> 47 ) ) inv->la48_ok = 0U;
+  return plain && !split && ( page == ULONG_MAX || page - first < 512UL );
+}
+
 static void
 trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   TrjittNativeCtx * c = &inv->ctx;
@@ -3137,7 +3202,10 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
   inv->region0_in_ext = 0U;
   inv->has_split      = 0U;
 
-  for( uint j = 0U; j < n; j++ ) {
+  int plain = 0;
+  if( FD_LIKELY( inv->bounded && !inv->lazy_read && !inv->hole_cnt && n < 65536U - FD_TRJITT_REGION_LEAD ) ) {
+    plain = trjitt_refresh_plain( inv );
+  } else for( uint j = 0U; j < n; j++ ) {
     inv->regions[ j ] = trjitt_make_ext_region(
         v, &v->input_mem_regions[ j ], j, inv->lazy_read, &inv->cow_cnt, &inv->la48_ok );
     if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
@@ -3173,6 +3241,12 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
     TrjittExtRegion * lead = inv->regions - FD_TRJITT_REGION_LEAD;
     lead[ 0 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_STACK_REGION_START, .len = c->stack_len, .host_ptr = c->stack_ptr, .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
     lead[ 1 ] = (TrjittExtRegion){ .vm_addr = FD_VM_MEM_MAP_HEAP_REGION_START,  .len = c->heap_len,  .host_ptr = c->heap_ptr,  .flags = TRJITT_EXT_REGION_COW, .region_index = UINT_MAX };
+    if( FD_LIKELY( plain ) ) {
+      c->ext_regions_count = (uint64_t)n + FD_TRJITT_REGION_LEAD;
+      c->ext_regions_ptr   = lead;
+      if( FD_UNLIKELY( g_trjitt.scratch_check ) ) trjitt_check_table( inv );
+      return;
+    }
   }
   trjitt_publish_regions( inv );
 }
