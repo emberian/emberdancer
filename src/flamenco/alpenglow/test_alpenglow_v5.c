@@ -258,7 +258,7 @@ modify_vote_account( fd_bank_t *           bank,
                      fd_vote_queue_t *     q ) {
   vote_state_t vs[1];
   fd_acc_t acc;
-  if( !vote_account_open( bank, accdb, pk, upd->current_epoch, upd->migration_epoch, vs, &acc ) ) return;
+  if( !vote_account_open( bank, accdb, pk, upd->current_epoch, upd->migration_epoch, NULL, NULL, vs, &acc ) ) return;
   vote_update_apply( vs, &acc, upd );
   vote_account_store( bank, accdb, NULL, &acc, vs, NULL, q );
 }
@@ -323,6 +323,78 @@ test_v5_in_place( fd_svm_mini_t * mini,
   acc = fd_accdb_read_one( accdb, bank->accdb_fork_id, keybad.uc );
   FD_TEST( acc.data_len==FD_VOTE_STATE_V5_SZ && fd_memeq( acc.data, bad5, sizeof(bad5) ) );
   fd_accdb_unread_one( accdb, &acc );
+}
+
+/* Exercise the same V4 and V5 accounts repeatedly.  On a memo hit
+   the immutable prior image supplies both the old hash and chunk diff.
+   A second update before the batch closes must respect queued data. */
+
+static void
+test_vote_memo_write( fd_svm_mini_t * mini ) {
+  fd_svm_mini_params_t params[1];
+  fd_svm_mini_params_default( params );
+  ulong root_idx = fd_svm_mini_reset( mini, params );
+  static fd_vote_state_versioned_t v4[1], v5[1];
+  FD_TEST( fd_vote_state_versioned_new( v4, fd_vote_state_versioned_enum_v4 ) );
+  v4->v4.has_bls_pubkey_compressed = 1;
+  v4->v4.has_root_slot = 1;
+  deq_fd_landed_vote_t_push_tail( v4->v4.votes, (fd_landed_vote_t){ .lockout={ .slot=1UL, .confirmation_count=1U } } );
+  deq_fd_vote_epoch_credits_t_push_tail( v4->v4.epoch_credits, (fd_vote_epoch_credits_t){ .epoch=90UL, .credits=1UL } );
+  uchar tmp[ FD_VOTE_STATE_V4_SZ ] = {0};
+  fd_pubkey_t key[ 2 ] = { { .ul={ 44UL } }, { .ul={ 55UL } } };
+  convert_copy( v4, v5, tmp );
+  put_vote_account( mini, key, tmp, FD_VOTE_STATE_V4_SZ );
+  FD_TEST( !fd_vote_state_versioned_serialize( v5, tmp, FD_VOTE_STATE_V5_SZ ) );
+  put_vote_account( mini, key+1, tmp, FD_VOTE_STATE_V5_SZ );
+  fd_bank_t * root = fd_svm_mini_bank( mini, root_idx );
+  fd_bank_t * bank = fd_svm_mini_bank( mini, fd_svm_mini_attach_child( mini, root_idx, params->root_slot+1UL ) );
+  fd_accdb_t * db = mini->runtime->accdb;
+  ulong sz = fd_wavestate_footprint( 256UL, 256UL, 8UL );
+  void * mem = aligned_alloc( FD_WAVESTATE_ALIGN, sz );
+  FD_TEST( mem && !fd_wavestate_attached( db ) );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 256UL, 256UL, 8UL, 77UL ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( db, ws );
+  uchar stage[ FD_VOTE_STATE_V4_SZ ];
+  fd_wavestate_set_stage( db, stage, 0 );
+  fd_wavestate_follow( db, bank->accdb_fork_id, root->accdb_fork_id );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_footer_cache_memo_t memo[1] = {0};
+    uchar q_mem[ FD_VOTE_QUEUE_FOOTPRINT ] __attribute__((aligned(FD_VOTE_QUEUE_ALIGN)));
+    fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
+    fd_lthash_value_t delta[1], h[1];
+    fd_lthash_zero( delta );
+    for( ulong j=0UL; j<5UL; j++ ) {
+      fd_acc_t acc;
+      vote_state_t vs[1];
+      if( j==4UL ) {
+        /* A write outside the footer left the memo one version behind. */
+        acc = fd_accdb_write_one( db, bank->accdb_fork_id, key[ i ].uc );
+        acc.data[ 40 ] ^= 1;
+        acc.commit = 1;
+        fd_accdb_unwrite_one( db, &acc );
+      }
+      FD_TEST( vote_account_open( bank, db, key+i, 90UL, ULONG_MAX, NULL, memo, vs, &acc ) );
+      int edit = !fd_vote_queue_verify() && j && j!=4UL && ( i || j!=2UL );
+      FD_TEST( (acc.data==memo->data)==edit );
+      fd_hashes_account_lthash_simple( acc.pubkey, acc.prior_owner, acc.prior_lamports, acc.prior_executable, acc.prior_data, acc.prior_data_len, h );
+      fd_lthash_sub( delta, h );
+      vote_update_apply( vs, &acc, &(vote_update_t){ .update_votes=1, .vote_slot=10UL+j, .credits=5UL, .current_epoch=90UL, .migration_epoch=ULONG_MAX } );
+      fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, h );
+      fd_lthash_add( delta, h );
+      vote_account_store( bank, db, NULL, &acc, vs, memo, q );
+      if( !j || j>=2UL ) {
+        FD_TEST( fd_lthash_eq( delta, fd_vote_queue_fini( q ) ) );
+        fd_lthash_zero( delta );
+        q = fd_vote_queue_init( q_mem );
+      }
+    }
+    fd_vote_queue_fini( q );
+  }
+  fd_wavestate_settle( db, bank->accdb_fork_id );
+  fd_wavestate_set_stage( db, NULL, 0 );
+  fd_wavestate_attach( db, NULL );
+  free( mem );
 }
 
 /* test_rewards_slices applies one plan to the same accounts in one
@@ -530,6 +602,7 @@ main( int     argc,
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
   for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 
+  test_vote_memo_write( mini );
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

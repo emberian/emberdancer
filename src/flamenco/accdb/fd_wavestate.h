@@ -670,6 +670,20 @@ fd_wavestate_read_words( fd_accdb_t *       accdb,
                          ulong *            out_vals,
                          ulong              word_cnt );
 
+/* Try a fixed-size write on the active fork with caller-supplied
+   staging.  On success prior_data still points to the pinned image,
+   data points to buf (untouched), and the caller must initialize
+   all len bytes before committing and call fd_accdb_unwrite_one.
+   On failure no bracket is open.  Same exclusion as write_one. */
+
+int
+fd_wavestate_try_write( fd_accdb_t *       accdb,
+                        fd_accdb_fork_id_t fork_id,
+                        uchar const *      key,
+                        uchar *            buf,
+                        ulong              len,
+                        fd_acc_t *         out );
+
 void
 fd_wavestate_set_stage( fd_accdb_t * accdb,
                         void *       stage,

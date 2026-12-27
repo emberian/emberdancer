@@ -1,5 +1,6 @@
 #include "fd_alpenglow.h"
 #include "fd_vote_queue.h"
+#include "../accdb/fd_wavestate.h"
 #include "../rewards/fd_epoch_inflation_account.h"
 #include "../stakes/fd_stakes.h"
 
@@ -486,17 +487,36 @@ vote_update_apply_v4( vote_state_t *        state,
 }
 
 static int
-vote_account_open( fd_bank_t *         bank,
-                   fd_accdb_t *        accdb,
-                   fd_pubkey_t const * pk,
-                   ulong               epoch,
-                   ulong               migration_epoch,
-                   vote_state_t *      state,
-                   fd_acc_t *          acc ) {
+vote_account_open( fd_bank_t *              bank,
+                   fd_accdb_t *             accdb,
+                   fd_pubkey_t const *      pk,
+                   ulong                    epoch,
+                   ulong                    migration_epoch,
+                   fd_capture_ctx_t *       capture_ctx,
+                   fd_footer_cache_memo_t * memo,
+                   vote_state_t *           state,
+                   fd_acc_t *               acc ) {
   /* A signer's vote account can be closed and recreated with any data,
      so reject accounts that can't be vote accounts before copying their
      data. */
   if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, pk ) ) ) return 0;
+
+  /* A pinned WaveState line may still be a block baseline or in
+     use by speculative readers.  Edit the private memo instead.  A
+     dirty full-size image is still queued for hashing.  V5 hashes
+     synchronously.  The direct views cannot fail after mutation. */
+  if( FD_LIKELY( memo && memo->lamports && !capture_ctx && !fd_vote_queue_verify() &&
+                 !fd_zk_sidecar_active( bank ) && !fd_exec_gpu_lthash_active( bank ) &&
+                 ( ( memo->data_len==FD_VOTE_STATE_V4_SZ && !memo->dirty ) || memo->data_len==FD_VOTE_STATE_V5_SZ ) &&
+                 fd_wavestate_try_write( accdb, bank->accdb_fork_id, pk->uc, memo->data, memo->data_len, acc ) ) ) {
+    *state = (vote_state_t){0};
+    if( FD_LIKELY( fd_footer_cache_memo_query( memo, acc->pubkey, acc->prior_owner, acc->prior_lamports,
+                                              acc->prior_executable, acc->prior_data, acc->prior_data_len ) &&
+                   fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->prior_data, acc->prior_data_len ) &&
+                   ( fd_vote_account_is_valid_v5( acc->data, acc->data_len ) ||
+                     vote_state_v4_view( state, acc->data, acc->data_len, epoch, migration_epoch ) ) ) ) return 1;
+    fd_accdb_unwrite_one( accdb, acc );
+  }
 
   *acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pk->uc );
   if( FD_UNLIKELY( !acc->prior_lamports ||
@@ -889,9 +909,14 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
       vote_state_t vs[1];
       fd_acc_t acc;
 
+      fd_footer_cache_memo_t * memo = NULL;
+      if( cache ) {
+        ulong m = iter_kind==plan->memo_kind ? r : memo_rank( bank, plan->memo_kind, &ele->pubkey );
+        if( m!=ULONG_MAX ) memo = cache->memo+m;
+      }
       /* Skip this node if the vote account cannot be deserialized
          https://github.com/anza-xyz/agave/blob/v4.3.0-beta.3/runtime/src/block_component_processor/vote_reward.rs#L378-L380 */
-      if( FD_UNLIKELY( !vote_account_open( bank, accdb, &ele->pubkey, plan->current_epoch, plan->migration_epoch, vs, &acc ) ) ) continue;
+      if( FD_UNLIKELY( !vote_account_open( bank, accdb, &ele->pubkey, plan->current_epoch, plan->migration_epoch, capture_ctx, memo, vs, &acc ) ) ) continue;
 
       if( in_rwd ) {
         ulong validator_reward, leader_share;
@@ -914,11 +939,6 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
           .update_root  = 1, .root_slot = plan->final_slot,
           .update_votes = 1, .vote_slot = plan->final_slot, .vote_ts_ns = plan->final_ts_ns,
         } );
-      }
-      fd_footer_cache_memo_t * memo = NULL;
-      if( cache ) {
-        ulong m = iter_kind==plan->memo_kind ? r : memo_rank( bank, plan->memo_kind, &ele->pubkey );
-        if( m!=ULONG_MAX ) memo = cache->memo+m;
       }
       vote_account_store( bank, accdb, capture_ctx, &acc, vs, memo, q );
     }
@@ -970,18 +990,18 @@ fd_alpenglow_rewards_apply_leader( fd_bank_t *                         bank,
   }
   if( !upd_cnt ) return;
 
-  vote_state_t vs[1];
-  fd_acc_t acc;
-  if( FD_UNLIKELY( !vote_account_open( bank, accdb, &plan->leader_vote_pubkey, plan->current_epoch, plan->migration_epoch, vs, &acc ) ) ) return;
-  for( ulong i=0UL; i<upd_cnt; i++ ) vote_update_apply( vs, &acc, upd+i );
-
-  uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
-  fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
   fd_footer_cache_memo_t * memo = NULL;
   if( cache ) {
     ulong m = memo_rank( bank, plan->memo_kind, &plan->leader_vote_pubkey );
     if( m!=ULONG_MAX ) memo = cache->memo+m;
   }
+  vote_state_t vs[1];
+  fd_acc_t acc;
+  if( FD_UNLIKELY( !vote_account_open( bank, accdb, &plan->leader_vote_pubkey, plan->current_epoch, plan->migration_epoch, capture_ctx, memo, vs, &acc ) ) ) return;
+  for( ulong i=0UL; i<upd_cnt; i++ ) vote_update_apply( vs, &acc, upd+i );
+
+  uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
+  fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
   vote_account_store( bank, accdb, capture_ctx, &acc, vs, memo, q );
   fd_lthash_add( delta, fd_vote_queue_fini( q ) );
 }

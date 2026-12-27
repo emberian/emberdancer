@@ -15,7 +15,7 @@ test_memo( void ) {
   FD_TEST( !fd_footer_cache_memo_query( memo, pk, ow, la, 0, data, dl ) );
 
   /* kept: hits only on the exact image; executable is a flag */
-  FD_TEST( fd_footer_cache_memo_insert( memo, pk, ow, la, 1, data, dl ) );
+  FD_TEST( fd_footer_cache_memo_insert( memo, pk, ow, la, 1, data, dl, memo->data ) );
   fd_lthash_value_t const * h = fd_footer_cache_memo_query( memo, pk, ow, la, 2, data, dl );
   FD_TEST( h==&memo->lthash );
   FD_TEST( !fd_footer_cache_memo_query( memo, pk, ow, la+1UL, 1, data, dl     ) );
@@ -26,10 +26,10 @@ test_memo( void ) {
   data[ dl-1UL ] ^= 1; FD_TEST( !fd_footer_cache_memo_query( memo, pk, ow, la, 1, data, dl ) ); data[ dl-1UL ] ^= 1;
 
   /* zero lamports and oversized data empty the memo */
-  FD_TEST( !fd_footer_cache_memo_insert( memo, pk, ow, 0UL, 1, data, dl ) );
+  FD_TEST( !fd_footer_cache_memo_insert( memo, pk, ow, 0UL, 1, data, dl, memo->data ) );
   FD_TEST( !memo->lamports && !fd_footer_cache_memo_query( memo, pk, ow, la, 1, data, dl ) );
-  FD_TEST(  fd_footer_cache_memo_insert( memo, pk, ow, la,  1, data, dl ) );
-  FD_TEST( !fd_footer_cache_memo_insert( memo, pk, ow, la,  1, data, dl+1UL ) );
+  FD_TEST(  fd_footer_cache_memo_insert( memo, pk, ow, la,  1, data, dl, memo->data ) );
+  FD_TEST( !fd_footer_cache_memo_insert( memo, pk, ow, la,  1, data, dl+1UL, memo->data ) );
   FD_TEST( !memo->lamports && !fd_footer_cache_memo_query( memo, pk, ow, la, 1, data, dl ) );
 }
 

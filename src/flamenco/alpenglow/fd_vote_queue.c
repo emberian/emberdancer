@@ -121,10 +121,19 @@ void
 fd_vote_queue_store( fd_vote_queue_t *        q,
                      fd_acc_t const *         acc,
                      fd_footer_cache_memo_t * memo ) {
-  for( ulong i=0UL; memo && i<q->cnt; i++ ) {
-    if( FD_UNLIKELY( q->memo[ i ]==memo ) ) { hash( q ); break; }
+  int edited = memo && acc->data==memo->data;
+  fd_lthash_value_t const * pre = NULL;
+  if( edited ) {
+    /* The prior image was checked before editing.  No batch may
+       still need the bytes, but its completed hash is still here. */
+    FD_TEST( !q->verify && ( memo->data_len!=FD_FOOTER_CACHE_MEMO_DATA_MAX || !memo->dirty ) );
+    pre = &memo->lthash;
+  } else if( memo ) {
+    for( ulong i=0UL; i<q->cnt; i++ ) {
+      if( FD_UNLIKELY( q->memo[ i ]==memo ) ) { hash( q ); break; }
+    }
+    pre = fd_footer_cache_memo_query( memo, acc->pubkey, acc->prior_owner, acc->prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len );
   }
-  fd_lthash_value_t const * pre = memo ? fd_footer_cache_memo_query( memo, acc->pubkey, acc->prior_owner, acc->prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len ) : NULL;
   if( FD_UNLIKELY( q->verify ) ) {
     fd_lthash_value_t h[1];
     fd_hashes_account_lthash_simple( acc->pubkey, acc->prior_owner, acc->prior_lamports, acc->prior_executable, acc->prior_data, acc->prior_data_len, h );
@@ -134,7 +143,8 @@ fd_vote_queue_store( fd_vote_queue_t *        q,
     fd_lthash_add( q->reference, h );
   }
 
-  int kept = memo && fd_footer_cache_memo_insert( memo, acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len );
+  int kept = memo && fd_footer_cache_memo_insert( memo, acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len,
+                                                    edited ? acc->prior_data : memo->data );
   if( pre ) fd_lthash_sub( q->delta, pre ); /* before overwriting the hash */
   if( FD_UNLIKELY( !kept || acc->data_len!=FD_FOOTER_CACHE_MEMO_DATA_MAX ) ) {
     hash_uncached( q, acc, kept ? memo : NULL, pre );

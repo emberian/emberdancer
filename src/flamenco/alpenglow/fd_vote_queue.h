@@ -29,7 +29,8 @@ fd_vote_queue_init( void * mem );
 /* fd_vote_queue_store records acc's change from its prior image to its
    new one.  memo (NULL for none) is the account's slot and takes the
    new image.  Images in acc are hashed before return, so acc may be
-   released after. */
+   released after.  acc->data may be memo->data only for a verified
+   prior image with no pending hash, edited with verification off. */
 
 void
 fd_vote_queue_store( fd_vote_queue_t *        q,

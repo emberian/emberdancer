@@ -5300,6 +5300,29 @@ fd_accdb_unread_one( fd_accdb_t * accdb,
   fd_accdb_release( accdb, 1UL, acc );
 }
 
+int
+fd_wavestate_try_write( fd_accdb_t *       accdb,
+                        fd_accdb_fork_id_t fork_id,
+                        uchar const *      key,
+                        uchar *            buf,
+                        ulong              len,
+                        fd_acc_t *         out ) {
+  FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE && !accdb->lookup_open && !accdb->find_open );
+  if( FD_UNLIKELY( !len || len>=FD_WAVESTATE_STORE_MAX || accdb->ws_verify || accdb->ws_open ) ) return 0;
+  fd_accdb_found_t f[ 1 ];
+  if( FD_UNLIKELY( ws_enter( accdb, fork_id )!=1 || !ws_found( accdb, key, FD_WAVESTATE_REC_NULL, f ) ||
+                   !f->lamports || f->data_len!=len ) ) {
+    ws_exit( accdb );
+    return 0;
+  }
+  accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_OPEN;
+  accdb->metrics->acquire_calls++;
+  ws_out( accdb, out, fork_id, key, f->_rec, 1, 1, buf );
+  out->data  = buf;
+  out->_lazy = FD_ACCDB_LAZY_NONE;
+  return 1;
+}
+
 fd_acc_t
 fd_accdb_write_one( fd_accdb_t *       accdb,
                     fd_accdb_fork_id_t fork_id,

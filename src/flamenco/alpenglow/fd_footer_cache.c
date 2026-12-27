@@ -98,7 +98,8 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
                              ulong                    lamports,
                              int                      executable,
                              uchar const *            data,
-                             ulong                    data_len ) {
+                             ulong                    data_len,
+                             uchar const *            old_data ) {
   if( FD_UNLIKELY( !lamports || data_len>FD_FOOTER_CACHE_MEMO_DATA_MAX ) ) {
     memo->lamports = 0UL;
     return 0;
@@ -108,13 +109,13 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
   if( memo->lamports && memo->data_len==FD_FOOTER_CACHE_MEMO_DATA_MAX && data_len==memo->data_len ) {
     ulong const first = FD_BLAKE3_CHUNK_SZ-sizeof(ulong);
     ulong const last  = first+2UL*FD_BLAKE3_CHUNK_SZ;
-    if( memo->lamports!=lamports || !fd_memeq( memo->data, data, first ) ) memo->dirty |= 1U;
+    if( memo->lamports!=lamports || !fd_memeq( old_data, data, first ) ) memo->dirty |= 1U;
     for( ulong i=1UL; i<3UL; i++ ) {
       ulong off = i*FD_BLAKE3_CHUNK_SZ-sizeof(ulong);
-      if( !fd_memeq( memo->data+off, data+off, FD_BLAKE3_CHUNK_SZ ) ) memo->dirty |= 1U<<i;
+      if( !fd_memeq( old_data+off, data+off, FD_BLAKE3_CHUNK_SZ ) ) memo->dirty |= 1U<<i;
     }
     if( memo->executable!=!!executable || !fd_memeq( memo->owner, owner, 32UL ) ||
-        !fd_memeq( memo->pubkey, pubkey, 32UL ) || !fd_memeq( memo->data+last, data+last, data_len-last ) ) memo->dirty |= 8U;
+        !fd_memeq( memo->pubkey, pubkey, 32UL ) || !fd_memeq( old_data+last, data+last, data_len-last ) ) memo->dirty |= 8U;
   } else {
     memo->dirty = 15U;
   }
@@ -124,7 +125,7 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
   memo->lamports   = lamports;
   memo->data_len   = data_len;
   memo->executable = !!executable;
-  fd_memcpy( memo->data, data, data_len );
+  if( data!=memo->data ) fd_memcpy( memo->data, data, data_len );
   return 1;
 }
 

@@ -349,6 +349,56 @@ test_replace_data( void ) {
   env_fini( &e );
 }
 
+/* An external staging buffer must preserve the pre-block image,
+   including a speculative reader's outstanding pointer into it. */
+
+static void
+test_staged_write( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_t * rd = e.joins[ 1 ];
+  fd_pubkey_t key;
+  uchar owner[ 32 ], orig[ 3762 ], buf[ 3762 ];
+  make_key( key.uc, 41UL );
+  make_key( owner,  42UL );
+  fill_pattern( orig, sizeof(orig), 7UL );
+  fd_memcpy( buf, orig, sizeof(buf) );
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, parent, key.uc, 123UL, owner, orig, sizeof(orig), 0 );
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, child, parent );
+  uint r = fd_wavestate_make( e.ws, key.uc, fd_wavestate_metrics( db ) );
+  FD_TEST( fd_wavestate_fill( db, r ) );
+  fd_wavestate_rec_t const * rec = fd_wavestate_rec( e.ws, r );
+  ulong v = rec->ver;
+  fd_acc_t acc[1], held[1];
+  FD_TEST( !fd_wavestate_try_write( db, parent, key.uc, buf, sizeof(buf),     acc ) );
+  FD_TEST( !fd_wavestate_try_write( db, child,  key.uc, buf, sizeof(buf)-1UL, acc ) );
+  FD_TEST( fd_wavestate_stage_batch( rd, child, 1UL, &key, NULL, NULL, NULL, held, NULL, 0UL )==1UL );
+  ulong copied = fd_accdb_metrics( db )->bytes_copied;
+  buf[ 33 ] ^= 1;
+  for( int commit=0; commit<=1; commit++ ) {
+    FD_TEST( fd_wavestate_try_write( db, child, key.uc, buf, sizeof(buf), acc ) );
+    FD_TEST( acc->data==buf && acc->data[ 33 ]!=orig[ 33 ] && !memcmp( acc->prior_data, orig, sizeof(orig) ) );
+    FD_TEST( rec->ver==v );
+    acc->commit = commit;
+    fd_accdb_unwrite_one( db, acc );
+  }
+  ulong mask = fd_wavestate_chunk_range_mask( 33UL, 1UL, fd_wavestate_chunk_shift( sizeof(buf) ) );
+  FD_TEST( rec->ver==v+FD_WAVESTATE_VER_ONE && rec->last_dirty_chunks==mask && rec->dirty_chunks==mask );
+  FD_TEST( fd_accdb_metrics( db )->bytes_copied==copied );
+  FD_TEST( !memcmp( held->data, orig, sizeof(orig) ) );
+  fd_wavestate_unstage( rd );
+  fd_wavestate_settle( db, child );
+  for( int cur=0; cur<=1; cur++ ) {
+    fd_acc_t ro = fd_accdb_read_one( rd, cur ? child : parent, key.uc );
+    FD_TEST( ro.data_len==sizeof(buf) && !memcmp( ro.data, cur ? buf : orig, sizeof(buf) ) );
+    fd_accdb_unread_one( rd, &ro );
+  }
+  env_fini( &e );
+}
+
 static void
 test_zero_copy_stage_batch_and_cow( void ) {
   env_t e;
@@ -2719,6 +2769,7 @@ main( int argc, char ** argv ) {
   test_index_and_blocks();
   test_zero_flush_names_and_read_named();
   test_replace_data();
+  test_staged_write();
   test_zero_copy_stage_batch_and_cow();
   test_mixed_hazards();
   test_empty_parent();

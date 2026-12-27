@@ -93,6 +93,8 @@ fd_footer_cache_memo_query( fd_footer_cache_memo_t const * memo,
                             uchar const *                  data,
                             ulong                          data_len );
 
+/* old_data is memo->data unless the caller edited a matching image
+   in place.  In that case pass the original bytes for the chunk diff. */
 int
 fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
                              uchar const              pubkey[ static FD_HASH_FOOTPRINT ],
@@ -100,7 +102,8 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
                              ulong                    lamports,
                              int                      executable,
                              uchar const *            data,
-                             ulong                    data_len );
+                             ulong                    data_len,
+                             uchar const *            old_data );
 
 FD_PROTOTYPES_END
 
