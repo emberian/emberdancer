@@ -4438,7 +4438,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
         FD_TEST( !fd_sched_task_done( ctx->sched, FD_SCHED_TT_REWARDS, ULONG_MAX, exec_tile_idx, NULL ) );
         end->ws_delta_in_flight--;
         if( FD_UNLIKELY( !end->ws_delta_in_flight ) ) {
-          fd_wavestate_settle( ctx->accdb, bank->accdb_fork_id );
+          fd_wavestate_settle_released( ctx->accdb, bank->accdb_fork_id ); /* the slices released every entry */
           bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
           int dead = 0;
           if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, end->ws_delta_cert_disp_cnt );

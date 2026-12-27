@@ -712,6 +712,15 @@ void
 fd_wavestate_settle( fd_accdb_t *       accdb,
                      fd_accdb_fork_id_t fork_id );
 
+/* fd_wavestate_settle_released is fd_wavestate_settle for a caller that
+   knows that fd_wavestate_dirty_store or fd_wavestate_dirty_entry_release
+   has been called for every entry of ws->dirty[], so that it need not
+   fetch the list from the tiles that did. */
+
+void
+fd_wavestate_settle_released( fd_accdb_t *       accdb,
+                              fd_accdb_fork_id_t fork_id );
+
 /* fd_wavestate_settle_delta settles the active fork fork_id and sets
    delta to the LtHash of all accounts written on it less that of the
    same accounts on its parent.  It goes by fd_accdb's list of the
@@ -761,6 +770,25 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
                                 fd_accdb_fork_id_t           fork_id,
                                 fd_wavestate_dirty_t const * d );
 
+/* fd_wavestate_dirty_prefetch fetches what the functions above need for
+   the entries [lo,hi), at most FD_WAVESTATE_BATCH_MAX.
+   fd_wavestate_dirty_store is fd_wavestate_dirty_entry_flush and
+   fd_wavestate_dirty_entry_release for the cnt entries idx, and enters
+   the fork once for all of them. */
+
+#define FD_WAVESTATE_BATCH_MAX (64UL)
+
+void
+fd_wavestate_dirty_prefetch( fd_accdb_t * accdb,
+                             ulong        lo,
+                             ulong        hi );
+
+void
+fd_wavestate_dirty_store( fd_accdb_t *       accdb,
+                          fd_accdb_fork_id_t fork_id,
+                          ulong const *      idx,
+                          ulong              cnt );
+
 /* Hashing dirty records before the end of the block.
 
    fd_wavestate_fold_open allows it for the active fork.  Only the tile
@@ -776,7 +804,9 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
          baseline is "no account" from here on.
      +1: states of records that nobody has written for quiet ticks,
          twice as long after every time that this turned out too early.
-         The state is the entry's baseline from here on.
+         The state is the entry's baseline from here on, and the
+         record has been stored in fd_accdb, so that nothing is left to
+         do for it at the block end unless it is written again.
 
    A state is handed out to one caller.  If the return value is not zero
    the caller has to pass the sum of the hashes to fd_wavestate_fold_put

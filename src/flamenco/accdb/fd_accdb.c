@@ -4822,18 +4822,16 @@ done:
   return acc_idx;
 }
 
+/* ws_flush_locked is ws_flush for a caller that holds rec->ver LOCK, and
+   keeps it. */
+
 static void
-ws_flush( fd_accdb_t *       accdb,
-          uint               r,
-          fd_wavestate_cur_t cur ) {
+ws_flush_locked( fd_accdb_t *       accdb,
+                 uint               r,
+                 fd_wavestate_cur_t cur ) {
   fd_wavestate_t *     ws  = accdb->ws;
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
-  if( FD_LIKELY( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) ) return;
-  ulong v = ws_lock( rec );
-  if( FD_UNLIKELY( !( rec->flags & FD_WAVESTATE_REC_DIRTY ) || rec->step!=cur.step ) ) {
-    ws_unlock_keep_ver( rec, v );
-    return;
-  }
+  if( FD_UNLIKELY( !( rec->flags & FD_WAVESTATE_REC_DIRTY ) || rec->step!=cur.step ) ) return;
   uchar const * data = ( rec->lamports && rec->data_len && rec->line!=FD_WAVESTATE_REC_NOLINE )
                      ? (uchar const *)( line_at( accdb, rec->line )+1UL ) : NULL;
   uint acc_idx = db_put( accdb, (fd_accdb_fork_id_t){ .val = cur.fork }, rec->key, rec->lamports,
@@ -4844,6 +4842,16 @@ ws_flush( fd_accdb_t *       accdb,
   rec->flags &= (uchar)~FD_WAVESTATE_REC_DIRTY;
   ws->going[ accdb->join_idx ].stored++;
   accdb->ws_metrics->store++;
+}
+
+static void
+ws_flush( fd_accdb_t *       accdb,
+          uint               r,
+          fd_wavestate_cur_t cur ) {
+  fd_wavestate_rec_t * rec = fd_wavestate_rec( accdb->ws, r );
+  if( FD_LIKELY( !( FD_VOLATILE_CONST( rec->flags ) & FD_WAVESTATE_REC_DIRTY ) ) ) return;
+  ulong v = ws_lock( rec );
+  ws_flush_locked( accdb, r, cur );
   ws_unlock_keep_ver( rec, v );
 }
 
@@ -7721,6 +7729,24 @@ fd_wavestate_settle( fd_accdb_t *       accdb,
 }
 
 void
+fd_wavestate_settle_released( fd_accdb_t *       accdb,
+                              fd_accdb_fork_id_t fork_id ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( FD_UNLIKELY( !ws ) ) return;
+  fd_wavestate_cur_t cur = fd_wavestate_cur( ws );
+  if( FD_UNLIKELY( cur.fork!=fork_id.val ) ) return;
+  fd_wavestate_fold_close( accdb, NULL );
+  FD_VOLATILE( ws->write_through ) = 1;
+  accdb->ws_metrics->store_late += ws_flush_all( accdb, cur );
+# if FD_TMPL_USE_HANDHOLDING
+  ulong n = fd_ulong_min( FD_VOLATILE_CONST( ws->dirty_cnt ), FD_WAVESTATE_DIRTY_MAX );
+  for( ulong k=0UL; k<n; k++ ) FD_TEST( fd_wavestate_dirty( ws )[ k ].settled );
+# endif
+  FD_VOLATILE( ws->dirty_cnt      ) = 0UL;
+  FD_VOLATILE( ws->dirty_overflow ) = 0U;
+}
+
+void
 fd_wavestate_settle_delta( fd_accdb_t *        accdb,
                            fd_accdb_fork_id_t  fork_id,
                            fd_accdb_fork_id_t  parent_id,
@@ -7832,6 +7858,66 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
   if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
 }
 
+void
+fd_wavestate_dirty_prefetch( fd_accdb_t * accdb,
+                             ulong        lo,
+                             ulong        hi ) {
+  fd_wavestate_t *             ws = accdb->ws;
+  fd_wavestate_dirty_t const * dl = fd_wavestate_dirty( ws );
+  uint                         map_idx[ FD_WAVESTATE_BATCH_MAX ];
+  FD_TEST( lo<=hi && hi-lo<=FD_WAVESTATE_BATCH_MAX );
+
+  /* Each pass reads what the one before has asked for */
+  for( ulong k=lo; k<hi; k++ ) {
+    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, dl[ k ].rec );
+    __builtin_prefetch( rec,      1 );
+    __builtin_prefetch( rec->key, 0 );
+    if( dl[ k ].base_line!=FD_WAVESTATE_REC_NOLINE ) {
+      fd_accdb_cache_line_t const * l = line_at( accdb, dl[ k ].base_line );
+      __builtin_prefetch( l,     1 );
+      __builtin_prefetch( l+1UL, 0 );
+    }
+  }
+  for( ulong k=lo; k<hi; k++ ) {
+    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, dl[ k ].rec );
+    uint i = (uint)( fd_hash32( rec->key, accdb->shmem->seed ) & ( accdb->shmem->chain_cnt-1UL ) );
+    map_idx[ k-lo ] = i;
+    __builtin_prefetch( &accdb->acc_map[ i ],                1 );
+    __builtin_prefetch( fd_wavestate_origin( ws, dl[ k ].rec ), 1 );
+    if( rec->line!=FD_WAVESTATE_REC_NOLINE ) {
+      fd_accdb_cache_line_t const * l = line_at( accdb, rec->line );
+      __builtin_prefetch( l,     1 );
+      __builtin_prefetch( l+1UL, 0 );
+    }
+  }
+  for( ulong i=0UL; i<hi-lo; i++ ) {
+    uint head = FD_VOLATILE_CONST( accdb->acc_map[ map_idx[ i ] ] );
+    if( FD_LIKELY( head!=UINT_MAX ) ) __builtin_prefetch( &accdb->acc_pool[ head ], 0 );
+  }
+}
+
+void
+fd_wavestate_dirty_store( fd_accdb_t *       accdb,
+                          fd_accdb_fork_id_t fork_id,
+                          ulong const *      idx,
+                          ulong              cnt ) {
+  fd_wavestate_t *       ws = accdb->ws;
+  fd_wavestate_dirty_t * dl = fd_wavestate_dirty( ws );
+  int ws_was_open = accdb->ws_open;
+  int entered     = ws_enter( accdb, fork_id )==1;
+  int epoch_open  = accdb->lookup_open || FD_VOLATILE_CONST( *accdb->my_epoch_slot )!=ULONG_MAX;
+  if( !epoch_open ) lookup_begin( accdb );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_wavestate_dirty_t * d = &dl[ idx[ i ] ];
+    if( FD_LIKELY( entered ) ) ws_flush( accdb, d->rec, accdb->ws_cur );
+    fd_wavestate_dirty_entry_release( accdb, d );
+    if( FD_UNLIKELY( accdb->orphan_cnt==RECLAIM_MAX && !accdb->hazard_cnt ) ) orphans_free( accdb );
+  }
+  if( !epoch_open ) lookup_end( accdb );
+  if( !ws_was_open ) ws_exit( accdb );
+  if( FD_UNLIKELY( accdb->orphan_cnt && !accdb->hazard_cnt ) ) orphans_free( accdb );
+}
+
 /* Entries looked at in one call of fd_wavestate_fold_take, and the most
    data that it hands out (a tile hashes about 4 bytes per ns) */
 #define FOLD_LOOK_MAX (64UL)
@@ -7910,6 +7996,10 @@ fold_roll( fd_accdb_t *          accdb,
     out->executable = d->base_executable;
     out->line       = line;
     fd_memcpy( out->owner, d->base_owner, 32UL );
+
+    /* Nobody has written the record for a while, so store it now too:
+       with the hash gone, that is most of the work at the block end. */
+    ws_flush_locked( accdb, r, cur );
   }
   d->folded = 1;
   out->key  = rec->key;

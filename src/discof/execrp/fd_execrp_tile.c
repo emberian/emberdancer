@@ -585,21 +585,21 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
 
   fd_acct_addr_t sub_fb[ LTHASH_ACQUIRE_MAX ];
   fd_acct_addr_t add_fb[ LTHASH_ACQUIRE_MAX ];
-  ulong          chg   [ 64 ];
+  ulong          chg   [ FD_WAVESTATE_BATCH_MAX ];
+  ulong          same  [ FD_WAVESTATE_BATCH_MAX ];
 
-  for( ulong base_k=dirty_lo; base_k<dirty_hi; base_k+=64UL ) {
-    ulong end_k   = fd_ulong_min( base_k+64UL, dirty_hi );
-    ulong chg_cnt = 0UL;
+  for( ulong base_k=dirty_lo; base_k<dirty_hi; base_k+=FD_WAVESTATE_BATCH_MAX ) {
+    ulong end_k    = fd_ulong_min( base_k+FD_WAVESTATE_BATCH_MAX, dirty_hi );
+    ulong chg_cnt  = 0UL;
+    ulong same_cnt = 0UL;
+    fd_wavestate_dirty_prefetch( ctx->accdb, base_k, end_k );
 
     for( ulong k=base_k; k<end_k; k++ ) {
-      if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, &dl[ k ] ) ) {
-        fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, &dl[ k ] );
-        fd_wavestate_dirty_entry_release( ctx->accdb, &dl[ k ] );
-        fd_wavestate_metrics( ctx->accdb )->delta_skipped++;
-      } else {
-        chg[ chg_cnt++ ] = k;
-      }
+      if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, &dl[ k ] ) ) same[ same_cnt++ ] = k;
+      else                                                                chg [ chg_cnt++  ] = k;
     }
+    if( same_cnt ) fd_wavestate_dirty_store( ctx->accdb, bank->accdb_fork_id, same, same_cnt );
+    fd_wavestate_metrics( ctx->accdb )->delta_skipped += same_cnt;
     if( !chg_cnt ) continue;
 
     /* Pass 1: SUB pre-block baselines */
@@ -627,12 +627,10 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
 
     /* Pass 2: flush REC_DIRTY, release baseline pins, ADD current state */
     ulong add_fb_cnt = 0UL;
+    fd_wavestate_dirty_store( ctx->accdb, bank->accdb_fork_id, chg, chg_cnt );
+    fd_wavestate_metrics( ctx->accdb )->delta_hashed += chg_cnt;
     for( ulong c=0UL; c<chg_cnt; c++ ) {
-      fd_wavestate_dirty_t *     d   = &dl[ chg[ c ] ];
-      fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, d->rec );
-      fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
-      fd_wavestate_dirty_entry_release( ctx->accdb, d );
-      fd_wavestate_metrics( ctx->accdb )->delta_hashed++;
+      fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, dl[ chg[ c ] ].rec );
       if( FD_UNLIKELY( !rec->lamports ) ) continue;
       if( FD_LIKELY( rec->data_len<=LTHASH_SMALL_MAX && ( !rec->data_len || rec->line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
         uchar const * data = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL;

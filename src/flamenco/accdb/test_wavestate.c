@@ -1595,6 +1595,18 @@ fold_reference( env_t *             e,
 }
 
 static void
+fold_expect( fd_accdb_t *       db,
+             fd_accdb_fork_id_t fork_id,
+             uchar const *      key,
+             ulong              lamports,
+             uchar const *      data,
+             ulong              data_len ) {
+  fd_acc_t a = fd_accdb_read_one( db, fork_id, key );
+  FD_TEST( a.lamports==lamports && a.data_len==data_len && !memcmp( a.data, data, data_len ) );
+  fd_accdb_unread_one( db, &a );
+}
+
+static void
 test_fold_steps( void ) {
   env_t e;
   env_init( &e, 1UL );
@@ -1630,10 +1642,18 @@ test_fold_steps( void ) {
   FD_TEST( !fold_once( db, adder, 0L ) && !fold_once( db, adder, 0L ) );
   FD_TEST( m->fold_sub==1UL && m->fold_add==1UL && !m->fold_undone );
 
+  /* What is hashed is also stored, on this fork alone */
+  fd_wavestate_rec_t const * rec0 = fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, keys[ 0 ].uc ) );
+  FD_TEST( !( rec0->flags & FD_WAVESTATE_REC_DIRTY ) && rec0->step==fd_wavestate_cur( e.ws ).step );
+  fold_expect( db, f2, keys[ 0 ].uc, 200UL, d1, 165UL );
+  fold_expect( db, f1, keys[ 0 ].uc, 100UL, d0, 165UL );
+
   /* Written again: the early hash is taken back */
   write_acct_ab( db, f2, keys[ 0 ].uc, 201UL, owner, d2, 165UL, 0 );
   FD_TEST( fold_once( db, adder, 0L )==-1 );
   FD_TEST( m->fold_undone==1UL );
+  FD_TEST( rec0->flags & FD_WAVESTATE_REC_DIRTY );
+  fold_expect( db, f2, keys[ 0 ].uc, 201UL, d2, 165UL );
 
   /* Not while it is still being written */
   FD_TEST( !fold_once( db, adder, 1L<<40 ) && !fold_once( db, adder, 1L<<40 ) );
@@ -2513,6 +2533,126 @@ test_sweep_readers( void ) {
 
 #endif
 
+/* A record that was stored early is not dirty any more, but the block has
+   not hashed its last state yet: it is not swept before the next block. */
+
+static void
+test_fold_sweep( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+  static fd_lthash_adder_t adder[ 1 ];
+  FD_TEST( fd_lthash_adder_new( adder ) );
+  fd_lthash_value_t delta[ 1 ], ref[ 1 ];
+  fd_pubkey_t key;
+  uchar owner[ 32 ], d0[ 165 ], d1[ 165 ], d2[ 165 ];
+  make_key( key.uc, 4400UL ); make_key( owner, 4401UL );
+  fill_pattern( d0, 165UL, 1UL ); fill_pattern( d1, 165UL, 2UL ); fill_pattern( d2, 165UL, 3UL );
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, f1, key.uc, 5UL, owner, d0, 165UL, 0 );
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_block_open( e.ws, 0UL );
+  fd_wavestate_follow( db, f2, f1 );
+  fd_wavestate_fill( db, fd_wavestate_make( e.ws, key.uc, m ) );
+  sweep_begins( e.ws, db );
+  fd_wavestate_fold_open( db, f2 );
+  write_acct_ab( db, f2, key.uc, 6UL, owner, d1, 165UL, 0 );
+  uint r = fd_wavestate_find( e.ws, key.uc );
+  FD_TEST( fold_once( db, adder, 0L )==-1 && !fold_once( db, adder, 0L ) && fold_once( db, adder, 0L )==1 );
+  FD_TEST( !( fd_wavestate_rec( e.ws, r )->flags & FD_WAVESTATE_REC_DIRTY ) );
+  fd_wavestate_block_close( e.ws, 0UL ); /* nothing but the step holds it now */
+  sweep_all( e.ws, e.joins[ 1 ] );
+  FD_TEST( fd_wavestate_find( e.ws, key.uc )==r );
+  write_acct_ab( db, f2, key.uc, 7UL, owner, d2, 165UL, 0 );
+  FD_TEST( fd_wavestate_find( e.ws, key.uc )==r && fd_wavestate_dirty_cnt( e.ws )==1UL );
+  for( ulong i=0UL; i<2UL*( e.ws->rec_max/256UL ); i++ ) fd_wavestate_work( e.joins[ 1 ] );
+  ulong left;
+  fold_block_end( &e, f2, f1, delta, &left );
+  fold_reference( &e, f2, f1, &key, 1UL, ref );
+  FD_TEST( left==1UL && fd_lthash_eq( delta, ref ) );
+  fold_expect( db, f2, key.uc, 7UL, d2, 165UL );
+  fold_expect( db, f1, key.uc, 5UL, d0, 165UL );
+  fd_wavestate_settle( db, f2 );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_fold_sweep" ));
+}
+
+/* Entries stored in batches by two joins, as execution tiles do at the
+   end of a block, are what storing them one by one leaves: every version
+   on its own fork, the parent as it was, no pin of a baseline left. */
+
+static void
+test_dirty_store( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+# define DS_CNT (150UL)
+  static fd_pubkey_t keys[ DS_CNT ];
+  uchar owner[ 32 ], d0[ 700 ], d1[ 700 ];
+  make_key( owner, 7001UL );
+  fill_pattern( d0, 700UL, 1UL ); fill_pattern( d1, 700UL, 2UL );
+# define DS_LEN( i ) ( (i)%3UL==0UL ? 0UL : (i)%3UL==1UL ? 165UL : 700UL )
+
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  for( ulong i=0UL; i<DS_CNT; i++ ) {
+    make_key( keys[ i ].uc, 7100UL+i );
+    if( i%5UL ) write_acct_ab( db, f1, keys[ i ].uc, 100UL+i, owner, d0, DS_LEN( i ), 0 ); /* the others are new */
+  }
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, f2, f1 );
+  for( ulong i=0UL; i<DS_CNT; i++ ) fd_wavestate_fill( db, fd_wavestate_make( e.ws, keys[ i ].uc, m ) );
+  for( ulong i=0UL; i<DS_CNT; i++ ) {
+    if( i%7UL==6UL ) write_acct_ab( db, f2, keys[ i ].uc, 0UL, owner, NULL, 0UL, 0 );
+    else             write_acct_ab( db, f2, keys[ i ].uc, 900UL+i, owner, d1, DS_LEN( i ), 0 );
+  }
+
+  ulong n = fd_wavestate_dirty_cnt( e.ws );
+  FD_TEST( n==DS_CNT );
+  /* One entry was stored and released before */
+  fd_wavestate_dirty_entry_flush  ( db, f2, fd_wavestate_dirty( e.ws )+3 );
+  fd_wavestate_dirty_entry_release( db, fd_wavestate_dirty( e.ws )+3 );
+  for( ulong lo=0UL; lo<n; lo+=FD_WAVESTATE_BATCH_MAX ) {
+    ulong        hi = fd_ulong_min( lo+FD_WAVESTATE_BATCH_MAX, n );
+    fd_accdb_t * j  = e.joins[ ( lo/FD_WAVESTATE_BATCH_MAX )&1UL ];
+    ulong        idx[ FD_WAVESTATE_BATCH_MAX ];
+    for( ulong k=lo; k<hi; k++ ) idx[ k-lo ] = hi-1UL-( k-lo );
+    fd_wavestate_dirty_prefetch( j, lo, hi );
+    fd_wavestate_dirty_store( j, f2, idx, hi-lo );
+    FD_TEST( !FD_VOLATILE_CONST( e.ws->going[ ( lo/FD_WAVESTATE_BATCH_MAX )&1UL ].val ) ); /* has left the fork */
+  }
+  fd_wavestate_dirty_prefetch( db, n, n );
+  for( ulong k=0UL; k<n; k++ ) {
+    fd_wavestate_dirty_t const * d = fd_wavestate_dirty( e.ws )+k;
+    FD_TEST( d->settled && !( fd_wavestate_rec( e.ws, d->rec )->flags & FD_WAVESTATE_REC_DIRTY ) );
+  }
+  ulong late = m->store_late;
+  fd_wavestate_settle_released( db, f2 );
+  FD_TEST( m->store_late==late && !fd_wavestate_dirty_cnt( e.ws ) && e.ws->write_through );
+
+  for( ulong i=0UL; i<DS_CNT; i++ ) {
+    ulong    len = DS_LEN( i );
+    fd_acc_t a   = fd_accdb_read_one( db, f2, keys[ i ].uc );
+    if( i%7UL==6UL ) FD_TEST( !a.lamports );
+    else             FD_TEST( a.lamports==900UL+i && a.data_len==len && !memcmp( a.data, d1, len ) && !memcmp( a.owner, owner, 32UL ) );
+    fd_accdb_unread_one( db, &a );
+    a = fd_accdb_read_one( db, f1, keys[ i ].uc );
+    if( i%5UL ) FD_TEST( a.lamports==100UL+i && a.data_len==len && !memcmp( a.data, d0, len ) );
+    else        FD_TEST( !a.lamports );
+    fd_accdb_unread_one( db, &a );
+  }
+  ulong pins = 0UL;
+  ulong own  = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) pins += FD_VOLATILE_CONST( e.ws->pin[ c ].val );
+  for( ulong i=0UL; i<DS_CNT; i++ ) own += fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, keys[ i ].uc ) )->line!=FD_WAVESTATE_REC_NOLINE;
+  FD_TEST( pins==own ); /* the records' own */
+# undef DS_LEN
+# undef DS_CNT
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_dirty_store" ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -2529,6 +2669,7 @@ main( int argc, char ** argv ) {
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();
+  test_dirty_store();
   test_fold_steps();
   test_fold_concurrent();
   test_dirty_chunks_and_read_meta_tier();
@@ -2545,6 +2686,7 @@ main( int argc, char ** argv ) {
   test_table_full_delta();
   test_sweep_held();
   test_sweep_then_fill();
+  test_fold_sweep();
 #if FD_HAS_RACESAN
   test_sweep_readers();
 #endif
