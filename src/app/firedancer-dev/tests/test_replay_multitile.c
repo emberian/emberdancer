@@ -176,6 +176,7 @@ typedef struct {
   int   enabled;
   int   main_cpu;
   int   main_cpu_fallback;
+  int   reader_cpu; /* where this process reads blocks and hands them over, always one of the pool */
   int   replay_cpu;
   int   accdb_cpu;
   int   execrp_cpu[ CHILD_MAX ];
@@ -1099,6 +1100,7 @@ topo_plan_build( char const * cpu_list,
   memset( &topo_plan, 0, sizeof(topo_plan) );
   topo_plan.main_cpu          = -1;
   topo_plan.main_cpu_fallback = -1;
+  topo_plan.reader_cpu        = -1;
   topo_plan.replay_cpu        = -1;
   topo_plan.accdb_cpu         = -1;
   topo_plan.execrp_cnt        = exec_cnt;
@@ -1173,6 +1175,7 @@ topo_plan_build( char const * cpu_list,
   int judge[ TOPO_CPU_MAX ];
   ulong judge_cnt = parse_cpu_list( judge_list, judge, TOPO_CPU_MAX );
   int bg_main = topo_pick_bg_cpu( cores, core_cnt, used, protect_cores );
+  topo_plan.reader_cpu = bg_main;
   if( judge_cnt ) {
     topo_plan.main_cpu          = judge[ 0 ];
     topo_plan.main_cpu_fallback = bg_main;
@@ -1196,9 +1199,9 @@ topo_plan_build( char const * cpu_list,
   for( ulong j=0UL; j<jit_cnt && j<CHILD_MAX; j++ ) {
     off += (ulong)snprintf( jit_buf+off, sizeof(jit_buf)-off, "%s%d", j ? "," : "", topo_plan.jit_cpu[ j ] );
   }
-  FD_LOG_NOTICE(( "topology: %lu physical cores (%lu logical, top %.2f GHz L3 %lu KiB): main=%d%s replay=%d accdb=%d execrp=%s jit=%s",
+  FD_LOG_NOTICE(( "topology: %lu physical cores (%lu logical, top %.2f GHz L3 %lu KiB): main=%d%s reader=%d replay=%d accdb=%d execrp=%s jit=%s",
                   core_cnt, pool_cnt, (double)cores[ 0 ].max_freq_khz/1e6, cores[ 0 ].l3_sz_kb,
-                  topo_plan.main_cpu, topo_plan.judge_pinned ? "(judge)" : "",
+                  topo_plan.main_cpu, topo_plan.judge_pinned ? "(judge)" : "", topo_plan.reader_cpu,
                   topo_plan.replay_cpu, topo_plan.accdb_cpu, exec_buf, jit_cnt ? jit_buf : "-" ));
 }
 
@@ -1212,10 +1215,11 @@ topo_plan_cpu_for_tile( fd_topo_tile_t const * tile ) {
   return topo_plan.main_cpu;
 }
 
-static void
+/* Returns the CPU it pinned the caller to, -1 if none */
+static int
 pin_cpu( int cpu,
          int fallback_cpu ) {
-  if( cpu<0 ) return;
+  if( cpu<0 ) return -1;
   cpu_set_t set[ 1 ];
   CPU_ZERO( set );
   CPU_SET( (ulong)cpu, set );
@@ -1226,10 +1230,11 @@ pin_cpu( int cpu,
       CPU_SET( (ulong)fallback_cpu, set );
       if( FD_UNLIKELY( sched_setaffinity( 0, sizeof(set), set ) ) )
         FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", fallback_cpu, errno, fd_io_strerror( errno ) ));
-      return;
+      return fallback_cpu;
     }
     FD_LOG_ERR(( "sched_setaffinity(%d) failed (%i-%s)", cpu, errno, fd_io_strerror( errno ) ));
   }
+  return cpu;
 }
 
 static fd_topo_run_tile_t
@@ -1963,7 +1968,7 @@ main( int     argc,
   char const * met_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
   ulong        census     = fd_env_strip_cmdline_ulong( &argc, &argv, "--census",         NULL, 0UL      ); /* count what the cache's lines hold every so many blocks, not only at the end */
   char const * cpu_list    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL      ); /* execution CPU pool (auto-mapped by freq/CCX) */
-  char const * judge_list  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL      ); /* optional off-clock CPUs for main/receipt judge */
+  char const * judge_list  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL      ); /* optional CPUs outside of --cpus for checking results */
   char const * archive_dir = fd_env_strip_cmdline_cstr ( &argc, &argv, "--archive",        NULL, NULL      ); /* read and unpack the blocks from there while the clock runs */
   char const * receipts    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--receipts",       NULL, NULL      ); /* compare each transaction with this file */
   ulong        shred_ver   = fd_env_strip_cmdline_ulong( &argc, &argv, "--shred-version",  NULL, 0UL       );
@@ -2164,7 +2169,7 @@ main( int     argc,
   if( txn_out ) FD_TEST( (pl->txn_file=fopen( txn_out, "w" )) );
   if( line_out ) FD_TEST( (pl->timeline=fopen( line_out, "w" )) && !setvbuf( pl->timeline, NULL, _IOFBF, 4UL<<20 ) );
 
-  pin_cpu( topo_plan.main_cpu, topo_plan.main_cpu_fallback );
+  topo_plan.main_cpu = pin_cpu( topo_plan.main_cpu, topo_plan.main_cpu_fallback );
   tiles_start( threads, sandbox );
 
   out_link_t genesi[ 1 ] = { out_link( "genesi_out" ) };
@@ -2241,7 +2246,13 @@ main( int     argc,
       tick0 = fd_tickcount();
       t0    = fd_log_wallclock();
     }
-    while( sent<good_cnt && sent<done+ahead && ( done>=warm_cnt || sent<warm_cnt ) ) {
+    /* The judge's CPU is not part of the machine that is timed.  Only
+       checking belongs there: blocks are read, unpacked and handed over
+       on a CPU of the pool. */
+    ulong const upto  = fd_ulong_min( done+ahead, done<warm_cnt ? warm_cnt : good_cnt );
+    int   const moved = sent<upto && topo_plan.reader_cpu!=topo_plan.main_cpu;
+    if( moved ) FD_TEST( pin_cpu( topo_plan.reader_cpu, -1 )==sched_getcpu() );
+    while( sent<upto ) {
       if( archive_dir ) {
         long t = fd_tickcount();
         archive_next( archive, &blocks[ sent%ring ] );
@@ -2251,6 +2262,7 @@ main( int     argc,
       play_block( pl, &blocks[ sent%ring ], &rows[ sent ].block_id, &rows[ sent ].parent_block_id, 0, 0UL );
       sent++;
     }
+    if( moved ) pin_cpu( topo_plan.main_cpu, -1 );
     fd_replay_slot_completed_t const * msg = play_wait_completed( pl, &blocks[ done%ring ] );
     ulong msg_txn_cnt = msg->vote_success+msg->vote_failed+msg->nonvote_success+msg->nonvote_failed;
     if( done>=warm_cnt ) {
