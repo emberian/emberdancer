@@ -722,6 +722,7 @@ struct fd_vm_jitcode_prog {
   ulong         rodata_sz;
   uint const *  order;           /* starts of the blocks to place first, a hint */
   ulong         order_cnt;
+  int           resumable;       /* a specialization may return to this program */
   fd_vm_jitcode_t * base_pool;   /* shared specialization only, borrow under its read lock */
 };
 typedef struct fd_vm_jitcode_prog fd_vm_jitcode_prog_t;

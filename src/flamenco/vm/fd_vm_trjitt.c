@@ -1273,11 +1273,13 @@ trjitt_capture_entry_snapshot( fd_vm_trjitt_entry_t * e,
   return 1;
 }
 
-/* Leave small programs and lazy images on the ordinary compiler. */
+/* Only a specialization needs to resume in the ordinary program.
+   Lazy images cannot serve as resume targets. */
 static fn_trjitt_compile_reg_t
-trjitt_base_compiler( ulong text_sz, uint flags ) {
-  if( g_trjitt.fn_compile_resumable && g_trjitt.fn_resume_index && !(flags & ~TRJITT_HOST_FLAG_QUICK) &&
-      text_sz>=16UL*8UL && text_sz<=250000UL*8UL ) return g_trjitt.fn_compile_resumable;
+trjitt_base_compiler( int  resumable,
+                      uint flags ) {
+  if( resumable && g_trjitt.fn_compile_resumable && g_trjitt.fn_resume_index &&
+      !(flags & ~TRJITT_HOST_FLAG_QUICK) ) return g_trjitt.fn_compile_resumable;
   return g_trjitt.fn_compile_reg;
 }
 
@@ -1324,7 +1326,10 @@ trjitt_compile_from_snapshot( fd_vm_trjitt_entry_t * e,
   };
 
   TrjittHostProgram * prog = NULL;
-  int64_t rc = trjitt_base_compiler( code_len, cfg_flags )(
+  int resumable = __atomic_load_n( &g_trjitt.spec_enable, __ATOMIC_RELAXED ) &&
+                  !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( e->sbpf_version ) &&
+                  code_len>=16UL*8UL && code_len<=250000UL*8UL;
+  int64_t rc = trjitt_base_compiler( resumable, cfg_flags )(
       code_tmp,
       code_len,
       e->entry_pc,
@@ -7214,7 +7219,7 @@ trjitt_compile_prog( fd_vm_jitcode_prog_t const * prog,
     .order            = prog->order_cnt ? &order : NULL,
   };
   TrjittHostProgram * out = NULL;
-  int64_t rc = trjitt_base_compiler( prog->text_sz, flags )( prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
+  int64_t rc = trjitt_base_compiler( prog->resumable, flags )( prog->text, prog->text_sz, prog->entry_pc, (uint32_t)prog->sbpf_version, &cfg,
                                         key_cnt ? keys : NULL, key_cnt,
                                         prog->func_pairs, prog->func_pairs_cnt, &out );
   return rc ? NULL : out;

@@ -329,14 +329,15 @@ fd_vm_jitcode_prewarm_waiting( fd_vm_jitcode_ctl_t * ctl ) {
 }
 
 static inline int
-spec_eligible_prog( fd_vm_jitcode_t const *       code,
-                    fd_vm_jitcode_ctl_t const *   ctl,
-                    fd_vm_jitcode_entry_t const * e ) {
+spec_eligible_prog( fd_vm_jitcode_t const *     code,
+                    fd_vm_jitcode_ctl_t const * ctl,
+                    ulong                       sbpf_version,
+                    ulong                       text_cnt ) {
   return code->policy==FD_VM_JITCODE_POLICY_TIERED &&
          __atomic_load_n( &ctl->spec_capable, __ATOMIC_RELAXED ) &&
          !__atomic_load_n( &ctl->spec_disabled, __ATOMIC_RELAXED ) &&
-         !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( e->sbpf_version ) &&
-         e->text_cnt>=16U && e->text_cnt<=250000U;
+         !FD_VM_SBPF_MANUAL_STACK_FRAME_BUMP( sbpf_version ) &&
+         text_cnt>=16UL && text_cnt<=250000UL;
 }
 
 static inline void
@@ -355,7 +356,7 @@ ran_add( fd_vm_jitcode_t const *       code,
     if( FD_UNLIKELY( tot>=line && tot-cu<line ) ) __atomic_store_n( &h->sample, ctl->sample, __ATOMIC_RELAXED );
   }
   if( !__atomic_load_n( &h->spec_armed, __ATOMIC_RELAXED ) ) {
-    if( !spec_eligible_prog( code, ctl, e ) ) {
+    if( !spec_eligible_prog( code, ctl, e->sbpf_version, e->text_cnt ) ) {
       __atomic_store_n( &h->spec_armed, 2U, __ATOMIC_RELAXED );
       return;
     }
@@ -1127,6 +1128,7 @@ compile( fd_vm_jitcode_svc_t *        svc,
   uint   tier    = policy_tier( svc->code );
   void * profile = profile_make( svc, prog, key, need, native, out_laid );
   profile_apply( svc, prog, profile );
+  prog->resumable = spec_eligible_prog( svc->code, svc->ctl, prog->sbpf_version, prog->text_sz/8UL );
   void * h = svc->compiler->compile( svc->compiler->ctx, prog, tier, out_code, out_sz );
   if( FD_LIKELY( h ) ) {
     __atomic_fetch_add( tier==FD_VM_JITCODE_TIER_FULL ? &svc->code->stats.full_compiles : &svc->code->stats.quick_compiles, 1UL, __ATOMIC_RELAXED );

@@ -29,6 +29,7 @@ static uchar *             g_data;
 static ulong               g_compile_cnt;
 /* What the stand-ins saw last, of the thread that called them: test_race
    has two that compile */
+static FD_TL int           g_resumable;
 static FD_TL uint          g_run_cnt;    /* blocks of the last run a profile was given */
 static FD_TL uint          g_run_long;   /* runs of 500 blocks that profiles were given */
 static FD_TL ulong         g_order_cnt;  /* order the last compile was given */
@@ -55,6 +56,7 @@ fake_compile( void * ctx, fd_vm_jitcode_prog_t const * prog, uint tier, uchar co
   __atomic_fetch_add( &g_compile_cnt, 1UL, __ATOMIC_RELAXED );
   if( g_reject ) return NULL;
   FD_TEST( prog->text_sz==8UL*TEXT_CNT );
+  g_resumable = prog->resumable;
   g_last      = FD_LOAD( ulong, prog->text );
   g_order_cnt = prog->order_cnt;
   for( ulong i=0UL; i<fd_ulong_min( g_order_cnt, 8UL ); i++ ) g_order[ i ] = prog->order[ i ];
@@ -252,6 +254,24 @@ test_spec_admission( void ) {
     FD_TEST( ctl->heat[ v ].spec_armed==(v==3U ? 1U : 2U) );
   }
   env_delete( env );
+
+  /* A compiler tile uses the shared policy, even if its own process
+     never executes a program. */
+  for( uint disabled=0U; disabled<=1U; disabled++ ) {
+    env_new( env, 32UL, FD_VM_JITCODE_POLICY_TIERED, NULL );
+    ctl = env->svc->ctl;
+    ctl->spec_capable  = 1U;
+    ctl->spec_disabled = disabled;
+    for( uint v=0U; v<=3U; v++ ) {
+      fd_progcache_rec_t * rec = rec_load( 0UL, 100UL+v );
+      rec->sbpf_version = (uchar)v;
+      FD_TEST( !lookup_check( env->exec, rec, 100UL+v, PAY ) );
+      FD_TEST( serve_all( env->svc )==1UL );
+      FD_TEST( g_resumable==(!disabled && (v==0U || v==3U)) );
+      rec_unload( rec );
+    }
+    env_delete( env );
+  }
 }
 
 static void
