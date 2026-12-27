@@ -15,6 +15,8 @@
 
 #include "../fd_executor_err.h"
 
+#include <stdio.h> /* printf */
+
 /*
  * fixtures
  */
@@ -243,6 +245,69 @@ fd_solfuzz_pb_instr_fixture( fd_solfuzz_runner_t * runner,
   ok = sol_compat_cmp_binary_strict( output, &fixture->output, &fd_exec_test_instr_effects_desc, runner->spad );
   fd_spad_pop( runner->spad );
   return ok;
+}
+
+/* One run of a sweep.  Returns the units left. */
+static ulong
+sweep_run( fd_solfuzz_runner_t *          runner,
+           char const *                   name,
+           fd_exec_test_instr_context_t * in,
+           ulong                          budget,
+           int                            text ) {
+  fd_spad_push( runner->spad );
+  in->cu_avail  = budget;
+  void * output = NULL;
+  fd_solfuzz_pb_execute_wrapper( runner, in, &output, fd_solfuzz_pb_instr_run );
+  FD_TEST( output );
+  fd_exec_test_instr_effects_t const * e = output;
+  ulong h = fd_hash( 1UL, &e->return_data_hash, sizeof(e->return_data_hash) );
+  for( ulong i=0UL; i<e->modified_accounts_count; i++ ) {
+    fd_exec_test_acct_state_t const * a = &e->modified_accounts[ i ];
+    fd_pb_bytes_array_t const *       d = fd_solfuzz_acct_data( a );
+    h = fd_hash( h, a->address, 32UL );
+    h = fd_hash( h, a->owner,   32UL );
+    h = fd_ulong_hash( h^(ulong)a->lamports );
+    h = fd_ulong_hash( h^(ulong)!!a->executable );
+    if( d ) h = fd_hash( h, d->bytes, d->size );
+  }
+  fd_solfuzz_witness_t const * w    = fd_solfuzz_witness;
+  ulong                        left = (ulong)e->cu_avail;
+  printf( "%s budget %lu result %d custom %u left %lu used_up %lu accounts %016lx log %lu %016lx calls %lu %016lx\n",
+          name, budget, (int)e->result, (uint)e->custom_err, left, (ulong)e->depleted_units, h, w->log_sz, w->log_hash, w->call_cnt, w->call_hash );
+  if( text ) { /* a length and a string at a time, see fd_log_collector.h */
+    for( ulong i=0UL; i<w->log_sz; i++ ) putchar( w->log[ i ]>=0x20 && w->log[ i ]<0x7f ? w->log[ i ] : '\n' );
+    putchar( '\n' );
+  }
+  fd_spad_pop( runner->spad );
+  return left;
+}
+
+int
+fd_solfuzz_pb_instr_sweep( fd_solfuzz_runner_t * runner,
+                           char const *          name,
+                           uchar const *         in,
+                           ulong                 in_sz,
+                           int                   text ) {
+  fd_spad_push( runner->spad );
+  fd_exec_test_instr_fixture_t fixture[1] = {0};
+  if( FD_UNLIKELY( !fd_pb_decode( &fd_exec_test_instr_fixture_desc, &fixture, in, in_sz, runner->spad ) ) ) {
+    FD_LOG_WARNING(( "Invalid instr fixture." ));
+    fd_spad_pop( runner->spad );
+    return 0;
+  }
+  fd_solfuzz_witness->want = 1;
+  fd_exec_test_instr_context_t * ctx = &fixture->input;
+  ulong top  = fd_ulong_max( ctx->cu_avail, 200000UL );
+  ulong used = top-sweep_run( runner, name, ctx, top, text );
+  if( used ) {
+    sweep_run( runner, name, ctx, used+1UL, text );
+    for( ulong i=0UL; i<=16UL && i<=used; i++ ) sweep_run( runner, name, ctx, used-i, text );
+    ulong rnd = fd_hash( 3UL, name, strlen( name ) );
+    for( ulong i=0UL; i<24UL && used>17UL; i++ ) sweep_run( runner, name, ctx, fd_ulong_hash( rnd+i )%used, text );
+  }
+  fd_solfuzz_witness->want = 0;
+  fd_spad_pop( runner->spad );
+  return 1;
 }
 
 int

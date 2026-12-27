@@ -20,6 +20,7 @@
 #define DCACHE_FOOTPRINT FD_DCACHE_FOOTPRINT( DCACHE_DATA_SZ, 0UL )
 
 static int g_fail_fast;
+static int g_sweep; /* see fd_solfuzz_pb_instr_sweep.  2: with logs */
 static int g_error_occurred;
 static int g_type_override;
 
@@ -84,6 +85,11 @@ run_test1( fd_solfuzz_runner_t * runner,
 
   switch( type ) {
   case FIXTURE_TYPE_PB_INSTR:
+    if( FD_UNLIKELY( g_sweep ) ) {
+      char const * name = strrchr( path, '/' );
+      ok = fd_solfuzz_pb_instr_sweep( runner, name ? name+1 : path, buf, file_sz, g_sweep==2 );
+      break;
+    }
     ok = fd_solfuzz_pb_instr_fixture( runner, buf, file_sz );
     break;
   case FIXTURE_TYPE_PB_TXN:
@@ -454,6 +460,7 @@ main( int     argc,
         "  --wksp         [file path]               Reuse existing workspace\n"
         "  --wksp-tag     1                         Workspace allocation tag\n"
         "  --fail-fast    1                         Stop executing after first failure?\n"
+        "  --sweep        0                         1: run instruction fixtures with many compute budgets and print what each does, 2: and its log\n"
         "  --type         pb_{instr,txn,bundle,elf_loader,syscall,block,shred,cost,vm_serialize,gossip}\n"
         "\n",
         stderr );
@@ -470,6 +477,7 @@ main( int     argc,
   int const    fail_fast = fd_env_strip_cmdline_int  ( &argc, &argv, "--fail-fast", NULL,        1   );
   char const * type_str  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--type",      NULL,       NULL );
   g_fail_fast = !!fail_fast;
+  g_sweep     = fd_env_strip_cmdline_int( &argc, &argv, "--sweep", NULL, 0 );
 
   ulong page_sz = fd_cstr_to_shmem_page_sz( _page_sz );
   if( FD_UNLIKELY( !page_sz ) ) FD_LOG_ERR(( "unsupported --page-sz" ));

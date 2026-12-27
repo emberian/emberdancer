@@ -15,6 +15,7 @@
 #include "../../accdb/fd_accdb.h"
 #include "../../progcache/fd_progcache_user.h"
 #include "../fd_bank.h"
+#include "../../log_collector/fd_log_collector_base.h"
 
 /* A fd_solfuzz_runner_t object processes solfuzz inputs.  Can be reused
    for different inputs, even of different types.  Single-thread per
@@ -127,6 +128,39 @@ int
 fd_solfuzz_pb_instr_fixture( fd_solfuzz_runner_t * runner,
                              uchar const *         in,
                              ulong                 in_sz );
+
+/* fd_solfuzz_pb_instr_sweep runs the instruction of a fixture with many
+   compute budgets: enough, just enough, up to 16 units less, and 24
+   others.  Each run prints a line to stdout: the fixture's name, budget,
+   result, custom error, units left and used up, and hashes of the
+   accounts and return data, of the log, and of the instructions that it
+   called.  Two builds, or two ways to run programs, are the same to a
+   client if they print the same lines.  Neither receipts nor bank hashes
+   tell that of logs.  The log is printed too if text is set.  Returns 0
+   if the fixture is not valid. */
+
+int
+fd_solfuzz_pb_instr_sweep( fd_solfuzz_runner_t * runner,
+                           char const *          name,
+                           uchar const *         in,
+                           ulong                 in_sz,
+                           int                   text );
+
+/* What fd_solfuzz_pb_instr_run left in the runtime besides its output,
+   if want is set before. */
+
+struct fd_solfuzz_witness {
+  int   want;
+  ulong log_sz;
+  ulong log_hash;
+  ulong call_cnt;
+  ulong call_hash; /* program, depth, data and accounts of each */
+  uchar log[ FD_LOG_COLLECTOR_MAX+FD_LOG_COLLECTOR_EXTRA ];
+};
+
+typedef struct fd_solfuzz_witness fd_solfuzz_witness_t;
+
+extern fd_solfuzz_witness_t fd_solfuzz_witness[ 1 ];
 
 /* SVM Transaction Execution */
 

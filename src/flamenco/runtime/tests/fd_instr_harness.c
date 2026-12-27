@@ -356,7 +356,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   runtime->log.enable_log_collector = 0;
 
   /* The checks of the direct token paths compare logs too */
-  fd_log_collector_init( ctx->runtime->log.log_collector, fd_ed_env_verify( "EMBERDANCER_VERIFY_TOKEN_FASTPATH" ) );
+  fd_log_collector_init( ctx->runtime->log.log_collector, fd_solfuzz_witness->want || fd_ed_env_verify( "EMBERDANCER_VERIFY_TOKEN_FASTPATH" ) );
   fd_base58_encode_32( txn_out->accounts.keys[ ctx->instr->program_id ].uc, NULL, ctx->program_id_base58 );
 }
 
@@ -386,6 +386,27 @@ instr_harness_idx_of( fd_txn_out_t const * txn_out, uchar const * addr ) {
   return ULONG_MAX;
 }
 
+fd_solfuzz_witness_t fd_solfuzz_witness[ 1 ];
+
+static void
+instr_harness_witness( fd_runtime_t const * runtime,
+                       ulong                trace0 ) {
+  fd_solfuzz_witness_t *     w   = fd_solfuzz_witness;
+  fd_log_collector_t const * log = runtime->log.log_collector;
+  w->log_sz    = log->buf_sz;
+  w->log_hash  = fd_hash( 7UL, log->buf, log->buf_sz );
+  fd_memcpy( w->log, log->buf, log->buf_sz );
+  w->call_cnt  = fd_ulong_min( runtime->instr.trace_length, FD_MAX_INSTRUCTION_TRACE_LENGTH )-trace0;
+  w->call_hash = 1UL;
+  for( ulong i=0UL; i<w->call_cnt; i++ ) {
+    fd_instr_info_t const * c = &runtime->instr.trace[ trace0+i ];
+    ulong h = fd_hash( w->call_hash, c->data, c->data_sz );
+    h = fd_ulong_hash( h ^ ( (ulong)c->program_id | (ulong)c->stack_height<<8 | (ulong)c->acct_cnt<<16 | (ulong)c->data_sz<<32 ) );
+    for( ulong a=0UL; a<c->acct_cnt; a++ ) h = fd_ulong_hash( h ^ ( (ulong)c->accounts[ a ].index_in_transaction | (ulong)!!c->accounts[ a ].is_writable<<16 | (ulong)!!c->accounts[ a ].is_signer<<17 ) );
+    w->call_hash = h;
+  }
+}
+
 ulong
 fd_solfuzz_pb_instr_run( fd_solfuzz_runner_t * runner,
                          void const *          input_,
@@ -402,7 +423,9 @@ fd_solfuzz_pb_instr_run( fd_solfuzz_runner_t * runner,
   fd_instr_info_t * instr = (fd_instr_info_t *) ctx->instr;
 
   /* Execute the test */
+  ulong trace0 = ctx->runtime->instr.trace_length;
   int exec_result = fd_execute_instr( ctx->runtime, runner->bank, ctx->txn_in, ctx->txn_out, instr );
+  if( FD_UNLIKELY( fd_solfuzz_witness->want ) ) instr_harness_witness( ctx->runtime, trace0 );
 
   /* Allocate space to capture outputs */
   ulong output_end = (ulong)output_buf + output_bufsz;
