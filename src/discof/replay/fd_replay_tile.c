@@ -2373,9 +2373,11 @@ replay_block_finalize( fd_replay_tile_t *  ctx,
      on tiles, so this footer stays off the memo while any are. */
   end->plan.use_memo = !ctx->rewards_in_flight_cnt;
   if( end->plan.use_memo && ctx->footer_cache ) ctx->footer_cache->reward_next = 0UL;
+  ulong replay_worker = 0UL;
   if( FD_LIKELY( end->plan.has_reward || end->plan.has_final ) ) {
     ulong slice_tiles = fd_sched_footer_dispatch( ctx->sched, bank->idx, ULONG_MAX );
     ulong slice_cnt   = (ulong)fd_ulong_popcnt( slice_tiles );
+    if( end->plan.use_memo && ctx->footer_cache ) replay_worker = slice_cnt;
     if( FD_UNLIKELY( !slice_cnt ) ) {
       /* No idle exec tile.  Run the one slice here. */
       fd_lthash_value_t delta[1];
@@ -2391,7 +2393,7 @@ replay_block_finalize( fd_replay_tile_t *  ctx,
       fd_execrp_rewards_msg_t * msg = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
       msg->bank_idx  = bank->idx;
       msg->slice_idx = i;
-      msg->slice_cnt = slice_cnt;
+      msg->slice_cnt = slice_cnt + (ulong)!!replay_worker;
       msg->plan      = end->plan;
 
       bank->refcnt++;
@@ -2405,6 +2407,17 @@ replay_block_finalize( fd_replay_tile_t *  ctx,
     ctx->rewards_in_flight_cnt += slice_cnt;
   }
   fd_runtime_freeze_sysvars( bank, ctx->accdb, NULL );
+
+  /* After freezing the sysvars, take any work still unclaimed.
+     The local worker is last in the partition and needs no reply.
+     Only the dispatched workers hold references to the bank. */
+  if( replay_worker ) {
+    fd_lthash_value_t delta[1];
+    fd_lthash_zero( delta );
+    if( FD_UNLIKELY( fd_alpenglow_rewards_apply_worker( bank, ctx->accdb, ctx->footer_cache, &end->plan, replay_worker, replay_worker+1UL, delta, &end->leader_credits ) ) ) goto bad_footer;
+    fd_lthash_add( fd_bank_lthash_locking_modify( bank ), delta );
+    fd_bank_lthash_end_locking_modify( bank );
+  }
 
   end->finalized = 1;
   if( FD_LIKELY( bank->footer_task_cnt ) ) return 0;
@@ -4449,7 +4462,7 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
           mark_bank_dead( ctx, stem, bank->idx, FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_BAD_FOOTER, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_NOT_ABANDONED, NULL );
           fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
         }
-      } else {
+      } else if( FD_LIKELY( bank->state!=FD_BANK_STATE_DEAD ) ) {
         fd_replay_footer_end_t * end = ctx->footer_end + bank->idx;
         end->leader_credits = fd_ulong_sat_add( end->leader_credits, msg->rewards->leader_credits );
         fd_lthash_add( fd_bank_lthash_locking_modify( bank ), &ctx->execrp_result[ exec_tile_idx ].lthash );

@@ -363,7 +363,10 @@ static int mock_footer_plan_final; /* the mocked plan has a finalization cert to
 static int
 mock_footer_begin_fn( fd_alpenglow_rewards_plan_t * plan ) {
   memset( plan, 0, sizeof(fd_alpenglow_rewards_plan_t) );
-  plan->has_final = mock_footer_plan_final;
+  plan->has_final  = !!mock_footer_plan_final;
+  /* A missing vote snapshot fails the real local share.  Otherwise
+     the empty bitmap needs no account database in this fixture. */
+  plan->final_kind = mock_footer_plan_final==2 ? FD_VOTE_STAKES_ITER_T_5 : FD_VOTE_STAKES_ITER_T_2;
   return 0;
 }
 #define fd_runtime_block_footer_begin(b,a,f,p) (mock_footer_finalize ? mock_footer_begin_fn(p) : (fd_runtime_block_footer_begin)(b,a,f,p))
@@ -3042,17 +3045,19 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
   /* mode 0 two tiles, 1 one tile (one cert inline), 2 no idle tile, 3
      capture on, 4 two tiles and a footer bank hash mismatch, 5 one cert
      on a tile and a reward slice on the other, where the bad round
-     fails the slice instead of a cert */
+     fails the remote share, then the local share with a successful
+     remote reply still outstanding */
   for( ulong mode=0UL; mode<6UL; mode++ ) {
-    for( ulong bad=0UL; bad<2UL; bad++ ) {
+    for( ulong bad=0UL; bad<(mode==5UL ? 3UL : 2UL); bad++ ) {
       int slice_mode = mode==5UL;
+      int local_bad  = bad==2UL;
       memset( mock_footer, 0, sizeof(fd_block_footer_t) );
       mock_footer->has_fast_final_cert   = 1;
       mock_footer->has_notar_reward_cert = !slice_mode;
       cert_test_sign( &mock_footer->fast_final_cert, parent->f.slot, &parent->f.block_id );
       if( !slice_mode ) cert_test_sign( &mock_footer->notar_reward_cert, parent->f.slot, &parent->f.block_id );
       if( bad && !slice_mode ) mock_footer->notar_reward_cert.slot = slot; /* signed another slot */
-      mock_footer_plan_final = slice_mode;
+      mock_footer_plan_final = local_bad ? 2 : slice_mode;
       int hash_bad = mode==4UL;
 
       fd_bank_t * b = add_replayable_block( ctx, parent, slot, ids+slot );
@@ -3071,10 +3076,11 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
       int   dead       = replay_block_finalize( ctx, test_stem, b, 0UL );
 
       ulong frag_cnt   = mode==0UL || mode==4UL || slice_mode ? 2UL : mode==1UL ? 1UL : 0UL;
-      int   inline_bad = bad && !slice_mode && frag_cnt!=2UL; /* the bad cert verifies on replay */
+      int   inline_bad = local_bad || ( bad && !slice_mode && frag_cnt!=2UL );
       fd_lthash_value_t lthash0[1];
       fd_memcpy( lthash0, fd_bank_lthash_locking_query( b ), sizeof(fd_lthash_value_t) ); fd_bank_lthash_end_locking_query( b );
       int   dead_end   = bad || hash_bad;
+      if( local_bad ) FD_TEST( b->state==FD_BANK_STATE_DEAD && !ctx->footer_end[ b->idx ].finalized );
       FD_TEST( dead==inline_bad );
       FD_TEST( b->footer_task_cnt==frag_cnt );
       FD_TEST( ctx->rewards_in_flight_cnt==(ulong)slice_mode );
@@ -3097,17 +3103,20 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
           if( slice_mode && t==1UL ) { /* the second tile got the one reward slice */
             FD_TEST( m->sig==((FD_EXECRP_TT_REWARDS<<32) | t) );
             fd_execrp_rewards_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
-            FD_TEST( msg->bank_idx==b->idx && msg->slice_idx==0UL && msg->slice_cnt==1UL && msg->plan.has_final && !msg->plan.has_reward && msg->plan.use_memo );
+            FD_TEST( msg->bank_idx==b->idx && msg->slice_idx==0UL && msg->slice_cnt==2UL && msg->plan.has_final && !msg->plan.has_reward && msg->plan.use_memo );
             results[ t ].lthash = *slice_delta;
             fd_execrp_task_done_msg_t done[1];
             done->bank_idx                = b->idx;
-            done->rewards->err            = (int)bad;
+            done->rewards->err            = bad==1UL;
             done->rewards->leader_credits = 7UL;
             ulong task_done0 = mock_sched_task_done_cnt;
             process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_REWARDS<<32) | t );
             FD_TEST( mock_sched_task_done_cnt==task_done0+1UL && mock_sched_task_done_type==FD_SCHED_TT_REWARDS && mock_sched_task_done_exec_idx==t );
             if( bad ) {
               FD_TEST( b->state==FD_BANK_STATE_DEAD );
+              FD_TEST( !ctx->footer_end[ b->idx ].leader_credits );
+              FD_TEST( fd_lthash_eq( fd_bank_lthash_locking_query( b ), lthash0 ) );
+              fd_bank_lthash_end_locking_query( b );
             } else {
               FD_TEST( ctx->footer_end[ b->idx ].leader_credits==7UL );
               fd_lthash_value_t expect[1];
@@ -3192,7 +3201,7 @@ test_footer_cert_tasks( fd_wksp_t * wksp ) {
     fd_frag_meta_t const * m = test_stem_mcaches[ ctx->exec_out[ 1 ].idx ] + fd_mcache_line_idx( sibling_seq0[ i ][ 1 ], test_stem_depths[ ctx->exec_out[ 1 ].idx ] );
     FD_TEST( m->sig==((FD_EXECRP_TT_REWARDS<<32) | 1UL) );
     fd_execrp_rewards_msg_t const * msg = fd_chunk_to_laddr_const( wksp, m->chunk );
-    FD_TEST( msg->bank_idx==sibling[ i ]->idx && msg->plan.use_memo==(i==0UL) );
+    FD_TEST( msg->bank_idx==sibling[ i ]->idx && msg->plan.use_memo==(i==0UL) && msg->slice_cnt==2UL-i );
   }
   for( ulong i=2UL; i-->0UL; ) {
     fd_bank_t * b = sibling[ i ];
