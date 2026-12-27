@@ -7050,8 +7050,8 @@ ws_look( fd_accdb_t *       accdb,
     ulong d        = FD_VOLATILE_CONST( m->data );
     uint  es       = FD_ACCDB_DATA_ES( d );
     ulong data_len = FD_ACCDB_SIZE_DATA( es );
-    uchar flags    = ( FD_ACCDB_SIZE_EXEC( es ) ? FD_WAVESTATE_REC_EXECUTABLE : 0 )
-                   | ( *out_own_fork && FD_ACCDB_SIZE_PD_WRITE( es ) ? FD_WAVESTATE_REC_PD_WRITE : 0 );
+    uchar flags    = (uchar)( ( FD_ACCDB_SIZE_EXEC( es ) ? FD_WAVESTATE_REC_EXECUTABLE : 0 )
+                            | ( *out_own_fork && FD_ACCDB_SIZE_PD_WRITE( es ) ? FD_WAVESTATE_REC_PD_WRITE : 0 ) );
 
     if( FD_UNLIKELY( !data_len || data_len>FD_WAVESTATE_STORE_MAX ) ) {
       uchar head[ 36 ];

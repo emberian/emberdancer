@@ -2397,7 +2397,7 @@ venue_fixture_setup( venue_fixture_t *     f,
   txn_out->accounts.account[ 2 ] = &f->prog_acc;
 
   f->touched[ 0 ] = 1U;
-  f->touched[ 1 ] = pool_cow_unown ? 0U : 1U;
+  f->touched[ 1 ] = (uchar)!pool_cow_unown;
 
   f->acc[ 0 ].lamports       = user_lamports;
   f->acc[ 0 ].data           = f->user_own;

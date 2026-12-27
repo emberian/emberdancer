@@ -290,7 +290,7 @@ FD_FN_UNUSED static int tt_random( fd_txn_builder_t * b ) {
     case 7: tt_one( b, 17U, src, TT_WR ); break;
     case 8: {
       uchar d[ 3 ] = { 21U, 7U, 0U };
-      uchar c = TT_ROLL( 3UL ) ? 0U : TT_WR;
+      uchar c = (uchar)( TT_ROLL( 3UL ) ? 0U : TT_WR );
       if( TT_ROLL( 2UL ) ) TT_IX( K_PROG, d, 3UL, { m, c } ); else TT_IX( K_PROG, d, 1UL, { m, c } );
       break;
     }

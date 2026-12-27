@@ -135,6 +135,7 @@ write_acct_ab( fd_accdb_t *       accdb,
   acc[ 0 ].data_len   = data_len;
   if( owner ) fd_memcpy( acc[ 0 ].owner, owner, 32UL );
   if( data_len ) {
+    FD_TEST( data );
     fd_accdb_acc_own( &acc[ 0 ] );
     fd_memcpy( acc[ 0 ].data, data, data_len );
   }

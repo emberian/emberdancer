@@ -5670,7 +5670,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
   uchar const * image;
   memcpy( &image, &base_fn, sizeof(image) );
   trjitt_fn_t run_fn = base_fn;
-  trjitt_resume_t dst;
+  trjitt_resume_t dst = {0};
 
   /* ---- Stage 2: Zero-Copy Stack-Journaled KindSynth Trace Graph ---- */
   if( spec->has_kind &&
@@ -5805,8 +5805,9 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
   }
 
   /* ---- Stage 1: SlotSpecFast Sparse Prefix + Native Resume at resume_pc ---- */
+  int const has_resume_code = !!spec->resume_code_sz;
   if( spec->has_fast_prefix && entry_cu >= spec->cu_cost &&
-      (spec->resume_code_sz || trjitt_resume_at( image, spec->resume_idx, spec->resume_pc, &dst )) ) {
+      (has_resume_code || trjitt_resume_at( image, spec->resume_idx, spec->resume_pc, &dst )) ) {
     fd_vm_jitspec_rpatch_t const * rps = (fd_vm_jitspec_rpatch_t const *)((uchar const *)spec + spec->reg_patches_off);
     fd_vm_jitspec_mpatch_t const * mps = (fd_vm_jitspec_mpatch_t const *)((uchar const *)spec + spec->mem_patches_off);
     uchar const *                  cp  = (uchar const *)spec + spec->const_pool_off;
@@ -5915,7 +5916,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
 
       memcpy( inv.ctx.regs, regs, sizeof(regs) );
       inv.ctx.cu = (int64_t)(entry_cu - spec->cu_cost);
-      if( spec->resume_code_sz ) {
+      if( has_resume_code ) {
         uchar const * resume_entry = (uchar const *)spec + spec->resume_code_off;
         memcpy( &run_fn, &resume_entry, sizeof(run_fn) );
       } else {
