@@ -3341,7 +3341,7 @@ ws_out( fd_accdb_t *       accdb,
   out->prior_lamports   = out->lamports;
   out->prior_data_len   = out->data_len;
   out->prior_executable = out->executable;
-  out->prior_data = out->data_len ? (uchar *)( line_at( accdb, out->_cidx )+1UL ) : out->lamports ? (uchar *)rec->owner : NULL; /* the last is only not NULL */
+  out->prior_data = out->data_len ? (uchar *)( line_at( accdb, out->_cidx )+1UL ) : out->lamports ? out->prior_owner : NULL; /* the last is only not NULL */
   if( FD_LIKELY( !writable ) ) {
     out->data = out->prior_data;
   } else if( FD_LIKELY( lazy && out->data_len ) ) {
@@ -4038,6 +4038,9 @@ out:
 
   if( FD_UNLIKELY( accdb->lookup_open ) ) lookup_end( accdb );
   accdb->find_open = 0;
+  /* Of the parent fork everything is copied by now, and its lines are in
+     the hazard list.  fd_wavestate_follow need not wait for the run. */
+  if( FD_UNLIKELY( accdb->ws_open==2 ) ) ws_exit( accdb );
 }
 
 void
@@ -7286,6 +7289,7 @@ fd_wavestate_fill( fd_accdb_t * accdb,
 static int
 ws_sweep( fd_accdb_t * accdb ) {
   fd_wavestate_t * ws = accdb->ws;
+  if( FD_LIKELY( !FD_VOLATILE_CONST( ws->sweep_armed ) ) ) return 0;
   ulong init = fd_ulong_min( FD_VOLATILE_CONST( ws->rec_init ), ws->rec_max );
   if( FD_LIKELY( init<ws->rec_max/2UL || FD_VOLATILE_CONST( ws->free_cnt )>ws->rec_max/8UL ) ) return 0;
   if( FD_ATOMIC_CAS( &ws->sweeping, 0U, 1U )!=0U ) return 0;

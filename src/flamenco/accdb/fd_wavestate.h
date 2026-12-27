@@ -294,6 +294,7 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong free_cnt;
   uint  sweeping __attribute__((aligned(128)));
   ulong sweep_at;
+  uint  sweep_armed __attribute__((aligned(128))); /* set once when rec_init reaches rec_max/2 */
 
   /* Per-block dirty baseline list for block-delta LtHash */
   ulong dirty_cnt      __attribute__((aligned(128)));

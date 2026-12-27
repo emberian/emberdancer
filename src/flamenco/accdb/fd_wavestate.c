@@ -173,7 +173,12 @@ static uint
 ws_rec_alloc( fd_wavestate_t * ws ) {
   if( FD_LIKELY( FD_VOLATILE_CONST( ws->rec_init )<ws->rec_max ) ) {
     ulong r = FD_ATOMIC_FETCH_AND_ADD( &ws->rec_init, 1UL );
-    if( FD_LIKELY( r<ws->rec_max ) ) return (uint)r;
+    if( FD_LIKELY( r<ws->rec_max ) ) {
+      if( FD_UNLIKELY( r+1UL>=ws->rec_max/2UL && !FD_VOLATILE_CONST( ws->sweep_armed ) ) ) {
+        FD_VOLATILE( ws->sweep_armed ) = 1U;
+      }
+      return (uint)r;
+    }
     FD_ATOMIC_FETCH_AND_SUB( &ws->rec_init, 1UL );
   }
   for(;;) {

@@ -574,6 +574,55 @@ test_empty_parent( void ) {
   FD_LOG_NOTICE(( "pass: test_empty_parent" ));
 }
 
+/* Who reads the parent fork holds its lines, and not the block: the next
+   ones can begin and write the same accounts while it still reads. */
+static void
+test_parent_read_and_follow( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_t * rd = e.joins[ 1 ];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  uchar keys[ 2 ][ 32 ], owner[ 32 ], other[ 32 ], data[ 1024 ], now[ 1024 ];
+  uchar const * pk[ 2 ] = { keys[ 0 ], keys[ 1 ] };
+  make_key( owner, 280UL );
+  make_key( other, 281UL );
+  fill_pattern( data, sizeof(data), 43UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    make_key( keys[ i ], 282UL+i );
+    write_acct_ab( db, parent, pk[ i ], 11UL+i, owner, i ? NULL : data, i ? 0UL : sizeof(data), 0 );
+  }
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, fork, parent );
+  for( ulong i=0UL; i<2UL; i++ ) FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( e.ws, pk[ i ], fd_wavestate_metrics( db ) ) ) );
+
+  fd_acc_t acc[ 2 ];
+  fd_accdb_found_t found[ 2 ];
+  fd_accdb_find( rd, parent, 2UL, pk, found );
+  fd_accdb_acquire_ab( rd, parent, 2UL, pk, (int[]){ 1, 0 }, found, acc, 0UL, NULL, NULL, NULL );
+  FD_TEST( acc[ 0 ]._rec!=FD_WAVESTATE_REC_NULL && acc[ 1 ]._rec!=FD_WAVESTATE_REC_NULL );
+  FD_TEST( !e.ws->going[ 1 ].val );
+  for( ulong block=0UL; block<4UL; block++ ) {
+    for( ulong k=0UL; k<64UL; k++ ) {
+      fill_pattern( now, sizeof(now), 100UL+block*64UL+k );
+      for( ulong i=0UL; i<2UL; i++ ) write_acct_ab( db, fork, pk[ i ], 1000UL+k, other, now, sizeof(now), 0 );
+    }
+    fd_accdb_fork_id_t next = fd_accdb_attach_child( db, fork );
+    fd_wavestate_follow( db, next, fork );
+    fork = next;
+    for( ulong i=0UL; i<2UL; i++ ) {
+      FD_TEST( acc[ i ].lamports==11UL+i && !memcmp( acc[ i ].owner, owner, 32UL ) && !memcmp( acc[ i ].prior_owner, owner, 32UL ) && acc[ i ].prior_data );
+    }
+    FD_TEST( acc[ 0 ].data_len==sizeof(data) && !memcmp( acc[ 0 ].data, data, sizeof(data) ) && !memcmp( acc[ 0 ].prior_data, data, sizeof(data) ) );
+    FD_TEST( !acc[ 1 ].data_len && !memcmp( acc[ 1 ].prior_data, owner, 32UL ) );
+  }
+  fd_accdb_release_ab( rd, 2UL, acc, 0UL, NULL );
+  FD_TEST( !e.shmem->cache_hazard[ 1 ].cnt );
+  fd_wavestate_settle( db, fork );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_parent_read_and_follow" ));
+}
+
 /* Exhaust a real class pin budget.  The next write has to give its
    private line back and commit the payload through the database. */
 static void
@@ -2673,6 +2722,7 @@ main( int argc, char ** argv ) {
   test_zero_copy_stage_batch_and_cow();
   test_mixed_hazards();
   test_empty_parent();
+  test_parent_read_and_follow();
   test_pin_limit();
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
