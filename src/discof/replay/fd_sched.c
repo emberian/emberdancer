@@ -3666,9 +3666,8 @@ fd_sched_task_done( fd_sched_t * sched, ulong task_type, ulong txn_idx, ulong ex
   switch( task_type ) {
     case FD_SCHED_TT_BLOCK_START:
     case FD_SCHED_TT_BLOCK_END: {
-      (void)txn_idx;
       (void)data;
-      bank_idx = sched->active_bank_idx;
+      bank_idx = task_type==FD_SCHED_TT_BLOCK_END && txn_idx!=ULONG_MAX ? txn_idx : sched->active_bank_idx;
       break;
     }
     case FD_SCHED_TT_TXN_EXEC: {
@@ -4035,6 +4034,14 @@ fd_sched_block_is_discarded( fd_sched_t * sched, ulong bank_idx ) {
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
   if( FD_UNLIKELY( !block->in_sched ) ) return 0;
   return (int)block->discarded;
+}
+
+int
+fd_sched_block_is_dying( fd_sched_t * sched, ulong bank_idx ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( bank_idx<sched->block_cnt_max );
+  fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
+  return block->in_sched && block->dying;
 }
 
 void

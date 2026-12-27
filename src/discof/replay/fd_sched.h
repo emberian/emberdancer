@@ -607,6 +607,9 @@ fd_sched_task_next_ready( fd_sched_t * sched, fd_sched_task_t * out );
    fd_sched_pruned_block_next() will return the index for the corresponding bank
    so the refcnt can be decremented for sched.
 
+   For BLOCK_END, txn_idx is the bank_idx of the block, or ULONG_MAX for
+   the active one.  A block that was abandoned meanwhile is not active.
+
    A sigverify task retires every transaction dispatched to exec_idx;
    txn_idx and data are ignored for it.
 
@@ -686,6 +689,11 @@ fd_sched_get_dead_reason( fd_sched_t * sched, ulong bank_idx );
    reason of its own, so it does not mask the scheduler's own verdict. */
 int
 fd_sched_block_is_discarded( fd_sched_t * sched, ulong bank_idx );
+
+/* fd_sched_block_is_dying returns 1 if the block was abandoned, for
+   whatever reason.  Tasks of it may still be in flight. */
+int
+fd_sched_block_is_dying( fd_sched_t * sched, ulong bank_idx );
 
 /* Prune the given block including descendants of it. */
 void
