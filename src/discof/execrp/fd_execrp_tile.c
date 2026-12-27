@@ -670,8 +670,8 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
    if it did something. */
 
 static int
-lthash_fold_poll( fd_execrp_tile_t * ctx ) {
-  long now = fd_tickcount();
+lthash_fold_poll( fd_execrp_tile_t * ctx,
+                  long               now ) {
   if( FD_LIKELY( now<ctx->fold_next ) ) return 0;
   fd_wavestate_fold_t fold[ FD_WAVESTATE_FOLD_MAX ];
   int                 sign = 0;
@@ -706,11 +706,23 @@ after_credit( fd_execrp_tile_t *  ctx,
     fd_progcache_unhold( ctx->progcache );
     ctx->bank = NULL;
   }
-  if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
-  else if( FD_LIKELY( ctx->ws && fd_wavestate_work( ctx->accdb ) ) ) *charge_busy = 1;
-  else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
-  else if( FD_LIKELY( ctx->ws && lthash_fold_poll( ctx ) ) ) *charge_busy = 1;
-  fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
+  /* After consecutive empty polls, check background work less often.
+     Stem still polls replay on every pass. */
+  int idle = stem->caught_up && !stem->sleep;
+  if( !idle || !(ctx->jit_flush_iter & 15UL) ) {
+    if( FD_UNLIKELY( ctx->fission && fd_exec_fission_tile_poll( ctx->fission ) ) ) *charge_busy = 1;
+    else if( FD_LIKELY( ctx->ws && fd_wavestate_work( ctx->accdb ) ) ) *charge_busy = 1;
+    else if( FD_LIKELY( ctx->early && fd_exec_early_poll( ctx->early, ctx->runtime, ctx->banks, &ctx->txn_out ) ) ) *charge_busy = 1;
+    else if( FD_LIKELY( ctx->ws && lthash_fold_poll( ctx, stem->now ) ) ) *charge_busy = 1;
+  }
+  if( !fd_startup_gate_idle( ctx->startup_gate, stem->caught_up ) || !idle || *charge_busy ) return;
+
+  /* Give the other hardware thread time only if replay's input is
+     still empty. */
+  fd_stem_tile_in_t const * in = stem->in;
+  if( FD_LIKELY( fd_seq_lt( fd_frag_meta_seq_query( in->mline ), in->seq ) ) ) {
+    for( uint i=0U; i<16U; i++ ) FD_SPIN_PAUSE();
+  }
 }
 
 static inline int
