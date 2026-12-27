@@ -82,6 +82,7 @@
 
 #if __has_include("../../../flamenco/vm/fd_vm_jitcode.h")
 #define IS_UPSTREAM 0
+#include "../../../flamenco/log_collector/fd_log_collector_base.h"
 #include "../../../flamenco/runtime/fd_zk_execwit.h"
 #include "../../../flamenco/accdb/fd_wavestate.h"
 #include "../../../flamenco/runtime/fd_emberdancer_cfg.h"
@@ -403,6 +404,91 @@ judge_txn( fd_replay_txn_executed_t const * t,
                                            t->slot, t->index_in_slot, t->txn_err, (uint)t->exec_err_idx, (int)t->exec_err, t->custom_err, t->receipt_units, t->transaction_fee+t->priority_fee,
                                            txn_err, idx, exec_err, custom, units, fee ));
 }
+
+#if !IS_UPSTREAM
+/* What clients see ***************************************************/
+
+/* Receipts have no logs, return data or called instructions, and nor do
+   bank hashes.  So --digest writes a hash of these and of result and
+   units for each transaction, in the order of the ledger, to compare two
+   builds with cmp.  --digest-show SLOT:INDEX logs what one of them left. */
+
+static struct {
+  ulong * hash;  /* shared with the tiles.  0: not committed */
+  ulong * first; /* of each block */
+  ulong   row_cnt;
+  ulong   cnt;
+  ulong   show_slot;
+  ulong   show_idx;
+} digest[ 1 ];
+
+static void
+digest_txn( fd_runtime_t const * runtime,
+            fd_bank_t const *    bank,
+            fd_txn_in_t const *  txn_in,
+            fd_txn_out_t const * txn_out ) {
+  static ulong at; /* a tile's last block */
+  while( at>0UL             && rows[ at ].slot>bank->f.slot ) at--;
+  while( at<digest->row_cnt && rows[ at ].slot<bank->f.slot ) at++;
+  FD_TEST( at<digest->row_cnt && rows[ at ].slot==bank->f.slot && txn_in->index_in_slot<rows[ at ].txn_cnt );
+
+  int   err = txn_out->err.txn_err;
+  ulong h   = fd_ulong_hash( (ulong)(uint)err | (ulong)txn_out->details.compute_budget.compute_meter<<32 );
+  int   ran = !err || err==FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR; /* else log and trace are those of another one */
+  fd_log_collector_t const * log   = runtime->log.log_collector;
+  fd_txn_return_data_t const * ret = &txn_out->details.return_data;
+  if( FD_LIKELY( ran ) ) {
+    if( err ) h = fd_ulong_hash( h ^ ( (ulong)(uint)txn_out->err.exec_err | (ulong)txn_out->err.exec_err_idx<<32 ) ^ fd_ulong_hash( txn_out->err.custom_err ) );
+    h = fd_hash( h, log->buf, log->buf_sz );
+    h = fd_ulong_hash( h ^ ( (ulong)log->buf_sz | ret->len<<32 ) );
+    if( ret->len ) { h = fd_hash( h, ret->program_id.uc, 32UL ); h = fd_hash( h, ret->data, ret->len ); }
+    for( ulong i=0UL; i<fd_ulong_min( runtime->instr.trace_length, FD_MAX_INSTRUCTION_TRACE_LENGTH ); i++ ) {
+      fd_instr_info_t const * c = &runtime->instr.trace[ i ];
+      h = fd_hash( h, c->data, c->data_sz );
+      h = fd_ulong_hash( h ^ ( (ulong)c->program_id | (ulong)c->stack_height<<8 | (ulong)c->acct_cnt<<16 | (ulong)c->data_sz<<32 ) );
+      for( ulong a=0UL; a<c->acct_cnt; a++ ) h = fd_ulong_hash( h ^ ( (ulong)c->accounts[ a ].index_in_transaction | (ulong)!!c->accounts[ a ].is_writable<<16 | (ulong)!!c->accounts[ a ].is_signer<<17 ) );
+    }
+  }
+  FD_VOLATILE( digest->hash[ digest->first[ at ]+txn_in->index_in_slot ] ) = h | 1UL;
+
+  if( FD_UNLIKELY( bank->f.slot==digest->show_slot && txn_in->index_in_slot==digest->show_idx ) ) {
+    FD_LOG_NOTICE(( "digest: slot %lu transaction %lu: %016lx, error %d %d at %u, custom %u, %lu units left, %lu bytes returned, %lu instructions", bank->f.slot, txn_in->index_in_slot, h|1UL,
+                    err, txn_out->err.exec_err, (uint)txn_out->err.exec_err_idx, txn_out->err.custom_err, (ulong)txn_out->details.compute_budget.compute_meter, ret->len, runtime->instr.trace_length ));
+    char  line[ 512 ];
+    ulong n = 0UL;
+    for( ulong i=0UL; ran && i<=log->buf_sz; i++ ) {
+      int c = i<log->buf_sz ? log->buf[ i ] : 0;
+      if( c>=0x20 && c<0x7f && n<sizeof(line)-1UL ) { line[ n++ ] = (char)c; continue; }
+      line[ n ] = 0;
+      if( n>3UL ) FD_LOG_NOTICE(( "digest: %s", line ));
+      n = 0UL;
+    }
+  }
+}
+
+static void
+digest_init( ulong        row_cnt,
+             char const * show ) {
+  digest->row_cnt   = row_cnt;
+  digest->show_slot = ULONG_MAX;
+  if( show ) FD_TEST( 2==sscanf( show, "%lu:%lu", &digest->show_slot, &digest->show_idx ) );
+  FD_TEST( (digest->first=calloc( row_cnt, sizeof(ulong) )) );
+  for( ulong i=0UL; i<row_cnt; i++ ) { digest->first[ i ] = digest->cnt; digest->cnt += rows[ i ].txn_cnt; }
+  digest->hash = mmap( NULL, digest->cnt*sizeof(ulong), PROT_READ|PROT_WRITE, MAP_SHARED|MAP_ANONYMOUS, -1, 0 );
+  FD_TEST( digest->hash!=MAP_FAILED );
+  fd_runtime_txn_observer = digest_txn;
+}
+
+static void
+digest_write( char const * path ) {
+  ulong sum = 0UL, missing = 0UL;
+  for( ulong i=0UL; i<digest->cnt; i++ ) { sum = fd_ulong_hash( sum^digest->hash[ i ] ); missing += !digest->hash[ i ]; }
+  FILE * f = fopen( path, "wb" );
+  FD_TEST( f && digest->cnt==fwrite( digest->hash, sizeof(ulong), digest->cnt, f ) && !fclose( f ) );
+  FD_LOG_NOTICE(( "digest: %lu transactions, all together %016lx, %lu missing", digest->cnt, sum, missing ));
+  FD_TEST( !missing );
+}
+#endif
 
 /* A block with one more transaction **********************************/
 
@@ -2556,6 +2642,8 @@ main( int     argc,
   char const * cpu_list    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--cpus",           NULL, NULL      ); /* execution CPU pool (auto-mapped by freq/CCX) */
   char const * judge_list  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--judge-cpus",     NULL, NULL      ); /* optional CPUs outside of --cpus for checking results */
   char const * archive_dir = fd_env_strip_cmdline_cstr ( &argc, &argv, "--archive",        NULL, NULL      ); /* read and unpack the blocks from there while the clock runs */
+  char const * digest_out  = fd_env_strip_cmdline_cstr ( &argc, &argv, "--digest",         NULL, NULL      ); /* a hash of each transaction's result, logs, return data and calls.  No early runs or kept paths then. */
+  char const * digest_show = fd_env_strip_cmdline_cstr ( &argc, &argv, "--digest-show",    NULL, NULL      ); /* SLOT:INDEX, with --digest */
   char const * receipts    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--receipts",       NULL, NULL      ); /* compare each transaction with this file */
   ulong        shred_ver   = fd_env_strip_cmdline_ulong( &argc, &argv, "--shred-version",  NULL, 0UL       );
   char const * slot_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--slot-out",       NULL, NULL      ); /* slot, milliseconds since the start of the clock, own time of the slot */
@@ -2638,6 +2726,12 @@ main( int     argc,
     for( ulong i=0UL; i<slot_cnt; i++ ) { judge->first[ i ] = all_cnt; all_cnt += rows[ i ].txn_cnt; }
     FD_TEST( all_cnt*72UL<=rec_sz && (judge->seen=calloc( all_cnt+1UL, 1UL )) );
   }
+
+#if !IS_UPSTREAM
+  if( digest_out ) digest_init( slot_cnt, digest_show );
+#else
+  FD_TEST( !digest_out && !digest_show );
+#endif
 
   config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, lt_early, rec_cnt, lim );
   fd_topo_t * topo = &config->topo;
@@ -3035,6 +3129,9 @@ main( int     argc,
     FD_LOG_NOTICE(( "receipts: %lu of %lu compared, %lu different, %lu messages missed", judge->cnt, all_cnt, judge->bad, pl->txn_lost ));
     if( FD_UNLIKELY( !rest_ok && ( judge->bad || judge->cnt!=all_cnt ) ) ) FD_LOG_ERR(( "receipts are not all equal" ));
   }
+#if !IS_UPSTREAM
+  if( digest_out ) digest_write( digest_out );
+#endif
   if( pl->txn_file ) FD_TEST( !fclose( pl->txn_file ) );
   if( pl->timeline ) FD_TEST( !fclose( pl->timeline ) );
   if( met_out ) metrics_dump( met_out, ns_per_tick );

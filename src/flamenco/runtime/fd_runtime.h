@@ -527,6 +527,19 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
                        fd_txn_in_t const * txn_in,
                        fd_txn_out_t *      txn_out );
 
+/* If set, fd_runtime_commit_txn calls it first, with what the execution
+   left in runtime and txn_out.  For tests, which set it before there are
+   tiles.  Execution tiles that find it set collect logs, and so take no
+   results of early runs. */
+
+typedef void
+(* fd_runtime_txn_observer_t)( fd_runtime_t const * runtime,
+                               fd_bank_t const *    bank,
+                               fd_txn_in_t const *  txn_in,
+                               fd_txn_out_t const * txn_out );
+
+extern fd_runtime_txn_observer_t fd_runtime_txn_observer;
+
 /* fd_runtime_cancel_txn cancels the result of a transaction execution
    and frees any resources that may have been acquired.  A transaction
    should only be canceled when the transaction is not committable.

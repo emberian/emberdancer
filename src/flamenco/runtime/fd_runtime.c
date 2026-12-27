@@ -1207,12 +1207,15 @@ fd_runtime_add_txn_totals( fd_bank_t *                     bank,
    txncache insertion and updates to the vote/stake cache.  TODO: This
    function should probably be moved to fd_executor.c. */
 
+fd_runtime_txn_observer_t fd_runtime_txn_observer;
+
 void
 fd_runtime_commit_txn( fd_runtime_t *      runtime,
                        fd_bank_t *         bank,
                        fd_txn_in_t const * txn_in,
                        fd_txn_out_t *      txn_out ) {
   FD_TEST( txn_out->err.is_committable );
+  if( FD_UNLIKELY( fd_runtime_txn_observer ) ) fd_runtime_txn_observer( runtime, bank, txn_in, txn_out );
 
   txn_out->details.commit_start_ticks = fd_tickcount();
 
