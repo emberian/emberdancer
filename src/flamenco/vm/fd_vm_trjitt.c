@@ -4042,6 +4042,45 @@ trjitt_can_run_native( fd_vm_t const * v ) {
   return 1;
 }
 
+/* Determines whether EXT_REGION_LAZY_READ should be armed for this VM
+   invocation and conservatively marks any non-lazy account.data regions
+   as read-all up front so Tier-1/Tier-3 validation never produces a
+   false positive.  Used by both base native and specialized entries. */
+static inline uint
+trjitt_prepare_lazy_read( fd_vm_t *               v,
+                          fd_exec_payer_t const * payer_tls,
+                          uint                    has_lazy_read ) {
+  if( FD_LIKELY( !payer_tls ) ) return 0U;
+  uint lazy_read = ( has_lazy_read && payer_tls->lazy_min_shift < 64U ) ? 1U : 0U;
+  if( FD_LIKELY( v->acc_region_metas ) ) {
+    if( !lazy_read ) {
+      for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+        ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
+        if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
+          trjitt_region_read_all( v, m );
+        }
+      }
+    } else if( payer_tls->lazy_min_shift ) {
+      /* Selective LAZY_READ: only arm chunk-by-chunk load traps on large
+         writable accounts (>= 1<<lazy_min_shift) where disjoint chunk
+         merging pays off; mark smaller and read-only regions read-all up
+         front so they incur zero LAZY_READ VM exits. */
+      ulong min_sz   = 1UL << payer_tls->lazy_min_shift;
+      uint  any_lazy = 0U;
+      for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
+        fd_vm_input_region_t const * ir = &v->input_mem_regions[ j ];
+        ulong m = ir->acc_region_meta_idx;
+        if( m != ULONG_MAX && ir->region_sz > 0U ) {
+          if( ir->is_writable && (ulong)ir->region_sz >= min_sz ) any_lazy = 1U;
+          else                                                    trjitt_region_read_all( v, m );
+        }
+      }
+      if( !any_lazy ) lazy_read = 0U;
+    }
+  }
+  return lazy_read;
+}
+
 static int
 trjitt_exec_native_prog( fd_vm_t *                 v,
                          TrjittHostProgram const * prog,
@@ -4127,18 +4166,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   uint const has_lazy_read = direct_fn
                                ? (prog ? g_trjitt.has_lazy_read : (g_trjitt.shared_code ? g_trjitt.shared_code->has_lazy_read : 0U))
                                : 0U;
-  uint const lazy_read = ( payer_tls && has_lazy_read ) ? 1U : 0U;
-  if( FD_UNLIKELY( payer_tls && !lazy_read && v->acc_region_metas ) ) {
-    /* Older JIT library (or CabiLazy) without EXT_REGION_LAZY_READ:
-       conservatively mark all region[1] accounts passed to this VM as
-       read so Tier-1/Tier-3 validation never produces a false positive. */
-    for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
-      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
-      if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
-        trjitt_region_read_all( v, m );
-      }
-    }
-  }
+  uint const lazy_read = trjitt_prepare_lazy_read( v, payer_tls, has_lazy_read );
 
   fd_vm_trjitt_inv_t inv;
   inv.vm               = v;
@@ -5686,15 +5714,7 @@ trjitt_exec_jitspec_once( fd_vm_t *                 v,
   uint const              has_lazy_read = base_prog
                                             ? g_trjitt.has_lazy_read
                                             : (g_trjitt.shared_code ? g_trjitt.shared_code->has_lazy_read : 0U);
-  uint const              lazy_read     = (payer_tls && has_lazy_read) ? 1U : 0U;
-  if( FD_UNLIKELY( payer_tls && !lazy_read && v->acc_region_metas ) ) {
-    for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
-      ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
-      if( m != ULONG_MAX && v->input_mem_regions[ j ].region_sz > 0U ) {
-        trjitt_region_read_all( v, m );
-      }
-    }
-  }
+  uint const              lazy_read     = trjitt_prepare_lazy_read( v, payer_tls, has_lazy_read );
 
   fd_vm_trjitt_inv_t inv;
   inv.vm               = v;

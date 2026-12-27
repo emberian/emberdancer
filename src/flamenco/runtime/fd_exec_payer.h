@@ -79,7 +79,7 @@ FD_STATIC_ASSERT( FD_EXEC_PAYER_DATA_ROOM_MAX <= 16UL, payer_room_bits );
    store.  A program that asks for more than FD_EXEC_PAYER_CHUNK_STEP_MAX
    times gets to see the rest at once. */
 #define FD_EXEC_PAYER_VM_SHIFT_MIN   (4U)
-#define FD_EXEC_PAYER_CHUNK_STEP_MAX (12U)
+#define FD_EXEC_PAYER_CHUNK_STEP_MAX (4U)
 
 struct fd_vm;
 typedef struct fd_vm fd_vm_t;
@@ -135,7 +135,8 @@ struct fd_exec_payer {
   uint             fault_mask; /* out: bitmask of slots that faulted in native code */
   uchar            ws_chunks_ok; /* 1 iff WaveState exact chunk tracking backs this run */
   uchar            track_alias;  /* duplicate pointers use the first matching track */
-  uchar            pad_ws_[ 6 ];
+  uchar            lazy_min_shift; /* 0 = all (default), k in [1..63] = writable >= (1<<k), >=64 = none */
+  uchar            pad_ws_[ 5 ];
   ulong            start; /* out: the balance before the fee */
   ulong            least; /* out: the result stands for balances from least to most */
   ulong            most;

@@ -2014,7 +2014,7 @@ test_book( fd_rng_t * rng,
     { "the last chunk",                   1, { { 8056UL, 8056UL, 5UL }, { 8184UL, 8184UL, 7UL } } },
   };
   void * ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) );
-  FD_TEST( ws_mem && fd_wavestate_chunk_shift( BOOK_SZ )==7U );
+  FD_TEST( ws_mem && BOOK_SZ==8192UL && fd_wavestate_chunk_shift( BOOK_SZ )==7U );
   ulong   elf_sz;
   uchar * elf = book_elf( &elf_sz );
   int     took [ TXNS ];
@@ -2043,6 +2043,468 @@ test_book( fd_rng_t * rng,
       n++;
     }
   }
+  /* Selective LAZY_READ boundary & mutation-killing tests (lazy_min_shift == 13 -> 8192 B) */
+  {
+    /* Helper ELF builders:
+       1. write_elf( off ): 1 writable account, adds 0x1234567 to u64 at [off].
+       2. load_elf( src_sz, read_off ): 2 accounts (acct 0 = SRC load-only, acct 1 = DST 64 B writable),
+          loads u64 at SRC[read_off], adds 1, stores to DST[0].  NEVER stores to SRC!
+       3. combo_elf(): 3 accounts (acct 0 = SMALL 1024 B load-only at [0],
+          acct 1 = LARGE 8192 B writable load+store at [6144], acct 2 = DST 64 B writable),
+          stores SMALL[0] + (LARGE[6144] += 7) to DST[0]. */
+    ulong const K_SRC   = BOOK;
+    ulong const K_LARGE = BOOK+1UL;
+    ulong const K_DST   = BOOK+2UL;
+    ulong const P_WR    = BOOK_PROG+1UL;
+    ulong const P_LD    = BOOK_PROG+2UL;
+    ulong const P_COMBO = BOOK_PROG+3UL;
+
+    /* Helper: warm native JIT for txn &g_txn[ti] until native_calls increases by >= need */
+#   define WARM_NATIVE( bank_, ti_, need_ ) do {                               \
+      fd_vm_trjitt_stats_t _s0[ 1 ], _s1[ 1 ];                                 \
+      for( ulong _k=0UL; ; _k++ ) {                                            \
+        FD_TEST( _k<50UL );                                                    \
+        fd_txn_in_t _in = { .txn = &g_txn[ (ti_) ] };                          \
+        fd_vm_trjitt_wait_idle( 60000UL );                                     \
+        fd_vm_trjitt_get_stats( _s0 );                                         \
+        g_out.err.is_committable = 1;                                          \
+        exec_txn( g_mini->runtime, (bank_), &_in, &g_out );                    \
+        FD_TEST( !g_out.err.txn_err );                                         \
+        g_out.err.is_committable = 0;                                          \
+        fd_runtime_cancel_txn( g_mini->runtime, (bank_), &_in, &g_out );       \
+        fd_vm_trjitt_get_stats( _s1 );                                         \
+        if( _s1->native_calls-_s0->native_calls>=(need_) ) break;              \
+      }                                                                        \
+    } while(0)
+
+    /* Cases (a), (b), (d1): single SRC account (load-only in tx 1) + DST account (64 B).
+       Tests:
+         a1: 1,024 B READONLY,  tx0 writes [512] (same word)   -> STALE; unchanged -> TAKEN
+         a2: 16,384 B READONLY, tx0 writes [512] (same word)   -> STALE; unchanged -> TAKEN
+         b1: 1,024 B WRITABLE,  tx0 writes [512] (same word)   -> STALE; tx0 writes [0] (disjoint) -> STALE; unchanged -> TAKEN
+         d1: 8,191 B WRITABLE,  tx0 writes [6144] (same word)  -> STALE; tx0 writes [512] (disjoint) -> STALE; unchanged -> TAKEN */
+    struct {
+      char const * name;
+      ulong        src_sz;
+      int          src_wr;    /* 0 = READONLY in tx1, 1 = WRITABLE in tx1 */
+      ulong        read_off;
+      ulong        wr_off;    /* ULONG_MAX = unchanged (tx0 unrelated transfer) */
+      int          want_take; /* 1 = TAKEN, 0 = STALE */
+    } const lr_cases[] = {
+      { "ro 1024B changed",       1024UL,  0,  512UL,  512UL,     0 },
+      { "ro 1024B unchanged",     1024UL,  0,  512UL,  ULONG_MAX, 1 },
+      { "ro 16384B changed",      16384UL, 0,  512UL,  512UL,     0 },
+      { "ro 16384B unchanged",    16384UL, 0,  512UL,  ULONG_MAX, 1 },
+      { "wr 1024B same word",     1024UL,  1,  512UL,  512UL,     0 },
+      { "wr 1024B disjoint",      1024UL,  1,  512UL,    0UL,     0 },
+      { "wr 1024B unchanged",     1024UL,  1,  512UL,  ULONG_MAX, 1 },
+      { "wr 8191B same word",     8191UL,  1, 6144UL, 6144UL,     0 },
+      { "wr 8191B disjoint",      8191UL,  1, 6144UL,  512UL,     0 },
+      { "wr 8191B unchanged",     8191UL,  1, 6144UL,  ULONG_MAX, 1 },
+    };
+    static ulong lr_seed = 90000UL;
+    static uchar src_buf[ 16384UL ];
+    static uchar dst_init[ 64UL ];
+    memset( dst_init, 0, sizeof(dst_init) );
+    for( ulong c_i=0UL; c_i<sizeof(lr_cases)/sizeof(lr_cases[ 0 ]); c_i++ ) {
+      ulong const sz = lr_cases[ c_i ].src_sz;
+      for( ulong j=0UL; j<sz; j++ ) src_buf[ j ] = (uchar)( 19UL*j + c_i + 5UL );
+      ulong              root    = reset();
+      fd_accdb_t *       accdb   = g_mini->runtime->accdb;
+      fd_accdb_fork_id_t root_fk = fd_svm_mini_fork_id( g_mini, root );
+      fd_pubkey_t ksrc = key_of( K_SRC ), kdst = key_of( K_DST );
+      fd_pubkey_t pwr  = key_of( P_WR + 10UL + c_i*4UL ), pld = key_of( P_LD + 10UL + c_i*4UL );
+      static mini_sbpf_asm_t a_ld[ 1 ], a_wr[ 1 ];
+      ulong dst_off = 96UL + fd_ulong_align_up( sz, 8UL ) + 10336UL;
+      FD_TEST( dst_off <= 32700UL );
+      /* a_ld: loads u64 at SRC[read_off], adds 1, stores to DST[0].  NEVER stores to SRC! */
+      memset( a_ld, 0, sizeof(a_ld) );
+      masm_emit( a_ld, FD_SBPF_OP_LDXDW,     2, 1, (short)( 96UL+lr_cases[ c_i ].read_off ), 0 );
+      masm_emit( a_ld, FD_SBPF_OP_ADD64_IMM, 2, 0, 0,                                        1 );
+      masm_emit( a_ld, FD_SBPF_OP_STXDW,     1, 2, (short)dst_off,                           0 );
+      masm_emit( a_ld, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,                                        0 );
+      masm_emit( a_ld, FD_SBPF_OP_EXIT,      0, 0, 0,                                        0 );
+      ulong ld_sz = 0UL;
+      uchar * ld_elf = build_test_sbpf_elf( a_ld, &ld_sz );
+      FD_TEST( ld_elf && ld_sz );
+
+      /* An account is only writable for the program that owns it.  So with
+         src_wr one program owns both and does both: with one account
+         (tx 0) it stores to SRC, with two (tx 1) it only loads from it.
+         Else tx 0 runs a program of its own, which owns SRC. */
+      ulong wr_sz = 0UL;
+      uchar * wr_elf = NULL;
+      if( lr_cases[ c_i ].src_wr ) {
+        memset( a_ld, 0, sizeof(a_ld) );
+        /* pc 0: r2 = *(u64*)(r1 + 0) (num_accounts) */
+        masm_emit( a_ld, FD_SBPF_OP_LDXDW,     2, 1, 0, 0 );
+        /* pc 1: if r2 == 1 goto pc 6 (off = +4) */
+        masm_emit( a_ld, FD_SBPF_OP_JEQ_IMM,   2, 0, 4, 1 );
+        /* pc 2..5: load-only path (2 accounts: SRC [WR], DST [WR]) */
+        masm_emit( a_ld, FD_SBPF_OP_LDXDW,     3, 1, (short)( 96UL+lr_cases[ c_i ].read_off ), 0 );
+        masm_emit( a_ld, FD_SBPF_OP_ADD64_IMM, 3, 0, 0,                                        1 );
+        masm_emit( a_ld, FD_SBPF_OP_STXDW,     1, 3, (short)dst_off,                           0 );
+        masm_emit( a_ld, FD_SBPF_OP_JA,        0, 0, 3,                                        0 ); /* -> pc 9 (MOV0+EXIT) */
+        /* pc 6..8: write path (1 account: SRC [WR]) */
+        ulong woff = lr_cases[ c_i ].wr_off==ULONG_MAX ? 0UL : lr_cases[ c_i ].wr_off;
+        masm_emit( a_ld, FD_SBPF_OP_LDXDW,     3, 1, (short)( 96UL+woff ), 0 );
+        masm_emit( a_ld, FD_SBPF_OP_ADD64_IMM, 3, 0, 0,                    0x1234567 );
+        masm_emit( a_ld, FD_SBPF_OP_STXDW,     1, 3, (short)( 96UL+woff ), 0 );
+        /* pc 9..10: exit 0 */
+        masm_emit( a_ld, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+        masm_emit( a_ld, FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+        free( ld_elf );
+        ld_elf = build_test_sbpf_elf( a_ld, &ld_sz );
+        FD_TEST( ld_elf && ld_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &pld,  &fd_solana_bpf_loader_program_id, 10000000000UL, 1, ld_elf,   ld_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &ksrc, &pld,                             10000000000UL, 0, src_buf,  sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &kdst, &pld,                             10000000000UL, 0, dst_init, 64UL );
+      } else {
+        ulong woff = lr_cases[ c_i ].wr_off==ULONG_MAX ? 0UL : lr_cases[ c_i ].wr_off;
+        memset( a_wr, 0, sizeof(a_wr) );
+        masm_emit( a_wr, FD_SBPF_OP_LDXDW,     2, 1, (short)( 96UL+woff ), 0 );
+        masm_emit( a_wr, FD_SBPF_OP_ADD64_IMM, 2, 0, 0,                    0x1234567 );
+        masm_emit( a_wr, FD_SBPF_OP_STXDW,     1, 2, (short)( 96UL+woff ), 0 );
+        masm_emit( a_wr, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,                    0 );
+        masm_emit( a_wr, FD_SBPF_OP_EXIT,      0, 0, 0,                    0 );
+        wr_elf = build_test_sbpf_elf( a_wr, &wr_sz );
+        FD_TEST( wr_elf && wr_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &pwr,  &fd_solana_bpf_loader_program_id, 10000000000UL, 1, wr_elf,   wr_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &pld,  &fd_solana_bpf_loader_program_id, 10000000000UL, 1, ld_elf,   ld_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &ksrc, &pwr,                             10000000000UL, 0, src_buf,  sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &kdst, &pld,                             10000000000UL, 0, dst_init, 64UL );
+      }
+
+      fd_hash_t   bh;
+      fd_bank_t * bank = bank_new( root, 2UL, &bh );
+      fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+      /* tx 0: either mutate SRC or unrelated transfer */
+      if( lr_cases[ c_i ].wr_off==ULONG_MAX ) {
+        transfer( &g_txn[ 0 ], &bh, 2UL, 3UL, 1000000UL, 0 );
+      } else {
+        fd_pubkey_t p0 = key_of( 0UL );
+        fd_pubkey_t const * wprog = lr_cases[ c_i ].src_wr ? &pld : &pwr;
+        fd_txn_builder_t bld[ 1 ];
+        FD_TEST( fd_txn_builder_new( bld, 1UL ) );
+        FD_TEST( fd_txn_builder_fee_payer_set( bld, &p0 ) );
+        fd_txn_builder_blockhash_set( bld, &bh );
+        FD_TEST( fd_txn_builder_instr_open( bld, wprog, NULL, 0UL ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &ksrc, FD_TXN_ACCT_CAT_WRITABLE ) );
+        fd_txn_builder_instr_close( bld );
+        memset( &g_txn[ 0 ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( bld, &g_txn[ 0 ] ) );
+        fd_txn_builder_delete( bld );
+      }
+      /* tx 1: load-only SRC -> DST via P_LD */
+      {
+        fd_pubkey_t p1 = key_of( 1UL );
+        fd_txn_builder_t bld[ 1 ];
+        FD_TEST( fd_txn_builder_new( bld, 1UL ) );
+        FD_TEST( fd_txn_builder_fee_payer_set( bld, &p1 ) );
+        fd_txn_builder_blockhash_set( bld, &bh );
+        FD_TEST( fd_txn_builder_instr_open( bld, &pld, NULL, 0UL ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &ksrc, lr_cases[ c_i ].src_wr ? FD_TXN_ACCT_CAT_WRITABLE : FD_TXN_ACCT_CAT_READONLY ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &kdst, FD_TXN_ACCT_CAT_WRITABLE ) );
+        fd_txn_builder_instr_close( bld );
+        memset( &g_txn[ 1 ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( bld, &g_txn[ 1 ] ) );
+        fd_txn_builder_delete( bld );
+      }
+      WARM_NATIVE( bank, 1UL, 1UL );
+
+      fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_mem, 4096UL, 256UL, 8UL, lr_seed++ ) );
+      FD_TEST( ws );
+      fd_wavestate_attach( accdb, ws );
+      fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+      fd_wavestate_fill( accdb, fd_wavestate_make( ws, ksrc.uc, fd_wavestate_metrics( accdb ) ) );
+
+      fd_exec_early_t *      early = g_early[ mode ];
+      fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+      fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+      memset( early->wprob, 0, sizeof(early->wprob) );
+      fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+      fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+      fd_exec_early_open( early, bank->idx, bank->bank_seq );
+      fd_vm_trjitt_stats_t s0[ 1 ], s1[ 1 ];
+      fd_vm_trjitt_get_stats( s0 );
+      while( poll( H ) ) {}
+      fd_vm_trjitt_get_stats( s1 );
+      FD_TEST( s1->native_calls-s0->native_calls==1UL && s1->tier0_interp_calls==s0->tier0_interp_calls );
+      ulong stale0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+      ulong taken0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ];
+      turn( T, bank, 0UL ); FD_TEST( !g_out.err.txn_err );
+      turn( NULL, ref, 0UL ); FD_TEST( !g_out.err.txn_err );
+      int used = turn( T, bank, 1UL ); FD_TEST( !g_out.err.txn_err );
+      turn( NULL, ref, 1UL ); FD_TEST( !g_out.err.txn_err );
+      if( lr_cases[ c_i ].want_take ) {
+        FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]==taken0+1UL );
+        FD_TEST( used==( mode!=FD_EXEC_EARLY_VERIFY ) );
+      } else {
+        if( FD_UNLIKELY( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]!=stale0+1UL ) ) {
+          FD_LOG_ERR(( "mode %d: lazy_read case '%s' NOT refused as STALE!", mode, lr_cases[ c_i ].name ));
+        }
+        FD_TEST( !used );
+      }
+      fd_wavestate_settle( accdb, bank->accdb_fork_id );
+      fd_wavestate_attach( accdb, NULL );
+      same_state( bank, ref );
+      uchar dgot[ 64 ], dref[ 64 ];
+      fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, kdst.uc );
+      FD_TEST( ro.data_len==64UL ); memcpy( dgot, ro.data, 64UL ); fd_accdb_unread_one( accdb, &ro );
+      ro = fd_accdb_read_one( accdb, ref->accdb_fork_id, kdst.uc );
+      FD_TEST( ro.data_len==64UL ); memcpy( dref, ro.data, 64UL ); fd_accdb_unread_one( accdb, &ro );
+      FD_TEST( !memcmp( dgot, dref, 64UL ) );
+      fd_exec_early_close( early, bank->idx );
+      free( ld_elf );
+      if( wr_elf ) free( wr_elf );
+    }
+
+    /* Case (c): small 1,024 B load-only account BESIDE large 8,192 B writable
+       chunk-watched account (so lazy_read stays 1!).
+       Tests BOTH small-writable AND small-readonly:
+         c1: small WR, tx0 writes SMALL[512] (disjoint) -> STALE (proves SMALL is read_all, not LAZY_READ!)
+         c2: small WR, tx0 writes SMALL[0]   (same)     -> STALE
+         c3: small WR, tx0 writes LARGE[512] (disjoint) -> TAKEN_MOVED (proves lazy_read==1 works on LARGE!)
+         c4: small WR, tx0 writes LARGE[6144](overlap)  -> STALE
+         c5: small RO, tx0 writes SMALL[512] (disjoint) -> STALE
+         c6: small RO, tx0 writes SMALL[0]   (same)     -> STALE
+         c7: small RO, tx0 writes LARGE[512] (disjoint) -> TAKEN_MOVED */
+    struct {
+      char const * name;
+      int          small_wr;
+      int          hit_large; /* 0 = tx0 mutates SMALL, 1 = tx0 mutates LARGE */
+      ulong        wr_off;
+      int          want_moved;
+    } const combo_cases[] = {
+      { "combo small_wr mut small disjoint",  1, 0,  512UL, 0 },
+      { "combo small_wr mut small same",      1, 0,    0UL, 0 },
+      { "combo small_wr mut large disjoint",  1, 1,  512UL, 1 },
+      { "combo small_wr mut large overlap",   1, 1, 6144UL, 0 },
+      { "combo small_ro mut small disjoint",  0, 0,  512UL, 0 },
+      { "combo small_ro mut small same",      0, 0,    0UL, 0 },
+      { "combo small_ro mut large disjoint",  0, 1,  512UL, 1 },
+    };
+    static uchar small_buf[ 1024UL ], large_buf[ BOOK_SZ ];
+    for( ulong c_i=0UL; c_i<sizeof(combo_cases)/sizeof(combo_cases[ 0 ]); c_i++ ) {
+      for( ulong j=0UL; j<1024UL;  j++ ) small_buf[ j ] = (uchar)( 13UL*j + c_i + 1UL );
+      for( ulong j=0UL; j<BOOK_SZ; j++ ) large_buf[ j ] = (uchar)( 17UL*j + c_i + 3UL );
+      ulong              root    = reset();
+      fd_accdb_t *       accdb   = g_mini->runtime->accdb;
+      fd_accdb_fork_id_t root_fk = fd_svm_mini_fork_id( g_mini, root );
+      fd_pubkey_t ksmall = key_of( K_SRC ), klarge = key_of( K_LARGE ), kdst = key_of( K_DST );
+      fd_pubkey_t pcombo = key_of( P_COMBO + 100UL + c_i*4UL ), pwr = key_of( P_WR + 100UL + c_i*4UL );
+
+      /* P_COMBO:
+         1 account -> write mode: *(u64*)(r1 + 96 + wr_off) += 0x1234567;
+         3 accounts (SMALL 1024 B, LARGE 8192 B, DST 64 B) -> combo mode:
+           r2 = SMALL[0] (load-only!), r3 = LARGE[6144] += 7 (store), DST[0] = r2 + r3. */
+      static mini_sbpf_asm_t a_c[ 1 ], a_w[ 1 ];
+      memset( a_c, 0, sizeof(a_c) );
+      masm_emit( a_c, FD_SBPF_OP_LDXDW,     2, 1, 0, 0 );
+      masm_emit( a_c, FD_SBPF_OP_JEQ_IMM,   2, 0, 7, 1 ); /* if 1 acct -> pc 9 */
+      /* pc 2..8: 3-account combo */
+      masm_emit( a_c, FD_SBPF_OP_LDXDW,     2, 1, 96,    0 ); /* SMALL[0] (load-only) */
+      masm_emit( a_c, FD_SBPF_OP_LDXDW,     3, 1, 17600, 0 ); /* LARGE[6144] (11456+6144) */
+      masm_emit( a_c, FD_SBPF_OP_ADD64_IMM, 3, 0, 0,     7 );
+      masm_emit( a_c, FD_SBPF_OP_STXDW,     1, 3, 17600, 0 ); /* LARGE[6144] store */
+      masm_emit( a_c, FD_SBPF_OP_ADD64_REG, 2, 3, 0,     0 );
+      masm_emit( a_c, FD_SBPF_OP_STXDW,     1, 2, 29984, 0 ); /* DST[0] (11456+8192+10336) */
+      masm_emit( a_c, FD_SBPF_OP_JA,        0, 0, 3,     0 ); /* -> pc 12 */
+      /* pc 9..11: 1-account write */
+      masm_emit( a_c, FD_SBPF_OP_LDXDW,     3, 1, (short)( 96UL+combo_cases[ c_i ].wr_off ), 0 );
+      masm_emit( a_c, FD_SBPF_OP_ADD64_IMM, 3, 0, 0,                                        0x1234567 );
+      masm_emit( a_c, FD_SBPF_OP_STXDW,     1, 3, (short)( 96UL+combo_cases[ c_i ].wr_off ), 0 );
+      /* pc 12..13: exit 0 */
+      masm_emit( a_c, FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+      masm_emit( a_c, FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+      ulong c_sz = 0UL;
+      uchar * c_elf = build_test_sbpf_elf( a_c, &c_sz );
+      FD_TEST( c_elf && c_sz );
+
+      ulong w_sz = 0UL;
+      uchar * w_elf = NULL;
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &pcombo, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, c_elf, c_sz );
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &klarge, &pcombo,                          10000000000UL, 0, large_buf, BOOK_SZ );
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &kdst,   &pcombo,                          10000000000UL, 0, dst_init,  64UL );
+      if( combo_cases[ c_i ].small_wr ) {
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &ksmall, &pcombo, 10000000000UL, 0, small_buf, 1024UL );
+      } else {
+        memset( a_w, 0, sizeof(a_w) );
+        masm_emit( a_w, FD_SBPF_OP_LDXDW,     2, 1, (short)( 96UL+combo_cases[ c_i ].wr_off ), 0 );
+        masm_emit( a_w, FD_SBPF_OP_ADD64_IMM, 2, 0, 0,                                        0x1234567 );
+        masm_emit( a_w, FD_SBPF_OP_STXDW,     1, 2, (short)( 96UL+combo_cases[ c_i ].wr_off ), 0 );
+        masm_emit( a_w, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,                                        0 );
+        masm_emit( a_w, FD_SBPF_OP_EXIT,      0, 0, 0,                                        0 );
+        w_elf = build_test_sbpf_elf( a_w, &w_sz );
+        FD_TEST( w_elf && w_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &pwr,    &fd_solana_bpf_loader_program_id, 10000000000UL, 1, w_elf,     w_sz );
+        put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &ksmall, &pwr,                             10000000000UL, 0, small_buf, 1024UL );
+      }
+
+      fd_hash_t   bh;
+      fd_bank_t * bank = bank_new( root, 2UL, &bh );
+      fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+      /* tx 0: mutate SMALL or LARGE */
+      {
+        fd_pubkey_t p0 = key_of( 0UL );
+        fd_pubkey_t const * tgt  = combo_cases[ c_i ].hit_large ? &klarge : &ksmall;
+        fd_pubkey_t const * prog = ( !combo_cases[ c_i ].hit_large && !combo_cases[ c_i ].small_wr ) ? &pwr : &pcombo;
+        fd_txn_builder_t bld[ 1 ];
+        FD_TEST( fd_txn_builder_new( bld, 1UL ) );
+        FD_TEST( fd_txn_builder_fee_payer_set( bld, &p0 ) );
+        fd_txn_builder_blockhash_set( bld, &bh );
+        FD_TEST( fd_txn_builder_instr_open( bld, prog, NULL, 0UL ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, tgt, FD_TXN_ACCT_CAT_WRITABLE ) );
+        fd_txn_builder_instr_close( bld );
+        memset( &g_txn[ 0 ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( bld, &g_txn[ 0 ] ) );
+        fd_txn_builder_delete( bld );
+      }
+      /* tx 1: 3-account combo (SMALL, LARGE [WR], DST [WR]) */
+      {
+        fd_pubkey_t p1 = key_of( 1UL );
+        fd_txn_builder_t bld[ 1 ];
+        FD_TEST( fd_txn_builder_new( bld, 1UL ) );
+        FD_TEST( fd_txn_builder_fee_payer_set( bld, &p1 ) );
+        fd_txn_builder_blockhash_set( bld, &bh );
+        FD_TEST( fd_txn_builder_instr_open( bld, &pcombo, NULL, 0UL ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &ksmall, combo_cases[ c_i ].small_wr ? FD_TXN_ACCT_CAT_WRITABLE : FD_TXN_ACCT_CAT_READONLY ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &klarge, FD_TXN_ACCT_CAT_WRITABLE ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &kdst,   FD_TXN_ACCT_CAT_WRITABLE ) );
+        fd_txn_builder_instr_close( bld );
+        memset( &g_txn[ 1 ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( bld, &g_txn[ 1 ] ) );
+        fd_txn_builder_delete( bld );
+      }
+      WARM_NATIVE( bank, 1UL, 1UL );
+
+      fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_mem, 4096UL, 256UL, 8UL, lr_seed++ ) );
+      FD_TEST( ws );
+      fd_wavestate_attach( accdb, ws );
+      fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+      fd_wavestate_fill( accdb, fd_wavestate_make( ws, ksmall.uc, fd_wavestate_metrics( accdb ) ) );
+      fd_wavestate_fill( accdb, fd_wavestate_make( ws, klarge.uc, fd_wavestate_metrics( accdb ) ) );
+
+      fd_exec_early_t *      early = g_early[ mode ];
+      fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+      fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+      memset( early->wprob, 0, sizeof(early->wprob) );
+      fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+      fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+      fd_exec_early_open( early, bank->idx, bank->bank_seq );
+      fd_vm_trjitt_stats_t s0[ 1 ], s1[ 1 ];
+      fd_vm_trjitt_get_stats( s0 );
+      while( poll( H ) ) {}
+      fd_vm_trjitt_get_stats( s1 );
+      FD_TEST( s1->native_calls-s0->native_calls==1UL && s1->tier0_interp_calls==s0->tier0_interp_calls );
+      ulong stale0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+      ulong moved0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+      ulong merg0  = T->metrics.merged_taken;
+      turn( T, bank, 0UL ); FD_TEST( !g_out.err.txn_err );
+      turn( NULL, ref, 0UL ); FD_TEST( !g_out.err.txn_err );
+      int used = turn( T, bank, 1UL ); FD_TEST( !g_out.err.txn_err );
+      turn( NULL, ref, 1UL ); FD_TEST( !g_out.err.txn_err );
+      if( combo_cases[ c_i ].want_moved ) {
+        if( FD_UNLIKELY( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]!=moved0+1UL || T->metrics.merged_taken!=merg0+1UL ) ) {
+          FD_LOG_ERR(( "mode %d: '%s' expected TAKEN_MOVED+merged!", mode, combo_cases[ c_i ].name ));
+        }
+        FD_TEST( used==( mode!=FD_EXEC_EARLY_VERIFY ) );
+      } else {
+        if( FD_UNLIKELY( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]!=stale0+1UL ) ) {
+          FD_LOG_ERR(( "mode %d: '%s' NOT refused as STALE!", mode, combo_cases[ c_i ].name ));
+        }
+        FD_TEST( !used );
+      }
+      fd_wavestate_settle( accdb, bank->accdb_fork_id );
+      fd_wavestate_attach( accdb, NULL );
+      same_state( bank, ref );
+      uchar dgot[ 64 ], dref[ 64 ];
+      fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, kdst.uc );
+      FD_TEST( ro.data_len==64UL ); memcpy( dgot, ro.data, 64UL ); fd_accdb_unread_one( accdb, &ro );
+      ro = fd_accdb_read_one( accdb, ref->accdb_fork_id, kdst.uc );
+      FD_TEST( ro.data_len==64UL ); memcpy( dref, ro.data, 64UL ); fd_accdb_unread_one( accdb, &ro );
+      FD_TEST( !memcmp( dgot, dref, 64UL ) );
+      fd_exec_early_close( early, bank->idx );
+      free( c_elf );
+      if( w_elf ) free( w_elf );
+    }
+
+    /* Case (d3): At 8,192 B, two instructions in one transaction — writable
+       in BOOK_PROG (instr 0), then read-only in READ_PROG (instr 1).
+       Read-only VM invocation must mark BOOK read-all conservatively so
+       tx 0's disjoint write at 512 forces tx 1 to reject as STALE. */
+    {
+      static uchar bwas[ BOOK_SZ ], bgot[ BOOK_SZ ], bref[ BOOK_SZ ];
+      for( ulong j=0UL; j<BOOK_SZ; j++ ) bwas[ j ] = (uchar)( 13UL*j+7UL );
+      ulong root = reset();
+      fd_accdb_t *       accdb   = g_mini->runtime->accdb;
+      fd_accdb_fork_id_t root_fk = fd_svm_mini_fork_id( g_mini, root );
+      fd_pubkey_t key = key_of( BOOK ), prog_w = key_of( BOOK_PROG ), prog_r = key_of( BOOK_PROG+1UL );
+      static mini_sbpf_asm_t ra[ 1 ];
+      memset( ra, 0, sizeof(ra) );
+      masm_emit( ra, FD_SBPF_OP_LDXDW,     0, 1, 96+6144, 0 );
+      masm_emit( ra, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,       0 );
+      masm_emit( ra, FD_SBPF_OP_EXIT,      0, 0, 0,       0 );
+      ulong relf_sz = 0UL;
+      uchar * relf  = build_test_sbpf_elf( ra, &relf_sz );
+      FD_TEST( relf && relf_sz );
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &prog_w, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, elf,  elf_sz  );
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &prog_r, &fd_solana_bpf_loader_program_id, 10000000000UL, 1, relf, relf_sz );
+      put_acct( accdb, root_fk, fd_svm_mini_bank( g_mini, root ), &key,    &prog_w,                          10000000000UL, 0, bwas, BOOK_SZ );
+      fd_hash_t   bh;
+      fd_bank_t * bank = bank_new( root, 2UL, &bh );
+      fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+      book_op_t const op0 = { 512UL,  512UL,  5UL };
+      book_op_t const op1 = { 6144UL, 6144UL, 7UL };
+      book_txn( &g_txn[ 0 ], &bh, 0UL, op0 );
+      {
+        fd_pubkey_t payer = key_of( 1UL );
+        fd_txn_builder_t bld[ 1 ];
+        FD_TEST( fd_txn_builder_new( bld, 2UL ) );
+        FD_TEST( fd_txn_builder_fee_payer_set( bld, &payer ) );
+        fd_txn_builder_blockhash_set( bld, &bh );
+        FD_TEST( fd_txn_builder_instr_open( bld, &prog_w, (uchar const *)&op1, sizeof(op1) ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &key, FD_TXN_ACCT_CAT_WRITABLE ) );
+        fd_txn_builder_instr_close( bld );
+        FD_TEST( fd_txn_builder_instr_open( bld, &prog_r, (uchar const *)&op1, 1UL ) );
+        FD_TEST( fd_txn_builder_instr_account_push( bld, &key, FD_TXN_ACCT_CAT_READONLY ) );
+        fd_txn_builder_instr_close( bld );
+        memset( &g_txn[ 1 ], 0, sizeof(fd_txn_p_t) );
+        FD_TEST( fd_txn_build_p( bld, &g_txn[ 1 ] ) );
+        fd_txn_builder_delete( bld );
+      }
+      WARM_NATIVE( bank, 1UL, 2UL );
+      fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( ws_mem, 4096UL, 256UL, 8UL, lr_seed++ ) );
+      FD_TEST( ws );
+      fd_wavestate_attach( accdb, ws );
+      fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
+      fd_wavestate_fill( accdb, fd_wavestate_make( ws, key.uc, fd_wavestate_metrics( accdb ) ) );
+      fd_exec_early_t *      early = g_early[ mode ];
+      fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+      fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+      memset( early->wprob, 0, sizeof(early->wprob) );
+      fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+      fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+      fd_exec_early_open( early, bank->idx, bank->bank_seq );
+      while( poll( H ) ) {}
+      ulong stale0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+      turn( T, bank, 0UL ); turn( NULL, ref, 0UL );
+      FD_TEST( !turn( T, bank, 1UL ) ); turn( NULL, ref, 1UL );
+      FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==stale0+1UL );
+      fd_wavestate_settle( accdb, bank->accdb_fork_id );
+      fd_wavestate_attach( accdb, NULL );
+      same_state( bank, ref );
+      fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, key.uc );
+      FD_TEST( ro.data_len==BOOK_SZ ); memcpy( bgot, ro.data, BOOK_SZ ); fd_accdb_unread_one( accdb, &ro );
+      ro = fd_accdb_read_one( accdb, ref->accdb_fork_id, key.uc );
+      FD_TEST( ro.data_len==BOOK_SZ ); memcpy( bref, ro.data, BOOK_SZ ); fd_accdb_unread_one( accdb, &ro );
+      FD_TEST( !memcmp( bgot, bref, BOOK_SZ ) );
+      fd_exec_early_close( early, bank->idx );
+      free( relf );
+    }
+#   undef WARM_NATIVE
+  }
+
   free( elf );
   free( ws_mem );
   FD_LOG_NOTICE(( "mode %d: a program that stores to one account of %lu bytes: %lu of %lu early results were good", mode, BOOK_SZ, good, n ));

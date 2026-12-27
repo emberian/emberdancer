@@ -2233,7 +2233,8 @@ early_run_once( fd_exec_early_tile_t * tile,
   out->err.is_committable = 1;
   fd_exec_spec_tls_bind = &tile->bind;
   fd_exec_payer_begin_mask( &tile->payer, show_mask );
-  tile->payer.ws_chunks_ok = (uchar)( !is_guess && fd_wavestate_attached( rt->accdb )!=NULL );
+  tile->payer.ws_chunks_ok   = (uchar)( !is_guess && fd_wavestate_attached( rt->accdb )!=NULL );
+  tile->payer.lazy_min_shift = 13U; /* arm VM LAZY_READ only on writable accounts >= 8 KiB */
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
   fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
