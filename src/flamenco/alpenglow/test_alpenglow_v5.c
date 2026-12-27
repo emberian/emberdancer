@@ -390,6 +390,18 @@ test_vote_memo_write( fd_svm_mini_t * mini ) {
       }
     }
     fd_vote_queue_fini( q );
+
+    /* A recreated account need not have a vote size.  Neither the
+       memo nor the fallback may open a writer for that image. */
+    fd_acc_t changed = fd_accdb_write_one( db, bank->accdb_fork_id, key[i].uc );
+    changed.data_len = 1UL;
+    changed.commit   = 1;
+    fd_accdb_unwrite_one( db, &changed );
+    ulong opens = fd_accdb_metrics( db )->acquire_calls;
+    fd_acc_t rejected;
+    vote_state_t state[1];
+    FD_TEST( !vote_account_open( bank, db, key+i, 90UL, ULONG_MAX, NULL, memo, state, &rejected ) );
+    FD_TEST( fd_accdb_metrics( db )->acquire_calls==opens );
   }
   fd_wavestate_settle( db, bank->accdb_fork_id );
   fd_wavestate_set_stage( db, NULL, 0 );

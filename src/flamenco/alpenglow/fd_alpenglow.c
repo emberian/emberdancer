@@ -496,11 +496,6 @@ vote_account_open( fd_bank_t *              bank,
                    fd_footer_cache_memo_t * memo,
                    vote_state_t *           state,
                    fd_acc_t *               acc ) {
-  /* A signer's vote account can be closed and recreated with any data,
-     so reject accounts that can't be vote accounts before copying their
-     data. */
-  if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, pk ) ) ) return 0;
-
   /* A pinned WaveState line may still be a block baseline or in
      use by speculative readers.  Edit the private memo instead.  A
      dirty full-size image is still queued for hashing.  V5 hashes
@@ -517,6 +512,11 @@ vote_account_open( fd_bank_t *              bank,
                      vote_state_v4_view( state, acc->data, acc->data_len, epoch, migration_epoch ) ) ) ) return 1;
     fd_accdb_unwrite_one( accdb, acc );
   }
+
+  /* try_write already checked that the pinned version has exactly
+     the memo's V4 or V5 size.  On a miss check before acquiring an
+     account that could have been closed and recreated at any size. */
+  if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, pk ) ) ) return 0;
 
   *acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pk->uc );
   if( FD_UNLIKELY( !acc->prior_lamports ||
