@@ -2565,3 +2565,10 @@ telemetry = true
         # afterwards is hashed again, so this is more work in total for
         # less of it at the end of the block.
         early_account_hashes = false
+
+        # Accounts of recent blocks that the execution tiles share in
+        # memory, a power of 2.  Those that no open block names are
+        # dropped once half of the table was in use, which takes some
+        # 2000 blocks of mainnet with the default.  A test sets 32768 to
+        # have it happen within 100.
+        wavestate_record_cnt = 1048576

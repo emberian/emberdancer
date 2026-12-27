@@ -258,7 +258,9 @@ fd_topo_obj_t *
 setup_topo_wavestate( fd_topo_t *         topo,
                       fd_config_t const * config ) {
   ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
-  ulong rec_max    = 1UL<<20; /* 1M active accounts across sliding block window */
+  ulong rec_max    = config->development.emberdancer.wavestate_record_cnt;
+  if( FD_UNLIKELY( !fd_ulong_is_pow2( rec_max ) || rec_max<4096UL || rec_max>(1UL<<30) ) )
+    FD_LOG_ERR(( "[development.emberdancer.wavestate_record_cnt] is %lu but must be a power of 2 from 4096 to 2^30", rec_max ));
   ulong txn_max    = fd_ulong_max( config->tiles.replay.max_transaction_lookahead_buffer_size, 65536UL );
   ulong block_max  = fd_ulong_max( config->firedancer.runtime.max_live_slots, 32UL );
   ulong seed       = 0UL;

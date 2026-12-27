@@ -378,6 +378,7 @@ struct fd_config {
       int   kept_paths_verify;
       char  early_runs[ 16 ];
       int   early_account_hashes;
+      ulong wavestate_record_cnt;
     } emberdancer;
 
     struct {

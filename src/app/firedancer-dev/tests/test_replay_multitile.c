@@ -1345,6 +1345,7 @@ config_build( char const * work_dir,
               char const * jit_store,
               int          paths,
               int          early,
+              ulong        rec_cnt,
               ulong const  lim[ static 7 ] ) {
   struct passwd const * pw = getpwuid( getuid() );
   char const * user = getuid() && pw ? pw->pw_name : "nobody"; /* tiles do not run as root */
@@ -1366,7 +1367,7 @@ config_build( char const * work_dir,
     , user, work_dir, work_dir, execrp_cnt, lim[ 0 ], lim[ 1 ], lim[ 2 ], lim[ 3 ], lim[ 4 ], lim[ 5 ] ) );
 #if IS_UPSTREAM
   FD_TEST( !strcmp( vm_mode, "interp" ) && !token_fastpath && !paths );
-  (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early;
+  (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early; (void)rec_cnt;
 #else
   ulong sect_len;
   FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
@@ -1374,6 +1375,10 @@ config_build( char const * work_dir,
     vm_mode, jit_lib, jit_cnt, lim[ 6 ], token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false",
     early==3 ? "in_turn" : early==2 ? "verify" : early ? "on" : "off" ) );
   len += sect_len;
+  if( rec_cnt ) {
+    FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len, "        wavestate_record_cnt = %lu\n", rec_cnt ) );
+    len += sect_len;
+  }
 #endif
   fd_config_file_t dflt = fd_config_file_default();
   fd_config_load( 0, (char const *)dflt.data, dflt.data_sz, NULL, NULL, 0UL, toml, len, "test_replay_multitile", config, 1 );
@@ -1935,6 +1940,7 @@ main( int     argc,
   int          lt_trees   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
   int          lt_early   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-early",   NULL, 0        ); /* 1: idle tiles hash accounts before the end of their block */
   int          signers    = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
+  ulong        rec_cnt    = fd_env_strip_cmdline_ulong( &argc, &argv, "--ws-records",     NULL, 0UL      ); /* size of the table of shared accounts, 32768 sweeps it all the time */
   int          cached     = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
   int          sandbox    = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
   int          threads    = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
@@ -2028,7 +2034,7 @@ main( int     argc,
     FD_TEST( all_cnt*72UL<=rec_sz && (judge->seen=calloc( all_cnt+1UL, 1UL )) );
   }
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, lim );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, rec_cnt, lim );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
   if( base_mode   ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 0 ) );

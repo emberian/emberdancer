@@ -164,7 +164,9 @@ uint
 fd_wavestate_find( fd_wavestate_t * ws,
                    uchar const *    key ) {
   ulong head;
-  return ws_walk( ws, ws_chain_of( ws, key ), key, &head );
+  uint  r = ws_walk( ws, ws_chain_of( ws, key ), key, &head );
+  fd_racesan_hook( "wavestate_find:post" );
+  return r;
 }
 
 static uint
@@ -201,17 +203,32 @@ ws_rec_free( fd_wavestate_t * ws,
   FD_ATOMIC_FETCH_AND_ADD( &ws->free_cnt, 1UL );
 }
 
+/* ws_use_raise keeps record r in the table until the horizon is past
+   until.  Returns 0 if ws_sweep has taken it. */
+
 static inline int
-ws_use_mark( fd_wavestate_t * ws,
-             uint             r ) {
+ws_use_raise( fd_wavestate_t * ws,
+              uint             r,
+              uint             until ) {
   uint * use = fd_wavestate_use( ws ) + r;
-  uint   now = FD_VOLATILE_CONST( ws->now );
   for(;;) {
     uint u = FD_VOLATILE_CONST( *use );
-    if( FD_LIKELY( u==now ) ) return 1;
     if( FD_UNLIKELY( u==FD_WAVESTATE_USE_GONE ) ) return 0;
-    if( FD_LIKELY( FD_ATOMIC_CAS( use, u, now )==u ) ) return 1;
+    if( FD_LIKELY( (int)( u-until )>=0 ) ) return 1;
+    if( FD_LIKELY( FD_ATOMIC_CAS( use, u, until )==u ) ) return 1;
   }
+}
+
+int
+fd_wavestate_keep( fd_wavestate_t * ws,
+                   uint             r,
+                   uchar const *    key ) {
+  /* The horizon gets past now+1 only once a block is done that is opened
+     from now on.  The children of the active block do not begin before it
+     and its footer are done, and only one block executes at a time. */
+  if( FD_UNLIKELY( !ws_use_raise( ws, r, FD_VOLATILE_CONST( ws->now )+1U ) ) ) return 0;
+  FD_COMPILER_MFENCE();
+  return !memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL );
 }
 
 uint
@@ -225,7 +242,7 @@ fd_wavestate_make( fd_wavestate_t *         ws,
     uint  r = ws_walk( ws, chain, key, &head );
     if( FD_LIKELY( r!=FD_WAVESTATE_REC_NULL ) ) {
       fd_racesan_hook( "wavestate_make:pre_use" );
-      if( FD_UNLIKELY( !ws_use_mark( ws, r ) ) ) { FD_SPIN_PAUSE(); continue; }
+      if( FD_UNLIKELY( !ws_use_raise( ws, r, FD_VOLATILE_CONST( ws->now ) ) ) ) { FD_SPIN_PAUSE(); continue; }
       FD_COMPILER_MFENCE();
       if( FD_UNLIKELY( memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) continue;
       if( FD_UNLIKELY( mine!=FD_WAVESTATE_REC_NULL ) ) ws_rec_free( ws, mine );

@@ -16,6 +16,8 @@
 #include <unistd.h>
 
 #if FD_HAS_RACESAN
+#include "../../util/racesan/fd_racesan_target.h"
+#include "../../util/racesan/fd_racesan.h"
 void fd_accdb_debug_force_preevict( fd_accdb_t * accdb );  /* fd_accdb.c */
 #endif
 
@@ -2280,6 +2282,237 @@ test_table_full_delta( void ) {
   FD_LOG_NOTICE(( "pass: test_table_full_delta (table full %lu times)", full ));
 }
 
+/* ws_sweep only begins when half of the table was in use */
+
+static void
+sweep_begins( fd_wavestate_t * ws,
+              fd_accdb_t *     db ) {
+  for( ulong i=0UL; ws->rec_init<ws->rec_max/2UL; i++ ) {
+    uchar x[ 32 ];
+    make_key( x, 50000UL+i );
+    FD_TEST( fd_wavestate_make( ws, x, fd_wavestate_metrics( db ) )!=FD_WAVESTATE_REC_NULL );
+  }
+}
+
+/* sweep_all has db drop every record that ws_sweep may drop */
+
+static void
+sweep_all( fd_wavestate_t * ws,
+           fd_accdb_t *     db ) {
+  fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+  while( fd_wavestate_asked( ws )!=FD_WAVESTATE_REC_NULL );
+  ulong dropped = m->dropped;
+  for( ulong i=0UL; i<2UL*( ws->rec_max/256UL ); i++ ) fd_wavestate_work( db );
+  FD_TEST( m->dropped>dropped );
+}
+
+/* Accounts that no interned transaction names: sysvars, vote accounts,
+   and those from a lookup table that did not resolve when the block was
+   parsed.  Records are swept while such an account is held.  What is
+   read stays, and what is committed is there for the next reader and is
+   once in the delta. */
+
+static void
+test_sweep_held( void ) {
+  static ulong const lens[ 3 ] = { 0UL, 300UL, FD_WAVESTATE_STORE_MAX+8UL };
+  static uchar       data[ FD_WAVESTATE_STORE_MAX+8UL ];
+  for( ulong t=0UL; t<12UL; t++ ) {
+    ulong len    = lens[ t%3UL ];
+    int   commit = (t/3UL)&1UL;
+    int   footer = t>=6UL; /* the block's transactions are done, and no other block is open */
+    env_t e;
+    env_init( &e, 2UL );
+    fd_accdb_t * db = e.joins[ 0 ];
+    fd_pubkey_t  key;
+    uchar        owner[ 32 ];
+    make_key( key.uc, 4200UL );
+    make_key( owner,  4201UL );
+    fill_pattern( data, len, 3UL );
+    fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+    fd_wavestate_block_open( e.ws, 0UL );
+    fd_wavestate_follow( db, f1, e.root );
+    write_acct_ab( db, f1, key.uc, 5UL, owner, data, len, 0 );
+    sweep_begins( e.ws, db );
+    fd_wavestate_settle( db, f1 );
+    fd_wavestate_block_open( e.ws, 1UL );
+    fd_wavestate_block_open( e.ws, 2UL );
+    fd_wavestate_block_close( e.ws, 0UL );
+    fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+    fd_wavestate_follow( db, f2, f1 );
+    if( footer ) { fd_wavestate_block_close( e.ws, 1UL ); fd_wavestate_block_close( e.ws, 2UL ); }
+
+    uchar const * pk[ 1 ] = { key.uc };
+    fd_acc_t      acc[ 1 ];
+    fd_accdb_acquire( db, f2, 1UL, pk, (int[]){ commit }, acc );
+    FD_TEST( acc->lamports==5UL && acc->data_len==len );
+    sweep_all( e.ws, e.joins[ 1 ] );
+    if( acc->_rec!=FD_WAVESTATE_REC_NULL ) {
+      FD_TEST( fd_wavestate_find( e.ws, key.uc )==acc->_rec );
+      if( len ) FD_TEST( fd_wavestate_rec( e.ws, acc->_rec )->line==acc->_cidx );
+    }
+    if( commit ) { acc->lamports = 6UL; acc->commit = 1; }
+    fd_accdb_release( db, 1UL, acc );
+    FD_TEST( fd_wavestate_dirty_cnt( e.ws )==(ulong)commit );
+
+    fd_acc_t ro = fd_accdb_read_one( e.joins[ 1 ], f2, key.uc );
+    FD_TEST( ro.lamports==5UL+(ulong)commit && ro.data_len==len && ( !len || !memcmp( ro.data, data, len ) ) );
+    fd_accdb_unread_one( e.joins[ 1 ], &ro );
+    write_acct_ab( e.joins[ 1 ], f2, key.uc, 7UL, owner, data, len, 0 );
+    FD_TEST( fd_wavestate_dirty_cnt( e.ws )==1UL );
+    fd_wavestate_dirty_t const * d = fd_wavestate_dirty( e.ws );
+    FD_TEST( d->base_lamports==5UL && fd_wavestate_rec( e.ws, d->rec )->lamports==7UL && !memcmp( fd_wavestate_rec( e.ws, d->rec )->key, key.uc, 32UL ) );
+    fd_wavestate_settle( db, f2 );
+    ro = fd_accdb_read_one( db, f2, key.uc );
+    FD_TEST( ro.lamports==7UL );
+    fd_accdb_unread_one( db, &ro );
+    env_fini( &e );
+  }
+  FD_LOG_NOTICE(( "pass: test_sweep_held" ));
+}
+
+/* A tile takes a record from the ask queue and fills it only after it was
+   swept.  The account that gets the record next is not taken for the one
+   that had it. */
+
+static void
+test_sweep_then_fill( void ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t *     db = e.joins[ 0 ];
+  fd_wavestate_t * ws = e.ws;
+  fd_pubkey_t      key, next;
+  uchar            owner[ 32 ];
+  make_key( key.uc,  4300UL );
+  make_key( next.uc, 4301UL );
+  make_key( owner,   4302UL );
+  fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, f1, key.uc, 5UL, owner, NULL, 0UL, 0 );
+  fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+  fd_wavestate_follow( db, f2, f1 );
+  fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+  fd_wavestate_block_open( ws, 0UL );
+  uint r = fd_wavestate_make( ws, key.uc, m );
+  sweep_begins( ws, db );
+  fd_wavestate_block_close( ws, 0UL );
+  sweep_all( ws, db );
+  FD_TEST( fd_wavestate_find( ws, key.uc )==FD_WAVESTATE_REC_NULL );
+  fd_wavestate_fill( db, r );
+
+  /* Until r is given out again */
+  uint got = FD_WAVESTATE_REC_NULL;
+  uchar x[ 32 ];
+  for( ulong i=0UL; got!=r; i++ ) {
+    make_key( x, 80000UL+i );
+    got = fd_wavestate_make( ws, x, m );
+    FD_TEST( got!=FD_WAVESTATE_REC_NULL );
+  }
+  fd_acc_t ro = fd_accdb_read_one( db, f2, x );
+  FD_TEST( !ro.lamports );
+  fd_accdb_unread_one( db, &ro );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_sweep_then_fill" ));
+}
+
+#if FD_HAS_RACESAN
+
+/* Right after a reader has looked up key, its record is swept, given to
+   another account and filled. */
+
+typedef struct {
+  env_t *            e;
+  fd_accdb_fork_id_t f0;
+  uint               r;    /* the record of key */
+  fd_pubkey_t        next; /* who got it */
+  int                done;
+} reuse_t;
+
+static void
+reuse_cb( void * ctx,
+          ulong  hash FD_PARAM_UNUSED ) {
+  reuse_t * x = ctx;
+  if( x->done ) return;
+  x->done = 1;
+  fd_accdb_t *             db = x->e->joins[ 1 ];
+  fd_wavestate_t *         ws = x->e->ws;
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+  sweep_all( ws, db );
+  while( (uint)ws->free!=x->r ) {
+    uchar k[ 32 ];
+    make_key( k, 90000UL+m->made );
+    FD_TEST( fd_wavestate_make( ws, k, m )!=FD_WAVESTATE_REC_NULL );
+  }
+  FD_TEST( fd_wavestate_make( ws, x->next.uc, m )==x->r );
+  FD_TEST( fd_wavestate_fill( db, x->r )==1 );
+  FD_TEST( fd_wavestate_rec( ws, x->r )->lamports==9UL );
+}
+
+static void
+test_sweep_readers( void ) {
+  for( ulong t=0UL; t<8UL; t++ ) {
+    ulong len = ( t&1UL ) ? 128UL : 0UL;
+    env_t e;
+    env_init( &e, 2UL );
+    fd_accdb_t *     db = e.joins[ 0 ];
+    fd_wavestate_t * ws = e.ws;
+    fd_pubkey_t      key;
+    uchar            owner[ 32 ], d[ 128 ], d2[ 128 ];
+    reuse_t          x = { .e=&e };
+    make_key( key.uc,    4400UL );
+    make_key( owner,     4401UL );
+    make_key( x.next.uc, 4402UL );
+    fill_pattern( d,  128UL, 3UL );
+    fill_pattern( d2, 128UL, 4UL );
+    fd_accdb_fork_id_t f1 = fd_accdb_attach_child( db, e.root );
+    write_acct_ab( db, f1, key.uc,    5UL, owner, d,  len, 0 );
+    write_acct_ab( db, f1, x.next.uc, 9UL, owner, d2, len, 0 );
+    fd_accdb_fork_id_t f2 = fd_accdb_attach_child( db, f1 );
+    fd_wavestate_follow( db, f2, f1 );
+    fd_wavestate_block_open( ws, 0UL );
+    fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+    x.r = fd_wavestate_make( ws, key.uc, m );
+    FD_TEST( fd_wavestate_fill( db, x.r )==1 );
+    for( ulong i=0UL; ws->rec_init<ws->rec_max; i++ ) { uchar k[ 32 ]; make_key( k, 50000UL+i ); fd_wavestate_make( ws, k, m ); }
+    fd_wavestate_block_open( ws, 1UL );
+    fd_wavestate_block_close( ws, 0UL );
+
+    ulong name, ref_name;
+    uchar own;
+    fd_accdb_names( db, f2, 1UL, &key, &ref_name, &own );
+
+    ulong lam = 0UL, got_len = 0UL, dirty;
+    int   exec, ok = 1;
+    uchar got_owner[ 32 ], got[ 128 ];
+    fd_racesan_t racesan[ 1 ];
+    fd_racesan_new( racesan, &x );
+    fd_racesan_inject( racesan, "wavestate_find:post", reuse_cb );
+    FD_RACESAN_INJECT_BEGIN( racesan ) {
+      switch( t/2UL ) {
+      case 0UL: ok = fd_accdb_read_named( db, f2, key.uc, sizeof(got), &name, &lam, &exec, got_owner, got, &got_len ); break;
+      case 1UL: ok = fd_accdb_read_meta_tier( db, f2, key.uc, ref_name, &name, &lam, &exec, got_owner, &got_len, &dirty ); break;
+      case 2UL: fd_accdb_names( db, f2, 1UL, &key, &name, &own ); break;
+      case 3UL: {
+        static uchar cow[ 4096 ];
+        fd_acc_t acc[ 1 ];
+        ulong mask = fd_wavestate_stage_batch( db, f2, 1UL, &key, NULL, &name, &own, acc, cow, sizeof(cow) );
+        FD_TEST( !mask );
+        name = ref_name;
+        break;
+      }
+      }
+    }
+    FD_RACESAN_INJECT_END;
+    fd_racesan_delete( racesan );
+    FD_TEST( x.done );
+    FD_TEST( ok && name==ref_name );
+    if( t<4UL ) FD_TEST( lam==5UL && got_len==len );
+    if( t<2UL && len ) FD_TEST( !memcmp( got, d, len ) );
+    env_fini( &e );
+  }
+  FD_LOG_NOTICE(( "pass: test_sweep_readers" ));
+}
+
+#endif
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -2310,6 +2543,11 @@ main( int argc, char ** argv ) {
   test_dirty_list_holds_block();
   test_sparse_delta();
   test_table_full_delta();
+  test_sweep_held();
+  test_sweep_then_fill();
+#if FD_HAS_RACESAN
+  test_sweep_readers();
+#endif
   FD_LOG_NOTICE(( "pass: all wavestate tests" ));
   fd_halt();
   return 0;

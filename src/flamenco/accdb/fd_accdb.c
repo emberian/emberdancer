@@ -3199,7 +3199,27 @@ ws_verify_rec( fd_accdb_t * accdb,
                key, r, rec->ver, rec->line, rec->flags, was ? ", was dirty" : "", rec->kind, rec->lamports, rec->data_len, lamports, data_len, executable, at ));
 }
 
-/* ws_found resolves an account on the active fork (cur.fork) at its turn. */
+/* ws_kept finds, or makes if may_make, the record of key and keeps it
+   for the active block (fd_wavestate_keep). */
+
+static inline uint
+ws_kept( fd_accdb_t *  accdb,
+         uchar const * key,
+         int           may_make ) {
+  fd_wavestate_t * ws = accdb->ws;
+  for(;;) {
+    uint r = fd_wavestate_find( ws, key );
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL && may_make ) ) r = fd_wavestate_make( ws, key, accdb->ws_metrics );
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return r;
+    if( FD_LIKELY( fd_wavestate_keep( ws, r, key ) ) ) return r;
+    FD_SPIN_PAUSE();
+  }
+}
+
+/* ws_found resolves an account on the active fork (cur.fork) at its
+   turn.  r is the record that was interned for the transaction, or
+   REC_NULL.  The caller holds the record and its line by nothing but the
+   record staying in the table until the accounts are released. */
 
 static inline int
 ws_found( fd_accdb_t *       accdb,
@@ -3208,10 +3228,7 @@ ws_found( fd_accdb_t *       accdb,
           fd_accdb_found_t * out ) {
   fd_wavestate_t * ws = accdb->ws;
   if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL || memcmp( fd_wavestate_rec( ws, r )->key, key, 32UL ) ) ) {
-    r = fd_wavestate_find( ws, key );
-    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL && !accdb->lookup_open && !accdb->hazard_cnt ) ) {
-      r = fd_wavestate_make( ws, key, accdb->ws_metrics );
-    }
+    r = ws_kept( accdb, key, !accdb->lookup_open && !accdb->hazard_cnt );
   }
   if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return 0;
   fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
@@ -4542,13 +4559,10 @@ ws_hold( fd_accdb_t *  accdb,
   fd_wavestate_t * ws = accdb->ws;
   if( FD_LIKELY( !ws ) ) return 0;
   if( FD_UNLIKELY( accdb->ws_open!=1 || accdb->ws_cur.fork!=fork_val ) ) return 0;
-  uint r = fd_wavestate_find( ws, key );
+  uint r = ws_kept( accdb, key, 1 );
   if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) {
-    r = fd_wavestate_make( ws, key, accdb->ws_metrics );
-    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) {
-      FD_VOLATILE( ws->dirty_overflow ) = 1U;
-      return 0;
-    }
+    FD_VOLATILE( ws->dirty_overflow ) = 1U;
+    return 0;
   }
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
   for(;;) {
@@ -4848,6 +4862,7 @@ ws_write( fd_accdb_t * accdb,
   }
 
   ulong v = ws_lock( rec );
+  if( FD_UNLIKELY( rec->era!=cur.era || memcmp( rec->key, a->pubkey, 32UL ) ) ) FD_LOG_CRIT(( "wavestate record %u was taken from under a commit", r ));
   ws_dirty_record( accdb, r, rec, cur );
 
   int   was_dirty = !!( rec->flags & FD_WAVESTATE_REC_DIRTY );
@@ -5375,12 +5390,13 @@ fd_accdb_read_named( fd_accdb_t *       accdb,
           ulong  data_len = lamports ? (ulong)rec->data_len : 0UL;
           uchar  flags    = rec->flags;
           uint   line     = rec->line;
+          int    same_key = !memcmp( rec->key, pubkey, 32UL );  /* else swept since the lookup, and given to another */
           uchar  owner[ 32 ];
           if( lamports ) fd_memcpy( owner, rec->owner, 32UL );
           else           memset   ( owner, 0,          32UL );
           FD_COMPILER_MFENCE();
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
-          if( FD_UNLIKELY( era!=cur.era ) ) { use_db = 1; break; }
+          if( FD_UNLIKELY( era!=cur.era || !same_key ) ) { use_db = 1; break; }
           if( FD_UNLIKELY( lamports && data_len && line==FD_WAVESTATE_REC_NOLINE ) ) { use_db = 1; break; }
           if( FD_UNLIKELY( lamports && data_len>data_max ) ) {
             *out_name       = FD_ACCDB_NAME_NONE;
@@ -5592,9 +5608,10 @@ fd_accdb_read_meta_tier( fd_accdb_t *       accdb,
           int    own        = ( step==cur.step );
           ulong  cur_name   = ws_name_of( ws, r, v, lamports, own );
           uint   acc_idx    = FD_VOLATILE_CONST( fd_wavestate_origin( ws, r )->acc );
+          int    same_key   = !memcmp( rec->key, pubkey, 32UL );
           FD_COMPILER_MFENCE();
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
-          if( FD_UNLIKELY( era!=cur.era ) ) { use_db = 1; break; }
+          if( FD_UNLIKELY( era!=cur.era || !same_key ) ) { use_db = 1; break; }
           if( FD_UNLIKELY( own && lamports && data_len && line==FD_WAVESTATE_REC_NOLINE ) ) {
             /* The record is without the data, and fd_accdb_names goes by the index */
             int o;
@@ -5950,9 +5967,10 @@ batch_meta( fd_accdb_t *        accdb,
           uint   line     = rec->line;
           int    own      = ( step==cur.step );
           ulong  name     = out_name ? ws_name_of( ws, r, v, lamports, own ) : 0UL;
+          int    same_key = !memcmp( rec->key, pubkeys[ off+i ].uc, 32UL );
           FD_COMPILER_MFENCE();
           if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
-          if( FD_LIKELY( era==cur.era &&
+          if( FD_LIKELY( era==cur.era && same_key &&
                          ( !lamports || !data_len || line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
             if( out_lamports ) out_lamports[ off+i ] = lamports;
             if( out_data_len ) out_data_len[ off+i ] = data_len;
@@ -7201,7 +7219,9 @@ fd_wavestate_fill( fd_accdb_t * accdb,
     if( FD_LIKELY( FD_VOLATILE_CONST( rec->era )==cur.era ) ) break;
     if( FD_UNLIKELY( FD_ATOMIC_CAS( &rec->ver, v, v | FD_WAVESTATE_VER_LOCK )!=v ) ) continue;
     v |= FD_WAVESTATE_VER_LOCK;
-    if( FD_UNLIKELY( rec->era==cur.era ) ) {
+    /* A record that was swept since r was looked up is not filled: whoever
+       gets it next would take what is in it for its own account's. */
+    if( FD_UNLIKELY( rec->era==cur.era || FD_VOLATILE_CONST( fd_wavestate_use( ws )[ r ] )==FD_WAVESTATE_USE_GONE ) ) {
       ws_unlock_keep_ver( rec, v );
       break;
     }
@@ -7558,10 +7578,11 @@ fd_wavestate_stage_batch( fd_accdb_t *               accdb,
     int    own      = ( step==cur.step );
     ulong  name     = ws_name_of( ws, r, v, lamports, own );
     uint   acc_idx  = FD_VOLATILE_CONST( fd_wavestate_origin( ws, r )->acc );
+    int    same_key = !memcmp( rec->key, keys[ i ].uc, 32UL );
     if( lamports ) fd_memcpy( cand_ownr[ i ], rec->owner, 32UL );
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( FD_VOLATILE_CONST( rec->ver )!=v ) ) continue;
-    if( FD_UNLIKELY( era!=cur.era ) ) continue;
+    if( FD_UNLIKELY( era!=cur.era || !same_key ) ) continue;
     if( FD_UNLIKELY( mode==2 ) ) {
       /* The version may be one that the parent committed: its name there
          has a count.  A tombstone can be gone from the index. */

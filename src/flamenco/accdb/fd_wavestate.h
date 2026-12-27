@@ -484,6 +484,21 @@ uint
 fd_wavestate_find( fd_wavestate_t * ws,
                    uchar const *    key );
 
+/* fd_wavestate_find does not keep the record that it returns: ws_sweep
+   may take it at once, unless a transaction that names the account was
+   interned (fd_wavestate_intern_txn) and its block is not done.  The
+   record may then be another account's.  Whoever only reads it between
+   two looks at rec->ver has to compare rec->key there as well.  Whoever
+   uses the index for more, above all to commit to it, calls
+   fd_wavestate_keep first.  It returns 1 if r is the
+   record of key, which it then stays until the active block and what its
+   footer writes are done, or 0 if r was taken: look again. */
+
+int
+fd_wavestate_keep( fd_wavestate_t * ws,
+                   uint             r,
+                   uchar const *    key );
+
 uint
 fd_wavestate_make( fd_wavestate_t *         ws,
                    uchar const *            key,
