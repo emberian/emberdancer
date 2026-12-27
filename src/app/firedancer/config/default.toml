@@ -2555,7 +2555,7 @@ telemetry = true
         # their turn as well, and stops at a difference.  "in_turn" runs
         # each one early on the tile that has its turn, right before,
         # and takes the result: slow, but all go through that path.
-        # Needs about 100 MiB of memory plus 32 MiB for each execution
+        # Needs about 150 MiB of memory plus 32 MiB for each execution
         # tile.
         early_runs = "off"
 

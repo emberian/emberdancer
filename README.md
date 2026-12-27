@@ -238,8 +238,10 @@ Enable in your validator TOML ([`src/app/firedancer/config/default.toml`](src/ap
     jit_code_size_mib  = 1536
     jit_store_path     = "/path/to/jit.store"   # executable cache: keep owner-private
     token_cpi_fastpath = true
-    kept_paths         = true
+    early_runs         = "off"             # "on": idle execution tiles run transactions ahead of their turn
 ```
+
+The timed replays run with `early_runs = "on"`. It is off by default until a node has followed a chain with `"verify"` and then `"on"`. `kept_paths` stays off: with it, replay of the recorded hour is about 4 % slower.
 
 To reproduce the 200-slot multi-tile benchmark. The capture is not in this repository; [`pack_capture.py`](contrib/emberdancer-bench/pack_capture.py) describes the input. The test needs root for the sandbox, up to 12 GiB of memory, and a `tmpfs` mounted with `huge=always` that has an empty directory `.normal` in it:
 
