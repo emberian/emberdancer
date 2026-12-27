@@ -315,6 +315,10 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong fold_cur __attribute__((aligned(64)));
   ulong fold_at  __attribute__((aligned(64)));
 
+  /* First entry of ws->dirty[] that no tile has claimed at the block
+     end, see fd_wavestate_dirty_claim */
+  ulong claim_at __attribute__((aligned(64)));
+
   /* Non-zero: commits flush immediately to fd_accdb (e.g. in-band blocks
      or post-settle end-of-block rewards/sysvars). */
   int write_through __attribute__((aligned(64)));
@@ -777,6 +781,32 @@ fd_wavestate_dirty_entry_flush( fd_accdb_t *                 accdb,
    the fork once for all of them. */
 
 #define FD_WAVESTATE_BATCH_MAX (64UL)
+
+/* fd_wavestate_dirty_claim hands out the entries [0,cnt) to any number
+   of tiles, FD_WAVESTATE_CLAIM_CNT at a time, each to one of them.  Sets
+   [*lo,*hi) and returns 1, or returns 0 when all are taken.  The work is
+   uneven: accounts that were written all along are next to each other in
+   the list, and are what early hashing leaves to the end.  The replay
+   tile calls fd_wavestate_dirty_claim_open before it asks the tiles. */
+
+#define FD_WAVESTATE_CLAIM_CNT (16UL)
+
+static inline void
+fd_wavestate_dirty_claim_open( fd_wavestate_t * ws ) {
+  FD_VOLATILE( ws->claim_at ) = 0UL;
+}
+
+static inline int
+fd_wavestate_dirty_claim( fd_wavestate_t * ws,
+                          ulong            cnt,
+                          ulong *          lo,
+                          ulong *          hi ) {
+  ulong at = FD_ATOMIC_FETCH_AND_ADD( &ws->claim_at, FD_WAVESTATE_CLAIM_CNT );
+  if( FD_UNLIKELY( at>=cnt ) ) return 0;
+  *lo = at;
+  *hi = fd_ulong_min( at+FD_WAVESTATE_CLAIM_CNT, cnt );
+  return 1;
+}
 
 void
 fd_wavestate_dirty_prefetch( fd_accdb_t * accdb,

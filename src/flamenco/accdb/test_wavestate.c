@@ -2623,6 +2623,14 @@ test_dirty_store( void ) {
     FD_TEST( !FD_VOLATILE_CONST( e.ws->going[ ( lo/FD_WAVESTATE_BATCH_MAX )&1UL ].val ) ); /* has left the fork */
   }
   fd_wavestate_dirty_prefetch( db, n, n );
+
+  /* Claims cover every entry once, for counts that end within one too */
+  for( ulong cnt=1UL; cnt<=3UL*FD_WAVESTATE_CLAIM_CNT; cnt++ ) {
+    fd_wavestate_dirty_claim_open( e.ws );
+    ulong at = 0UL, lo, hi;
+    while( fd_wavestate_dirty_claim( e.ws, cnt, &lo, &hi ) ) { FD_TEST( lo==at && hi>lo && hi-lo<=FD_WAVESTATE_CLAIM_CNT ); at = hi; }
+    FD_TEST( at==cnt && !fd_wavestate_dirty_claim( e.ws, cnt, &lo, &hi ) );
+  }
   for( ulong k=0UL; k<n; k++ ) {
     fd_wavestate_dirty_t const * d = fd_wavestate_dirty( e.ws )+k;
     FD_TEST( d->settled && !( fd_wavestate_rec( e.ws, d->rec )->flags & FD_WAVESTATE_REC_DIRTY ) );

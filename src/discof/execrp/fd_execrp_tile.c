@@ -564,16 +564,16 @@ lthash_batch( fd_execrp_tile_t *     ctx,
 }
 
 /* lthash_delta_slice computes ADD(current) - SUB(baseline) for dirty
-   WaveState entries [dirty_lo, dirty_hi), skipping accounts whose
+   those of the dirty_cnt WaveState entries that this tile gets hold of
+   (fd_wavestate_dirty_claim), and returns how many, skipping accounts whose
    end-of-block state equals their pre-block baseline, hashing small
    accounts directly from pinned WaveState lines, adopting REC_DIRTY
    records into fd_accdb in parallel, and releasing baseline pins. */
 
-static void
+static ulong
 lthash_delta_slice( fd_execrp_tile_t *  ctx,
                     fd_bank_t const *   bank,
-                    ulong               dirty_lo,
-                    ulong               dirty_hi,
+                    ulong               dirty_cnt,
                     fd_lthash_value_t * sum ) {
   fd_wavestate_t *       ws = ctx->ws;
   fd_wavestate_dirty_t * dl = fd_wavestate_dirty( ws );
@@ -588,8 +588,11 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
   ulong          chg   [ FD_WAVESTATE_BATCH_MAX ];
   ulong          same  [ FD_WAVESTATE_BATCH_MAX ];
 
-  for( ulong base_k=dirty_lo; base_k<dirty_hi; base_k+=FD_WAVESTATE_BATCH_MAX ) {
-    ulong end_k    = fd_ulong_min( base_k+FD_WAVESTATE_BATCH_MAX, dirty_hi );
+  ulong done_cnt = 0UL;
+  ulong base_k;
+  ulong end_k;
+  while( fd_wavestate_dirty_claim( ws, dirty_cnt, &base_k, &end_k ) ) {
+    done_cnt += end_k-base_k;
     ulong chg_cnt  = 0UL;
     ulong same_cnt = 0UL;
     fd_wavestate_dirty_prefetch( ctx->accdb, base_k, end_k );
@@ -651,6 +654,7 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
 
   fd_lthash_sub( add_sum, sub_sum );
   *sum = *add_sum;
+  return done_cnt;
 }
 
 /* An account that nobody has written for this long is hashed before the
@@ -821,9 +825,8 @@ returnable_frag( fd_execrp_tile_t *  ctx,
         fd_lthash_value_t * sum = &ctx->result->lthash;
         fd_lthash_zero( sum );
         if( FD_LIKELY( kind==FD_EXECRP_TT_LTHASH_ADD && msg->cnt==0UL ) ) {
-          FD_CHECK_CRIT( ctx->ws && msg->dirty_lo<=msg->dirty_hi, "invalid wavestate lthash delta slice" );
-          out_msg->lthash->cnt = (ulong)( msg->dirty_hi - msg->dirty_lo );
-          lthash_delta_slice( ctx, bank, (ulong)msg->dirty_lo, (ulong)msg->dirty_hi, sum );
+          FD_CHECK_CRIT( ctx->ws && msg->dirty_cnt, "invalid wavestate lthash delta slice" );
+          out_msg->lthash->cnt = lthash_delta_slice( ctx, bank, (ulong)msg->dirty_cnt, sum );
         } else {
           FD_CHECK_CRIT( msg->cnt && msg->cnt<=FD_EXECRP_LTHASH_BATCH_MAX, "invalid lthash batch" );
           fd_accdb_fork_id_t fork_id = kind==FD_EXECRP_TT_LTHASH_SUB ? bank->parent_accdb_fork_id : bank->accdb_fork_id;

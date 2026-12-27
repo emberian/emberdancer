@@ -3521,31 +3521,26 @@ try_replay( fd_replay_tile_t *  ctx,
             fd_bank_lthash_end_locking_modify( bank );
           }
           if( FD_LIKELY( dirty_cnt ) ) {
-            ulong want        = fd_ulong_min( dirty_cnt, ctx->exec_cnt );
+            ulong want        = fd_ulong_min( ( dirty_cnt+FD_WAVESTATE_CLAIM_CNT-1UL )/FD_WAVESTATE_CLAIM_CNT, ctx->exec_cnt );
             ulong slice_tiles = fd_sched_footer_dispatch( ctx->sched, bank->idx, want );
             ulong slice_cnt   = (ulong)fd_ulong_popcnt( slice_tiles );
             if( FD_LIKELY( slice_cnt ) ) {
               fd_replay_footer_end_t * end = ctx->footer_end + bank->idx;
               end->ws_delta_in_flight     = slice_cnt;
               end->ws_delta_cert_disp_cnt = task->block_end->cert_disp_cnt;
-              ulong per = dirty_cnt / slice_cnt;
-              ulong rem = dirty_cnt % slice_cnt;
-              ulong lo  = 0UL;
-              for( ulong i=0UL; slice_tiles; i++, slice_tiles=fd_ulong_pop_lsb( slice_tiles ) ) {
+              fd_wavestate_dirty_claim_open( ctx->ws );
+              for( ; slice_tiles; slice_tiles=fd_ulong_pop_lsb( slice_tiles ) ) {
                 ulong t  = (ulong)fd_ulong_find_lsb( slice_tiles );
-                ulong hi = lo + per + ( i<rem ? 1UL : 0UL );
                 fd_replay_out_link_t *   exec_out = &ctx->exec_out[ t ];
                 fd_execrp_lthash_msg_t * msg      = fd_chunk_to_laddr( exec_out->mem, exec_out->chunk );
                 msg->bank_idx = bank->idx;
                 msg->cnt      = 0UL;
-                msg->dirty_lo = (uint)lo;
-                msg->dirty_hi = (uint)hi;
+                msg->dirty_cnt = (uint)dirty_cnt;
                 bank->refcnt++;
-                task_timing_start( ctx, t, bank->idx, FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_ADD, hi-lo, NULL, 0UL, 0U );
+                task_timing_start( ctx, t, bank->idx, FD_EVENT_BLOCK_COMPLETED_EXEC_TASK_TIMING_TASK_TYPE_LTHASH_ADD, dirty_cnt/slice_cnt, NULL, 0UL, 0U );
                 if( FD_LIKELY( ctx->early ) ) fd_exec_early_stop( ctx->early, t );
                 fd_stem_publish( stem, exec_out->idx, (FD_EXECRP_TT_LTHASH_ADD<<32) | t, exec_out->chunk, sizeof(*msg), 0UL, 0UL, 0UL );
                 exec_out->chunk = fd_dcache_compact_next( exec_out->chunk, sizeof(*msg), exec_out->chunk0, exec_out->wmark );
-                lo = hi;
               }
               break;
             }

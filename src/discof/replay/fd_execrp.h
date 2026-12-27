@@ -121,8 +121,7 @@ struct fd_execrp_lthash_msg {
   union {
     fd_acct_addr_t acct[ FD_EXECRP_LTHASH_BATCH_MAX ];
     struct {
-      uint dirty_lo;
-      uint dirty_hi;
+      uint dirty_cnt;
     };
   };
 };
