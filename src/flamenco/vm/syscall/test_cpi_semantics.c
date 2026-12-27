@@ -13,8 +13,10 @@
 #include "../../../ballet/murmur3/fd_murmur3.h"
 #include "../../../ballet/sbpf/fd_sbpf_instr.h"
 #include "../../../ballet/sbpf/fd_sbpf_opcodes.h"
+#include "../../log_collector/fd_log_collector.h"
 
 #include <limits.h>
+#include <stdio.h> /* printf */
 
 #define LAMPORTS    1000000UL
 #define INIT_DLEN   8UL
@@ -204,6 +206,55 @@ init_entry_from_spec( fd_acc_t *          acc,
 
 static fd_acc_t * g_acct_entries[ MAX_CFG_ACCTS ];
 
+/* With --print 1 each call prints a line of what it left behind, logs
+   and called instructions included.  Two builds treat programs the same
+   way if they print the same lines.  --scale N makes N times as many of
+   the random calls. */
+static int   g_print;
+static ulong g_scale = 1UL;
+
+/* Hashes of the log and of the instructions called, of whatever ran since
+   env_build */
+static void
+witness_hash( fd_runtime_t const * runtime,
+              ulong *              log_hash,
+              ulong *              call_hash ) {
+  fd_log_collector_t const * log = runtime->log.log_collector;
+  *log_hash = fd_hash( 1UL+(ulong)log->buf_sz, log->buf, log->buf_sz );
+  ulong h = 1UL;
+  for( ulong i=1UL; i<fd_ulong_min( runtime->instr.trace_length, FD_MAX_INSTRUCTION_TRACE_LENGTH ); i++ ) {
+    fd_instr_info_t const * c = &runtime->instr.trace[ i ];
+    h = fd_hash( h, c->data, c->data_sz );
+    h = fd_ulong_hash( h ^ ( (ulong)c->program_id | (ulong)c->stack_height<<8 | (ulong)c->acct_cnt<<16 | (ulong)c->data_sz<<32 ) );
+    for( ulong a=0UL; a<c->acct_cnt; a++ ) h = fd_ulong_hash( h ^ ( (ulong)c->accounts[ a ].index_in_transaction | (ulong)!!c->accounts[ a ].is_writable<<16 | (ulong)!!c->accounts[ a ].is_signer<<17 ) );
+  }
+  *call_hash = h;
+}
+
+static void
+witness_print( fd_vm_t const * vm,
+               ulong           acct_cnt,
+               int             ret,
+               ulong           input_hash ) {
+  static ulong n;
+  n++;
+  if( FD_LIKELY( !g_print ) ) return;
+  fd_txn_out_t const * out = vm->instr_ctx->txn_out;
+  ulong log_hash, call_hash, h = 1UL;
+  witness_hash( vm->instr_ctx->runtime, &log_hash, &call_hash );
+  for( ulong i=0UL; i<acct_cnt; i++ ) {
+    fd_acc_t const * a = g_acct_entries[ i ];
+    h = fd_ulong_hash( h^a->lamports );
+    h = fd_ulong_hash( h^a->data_len^(ulong)out->accounts.touched[ 1UL+i ]<<40 );
+    h = fd_hash( h, a->owner, 32UL );
+    h = fd_hash( h, a->data, a->data_len );
+  }
+  printf( "call %lu ret %d err %d %d %u cu %lu segv %lx %lu %d resize %ld accounts %016lx heap %016lx input %016lx log %u %016lx calls %lu %016lx\n",
+          n, ret, out->err.exec_err_kind, out->err.exec_err, out->err.exec_err_idx, vm->cu, vm->segv_vaddr, (ulong)vm->segv_access_len, (int)vm->segv_access_type,
+          (long)out->details.accounts_resize_delta, h, fd_hash( 1UL, vm->heap, 8192UL ), input_hash,
+          (uint)vm->instr_ctx->runtime->log.log_collector->buf_sz, log_hash, vm->instr_ctx->runtime->instr.trace_length, call_hash );
+}
+
 static void
 env_build( fd_svm_mini_t *        mini,
            cpi_test_cfg_t const * cfg ) {
@@ -306,6 +357,9 @@ env_build( fd_svm_mini_t *        mini,
   runtime->instr.stack_sz     = 1;
   runtime->instr.trace_length = 1UL;
   runtime->instr.current_idx  = 0;
+  static fd_log_collector_t log[1];
+  runtime->log.log_collector = log;
+  fd_log_collector_init( log, 1 );
 
   static fd_vm_acc_region_meta_t arm[ MAX_CFG_ACCTS + 1UL ];
   memset( arm, 0, sizeof(arm) );
@@ -666,7 +720,9 @@ run_one( fd_svm_mini_t *  mini,
   if( cfg->pre_cpi_hook ) cfg->pre_cpi_hook( cfg );
 
   cpi_syscall_fn_t fn = rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
-  return fn( mini->vm, instr_va, infos_va, n_infos, signers_va, signers_cnt );
+  int ret = fn( mini->vm, instr_va, infos_va, n_infos, signers_va, signers_cnt );
+  witness_print( vm, cfg->n_accts, ret, fd_hash( 1UL, input_buf, sizeof(input_buf) ) );
+  return ret;
 }
 
 static void
@@ -2631,6 +2687,8 @@ typedef struct {
   ulong                cu;
   ulong                segv[ 3 ];
   long                 resize_delta;
+  ulong                log_hash;
+  ulong                call_hash;
   uchar                heap[ 4096 ];
   uchar                hdr [ sizeof(known_hdr)  ];
   fd_vm_input_region_t regs[ 2UL*MAX_CFG_ACCTS+1UL ];
@@ -2783,6 +2841,13 @@ known_run( fd_svm_mini_t *       mini,
   out->segv[ 1 ]    = vm->segv_access_len;
   out->segv[ 2 ]    = (ulong)vm->segv_access_type;
   out->resize_delta = txn_out->details.accounts_resize_delta;
+  witness_hash( vm->instr_ctx->runtime, &out->log_hash, &out->call_hash );
+  ulong input_hash = fd_hash( 1UL, known_hdr, sizeof(known_hdr) );
+  for( ulong i=0UL; i<vm->input_mem_regions_cnt; i++ ) {
+    fd_vm_input_region_t const * g = &known_regs[ i ];
+    input_hash = fd_ulong_hash( input_hash^g->vaddr_offset^(ulong)g->region_sz<<32 );
+  }
+  witness_print( vm, cfg->n_accts, out->ret, input_hash );
   memcpy( out->heap, vm->heap,   sizeof(out->heap) );
   memcpy( out->hdr,  known_hdr,  sizeof(out->hdr)  );
   memcpy( out->regs, known_regs, vm->input_mem_regions_cnt*sizeof(fd_vm_input_region_t) );
@@ -2803,7 +2868,7 @@ test_cpi_known_addresses( fd_svm_mini_t * mini ) {
   fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2026U, 0UL ) );
   ulong ok_cnt = 0UL, err_cnt = 0UL;
 
-  for( ulong iter=0UL; iter<600UL; iter++ ) {
+  for( ulong iter=0UL; iter<600UL*g_scale; iter++ ) {
     cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
     cfg->is_deprecated = 0;
     cfg->n_accts       = 1UL+fd_rng_ulong_roll( rng, MAX_CFG_ACCTS-1UL );
@@ -2898,14 +2963,14 @@ test_cpi_plan( fd_svm_mini_t * mini ) {
   ulong twist_err[ 9 ] = {0};
   known_more.on = 1;
 
-  for( ulong iter=0UL; iter<1500UL; iter++ ) {
+  for( ulong iter=0UL; iter<1500UL*g_scale; iter++ ) {
     cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
     cfg->n_accts = 1UL+fd_rng_ulong_roll( rng, MAX_CFG_ACCTS-1UL );
     int const odd = ONE_IN( 2U ); /* else nothing is likely to be wrong */
     for( ulong i=0UL; i<cfg->n_accts; i++ ) {
       int exe = i && ONE_IN( 6U );
       cfg->accts[ i ] = (acct_spec_t){ .pubkey = keys[ i ], .owner = exe ? &fd_solana_bpf_loader_program_id : ONE_IN( 8U ) ? keys[ i ] : &callee_program_pubkey, .lamports = LAMPORTS,
-                                       .dlen = ONE_IN( 3U ) ? 8UL*fd_rng_ulong_roll( rng, 250UL ) : 8UL*fd_rng_ulong_roll( rng, 5UL ), .data_fill = (uchar)i, .executable = (uint)exe&1U };
+                                       .dlen = ONE_IN( 3U ) ? fd_rng_ulong_roll( rng, 2000UL ) : 8UL*fd_rng_ulong_roll( rng, 5UL ), .data_fill = (uchar)i, .executable = (uint)exe&1U };
     }
     cfg->n_outer = cfg->n_infos = fd_ulong_min( MAX_CFG_ACCTS-1UL, cfg->n_accts+fd_rng_ulong_roll( rng, 3UL ) );
     if( ONE_IN( 2U ) ) {
@@ -2937,7 +3002,8 @@ test_cpi_plan( fd_svm_mini_t * mini ) {
     known_more.borrowed = odd && ONE_IN( 8U ) ? 1UL+fd_rng_ulong_roll( rng, cfg->n_accts ) : 0UL;
     known_more.owner_at = ONE_IN( 8U ) ? 1UL+fd_rng_ulong_roll( rng, cfg->n_outer ) : 0UL;
     /* The last key is a loader's, which nobody may call */
-    known_more.program  = !odd || !ONE_IN( 4U ) ? NULL : cfg->n_accts==MAX_CFG_ACCTS-1UL && ONE_IN( 2U ) ? keys[ MAX_CFG_ACCTS-2UL ] : keys[ fd_rng_ulong_roll( rng, cfg->n_accts ) ];
+    static fd_pubkey_t const nowhere = {{ 0x77, 0x01 }}; /* not in the transaction */
+    known_more.program  = !odd || !ONE_IN( 4U ) ? NULL : ONE_IN( 4U ) ? &nowhere : cfg->n_accts==MAX_CFG_ACCTS-1UL && ONE_IN( 2U ) ? keys[ MAX_CFG_ACCTS-2UL ] : keys[ fd_rng_ulong_roll( rng, cfg->n_accts ) ];
 
     known_more.twist    = !odd && ONE_IN( 3U ) ? 1U+fd_rng_uint_roll( rng, 8U ) : 0U;
     known_more.twist_at = fd_rng_ulong_roll( rng, cfg->n_outer );
@@ -2974,6 +3040,8 @@ int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
   fd_svm_mini_limits_default( limits );
+  g_print = fd_env_strip_cmdline_int  ( &argc, &argv, "--print", NULL, 0   );
+  g_scale = fd_env_strip_cmdline_ulong( &argc, &argv, "--scale", NULL, 1UL );
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
   FD_TEST( !fd_vm_trjitt_init_from_env() );
 
