@@ -1,7 +1,7 @@
 #ifndef HEADER_fd_src_flamenco_rewards_fd_epoch_inflation_account_h
 #define HEADER_fd_src_flamenco_rewards_fd_epoch_inflation_account_h
 
-#include "../features/fd_features.h"
+#include "../alpenglow/fd_alpenglow.h"
 #include "../runtime/fd_accdb_svm.h"
 #include "../runtime/fd_bank.h"
 #include "../runtime/fd_pubkey_utils.h"
@@ -29,16 +29,9 @@ typedef struct fd_epoch_inflation_account_state fd_epoch_inflation_account_state
 
 static inline fd_pubkey_t
 fd_epoch_inflation_account_address( void ) {
-  fd_feature_id_t const * feature_id  = &ids[ offsetof( fd_features_t, alpenglow )>>3 ];
-  fd_pubkey_t const *     program_id  = &feature_id->id;
-  uchar const             seed[]      = "vote_reward_account";
-  uchar const *           seeds[1]    = { seed };
-  ulong                   seed_szs[1] = { sizeof(seed)-1UL };
-  fd_pubkey_t             address[1];
-  uchar                   bump_seed;
-  uint                    custom_err  = 0U;
-  FD_TEST( !fd_pubkey_find_program_address( program_id, 1UL, seeds, seed_szs, address, &bump_seed, &custom_err ) );
-  return *address;
+  fd_pubkey_t address;
+  fd_alpenglow_pda( "vote_reward_account", &address );
+  return address;
 }
 
 static inline fd_epoch_inflation_state_t

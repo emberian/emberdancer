@@ -4,6 +4,7 @@
 #include "../fd_hashes.h"
 #include "../sysvar/fd_sysvar_slot_history.h"
 #include "../../alpenglow/fd_alpenglow.h"
+#include "../../rewards/fd_epoch_inflation_account.h"
 #include "../../../flamenco/runtime/fd_pubkey_utils.h"
 #include "../../../ballet/lthash/fd_lthash.h"
 
@@ -612,10 +613,10 @@ test_tree( fd_svm_mini_t *        mini,
 
 static void
 test_pda( void ) {
-  static char const * const seed[ 4 ] = { "carlgration", "alpenclock", "something else", "longer than what is remembered" };
-  fd_pubkey_t first[ 4 ];
+  static char const * const seed[ 5 ] = { "carlgration", "alpenclock", "vote_reward_account", "something else", "longer than what is remembered" };
+  fd_pubkey_t first[ 5 ];
   for( ulong r=0UL; r<3UL; r++ ) {
-    for( ulong i=0UL; i<4UL; i++ ) {
+    for( ulong i=0UL; i<5UL; i++ ) {
       fd_pubkey_t key[ 1 ];
       fd_alpenglow_pda( seed[ i ], key );
       if( !r ) first[ i ] = *key;
@@ -627,6 +628,10 @@ test_pda( void ) {
       fd_pubkey_t   want[ 1 ];
       FD_TEST( !fd_pubkey_find_program_address( &ids[ offsetof( fd_features_t, alpenglow )>>3 ].id, 1UL, &s, &s_sz, want, &bump, &err ) );
       FD_TEST( fd_pubkey_eq( key, want ) );
+      if( i==2UL ) {
+        fd_pubkey_t address = fd_epoch_inflation_account_address();
+        FD_TEST( fd_pubkey_eq( &address, want ) );
+      }
     }
   }
   FD_LOG_NOTICE(( "test_pda passed" ));
