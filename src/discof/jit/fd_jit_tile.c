@@ -190,7 +190,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_progcache_shmem_join( ctx->progcache, fd_topo_obj_laddr( topo, progcache_obj_id ) ) );
   compiler_env();
   fd_vm_jitcode_ctl_t * ctl = fd_topo_obj_laddr( topo, ctl_obj_id );
-  if( !fd_pod_query_int( topo->props, "emberdancer.online_specialize", 1 ) ) {
+  if( !fd_pod_query_int( topo->props, "emberdancer.online_specialize", 0 ) ) {
     __atomic_store_n( &ctl->spec_disabled, 1U, __ATOMIC_RELEASE );
   }
   FD_TEST( fd_vm_jitcode_svc_init( ctx->svc, fd_topo_obj_laddr( topo, code_obj_id ), ctl,

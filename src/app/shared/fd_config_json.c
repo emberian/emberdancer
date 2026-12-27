@@ -572,6 +572,7 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "kept_paths_verify",  config->development.emberdancer.kept_paths_verify );
       jw_str  ( &w, "early_runs",         config->development.emberdancer.early_runs );
       jw_bool ( &w, "early_account_hashes", config->development.emberdancer.early_account_hashes );
+      jw_bool ( &w, "online_specialize",  config->development.emberdancer.online_specialize );
       jw_ulong( &w, "wavestate_record_cnt", config->development.emberdancer.wavestate_record_cnt );
     jw_obj_close( &w );
     jw_obj_open( &w, "hugetlbfs" );

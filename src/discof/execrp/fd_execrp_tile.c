@@ -866,7 +866,7 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->ed25519_cache_seed, sizeof(ulong) ) );
 
   fd_jit_attach( topo );
-  if( !fd_pod_query_int( topo->props, "emberdancer.online_specialize", 1 ) ) {
+  if( !fd_pod_query_int( topo->props, "emberdancer.online_specialize", 0 ) ) {
     fd_vm_trjitt_set_online_specialize( 0 );
   }
   fd_exec_conveyor_set_token_fastpath( fd_pod_query_int( topo->props, "emberdancer.token_cpi_fastpath", 0 ) );

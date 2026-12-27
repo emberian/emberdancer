@@ -386,6 +386,7 @@ setup_topo_jit( fd_topo_t *         topo,
   FD_TEST( fd_pod_insert_ulong( topo->props, "jitctl",  ctl_obj->id  ) );
   FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.lib",        config->development.emberdancer.trjitt_lib     ) );
   FD_TEST( fd_pod_insert_cstr ( topo->props, "jit.store_path", config->development.emberdancer.jit_store_path ) );
+  if( config->development.emberdancer.online_specialize ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 1 ) );
   FD_TEST( fd_pod_insert_ulong( topo->props, "jit.store_sz",   config->development.emberdancer.jit_store_size_mib<<20 ) );
 
   if( FD_UNLIKELY( config->development.emberdancer.kept_paths ) ) setup_topo_fission( topo, config );

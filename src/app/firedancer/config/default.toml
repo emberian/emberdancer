@@ -2566,6 +2566,12 @@ telemetry = true
         # less of it at the end of the block.
         early_account_hashes = false
 
+        # The jit tiles also make code for one shape of the calls of a
+        # program that is called often: the accounts, their sizes and
+        # what stays the same in them.  Off, because making it costs
+        # more than it saves on the mainnet blocks measured so far.
+        online_specialize = false
+
         # Accounts of recent blocks that the execution tiles share in
         # memory, a power of 2.  Those that no open block names are
         # dropped once half of the table was in use, which takes some

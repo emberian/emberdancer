@@ -1914,6 +1914,7 @@ main( int     argc,
   int const vm_mode_set = has_cmdline_arg( argc, argv, "--vm-mode" );
   int const token_set   = has_cmdline_arg( argc, argv, "--token-fastpath" );
   int const early_set   = has_cmdline_arg( argc, argv, "--early" );
+  int const special_set = has_cmdline_arg( argc, argv, "--specialize" );
   int const verify_mode = strip_cmdline_flag( &argc, &argv, "--verify",   0 );
   int const base_mode   = strip_cmdline_flag( &argc, &argv, "--baseline", 0 );
 
@@ -1939,6 +1940,7 @@ main( int     argc,
   int          lt_memo    = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
   int          lt_trees   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
   int          lt_early   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-early",   NULL, 0        ); /* 1: idle tiles hash accounts before the end of their block */
+  int          special    = fd_env_strip_cmdline_int  ( &argc, &argv, "--specialize",     NULL, 0        ); /* 1: jit tiles make code for one shape of call (online_specialize) */
   int          signers    = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
   ulong        rec_cnt    = fd_env_strip_cmdline_ulong( &argc, &argv, "--ws-records",     NULL, 0UL      ); /* size of the table of shared accounts, 32768 sweeps it all the time */
   int          cached     = fd_env_strip_cmdline_int  ( &argc, &argv, "--cached",         NULL, 0        ); /* accounts start in the cache, not only on disk */
@@ -1979,10 +1981,11 @@ main( int     argc,
   if( base_mode ) {
     if( !early_set ) early = 0;
     if( !token_set ) token = 0;
-    fd_vm_trjitt_set_online_specialize( 0 );
+    special = 0;
   }
   if( verify_mode ) {
     if( !early_set ) early = 2;
+    if( !special_set && !base_mode ) special = 1; /* off by default, and to be checked all the same */
     setenv( "EMBERDANCER_VERIFY", "1", 1 );
     fd_vm_trjitt_set_verify_specialize( 1 );
   }
@@ -1997,7 +2000,7 @@ main( int     argc,
     }
   }
 #else
-  (void)vm_mode_set; (void)token_set; (void)early_set; (void)verify_mode; (void)base_mode;
+  (void)vm_mode_set; (void)token_set; (void)early_set; (void)special_set; (void)verify_mode; (void)base_mode;
 #endif
   if( !threads ) continue_in_namespace();
   topo_plan_build( cpu_list, judge_list, exec_cnt, strcmp( vm_mode, "interp" ) ? jit_cnt : 0UL );
@@ -2037,14 +2040,14 @@ main( int     argc,
   config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, rec_cnt, lim );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
-  if( base_mode   ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 0 ) );
+  if( special     ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 1 ) );
   if( verify_mode ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.verify", 1 ) );
   if( !lt_memo ) FD_TEST( !fd_pod_remove( topo->props, "lthash_memo"  ) );
   if( !lt_trees ) FD_TEST( !fd_pod_remove( topo->props, "lthash_trees" ) );
   if( lt_early ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.lthash_early", 1 ) );
   if( !signers ) FD_TEST( !fd_pod_remove( topo->props, "signer_cache" ) );
 #else
-  (void)lt_memo; (void)lt_trees; (void)lt_early; (void)signers;
+  (void)lt_memo; (void)lt_trees; (void)lt_early; (void)signers; (void)special;
 #endif
   identity_write();
   initialize_accdb_fd            ( config );

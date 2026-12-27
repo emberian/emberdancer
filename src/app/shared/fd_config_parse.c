@@ -312,6 +312,7 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( bool,   development.emberdancer.kept_paths_verify        );
   CFG_POP      ( cstr,   development.emberdancer.early_runs               );
   CFG_POP      ( bool,   development.emberdancer.early_account_hashes     );
+  CFG_POP      ( bool,   development.emberdancer.online_specialize        );
   CFG_POP      ( ulong,  development.emberdancer.wavestate_record_cnt     );
 
   CFG_POP      ( bool,   development.hugetlbfs.min_size                   );
