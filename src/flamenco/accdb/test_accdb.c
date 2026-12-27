@@ -343,7 +343,8 @@ test_background_preevict_ignores_uninitialized_tail( void ) {
 static fd_accdb_cache_line_t *
 test_find_line( ulong         cls,
                 uchar const * owner ) {
-  for( ulong idx=0UL; idx<test_shmem_mem->cache_class_max[ cls ]; idx++ ) {
+  ulong lim = fd_ulong_min( __atomic_load_n( &test_shmem_mem->cache_class_init[ cls ].val, __ATOMIC_ACQUIRE ), test_shmem_mem->cache_class_max[ cls ] );
+  for( ulong idx=0UL; idx<lim; idx++ ) {
     fd_accdb_cache_line_t * line = (fd_accdb_cache_line_t *)( (uchar *)test_shmem_mem + test_shmem_mem->cache_region_off[ cls ] + idx*fd_accdb_cache_slot_sz[ cls ] );
     if( line->state==FD_ACCDB_LINE_SHARED && !memcmp( line->owner, owner, 32UL ) ) return line;
   }
@@ -3187,8 +3188,10 @@ test_large_stash( void ) {
 
 static ulong
 test_free_lines( ulong c ) {
-  ulong n = 0UL;
-  for( ulong i=0UL; i<test_shmem_mem->cache_class_max[ c ]; i++ ) {
+  ulong max_c = test_shmem_mem->cache_class_max[ c ];
+  ulong cnt   = fd_ulong_min( __atomic_load_n( &test_shmem_mem->cache_class_init[ c ].val, __ATOMIC_ACQUIRE ), max_c );
+  ulong n     = max_c - cnt;
+  for( ulong i=0UL; i<cnt; i++ ) {
     fd_accdb_cache_line_t const * l = (fd_accdb_cache_line_t const *)( (uchar *)test_shmem_mem + test_shmem_mem->cache_region_off[ c ] + i*fd_accdb_cache_slot_sz[ c ] );
     n += l->state==FD_ACCDB_LINE_FREE;
   }
@@ -4390,6 +4393,279 @@ test_tracked_acquire( void ) {
 # undef N
 }
 
+/* Multi-threaded worker for test_lazy_cache_init_dirty_mem: drains
+   class 0 from init=0 on 0xAA-poisoned memory while another thread
+   concurrently runs fd_accdb_cache_census. */
+struct lazy_mt_arg {
+  fd_accdb_t *       accdb;
+  fd_accdb_fork_id_t fork;
+  ulong              tid;
+  ulong              count;
+  ulong              max0;
+  int volatile *     stop;
+};
+
+static void *
+lazy_mt_writer( void * _arg ) {
+  struct lazy_mt_arg * a = _arg;
+  for( ulong i=0UL; i<a->count; i++ ) {
+    uchar k[ 32 ] = { 0 };
+    k[ 0 ] = (uchar)( a->tid+1UL );
+    FD_STORE( ulong, k+8, i );
+    fd_acc_t w = fd_accdb_write_one( a->accdb, a->fork, k );
+    w.lamports = ( a->tid+1UL )*100000UL + i;
+    w.data_len = 48UL;
+    memset( w.data, (int)( ( a->tid*37UL + i ) & 0xFF ), 48UL );
+    w.commit = 1;
+    fd_accdb_unwrite_one( a->accdb, &w );
+  }
+  for( ulong i=0UL; i<a->count; i++ ) {
+    uchar k[ 32 ] = { 0 };
+    k[ 0 ] = (uchar)( a->tid+1UL );
+    FD_STORE( ulong, k+8, i );
+    fd_acc_t r = fd_accdb_read_one( a->accdb, a->fork, k );
+    FD_TEST( r.lamports==( a->tid+1UL )*100000UL + i && r.data_len==48UL && r.data[ 0 ]==(uchar)( ( a->tid*37UL + i ) & 0xFF ) );
+    fd_accdb_unread_one( a->accdb, &r );
+  }
+  return NULL;
+}
+
+static void *
+lazy_mt_census( void * _arg ) {
+  struct lazy_mt_arg * a = _arg;
+  fd_accdb_census_t cen[ 1 ];
+  while( !FD_VOLATILE_CONST( *a->stop ) ) {
+    fd_accdb_cache_census( a->accdb, cen );
+    FD_TEST( cen->live[ 0 ]+cen->dead[ 0 ]+cen->free[ 0 ]<=a->max0 );
+  }
+  return NULL;
+}
+
+/* Verify lazy cache-line initialization on dirty (0xAA-poisoned) backing
+   memory: untouched slots past cache_class_init remain untouched by
+   fd_accdb_shmem_new, post-reset joins drop stale stashes/resident
+   handles so no cache line can ever be double-owned, CLOCK eviction
+   actually triggers and preserves data, and concurrent joins draining
+   a poisoned class alongside census remain race-free. */
+static void
+test_lazy_cache_init_dirty_mem( void ) {
+  int fd = memfd_create( "accdb_lazy_dirty", 0 );
+  FD_TEST( fd>=0 );
+  ulong max_accounts = 1024UL, max_live_slots = 16UL, writes = 128UL, parts = 32UL;
+  ulong part_sz = 32UL<<20;
+  ulong cache_fp = TEST_CACHE_FOOTPRINT;
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, max_live_slots, writes, parts, cache_fp, TEST_ACQUIRE_ACCT_MAX, 1UL, 0UL );
+  FD_TEST( shmem_fp );
+  void * shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
+  FD_TEST( shmem_mem );
+  memset( shmem_mem, 0xAA, shmem_fp );
+
+  fd_accdb_shmem_t * shmem = fd_accdb_shmem_join(
+      fd_accdb_shmem_new( shmem_mem, max_accounts, max_live_slots, writes, parts, part_sz, cache_fp, TEST_ACQUIRE_ACCT_MAX, 0, 77UL, 1UL, 0UL ) );
+  FD_TEST( shmem );
+
+  /* Untouched trailing lines in every class still hold the 0xAA poison. */
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    FD_TEST( shmem->cache_class_init[ c ].val==0UL );
+    FD_TEST( shmem->cache_class_max[ c ]>0UL );
+    uchar const * last = (uchar const *)shmem + shmem->cache_region_off[ c ] + ( shmem->cache_class_max[ c ]-1UL )*fd_accdb_cache_slot_sz[ c ];
+    FD_TEST( last[ 0 ]==0xAA );
+  }
+
+  ulong accdb_fp = fd_accdb_footprint( max_live_slots, 1 );
+  void * accdb_mem = aligned_alloc( fd_accdb_align(), accdb_fp );
+  FD_TEST( accdb_mem );
+  fd_accdb_t * accdb = fd_accdb_join( fd_accdb_new( accdb_mem, shmem, fd, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( accdb );
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  fd_accdb_census_t cen[ 1 ];
+  fd_accdb_cache_census( accdb, cen );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) FD_TEST( cen->live[ c ]==0UL && cen->dead[ c ]==0UL && cen->free[ c ]==shmem->cache_class_max[ c ] );
+
+  /* Write a small account, verify round-trip, background housekeeping, then reset. */
+  uchar key[ 32 ] = { 0x55 };
+  uchar payload[ 64 ];
+  memset( payload, 0x42, sizeof(payload) );
+  fd_acc_t w = fd_accdb_write_one( accdb, root, key );
+  w.lamports = 12345UL;
+  w.data_len = sizeof(payload);
+  memcpy( w.data, payload, sizeof(payload) );
+  w.commit = 1;
+  fd_accdb_unwrite_one( accdb, &w );
+
+  fd_acc_t r = fd_accdb_read_one( accdb, root, key );
+  FD_TEST( r.lamports==12345UL && r.data_len==sizeof(payload) && !memcmp( r.data, payload, sizeof(payload) ) );
+  fd_accdb_unread_one( accdb, &r );
+
+  /* Trailing unused line in class 0 is STILL untouched 0xAA. */
+  FD_TEST( shmem->cache_class_init[ 0 ].val>0UL && shmem->cache_class_init[ 0 ].val<shmem->cache_class_max[ 0 ] );
+  uchar const * tail0 = (uchar const *)shmem + shmem->cache_region_off[ 0 ] + ( shmem->cache_class_max[ 0 ]-1UL )*fd_accdb_cache_slot_sz[ 0 ];
+  FD_TEST( tail0[ 0 ]==0xAA );
+
+  /* Background pass with unused lines remaining, then census and reset. */
+  int busy = 0;
+  fd_accdb_background( accdb, &busy );
+  fd_accdb_cache_census( accdb, cen );
+  FD_TEST( cen->live[ 0 ]+cen->dead[ 0 ]+cen->free[ 0 ]==shmem->cache_class_max[ 0 ] );
+
+  /* Post-reset class-0 regression test: pre-reset stashed lines must be
+     discarded so writing 40 distinct accounts never double-owns a line. */
+  fd_accdb_reset( accdb );
+  FD_TEST( shmem->cache_class_init[ 0 ].val==0UL );
+  FD_TEST( tail0[ 0 ]==0xAA );
+
+  root = fd_accdb_attach_child( accdb, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  for( ulong i=0UL; i<40UL; i++ ) {
+    uchar k0[ 32 ] = { 0 };
+    k0[ 0 ] = 0x77; k0[ 1 ] = (uchar)( i+1UL );
+    w = fd_accdb_write_one( accdb, root, k0 );
+    w.lamports = 50000UL+i;
+    w.data_len = sizeof(payload);
+    memset( w.data, (int)( 0x20+i ), sizeof(payload) );
+    w.commit = 1;
+    fd_accdb_unwrite_one( accdb, &w );
+  }
+  for( ulong i=0UL; i<40UL; i++ ) {
+    uchar k0[ 32 ] = { 0 };
+    k0[ 0 ] = 0x77; k0[ 1 ] = (uchar)( i+1UL );
+    r = fd_accdb_read_one( accdb, root, k0 );
+    FD_TEST( r.lamports==50000UL+i && r.data_len==sizeof(payload) && r.data[ 0 ]==(uchar)( 0x20+i ) );
+    fd_accdb_unread_one( accdb, &r );
+  }
+
+  /* Post-reset staging-line double-ownership refutation test AND real
+     CLOCK eviction check on a tiny 0xAA-poisoned budget (acq=2). */
+  ulong min_fp = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    min_fp += fd_accdb_cache_class_min_reserved( 2UL, c ) * fd_accdb_cache_slot_sz[ c ];
+  }
+  int fd2 = memfd_create( "accdb_lazy_clock", 0 );
+  FD_TEST( fd2>=0 );
+  ulong sfp2 = fd_accdb_shmem_footprint( 128UL, 8UL, 64UL, 8UL, min_fp, 2UL, 2UL, 0UL );
+  void * sm2 = aligned_alloc( fd_accdb_shmem_align(), sfp2 );
+  FD_TEST( sm2 );
+  memset( sm2, 0xAA, sfp2 );
+  fd_accdb_shmem_t * sh2 = fd_accdb_shmem_join( fd_accdb_shmem_new( sm2, 128UL, 8UL, 64UL, 8UL, part_sz, min_fp, 2UL, 0, 78UL, 2UL, 0UL ) );
+  FD_TEST( sh2 );
+  void * am2 = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 8UL, 1 ) );
+  void * am2b = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 8UL, 1 ) );
+  FD_TEST( am2 && am2b );
+  fd_accdb_t * a2  = fd_accdb_join( fd_accdb_new( am2,  sh2, fd2, 0UL, NULL, NULL, 0UL, 1 ) );
+  fd_accdb_t * a2b = fd_accdb_join( fd_accdb_new( am2b, sh2, fd2, 0UL, NULL, NULL, 0UL, 1 ) );
+  FD_TEST( a2 && a2b );
+  fd_accdb_fork_id_t r2 = fd_accdb_attach_child( a2, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+
+  /* Peer-first reset refutation: a2b's stale stash holds staging line 0
+     before reset, and a2b allocates first after a2 resets, so an unsynced
+     peer join would hand out line 0 twice. */
+  uchar pk0[ 32 ] = { 0xA0 }, pk1[ 32 ] = { 0xA1 }, pk2[ 32 ] = { 0xA2 };
+  fd_acc_t pw = fd_accdb_write_one( a2b, r2, pk0 );
+  pw.lamports = 1UL; pw.data_len = 32UL; pw.commit = 1;
+  fd_accdb_unwrite_one( a2b, &pw );
+  fd_accdb_reset( a2 );
+  r2 = fd_accdb_attach_child( a2, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  uchar const * ppk[ 2 ] = { pk1, pk2 };
+  int           pwr[ 2 ] = { 1, 1 };
+  fd_acc_t      pac[ 2 ];
+  fd_accdb_acquire( a2b, r2, 2UL, ppk, pwr, pac );
+  FD_TEST( pac[ 0 ]._staging!=pac[ 1 ]._staging );
+  pac[ 0 ].commit = 0; pac[ 1 ].commit = 0;
+  fd_accdb_release( a2b, 2UL, pac );
+  while( fd_accdb_requests_pending( a2 ) ) drain_background( a2 );
+  fd_accdb_reset( a2 );   /* the next block starts from init==0 again */
+  r2 = fd_accdb_attach_child( a2, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+
+  /* Populate staging stashes on BOTH joins, then reset via a2 and verify
+     neither a2 nor a2b can hand out duplicate staging lines. */
+  uchar rk0[ 32 ] = { 0x90 }, rk1[ 32 ] = { 0x91 }, rk2[ 32 ] = { 0x92 };
+  for( ulong j=0UL; j<2UL; j++ ) {
+    fd_accdb_t * jn = j ? a2b : a2;
+    fd_acc_t ww = fd_accdb_write_one( jn, r2, j ? rk1 : rk0 );
+    ww.lamports = 1UL; ww.data_len = 32UL; ww.commit = 1;
+    fd_accdb_unwrite_one( jn, &ww );
+  }
+  while( fd_accdb_requests_pending( a2 ) ) drain_background( a2 );
+  fd_accdb_reset( a2 );
+  r2 = fd_accdb_attach_child( a2, (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  uchar const * pks[ 2 ] = { rk1, rk2 };
+  int           wr [ 2 ] = { 1, 1 };
+  fd_acc_t      acc[ 2 ];
+  for( ulong j=0UL; j<2UL; j++ ) {
+    fd_accdb_t * jn = j ? a2b : a2;
+    fd_accdb_acquire( jn, r2, 2UL, pks, wr, acc );
+    FD_TEST( acc[ 0 ]._staging!=acc[ 1 ]._staging );
+    acc[ 0 ].lamports = 10UL; acc[ 0 ].data_len = 16UL; acc[ 0 ].commit = 1;
+    acc[ 1 ].lamports = 20UL; acc[ 1 ].data_len = 16UL; acc[ 1 ].commit = 1;
+    fd_accdb_release( jn, 2UL, acc );
+  }
+
+  /* Write 16 distinct class-0 accounts (> 4 slots) and assert real CLOCK eviction. */
+  for( ulong i=0UL; i<16UL; i++ ) {
+    uchar k2[ 32 ] = { 0 };
+    k2[ 0 ] = (uchar)( i+1UL );
+    fd_acc_t ww = fd_accdb_write_one( a2, r2, k2 );
+    ww.lamports = 1000UL+i;
+    ww.data_len = 32UL;
+    memset( ww.data, (int)( 0x10+i ), 32UL );
+    ww.commit = 1;
+    fd_accdb_unwrite_one( a2, &ww );
+  }
+  FD_TEST( fd_accdb_metrics( a2 )->lines_reclaimed_per_class[ 0 ]>0UL );
+  for( ulong i=0UL; i<16UL; i++ ) {
+    uchar k2[ 32 ] = { 0 };
+    k2[ 0 ] = (uchar)( i+1UL );
+    fd_acc_t rr = fd_accdb_read_one( a2, r2, k2 );
+    FD_TEST( rr.lamports==1000UL+i && rr.data_len==32UL && rr.data[ 0 ]==(uchar)( 0x10+i ) );
+    fd_accdb_unread_one( a2, &rr );
+  }
+  free( am2b );
+  free( am2 );
+  free( sm2 );
+  close( fd2 );
+
+  /* Concurrent multi-join test: 4 writers drain class 0 from init=0 on
+     0xAA-poisoned memory while a 5th thread loops fd_accdb_cache_census. */
+  int fd3 = memfd_create( "accdb_lazy_mt", 0 );
+  FD_TEST( fd3>=0 );
+  ulong sfp3 = fd_accdb_shmem_footprint( 2048UL, 8UL, 512UL, 16UL, cache_fp, TEST_ACQUIRE_ACCT_MAX, 5UL, 0UL );
+  void * sm3 = aligned_alloc( fd_accdb_shmem_align(), sfp3 );
+  FD_TEST( sm3 );
+  memset( sm3, 0xAA, sfp3 );
+  fd_accdb_shmem_t * sh3 = fd_accdb_shmem_join( fd_accdb_shmem_new( sm3, 2048UL, 8UL, 512UL, 16UL, part_sz, cache_fp, TEST_ACQUIRE_ACCT_MAX, 0, 79UL, 5UL, 0UL ) );
+  FD_TEST( sh3 );
+  void *       jm3[ 5 ];
+  fd_accdb_t * j3 [ 5 ];
+  for( ulong t=0UL; t<5UL; t++ ) {
+    jm3[ t ] = aligned_alloc( fd_accdb_align(), fd_accdb_footprint( 8UL, 1 ) );
+    FD_TEST( jm3[ t ] );
+    j3[ t ] = fd_accdb_join( fd_accdb_new( jm3[ t ], sh3, fd3, 0UL, NULL, NULL, 0UL, 1 ) );
+    FD_TEST( j3[ t ] );
+  }
+  fd_accdb_fork_id_t r3 = fd_accdb_attach_child( j3[ 0 ], (fd_accdb_fork_id_t){ .val = USHORT_MAX } );
+  int volatile stop_cen = 0;
+  struct lazy_mt_arg args[ 5 ];
+  pthread_t          th  [ 5 ];
+  args[ 4 ] = (struct lazy_mt_arg){ .accdb = j3[ 4 ], .fork = r3, .tid = 4UL, .count = 0UL, .max0 = sh3->cache_class_max[ 0 ], .stop = &stop_cen };
+  FD_TEST( !pthread_create( &th[ 4 ], NULL, lazy_mt_census, &args[ 4 ] ) );
+  for( ulong t=0UL; t<4UL; t++ ) {
+    args[ t ] = (struct lazy_mt_arg){ .accdb = j3[ t ], .fork = r3, .tid = t, .count = 200UL, .stop = &stop_cen };
+    FD_TEST( !pthread_create( &th[ t ], NULL, lazy_mt_writer, &args[ t ] ) );
+  }
+  for( ulong t=0UL; t<4UL; t++ ) FD_TEST( !pthread_join( th[ t ], NULL ) );
+  FD_VOLATILE( stop_cen ) = 1;
+  FD_TEST( !pthread_join( th[ 4 ], NULL ) );
+  fd_accdb_cache_census( j3[ 4 ], cen );
+  FD_TEST( cen->live[ 0 ]>=800UL && cen->live[ 0 ]+cen->dead[ 0 ]+cen->free[ 0 ]==sh3->cache_class_max[ 0 ] );
+  for( ulong t=0UL; t<5UL; t++ ) free( jm3[ t ] );
+  free( sm3 );
+  close( fd3 );
+
+  free( accdb_mem );
+  free( shmem_mem );
+  close( fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -4583,6 +4859,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_read_batch_meta ..." ));
   test_read_batch_meta();
+
+  FD_LOG_NOTICE(( "test_lazy_cache_init_dirty_mem ..." ));
+  test_lazy_cache_init_dirty_mem();
 
   FD_LOG_NOTICE(( "success" ));
 

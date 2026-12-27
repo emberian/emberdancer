@@ -33,8 +33,9 @@
    Designed to be send frags to a remote thread via IPC. */
 
 struct fd_backup_cache {
-  uchar const * cache    [ FD_ACCDB_CACHE_CLASS_CNT ];
-  ulong         cache_max[ FD_ACCDB_CACHE_CLASS_CNT ];
+  uchar const * cache     [ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong         cache_max [ FD_ACCDB_CACHE_CLASS_CNT ];
+  ulong const * cache_init[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   fd_backup_accidx_t idx;
 

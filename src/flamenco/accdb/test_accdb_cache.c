@@ -152,6 +152,41 @@ main( int     argc,
                    100.0*(double)total_caps/
                    (double)((all_caps_gib+1UL)*(1UL<<30)) ));
 
+  /* 4 GiB budget (< 10 GiB threshold, bundles off): keeps the compact
+     class 4..6 targets so small budgets do not starve classes 0-3. */
+  {
+    ulong acct_max = fd_accdb_cache_acquire_acct_max( 0 );
+    FD_TEST( fd_accdb_cache_class_cnt( 4UL*(1UL<<30), acct_max, class_cnt ) );
+    ulong total4 = 0UL;
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( acct_max, c ) );
+      total4 += class_cnt[c] * fd_accdb_cache_slot_sz[c];
+    }
+    FD_TEST( total4<=4UL*(1UL<<30) );
+    FD_TEST( class_cnt[4]>=1800UL && class_cnt[4]<14000UL );
+    FD_TEST( class_cnt[5]>=512UL  && class_cnt[5]<1024UL  );
+    FD_TEST( class_cnt[6]>=704UL  && class_cnt[6]<768UL   );
+  }
+  FD_LOG_NOTICE(( "4 GiB cache (bundle off, compact targets): ok" ));
+
+  /* 11 GiB default budget (>= 10 GiB threshold): verify class 4..7
+     targets hold with bundles both disabled and enabled. */
+  for( int bundle=0; bundle<2; bundle++ ) {
+    ulong acct_max = fd_accdb_cache_acquire_acct_max( bundle );
+    FD_TEST( fd_accdb_cache_class_cnt( 11UL*(1UL<<30), acct_max, class_cnt ) );
+    ulong total11 = 0UL;
+    for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+      FD_TEST( class_cnt[c]>=fd_accdb_cache_class_min_reserved( acct_max, c ) );
+      total11 += class_cnt[c] * fd_accdb_cache_slot_sz[c];
+    }
+    FD_TEST( total11<=11UL*(1UL<<30) );
+    FD_TEST( class_cnt[4]>=14000UL );
+    FD_TEST( class_cnt[5]>=1024UL  );
+    FD_TEST( class_cnt[6]>=768UL   );
+    FD_TEST( class_cnt[7]>=544UL   );
+  }
+  FD_LOG_NOTICE(( "11 GiB cache (bundle off/on, 10+ GiB targets): ok" ));
+
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
   return 0;

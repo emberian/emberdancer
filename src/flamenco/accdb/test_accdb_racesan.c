@@ -869,12 +869,23 @@ fiber_evict_exec( void * _ctx ) {
   f->evict.evicted = fd_accdb_debug_evict_line( f->accdb, f->evict.cls, f->evict.idx );
 }
 
+static void
+test_force_clock( ulong cls ) {
+  ulong cur = __atomic_load_n( &g_shmem->cache_class_init[ cls ].val, __ATOMIC_ACQUIRE );
+  ulong max = g_shmem->cache_class_max[ cls ];
+  uchar * region = (uchar *)g_shmem + g_shmem->cache_region_off[ cls ];
+  for( ulong i=cur; i<max; i++ ) {
+    memset( region + i*fd_accdb_cache_slot_sz[ cls ], 0, sizeof(fd_accdb_cache_line_t) );
+  }
+  __atomic_store_n( &g_shmem->cache_class_init[ cls ].val, max, __ATOMIC_RELEASE );
+}
+
 static fd_racesan_async_t *
 fiber_evict( fiber_t *    fiber,
              fd_accdb_t * accdb,
              ulong        cls,
              ulong        idx ) {
-  FD_VOLATILE( g_shmem->cache_class_init[ cls ].val ) = g_shmem->cache_class_max[ cls ];  /* see evict_line */
+  test_force_clock( cls );  /* see evict_line */
   fiber->accdb       = accdb;
   fiber->evict.cls   = cls;
   fiber->evict.idx   = idx;
@@ -2447,7 +2458,8 @@ test_cold_load_race( void ) {
   fd_racesan_async_t * r0 = fiber_io( &g_fiber[0], fiber_read_check_exec, j0, root, K, LAMP_A, TAG_A, 100UL, 0x3C );
   FD_TEST( fd_racesan_async_step_until( r0, "accdb_acquire:pre_publish", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
   fd_accdb_cache_line_t * l0 = NULL;   /* R0's line: the only OWNED line of the class */
-  for( ulong i=0UL; i<g_shmem->cache_class_max[ 0 ]; i++ ) {
+  ulong lim0 = fd_ulong_min( __atomic_load_n( &g_shmem->cache_class_init[ 0 ].val, __ATOMIC_ACQUIRE ), g_shmem->cache_class_max[ 0 ] );
+  for( ulong i=0UL; i<lim0; i++ ) {
     fd_accdb_cache_line_t * l = fd_accdb_debug_line_addr( ctl, 0UL, i );
     if( l->state==FD_ACCDB_LINE_OWNED ) { FD_TEST( !l0 ); l0 = l; }
   }
@@ -3536,7 +3548,7 @@ test_resident_vs_reclaim( void ) {
     FD_TEST( fd_racesan_async_step_until( w, "accdb_resident:pre_grab", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
     if( stage ) {
       ulong cls = FD_ACCDB_ACC_CIDX_CLASS( s );
-      g_shmem->cache_class_init[ cls ].val = g_shmem->cache_class_max[ cls ];
+      test_force_clock( cls );
       g_shmem->clock_hand[ cls ].val       = FD_ACCDB_ACC_CIDX_IDX( s );
       acc = fd_accdb_write_one( c, f, sm );
       FD_TEST( acc._staging==s );
@@ -3546,7 +3558,7 @@ test_resident_vs_reclaim( void ) {
       ulong cls, idx;
       FD_TEST( line_find( c, pk, &cls, &idx ) && evict_line( c, cls, idx ) );
       /* Reload at the same index.  Only the bound seq will differ. */
-      g_shmem->cache_class_init[ cls ].val = g_shmem->cache_class_max[ cls ];
+      test_force_clock( cls );
       g_shmem->clock_hand[ cls ].val       = idx;
     }
     FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
@@ -4546,6 +4558,82 @@ test_reset_vs_pass( void ) {
   test_shmem_delete();
 }
 
+/* test_preevict_vs_reset: background_preevict takes a line from
+   line_spare and parks right before pushing it into a join's ring;
+   fd_accdb_reset must wait for the background epoch slot to go idle
+   before resetting cache_class_init and clearing rings, and once
+   root_fork_id is USHORT_MAX pre-eviction must not touch cache lines
+   or push any hint. */
+
+static void
+test_preevict_vs_reset( void ) {
+  test_shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_t * j0  = join_new();
+  fd_accdb_t * j1  = join_new();
+  fd_accdb_set_preevict_interval( jb, 0L );
+
+  fd_accdb_fork_id_t r = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar K0[ 32UL ]; mk_key( 8450UL, K0 );
+  seq_write( j0, r, K0, 11UL, NULL ); /* marks j0's class-0 ring hungry */
+  FD_TEST( g_shmem->cache_ring[ 2 ][ 0 ].p.hungry );
+
+  /* Park background_preevict right before pushing a free-line hint into j0's ring. */
+  fd_racesan_async_t * bg = fiber_compact_loop( &g_fiber[0], jb, 1 );
+  FD_TEST( fd_racesan_async_step_until( bg, "accdb_preevict:pre_push", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+
+  /* fd_accdb_reset must see jb's active epoch slot and wait instead of clearing init/rings mid-push. */
+  fd_racesan_async_t * rs = fiber_t1( &g_fiber[1], fiber_reset_exec, ctl, SENTINEL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    FD_TEST( fd_racesan_async_step_until( rs, "accdb_reset:wait_epoch", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  }
+
+  /* Let pre-evict finish its push and drop its epoch slot; then reset completes and wipes rings. */
+  async_finish( bg );
+  async_finish( rs );
+  fiber_done( &g_fiber[0] );
+  fiber_done( &g_fiber[1] );
+
+  /* Without a root, background_preevict must not touch init or push any hint. */
+  int busy = 0;
+  fd_accdb_background( jb, &busy );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    FD_TEST( g_shmem->cache_class_init[ c ].val==0UL );
+    FD_TEST( g_shmem->cache_ring[ 2 ][ c ].p.prod==0UL );
+  }
+
+  /* Re-attach root: j0 and j1 must never receive duplicate staging or class-0 lines. */
+  r = fd_accdb_attach_child( ctl, SENTINEL );
+  uchar K1[ 32UL ], K2[ 32UL ];
+  mk_key( 8451UL, K1 ); mk_key( 8452UL, K2 );
+  uchar const * pks[ 2 ] = { K1, K2 };
+  int           wr [ 2 ] = { 1, 1 };
+  fd_acc_t      a0[ 2 ], a1[ 2 ];
+  fd_accdb_acquire( j0, r, 2UL, pks, wr, a0 );
+  FD_TEST( a0[ 0 ]._staging!=a0[ 1 ]._staging );
+  fd_accdb_release( j0, 2UL, a0 );
+
+  fd_accdb_acquire( j1, r, 2UL, pks, wr, a1 );
+  FD_TEST( a1[ 0 ]._staging!=a1[ 1 ]._staging );
+  fd_accdb_release( j1, 2UL, a1 );
+
+  for( ulong i=0UL; i<32UL; i++ ) {
+    uchar Ki[ 32UL ]; mk_key( 8500UL+i, Ki );
+    seq_write( i&1UL ? j1 : j0, r, Ki, 500UL+i, NULL );
+  }
+  for( ulong i=0UL; i<32UL; i++ ) {
+    uchar Ki[ 32UL ]; mk_key( 8500UL+i, Ki );
+    FD_TEST( fd_accdb_lamports( ctl, r, Ki )==500UL+i );
+  }
+
+  join_delete( ctl );
+  join_delete( jb );
+  join_delete( j0 );
+  join_delete( j1 );
+  test_shmem_delete();
+}
+
 /* test_walk_vs_deferred_stack: a reader has loaded next of a node
    that T2 then unlinks and pushes onto the deferred-free stack (which
    reuses next).  The walk order is load next, check the unlinked
@@ -4759,6 +4847,7 @@ main( int     argc,
     TEST( test_initial_root_vs_pass ),
     TEST( test_slot_reuse_descends ),
     TEST( test_reset_vs_pass ),
+    TEST( test_preevict_vs_reset ),
     TEST( test_bg_prefetch_vs_acquire_and_evict ),
     {0}
   };

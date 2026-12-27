@@ -49,18 +49,17 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
         1UL,  /* class 7 */
   };
 
-  /* Per-class working-set targets (slot counts).  Derived from p99 of
-     the distinct-pubkey-per-class working set measured over a 32-slot
-     sliding window on the same 1000-slot mainnet sample, with ~25-50%
-     headroom so allocations cover the typical hot set without wasting
-     budget on classes whose live working set is tiny.
+  /* Per-class working-set targets (slot counts).  Below 10 GiB, keep
+     the compact 32-slot p99 targets so small budgets (e.g. 4 GiB
+     workloads) do not starve classes 0-3 in Phase 2.  At 10 GiB and
+     above, raise classes 4-6 to cover the 1-hour mainnet working set.
 
      These are floors used by Phase 2: each class is topped up to
      ws_target[c] above the Phase 1 base reservation, before
      density-based distribution.  Phase 3 then distributes any remaining
      budget by density. */
 
-  static const ulong ws_target[ FD_ACCDB_CACHE_CLASS_CNT ] = {
+  static const ulong ws_target_small[ FD_ACCDB_CACHE_CLASS_CNT ] = {
     16384UL,  /* class 0: p99 ~13.4K, ample headroom (small slots) */
     13000UL,  /* class 1: p99 ~10.4K */
      4096UL,  /* class 2: p99  ~3.2K */
@@ -70,6 +69,19 @@ fd_accdb_cache_class_cnt( ulong   cache_footprint,
       704UL,  /* class 6: p99   ~212 */
       544UL,  /* class 7: p99   ~179; staging covered by the class minimum */
   };
+
+  static const ulong ws_target_large[ FD_ACCDB_CACHE_CLASS_CNT ] = {
+    16384UL,  /* class 0: p99 ~13.4K, ample headroom (small slots) */
+    13000UL,  /* class 1: p99 ~10.4K */
+     4096UL,  /* class 2: p99  ~3.2K */
+     3072UL,  /* class 3: p99  ~2.0K, was undersized at 1.3K */
+    14000UL,  /* class 4: 1-hour mainnet live ~12.6K (32 KiB slots) */
+     1024UL,  /* class 5: 1-hour mainnet live ~955 (128 KiB slots) */
+      768UL,  /* class 6: 1-hour mainnet live ~713 (1 MiB slots) */
+      544UL,  /* class 7: p99 ~179 + 1-hour live ~358 + shared staging */
+  };
+
+  ulong const * ws_target = cache_footprint>=(10UL*(1UL<<30)) ? ws_target_large : ws_target_small;
 
   ulong slot_sz_sum = ( fd_accdb_cache_slot_sz[ 0UL ] +
                         fd_accdb_cache_slot_sz[ 1UL ] +

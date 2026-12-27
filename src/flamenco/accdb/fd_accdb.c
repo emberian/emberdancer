@@ -217,7 +217,7 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
 
   fd_accdb_resident_t resident[ RESIDENT_MAX ];
   ulong      resident_next;       /* entry to replace next */
-  ulong      resident_reset_cnt;  /* shmem->cache_reset_cnt the entries belong to */
+  ulong      resident_reset_cnt;  /* shmem->cache_reset_cnt the local resident/stash/orphan handles belong to */
 
   /* Entries in this join's hazard list (the bracket so far). */
   ulong hazard_cnt;
@@ -530,6 +530,21 @@ publish_req( fd_accdb_t *   accdb,
   if( FD_UNLIKELY( accdb->sleep ) ) fd_sleep_ring( accdb->sleep, accdb->sleep_tile_id );
 }
 
+/* accdb_sync_reset drops join-local cached line handles (stash, orphans,
+   resident table) whenever shmem->cache_reset_cnt has advanced since
+   this join last checked, so post-reset line_spare cannot collide with
+   stale pre-reset local handles. */
+
+static inline void
+accdb_sync_reset( fd_accdb_t * accdb ) {
+  ulong cnt = __atomic_load_n( &accdb->shmem->cache_reset_cnt, __ATOMIC_ACQUIRE );
+  if( FD_LIKELY( accdb->resident_reset_cnt==cnt ) ) return;
+  accdb->resident_reset_cnt = cnt;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->stash_cnt[ c ] = 0UL;
+  accdb->orphan_cnt = 0UL;
+  for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
+}
+
 void
 fd_accdb_reset( fd_accdb_t * accdb ) {
   fd_accdb_shmem_t * shmem = accdb->shmem;
@@ -540,6 +555,21 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
      compaction once a snapshot load ends, and snapin resets only before
      loading a full snapshot. */
   wait_idle( accdb );
+  /* Stop background_preevict and background_prefetch from starting new
+     passes, then wait until every joiner's epoch slot is idle before
+     rebuilding pools or resetting cache_class_init and free rings. */
+  FD_VOLATILE( shmem->root_fork_id.val ) = USHORT_MAX;
+  FD_HW_MFENCE(); /* StoreLoad: matches my_epoch_slot store -> root_fork_id load */
+  for(;;) {
+    ulong jcnt = fd_ulong_min( FD_VOLATILE_CONST( shmem->joiner_cnt ), FD_ACCDB_MAX_JOINERS );
+    int   busy = 0;
+    for( ulong i=0UL; i<jcnt; i++ ) {
+      if( FD_UNLIKELY( FD_VOLATILE_CONST( shmem->joiner_epochs[ i ].val )!=ULONG_MAX ) ) { busy = 1; break; }
+    }
+    if( FD_LIKELY( !busy ) ) break;
+    fd_racesan_hook( "accdb_reset:wait_epoch" );
+    FD_SPIN_PAUSE();
+  }
   for( ulong k=0UL; k<FD_ACCDB_COMPACTION_LAYER_CNT; k++ ) {
     FD_CHECK_CRIT( compaction_dlist_is_empty( accdb->compaction_dlist[ k ], accdb->partition_pool ),
                    "accdb reset while compaction is queued" );
@@ -587,9 +617,12 @@ fd_accdb_reset( fd_accdb_t * accdb ) {
     shmem->has_partition[ k ] = 0;
   }
 
-  /* Cache state: every line FREE and empty */
-  FD_VOLATILE( shmem->cache_reset_cnt ) = shmem->cache_reset_cnt+1UL;
+  /* Cache state: reset watermark to 0 so lines are lazily initialized
+     on first use, then bump cache_reset_cnt with release ordering so
+     every join drops stale local stashes/orphans/resident handles. */
   fd_accdb_shmem_cache_alloc_reset( shmem );
+  __atomic_store_n( &shmem->cache_reset_cnt, shmem->cache_reset_cnt+1UL, __ATOMIC_RELEASE );
+  accdb_sync_reset( accdb );
 
   /* Epoch system: reset epoch and all slot values to idle, but
      preserve joiner_cnt and each tile's my_epoch_slot pointer so that
@@ -1591,10 +1624,19 @@ line_spare( fd_accdb_t * accdb,
 
   ulong   max_c = accdb->shmem->cache_class_max[ c ];
   ulong * init  = &accdb->shmem->cache_class_init[ c ].val;
-  while( taken<want && FD_VOLATILE_CONST( *init )<max_c ) {
-    ulong idx = FD_ATOMIC_FETCH_AND_ADD( init, 1UL );
-    if( FD_UNLIKELY( idx>=max_c ) ) { FD_ATOMIC_FETCH_AND_SUB( init, 1UL ); break; }
-    if( line_grab( cache_line( accdb, c, idx ) ) ) out[ taken++ ] = FD_ACCDB_ACC_CIDX_PACK( (uint)c, (uint)idx );  /* (a CLOCK may have got it first) */
+  if( taken<want && __atomic_load_n( init, __ATOMIC_ACQUIRE )<max_c ) {
+    fd_spinlock_acquire( &accdb->shmem->cache_class_init[ c ].lock );
+    ulong cur = *init;
+    ulong n   = cur<max_c ? fd_ulong_min( want-taken, max_c-cur ) : 0UL;
+    for( ulong k=0UL; k<n; k++ ) {
+      fd_accdb_cache_line_t * l = cache_line( accdb, c, cur+k );
+      memset( l, 0, sizeof(fd_accdb_cache_line_t) );
+      l->state = FD_ACCDB_LINE_OWNED;
+      line_seq_open( l );
+      out[ taken++ ] = FD_ACCDB_ACC_CIDX_PACK( (uint)c, (uint)( cur+k ) );
+    }
+    __atomic_store_n( init, cur+n, __ATOMIC_RELEASE );
+    fd_spinlock_release( &accdb->shmem->cache_class_init[ c ].lock );
   }
   return taken;
 }
@@ -1613,6 +1655,8 @@ line_reclaim( fd_accdb_t * accdb,
               int          pre ) {   /* the accdb tile: count as pre-evicted */
   fd_accdb_shmem_t *      shmem = accdb->shmem;
   ulong                   max_c = shmem->cache_class_max[ c ];
+  ulong                   limit = fd_ulong_min( __atomic_load_n( &shmem->cache_class_init[ c ].val, __ATOMIC_ACQUIRE ), max_c );
+  if( FD_UNLIKELY( !limit ) ) return 0UL;
   uint                    cidx [ RECLAIM_MAX ];
   fd_accdb_cache_line_t * line [ RECLAIM_MAX ];
   uchar                   flag [ RECLAIM_MAX ];
@@ -1622,7 +1666,7 @@ line_reclaim( fd_accdb_t * accdb,
 
   /* Claim: FREE lines are taken as is, SHARED ones once their hint is spent */
   for( ulong v=0UL; v<visit && taken+cnt<want; v++ ) {
-    ulong                   idx = FD_ATOMIC_FETCH_AND_ADD( &shmem->clock_hand[ c ].val, 1UL ) % max_c;
+    ulong                   idx = FD_ATOMIC_FETCH_AND_ADD( &shmem->clock_hand[ c ].val, 1UL ) % limit;
     fd_accdb_cache_line_t * l   = cache_line( accdb, c, idx );
     uchar                   st  = FD_VOLATILE_CONST( l->state );
     if( st==FD_ACCDB_LINE_FREE ) {
@@ -1734,6 +1778,7 @@ cache_free_ring( fd_accdb_t * accdb ) {
 static uint
 line_alloc_try( fd_accdb_t * accdb,
                 ulong        c ) {
+  accdb_sync_reset( accdb );
   /* Our own frees, newest first */
   while( accdb->stash_cnt[ c ] ) {
     uint cidx = accdb->stash[ c ][ --accdb->stash_cnt[ c ] ];
@@ -2076,6 +2121,7 @@ lines_retire( fd_accdb_t * accdb,
 
 static void
 orphans_free( fd_accdb_t * accdb ) {
+  accdb_sync_reset( accdb );
   uint  cidx[ RECLAIM_MAX ];
   uchar held[ RECLAIM_MAX ];
   ulong n = 0UL;
@@ -3872,10 +3918,7 @@ acquire_inner( fd_accdb_t *             accdb,
   //   Writers take a staging line.  This may evict, so do it before
   //   holding anything.
 
-  if( FD_UNLIKELY( accdb->resident_reset_cnt!=FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt ) ) ) {
-    accdb->resident_reset_cnt = FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt );
-    for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
-  }
+  accdb_sync_reset( accdb );
   /* Resident lines first, before line_alloc hands them to another account */
   for( ulong i=0UL; i<accs_cnt; i++ ) {
     if( !writable[ i ] ) continue;
@@ -6256,6 +6299,7 @@ fd_accdb_prefetch_cold( fd_accdb_t *        accdb,
 static uint
 prefetch_line_alloc( fd_accdb_t * accdb,
                      ulong        c ) {
+  accdb_sync_reset( accdb );
   fd_accdb_shmem_t * shmem = accdb->shmem;
   ulong used = FD_VOLATILE_CONST( shmem->cache_class_used[ c ].val );
   if( FD_UNLIKELY( used!=ULONG_MAX &&
@@ -6315,7 +6359,13 @@ background_prefetch( fd_accdb_t * accdb,
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( shmem->epoch );
   FD_HW_MFENCE();
 
-  uint root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( shmem->root_fork_id.val ) ].shmem->generation;
+  ushort root_val = FD_VOLATILE_CONST( shmem->root_fork_id.val );
+  if( FD_UNLIKELY( root_val==USHORT_MAX ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+    return;
+  }
+  uint root_generation = accdb->fork_pool[ root_val ].shmem->generation;
   FD_COMPILER_MFENCE();
 
   /* Pass 1: filter rooted cold accounts and submit parallel WILLNEED hints */
@@ -6397,7 +6447,13 @@ background_preevict( fd_accdb_t * accdb,
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( shmem->epoch );
-  FD_HW_MFENCE(); /* StoreLoad: victims' accmetas are read until their records publish */
+  FD_HW_MFENCE(); /* StoreLoad: victims' accmetas are read until their records publish, and pairs with fd_accdb_reset */
+
+  if( FD_UNLIKELY( !force && FD_VOLATILE_CONST( shmem->root_fork_id.val )==USHORT_MAX ) ) {
+    FD_COMPILER_MFENCE();
+    FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+    return;
+  }
 
   ulong joiner_cnt = fd_ulong_min( FD_VOLATILE_CONST( shmem->joiner_cnt ), FD_ACCDB_MAX_JOINERS );
 
@@ -6424,7 +6480,7 @@ background_preevict( fd_accdb_t * accdb,
     /* Count free lines and demand */
     ulong have  [ FD_ACCDB_MAX_JOINERS ];   /* untaken hints (never less than this) */
     uchar active[ FD_ACCDB_MAX_JOINERS ];   /* the join allocates in class c */
-    ulong free_c = max_c - fd_ulong_min( FD_VOLATILE_CONST( shmem->cache_class_init[ c ].val ), max_c );
+    ulong free_c = max_c - fd_ulong_min( __atomic_load_n( &shmem->cache_class_init[ c ].val, __ATOMIC_ACQUIRE ), max_c );
     ulong hungry = 0UL;
     for( ulong j=0UL; j<joiner_cnt; j++ ) {
       fd_accdb_ring_t * r = &shmem->cache_ring[ j ][ c ];
@@ -6468,6 +6524,7 @@ background_preevict( fd_accdb_t * accdb,
         FD_VOLATILE( l->state ) = FD_ACCDB_LINE_FREE;
         if( FD_UNLIKELY( best==ULONG_MAX ) ) continue;  /* unhinted: CLOCK takes it */
         fd_accdb_ring_t * r = &shmem->cache_ring[ best ][ c ];
+        fd_racesan_hook( "accdb_preevict:pre_push" );
         FD_COMPILER_MFENCE();  /* free before its slot */
         FD_VOLATILE( r->e[ r->p.prod%FD_ACCDB_RING_N ] ) = got[ k ];
         r->p.prod++;
@@ -6828,6 +6885,7 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
                                 ulong *      used,
                                 ulong *      max,
                                 ulong *      reserved ) {
+  accdb_sync_reset( accdb );
   fd_accdb_shmem_t * shmem      = accdb->shmem;
   ulong              joiner_cnt = fd_ulong_min( FD_VOLATILE_CONST( shmem->joiner_cnt ), FD_ACCDB_MAX_JOINERS );
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
@@ -6835,7 +6893,7 @@ fd_accdb_cache_class_occupancy( fd_accdb_t * accdb,
        the free hints in every join's ring and in our stash (FREE lines in
        other joins' stashes still count as used) */
     ulong cap  = shmem->cache_class_max[ c ];
-    ulong live = fd_ulong_min( FD_VOLATILE_CONST( shmem->cache_class_init[ c ].val ), cap );
+    ulong live = fd_ulong_min( __atomic_load_n( &shmem->cache_class_init[ c ].val, __ATOMIC_ACQUIRE ), cap );
     live = fd_ulong_sat_sub( live, accdb->stash_cnt[ c ] );
     ulong got = FD_VOLATILE_CONST( shmem->cache_retired[ c ].got );
     FD_COMPILER_MFENCE();  /* got before put, which is never less */
@@ -6869,7 +6927,7 @@ fd_accdb_cache_census( fd_accdb_t *        accdb,
 
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
     ulong max_c = shmem->cache_class_max[ c ];
-    ulong cnt   = fd_ulong_min( FD_VOLATILE_CONST( shmem->cache_class_init[ c ].val ), max_c );
+    ulong cnt   = fd_ulong_min( __atomic_load_n( &shmem->cache_class_init[ c ].val, __ATOMIC_ACQUIRE ), max_c );
     out->free[ c ] = max_c-cnt;
     for( ulong i=0UL; i<cnt; i++ ) {
       if( FD_LIKELY( i+16UL<cnt ) ) __builtin_prefetch( cache_line( accdb, c, i+16UL ), 0, 3 );
@@ -6982,12 +7040,14 @@ int
 fd_accdb_debug_evict_line( fd_accdb_t * accdb,
                            ulong        size_class,
                            ulong        line_idx ) {
+  ulong max_c = accdb->shmem->cache_class_max[ size_class ];
+  ulong limit = fd_ulong_min( __atomic_load_n( &accdb->shmem->cache_class_init[ size_class ].val, __ATOMIC_ACQUIRE ), max_c );
+  if( FD_UNLIKELY( line_idx>=limit ) ) return 0;
   fd_accdb_cache_line_t * line = cache_line( accdb, size_class, line_idx );
   if( FD_VOLATILE_CONST( line->state )!=FD_ACCDB_LINE_SHARED ) return 0;
   FD_VOLATILE( line->hot ) = 0;
-  ulong max_c = accdb->shmem->cache_class_max[ size_class ];
   ulong hand  = FD_VOLATILE_CONST( accdb->shmem->clock_hand[ size_class ].val );
-  FD_VOLATILE( accdb->shmem->clock_hand[ size_class ].val ) = hand + ( line_idx+max_c-hand%max_c )%max_c;  /* aim the hand */
+  FD_VOLATILE( accdb->shmem->clock_hand[ size_class ].val ) = hand + ( line_idx+limit-hand%limit )%limit;  /* aim the hand */
   uint got;
   if( !line_reclaim( accdb, size_class, 1UL, 1UL, &got, 0 ) ) return 0;
   line_free( accdb, got );

@@ -870,9 +870,9 @@ fd_accdb_prefetch_cold( fd_accdb_t *        accdb,
    Waits for the accdb tile to apply pending root / purge requests and
    release what they retired.  The caller must guarantee that no other
    thread is concurrently accessing the accdb (no outstanding
-   acquires).  It is a fatal error to reset while partitions are
-   queued for compaction; they are only queued once a snapshot load
-   has ended. */
+   acquires) and that WaveState holds no live records or pins.  It is a
+   fatal error to reset while partitions are queued for compaction; they
+   are only queued once a snapshot load has ended. */
 
 void
 fd_accdb_reset( fd_accdb_t * accdb );

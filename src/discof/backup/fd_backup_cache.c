@@ -16,8 +16,9 @@ fd_backup_cache_init( fd_backup_cache_t *        backup,
   backup->idx.root_generation = 0U;
   FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX; /* idle until first section */
   for( ulong i=0UL; i<FD_ACCDB_CACHE_CLASS_CNT; i++ ) {
-    backup->cache    [ i ] = cache    [ i ];
-    backup->cache_max[ i ] = cache_max[ i ];
+    backup->cache     [ i ] = cache    [ i ];
+    backup->cache_max [ i ] = cache_max[ i ];
+    backup->cache_init[ i ] = NULL;
   }
   return backup;
 }
@@ -53,7 +54,11 @@ fd_backup_cache_join( fd_backup_cache_t * backup,
     .epoch        = &accdb->epoch
   };
 
-  return fd_backup_cache_init( backup, cache, accdb->cache_class_max, &idx );
+  fd_backup_cache_init( backup, cache, accdb->cache_class_max, &idx );
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    backup->cache_init[ c ] = &accdb->cache_class_init[ c ].val;
+  }
+  return backup;
 }
 
 static inline fd_accdb_cache_line_t *
@@ -181,7 +186,11 @@ fd_backup_cache_scan( fd_backup_cache_t * backup,
      out below. */
 
   uint line_cidx[ FD_BACKUP_CACHE_PARA ];
-  long rem = (long)backup->cache_max[ cls ] - (long)backup->cache_idx;
+  ulong limit = backup->cache_max[ cls ];
+  if( backup->cache_init[ cls ] ) {
+    limit = fd_ulong_min( __atomic_load_n( backup->cache_init[ cls ], __ATOMIC_ACQUIRE ), limit );
+  }
+  long rem = backup->cache_idx < limit ? (long)( limit - backup->cache_idx ) : 0L;
   ulong idx = backup->cache_idx;
   if( FD_LIKELY( rem >= (long)FD_BACKUP_CACHE_PARA ) ) {
     /* fast path */
@@ -200,7 +209,7 @@ fd_backup_cache_scan( fd_backup_cache_t * backup,
       frag->acc_idx[ i ] = FD_VOLATILE_CONST( cache_line( backup, cls, idx )->acc_idx );
       line_cidx[ i ]     = FD_ACCDB_ACC_CIDX_PACK( (uint)cls, (uint)idx );
     }
-    if( FD_UNLIKELY( idx >= backup->cache_max[ cls ] ) ) {
+    if( FD_UNLIKELY( idx >= limit ) ) {
       backup->cache_class++;
       idx = 0UL;
     }

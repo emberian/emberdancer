@@ -106,6 +106,29 @@ test_scan_rooted( void ) {
   FD_TEST( out[ 0 ]==1U );
 }
 
+/* Lines past cache_init were never written, and are not looked at.  More
+   of them may be in use by the next scan. */
+
+static void
+test_scan_init( void ) {
+  ulong init = 0UL;
+  scan->cache_init[ 0 ] = &init;
+  ulong const lim[ 4 ] = { 0UL, 3UL, 6UL, LINE_CNT+1UL };
+  for( ulong k=0UL; k<4UL; k++ ) {
+    env_reset();
+    acc_fill( 1U, pubkey_n( 1UL ), ROOT_GEN, 1UL, 2U );
+    acc_fill( 2U, pubkey_n( 2UL ), ROOT_GEN, 1UL, 5U );
+    acc_fill( 3U, pubkey_n( 3UL ), ROOT_GEN, 1UL, (uint)LINE_CNT-1U );
+    for( uint e=1U; e<4U; e++ ) acc_link( e );
+    init = lim[ k ];
+    uint  out[ MAX_ACCOUNTS ];
+    ulong cnt = scan_all( out );
+    FD_TEST( cnt==k );
+    for( ulong i=0UL; i<cnt; i++ ) FD_TEST( out[ i ]==(uint)i+1U );
+  }
+  scan->cache_init[ 0 ] = NULL;
+}
+
 #if FD_HAS_RACESAN
 
 /* reuse_entry reuses free index entry 1 for a new write that is not
@@ -177,6 +200,7 @@ main( int     argc,
   FD_TEST( fd_backup_cache_init( scan, cache, cache_max, &idx ) );
 
   test_scan_rooted();
+  test_scan_init();
 # if FD_HAS_RACESAN
   test_scan_reused_entry();
 # endif

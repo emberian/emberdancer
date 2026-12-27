@@ -596,8 +596,9 @@ struct fd_accdb_shmem_private {
   int bundle_enabled;
 
   /* Per-class CLOCK sweep position.  Atomically incremented by
-     eviction scans (modulo cache_class_max[c]).  Each element is on
-     its own cacheline to avoid false sharing between classes. */
+     eviction scans (modulo min(cache_class_init[c], cache_class_max[c])).
+     Each element is on its own cacheline to avoid false sharing
+     between classes. */
   struct __attribute__((aligned(64))) { ulong val; } clock_hand[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   /* Per-class lists of free lines for everyone, most of them lines whose
@@ -648,11 +649,13 @@ struct fd_accdb_shmem_private {
      */
   uint generation;
 
-  /* cache_class_init[c].val: lines of class c ever taken.  Lines past
-     it have never been used: taken first (one FAA), so CLOCK does not
-     evict while the class still has room.  Each element is on its own
-     cacheline to avoid false sharing between classes. */
-  struct __attribute__((aligned(64))) { ulong val; } cache_class_init[ FD_ACCDB_CACHE_CLASS_CNT ];
+  /* cache_class_init[c].val: lines of class c ever taken and initialized.
+     Lines past it have never been touched: line_spare acquires lock,
+     zeroes each newly claimed header, marks it OWNED, and publishes
+     val with release ordering before CLOCK or census can inspect it.
+     Each element is on its own cacheline to avoid false sharing
+     between classes. */
+  struct __attribute__((aligned(64))) { ulong val; fd_spinlock_t lock; } cache_class_init[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   ulong cache_class_max[ FD_ACCDB_CACHE_CLASS_CNT ];
 
@@ -841,10 +844,11 @@ struct fd_accdb_shmem_private {
   ulong magic; /* ==FD_ACCDB_SHMEM_MAGIC */
 };
 
-/* fd_accdb_shmem_cache_alloc_reset makes every cache line FREE and
-   empty, with no hints, holds or idle reservation credits.
-   cache_class_max, cache_region_off, acquire_acct_max and
-   joiner_cnt_max must be set.  If a class has enough lines for every
+/* fd_accdb_shmem_cache_alloc_reset resets cache_class_init to 0 and
+   clears hints, holds and idle reservation credits so that cache lines
+   are lazily zeroed on first claim in line_spare without touching unused
+   pages up front.  cache_class_max, cache_region_off, acquire_acct_max
+   and joiner_cnt_max must be set.  If a class has enough lines for every
    joiner's worst case at once (the class minimum per joiner), no
    reservation can overflow, and the cache_class_used sentinel
    ULONG_MAX tells acquire to skip the counter. */
@@ -855,14 +859,11 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
     ulong worst = fd_accdb_cache_class_min_reserved( shmem->acquire_acct_max, c )*shmem->joiner_cnt_max;
     shmem->clock_hand      [ c ].val = 0UL;
     shmem->cache_class_init[ c ].val = 0UL;
+    fd_spinlock_new( &shmem->cache_class_init[ c ].lock );
     shmem->cache_retired   [ c ].head = (ulong)FD_ACCDB_ACC_CIDX_INVAL;
     shmem->cache_retired   [ c ].put  = 0UL;
     shmem->cache_retired   [ c ].got  = 0UL;
     shmem->cache_class_used[ c ].val = fd_ulong_if( shmem->cache_class_max[ c ]>=worst, ULONG_MAX, 0UL );
-    uchar * region = (uchar *)shmem + shmem->cache_region_off[ c ];
-    for( ulong i=0UL; i<shmem->cache_class_max[ c ]; i++ ) {
-      memset( region + i*fd_accdb_cache_slot_sz[ c ], 0, sizeof(fd_accdb_cache_line_t) );  /* FREE, seq 0 */
-    }
   }
   for( ulong j=0UL; j<FD_ACCDB_MAX_JOINERS; j++ ) {
     for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {

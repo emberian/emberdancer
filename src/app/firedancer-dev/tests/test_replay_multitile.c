@@ -1361,6 +1361,7 @@ config_build( char const * work_dir,
     "name = \"mtreplay\"\n"
     "user = \"%s\"\n"
     "telemetry = false\n"
+    "[hugetlbfs]\n    max_page_size = \"huge\"\n"
     "[paths]\n    base = \"%s\"\n    identity_key = \"%s/identity.json\"\n"
     "[gossip]\n    entrypoints = [ \"127.0.0.1:8001\" ]\n" /* boot from a snapshot, not from genesis */
     "[layout]\n    affinity = \"f63\"\n    execrp_tile_count = %lu\n"
