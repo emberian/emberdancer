@@ -5,8 +5,22 @@
 
 #include "../accdb/fd_accdb.h"
 #include "../fd_flamenco_base.h"
+#include "../../ballet/lthash/fd_lthash_tree.h"
+
+/* Accounts from this size on are hashed with the tree of the thread */
+#define FD_ACCDB_SVM_TREE_DATA_MIN (32UL<<10)
 
 FD_PROTOTYPES_BEGIN
+
+/* fd_accdb_svm_set_tree gives the calling thread a tree with which
+   open_rw and close_rw hash large accounts, or takes it away if NULL.
+   At the end of every block that is SlotHistory alone, 128 KiB that
+   were hashed twice for the two words that change.  The tree goes by
+   the bytes that it is given, so it serves any bank and fork.  The
+   caller has a read or write interest in tree until it is taken away. */
+
+void
+fd_accdb_svm_set_tree( fd_lthash_tree_t * tree );
 
 struct fd_accdb_svm_update {
   ulong lamports_before;

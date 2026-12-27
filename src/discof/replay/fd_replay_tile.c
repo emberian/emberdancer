@@ -44,6 +44,8 @@
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/repair/fd_repair_tile.h"
 #include "../../flamenco/runtime/fd_runtime.h"
+#include "../../flamenco/runtime/fd_accdb_svm.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_base.h"
 #include "../../flamenco/runtime/fd_runtime_stack_tmpl.h"
 
 #include "../../flamenco/runtime/sysvar/fd_sysvar_cache.h"
@@ -165,6 +167,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   }
   l = FD_LAYOUT_APPEND( l, alignof(ulong),                      tile->replay.max_live_slots*sizeof(ulong) );
   l = FD_LAYOUT_APPEND( l, alignof(fd_replay_footer_end_t),     tile->replay.max_live_slots*sizeof(fd_replay_footer_end_t) );
+  l = FD_LAYOUT_APPEND( l, FD_LTHASH_TREE_ALIGN,                fd_lthash_tree_footprint( FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ ) );
 
   if( FD_UNLIKELY( tile->replay.dump_block_to_pb ) ) {
     l = FD_LAYOUT_APPEND( l, fd_block_dump_context_align(), fd_block_dump_context_footprint() );
@@ -5346,6 +5349,7 @@ unprivileged_init( fd_topo_t const *      topo,
                               FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_replay_lthash_ref_t),     FD_REPLAY_TXN_TIMING_SLOTS*FD_REPLAY_LTHASH_REF_MAX*sizeof(fd_replay_lthash_ref_t) ) : NULL;
   void * timing_of_bank_mem = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),                      tile->replay.max_live_slots*sizeof(ulong) );
   void * footer_end_mem     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_replay_footer_end_t),     tile->replay.max_live_slots*sizeof(fd_replay_footer_end_t) );
+  void * svm_tree_mem       = FD_SCRATCH_ALLOC_APPEND( l, FD_LTHASH_TREE_ALIGN,                fd_lthash_tree_footprint( FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ ) );
   void * block_dump_ctx     = NULL;
   if( FD_UNLIKELY( tile->replay.dump_block_to_pb ) ) {
     block_dump_ctx = FD_SCRATCH_ALLOC_APPEND( l, fd_block_dump_context_align(), fd_block_dump_context_footprint() );
@@ -5547,6 +5551,9 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_sched_set_parse_defer( ctx->sched, 1 );
 
   ctx->footer_end            = footer_end_mem;
+  fd_lthash_tree_t * svm_tree = fd_lthash_tree_new( svm_tree_mem, FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ );
+  FD_TEST( svm_tree );
+  fd_accdb_svm_set_tree( svm_tree );
   ctx->rewards_in_flight_cnt = 0UL;
 
   ctx->wfs_hash_is_zero = !memcmp( tile->replay.wait_for_supermajority_with_bank_hash.uc, ((fd_hash_t){0}).uc, sizeof(fd_hash_t) );

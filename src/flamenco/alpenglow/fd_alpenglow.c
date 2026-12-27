@@ -511,6 +511,13 @@ vote_account_store( fd_bank_t *                       bank,
 void
 fd_alpenglow_pda( char const *  seed,
                   fd_pubkey_t * out ) {
+  /* Every block asks for the same two, and a derivation takes some 8 us */
+  static FD_TL struct { char seed[ 16 ]; fd_pubkey_t key; } memo[ 2 ];
+  static FD_TL ulong                                        memo_cnt;
+  for( ulong i=0UL; i<memo_cnt; i++ ) {
+    if( FD_LIKELY( !strcmp( memo[ i ].seed, seed ) ) ) { *out = memo[ i ].key; return; }
+  }
+
   fd_pubkey_t const * feature_id = &ids[ offsetof( fd_features_t, alpenglow )>>3 ].id;
 
   uchar const * seed_   = (uchar const *)seed;
@@ -518,6 +525,11 @@ fd_alpenglow_pda( char const *  seed,
   uchar         bump;
   uint          custom_err;
   FD_TEST( fd_pubkey_find_program_address( feature_id, 1UL, &seed_, &seed_sz, out, &bump, &custom_err )==FD_PUBKEY_SUCCESS );
+
+  if( FD_LIKELY( memo_cnt<2UL && seed_sz<sizeof(memo[ 0 ].seed) ) ) {
+    fd_memcpy( memo[ memo_cnt ].seed, seed, seed_sz+1UL );
+    memo[ memo_cnt++ ].key = *out;
+  }
 }
 
 ulong

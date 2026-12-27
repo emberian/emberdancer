@@ -2,6 +2,9 @@
 #include "../fd_accdb_svm.h"
 #include "../fd_bank.h"
 #include "../fd_hashes.h"
+#include "../sysvar/fd_sysvar_slot_history.h"
+#include "../../alpenglow/fd_alpenglow.h"
+#include "../../../flamenco/runtime/fd_pubkey_utils.h"
 #include "../../../ballet/lthash/fd_lthash.h"
 
 static const fd_pubkey_t acct_a = {{ 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,
@@ -549,6 +552,86 @@ test_lthash_modes( fd_svm_mini_t *        mini,
   FD_LOG_NOTICE(( "test_lthash_modes passed" ));
 }
 
+static uchar tree_mem[ 1UL<<19 ] __attribute__((aligned(FD_LTHASH_TREE_ALIGN)));
+
+/* The hash of a bank is the same with a tree as without, on forks that
+   take turns with it, and for sizes on both sides of its limits. */
+
+static void
+test_tree( fd_svm_mini_t *        mini,
+           fd_svm_mini_params_t * params ) {
+  static ulong const sz[ 5 ] = { 100UL, FD_ACCDB_SVM_TREE_DATA_MIN-1UL, FD_ACCDB_SVM_TREE_DATA_MIN, FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ, FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ+1UL };
+  FD_TEST( fd_lthash_tree_footprint( FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ )<=sizeof(tree_mem) );
+  fd_lthash_tree_t * tree = fd_lthash_tree_new( tree_mem, FD_SYSVAR_SLOT_HISTORY_BINCODE_SZ );
+  FD_TEST( tree );
+  fd_lthash_value_t want[ 2 ][ 32 ];
+  for( ulong with=0UL; with<2UL; with++ ) {
+    fd_accdb_svm_set_tree( with ? tree : NULL );
+    ulong        root = fd_svm_mini_reset( mini, params );
+    ulong        idx [ 2 ] = { fd_svm_mini_attach_child( mini, root, 11UL ), fd_svm_mini_attach_child( mini, root, 12UL ) };
+    fd_accdb_t * accdb = mini->runtime->accdb;
+    ulong        n     = 0UL;
+    for( ulong f=0UL; f<2UL; f++ ) fd_sysvar_slot_history_init( fd_svm_mini_bank( mini, idx[ f ] ), accdb, NULL );
+    for( ulong step=0UL; step<3UL; step++ ) {
+      for( ulong f=0UL; f<2UL; f++ ) {
+        fd_bank_t * bank = fd_svm_mini_bank( mini, idx[ f ] );
+        FD_TEST( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND );
+        bank->f.slot += step; /* the same slot again changes nothing */
+        fd_sysvar_slot_history_update( bank, accdb, NULL );
+        want[ with ][ n++ ] = bank->f.lthash;
+        for( ulong i=0UL; i<5UL; i++ ) {
+          fd_accdb_svm_update_t update[ 1 ];
+          fd_pubkey_t key = acct_d; key.uc[ 31 ] = (uchar)i;
+          fd_acc_t    acc = fd_accdb_svm_open_rw( bank, accdb, update, &key, 1 );
+          if( step==2UL && !( i&1UL ) ) acc.lamports = 0UL; /* and one that goes away */
+          else {
+            acc.lamports = 1000UL+step+f;
+            acc.data_len = sz[ i ];
+            acc.executable = i==2UL && step; /* a large program too */
+            fd_memcpy( acc.owner, owner1.uc, 32UL );
+            fd_memset( acc.data, (int)( 1UL+f ), sz[ i ] );
+            acc.data[ sz[ i ]-1UL-step ] = (uchar)( 7UL+step );
+          }
+          fd_accdb_svm_close_rw( bank, accdb, NULL, &acc, update );
+        }
+        want[ with ][ n++ ] = bank->f.lthash;
+      }
+    }
+    FD_TEST( n==12UL );
+  }
+  for( ulong i=0UL; i<12UL; i++ ) {
+    FD_TEST( fd_lthash_eq( &want[ 0 ][ i ], &want[ 1 ][ i ] ) );
+    for( ulong j=0UL; j<i; j++ ) FD_TEST( !fd_lthash_eq( &want[ 0 ][ i ], &want[ 0 ][ j ] ) );
+  }
+  fd_accdb_svm_set_tree( NULL );
+  FD_LOG_NOTICE(( "test_tree passed" ));
+}
+
+/* Remembered addresses are the derived ones, more seeds than are
+   remembered included */
+
+static void
+test_pda( void ) {
+  static char const * const seed[ 4 ] = { "carlgration", "alpenclock", "something else", "longer than what is remembered" };
+  fd_pubkey_t first[ 4 ];
+  for( ulong r=0UL; r<3UL; r++ ) {
+    for( ulong i=0UL; i<4UL; i++ ) {
+      fd_pubkey_t key[ 1 ];
+      fd_alpenglow_pda( seed[ i ], key );
+      if( !r ) first[ i ] = *key;
+      FD_TEST( fd_pubkey_eq( key, &first[ i ] ) );
+      uchar const * s    = (uchar const *)seed[ i ];
+      ulong         s_sz = strlen( seed[ i ] );
+      uchar         bump;
+      uint          err;
+      fd_pubkey_t   want[ 1 ];
+      FD_TEST( !fd_pubkey_find_program_address( &ids[ offsetof( fd_features_t, alpenglow )>>3 ].id, 1UL, &s, &s_sz, want, &bump, &err ) );
+      FD_TEST( fd_pubkey_eq( key, want ) );
+    }
+  }
+  FD_LOG_NOTICE(( "test_pda passed" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -595,6 +678,8 @@ main( int     argc,
   root_idx = fd_svm_mini_reset( mini, params );
   test_write_lthash( mini, root_idx );
   test_lthash_modes( mini, params );
+  test_tree( mini, params );
+  test_pda();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

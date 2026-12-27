@@ -6,6 +6,24 @@
 #include "../capture/fd_capture_ctx.h"
 #include "../events/fd_event_runtime.h"
 
+/* See fd_accdb_svm_set_tree */
+static FD_TL fd_lthash_tree_t * svm_tree;
+
+void
+fd_accdb_svm_set_tree( fd_lthash_tree_t * tree ) {
+  svm_tree = tree;
+}
+
+static void
+svm_lthash( fd_acc_t const *    acc,
+            fd_lthash_value_t * out ) {
+  if( FD_UNLIKELY( svm_tree && acc->lamports && acc->data_len>=FD_ACCDB_SVM_TREE_DATA_MIN && acc->data_len<=fd_lthash_tree_data_max( svm_tree ) ) ) {
+    *out = *fd_lthash_tree_hash( svm_tree, acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, NULL );
+    return;
+  }
+  fd_hashes_account_lthash_simple( acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, out );
+}
+
 static void
 log_account_change( fd_bank_t const *  bank,
                     fd_acc_t * ro,
@@ -48,7 +66,7 @@ fd_accdb_svm_open_rw( fd_bank_t *             bank,
   }
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_lthash_value_t hash[1];
-    fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, hash );
+    svm_lthash( &acc, hash );
 
     fd_lthash_value_t * bank_lthash = fd_bank_lthash_locking_modify( bank );
     fd_lthash_sub( bank_lthash, hash );
@@ -76,7 +94,7 @@ fd_accdb_svm_close_rw( fd_bank_t *             bank,
 
   if( bank->lthash_mode==FD_BANK_LTHASH_MODE_INBAND ) {
     fd_lthash_value_t hash[1];
-    fd_hashes_account_lthash_simple( acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, hash );
+    svm_lthash( acc, hash );
 
     fd_lthash_value_t * bank_lthash = fd_bank_lthash_locking_modify( bank );
     fd_lthash_add( bank_lthash, hash );
