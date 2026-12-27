@@ -3,6 +3,7 @@
    ahead, and what they do between two steps of each other is chosen
    here.  The outcome is held against the runtime alone, on another fork. */
 #define _GNU_SOURCE
+#include <pthread.h>
 #include "fd_runtime.h"
 
 /* What test_data_rooms adds to a transaction after the runtime ran it */
@@ -538,8 +539,8 @@ test_late( void ) {
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
-  FD_TEST( !find_new( H, early, b ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
-  FD_TEST( find_new( H, early, b )==ULONG_MAX );
+  FD_TEST( !find_new( H, early, b, 0UL ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
+  FD_TEST( find_new( H, early, b, 0UL )==ULONG_MAX );
   early->running = 2UL;
   H->shm->stop   = 0U;
   ulong before = T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ];
@@ -2160,18 +2161,18 @@ test_pull( void ) {
 
   ulong ahead = H->metrics.pull_ahead;
   H->last_prog = h[ U+1UL ].prog;
-  for( ulong i=0UL; i<U; i++ ) FD_TEST( find_new( H, early, b )==i ); /* the nearest, whatever they are */
+  for( ulong i=0UL; i<U; i++ ) FD_TEST( find_new( H, early, b, 0UL )==i ); /* the nearest, whatever they are */
   FD_TEST( H->metrics.pull_ahead==ahead );
   static ulong const want[ 6 ] = { 2UL, 1UL, 4UL, 5UL, 0UL, 3UL }; /* long, warm, warm, less long, near, far */
-  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( find_new( H, early, b )==U+want[ i ] );
-  FD_TEST( find_new( H, early, b )==ULONG_MAX );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( find_new( H, early, b, 0UL )==U+want[ i ] );
+  FD_TEST( find_new( H, early, b, 0UL )==ULONG_MAX );
   FD_TEST( H->metrics.pull_ahead-ahead==4UL );
 
   /* A turn moves the urgent ones on: the longest can wait no longer than
      that */
   for( ulong i=0UL; i<U+6UL; i++ ) b->ent[ i ].state = ENT_NONE;
   for( ulong i=0UL; i<4UL;   i++ ) b->ent[ i ].state = ENT_COMMITTED;
-  for( ulong i=4UL; i<U+4UL; i++ ) FD_TEST( find_new( H, early, b )==i );
+  for( ulong i=4UL; i<U+4UL; i++ ) FD_TEST( find_new( H, early, b, 0UL )==i );
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -2948,7 +2949,7 @@ test_brake( void ) {
   transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open_bank( early, NULL, bank, 0 );
-  FD_TEST( !find_new( g_tile[ FD_EXEC_EARLY_ON ][ 1 ], early, block_query( early, bank->idx ) ) );
+  FD_TEST( !find_new( g_tile[ FD_EXEC_EARLY_ON ][ 1 ], early, block_query( early, bank->idx ), 0UL ) );
   FD_TEST( !turn( g_tile[ FD_EXEC_EARLY_ON ][ 0 ], bank, 0UL ) );
   fd_exec_early_close( early, bank->idx );
   FD_TEST( a->took==1UL && a->lost==1UL && !b->took && !b->lost );
@@ -2956,10 +2957,11 @@ test_brake( void ) {
   /* Too few to judge, although all are for nothing: they add up */
   b->lost = BRAKE_MIN-3UL;
   FD_TEST( brake_block( root, 2UL, 0 ) && !early->took0 && !early->lost0 );
-  /* One in BRAKE_LEAST is enough, one less is not */
-  a->lost = 0UL; a->took = BRAKE_MIN/BRAKE_LEAST; b->lost = BRAKE_MIN-BRAKE_MIN/BRAKE_LEAST;
+  /* BRAKE_NUM in BRAKE_DEN is enough, one less is not */
+  ulong enough = ( BRAKE_MIN*BRAKE_NUM+BRAKE_DEN-1UL )/BRAKE_DEN;
+  a->lost = 0UL; a->took = enough; b->lost = BRAKE_MIN-enough;
   FD_TEST( brake_block( root, 2UL, 0 ) && early->lost0==b->lost );
-  a->took += BRAKE_MIN/BRAKE_LEAST-1UL; b->lost += BRAKE_MIN-BRAKE_MIN/BRAKE_LEAST+1UL;
+  a->took += enough-1UL; b->lost += BRAKE_MIN-enough+1UL;
   root = reset_keep_counts();
   FD_TEST( brake_block( root, 2UL, 0 ) && !early->brake ); /* once may be chance */
   b->lost += BRAKE_MIN;
@@ -3022,20 +3024,20 @@ test_wprob_gating( void ) {
 
   /* Tile 0 claims tx 0 (hot writer -> ENT_RUN).  Tile 1 must gate tx 1
      and immediately claim tx 2 instead! */
-  FD_TEST( find_new( T, early, b )==0UL );
+  FD_TEST( find_new( T, early, b, 0UL )==0UL );
   FD_TEST( should_wait_for( early, b, 1UL, 0UL )==1 );
   ulong gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b )==2UL );
+  FD_TEST( find_new( H, early, b, 0UL )==2UL );
   FD_TEST( H->metrics.gated_waits==gw0+1UL );
 
   /* tx 2 is ENT_RUN on false_wr (2): tx 3 must NOT be gated! */
   FD_TEST( should_wait_for( early, b, 3UL, 0UL )==0 );
-  FD_TEST( find_new( H, early, b )==3UL );
+  FD_TEST( find_new( H, early, b, 0UL )==3UL );
 
   /* Once tx 0 finishes (ENT_DONE), tx 1 unblocks immediately to chain! */
   b->ent[ 0 ].state = ENT_DONE_AT( 0UL, 0UL );
   FD_TEST( should_wait_for( early, b, 1UL, 0UL )==0 );
-  FD_TEST( find_new( H, early, b )==1UL );
+  FD_TEST( find_new( H, early, b, 0UL )==1UL );
 
   /* Beyond the urgent window, the best score has to wait for tx 1.
      The remaining two tie.  The earlier one is now first in line. */
@@ -3049,7 +3051,7 @@ test_wprob_gating( void ) {
   b->hint[ u+2UL ].cu = 1000U+(uint)PULL_PER_TURN;
   ulong ahead = H->metrics.pull_ahead;
   gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b )==u+1UL );
+  FD_TEST( find_new( H, early, b, 0UL )==u+1UL );
   FD_TEST( H->metrics.gated_waits==gw0+1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
@@ -3068,7 +3070,7 @@ test_wprob_gating( void ) {
     b->hint[ j ].cu   = (uint)( (j-u)*PULL_PER_TURN ); /* equal negative scores */
   }
   gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b )==last );
+  FD_TEST( find_new( H, early, b, 0UL )==last );
   FD_TEST( H->metrics.gated_waits-gw0==FD_EXEC_EARLY_WINDOW-1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
@@ -3268,6 +3270,114 @@ test_cross_block_mispredict( void ) {
   }
 }
 
+static ulong g_left;
+
+static void *
+leave_guess( void * arg ) {
+  early_tile_shm_t * s = arg;
+  fd_log_sleep( 50000000L );
+  FD_VOLATILE( g_left ) = 1UL;
+  FD_VOLATILE( s->on  ) = 0UL;
+  return NULL;
+}
+
+/* What closes a guess early stops who runs under it, and who closes it
+   for good waits for them.  A block is only taken to have changed a
+   program if it did. */
+static void
+test_guess_drain( void ) {
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_runtime_t *         rt    = g_mini->runtime;
+  fd_hash_t              bh;
+  fd_block_footer_t      footer;
+  memset( &footer, 0, sizeof(footer) );
+  for( ulong end=0UL; end<3UL; end++ ) {
+    ulong       root   = reset();
+    fd_bank_t * parent = bank_new( root, 2UL, &bh );
+    ulong       child  = parent->idx+1UL;
+    transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 1 ); /* names the loader, and changes no program */
+    transfer( &g_txn[ 1 ], &bh, 4UL, 5UL, 1000000UL, 0 );
+    fd_exec_early_publish( early, parent->idx, 0UL, &g_txn[ 0 ], 1 );
+    fd_exec_early_publish( early, child,       0UL, &g_txn[ 1 ], 1 );
+    fd_exec_early_open( early, parent->idx, parent->bank_seq );
+    fd_exec_early_guess_drain_begin( early ); /* there is none */
+    FD_TEST( !early->draining );
+    turn( T, parent, 0UL );
+    FD_TEST( !block_query( early, parent->idx )->prog_written );
+    fd_exec_early_guess_arm( early, rt->accdb, parent, child, 3UL, &footer, &bh );
+    FD_TEST( early->guess );
+
+    ulong tag = early->guess | ON_GUESS_BIT;
+    T->shm->stop = H->shm->stop = 0U;
+    H->shm->on = tag;
+    g_left = 0UL;
+    fd_exec_early_guess_drain_begin( early );
+    FD_TEST( !early->guess && early->draining==tag && H->shm->stop && !T->shm->stop );
+    fd_exec_early_guess_drain_begin( early );
+    FD_TEST( early->draining==tag );
+    pthread_t t;
+    FD_TEST( !pthread_create( &t, NULL, leave_guess, H->shm ) );
+    if(      end==0UL ) fd_exec_early_close( early, parent->idx );
+    else if( end==1UL ) fd_exec_early_skip_bank( early, child );
+    else                fd_exec_early_guess_arm( early, rt->accdb, parent, child, 3UL, &footer, &bh );
+    FD_TEST( FD_VOLATILE_CONST( g_left ) && !early->draining && !!early->guess==( end==2UL ) );
+    FD_TEST( !pthread_join( t, NULL ) );
+    fd_exec_early_close( early, parent->idx );
+    fd_exec_early_close( early, child );
+    FD_TEST( !early->guess && !early->open );
+  }
+
+  /* Each kind of commit that changes a program, and one that does not */
+  ulong       root = reset();
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b   = block_query( early, bank->idx );
+  fd_acc_t *      acc = rt->accounts.account;
+  for( ulong kind=0UL; kind<6UL; kind++ ) {
+    memset( acc, 0, sizeof(fd_acc_t) );
+    acc->_writable = 1;
+    acc->commit    = 1;
+    if( kind==1UL ) acc->pd_write         = 1;
+    if( kind==2UL ) acc->executable       = 1;
+    if( kind==3UL ) acc->prior_executable = 1;
+    if( kind==4UL ) memcpy( acc->owner,       fd_solana_bpf_loader_v4_program_id.key, 32UL );
+    if( kind==5UL ) memcpy( acc->prior_owner, fd_solana_bpf_loader_v4_program_id.key, 32UL );
+    b->prog_written = 0U;
+    T->turn_block   = b;
+    T->turn_idx     = 0UL;
+    rt->accounts.account_cnt = 1UL;
+    fd_exec_early_committed( T, rt );
+    FD_TEST( !!b->prog_written==!!kind );
+  }
+  memset( acc, 0, sizeof(fd_acc_t) );
+  rt->accounts.account_cnt = 0UL;
+  fd_exec_early_close( early, bank->idx );
+
+  /* Transactions whose turn comes too soon are left alone */
+  root = reset();
+  bank = bank_new( root, 2UL, &bh );
+  memset( early->wprob, 0, sizeof(early->wprob) );
+  for( ulong i=0UL; i<6UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  }
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  b = block_query( early, bank->idx );
+  FD_TEST( find_new( H, early, b, 4UL )==4UL && find_new( H, early, b, 4UL )==5UL && find_new( H, early, b, 4UL )==ULONG_MAX );
+  int looked;
+  b->ent[ 0 ].state = ENT_NONE;
+  set_insert( b->suspect, 0UL );
+  FD_TEST( find_suspect( H, rt, bank, b, 4UL, &looked )==ULONG_MAX && ( b->suspect[ 0 ]&1UL ) );
+  FD_TEST( find_suspect( H, rt, bank, b, 0UL, &looked )==ULONG_MAX && !( b->suspect[ 0 ]&1UL ) );
+  FD_TEST( find_new( H, early, b, 0UL )==0UL );
+  for( ulong i=0UL; i<6UL; i++ ) b->ent[ i ].state = ENT_NONE;
+  fd_exec_early_close( early, bank->idx );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3324,6 +3434,7 @@ main( int     argc,
   test_cross_block_guess( FD_EXEC_EARLY_ON     );
   test_cross_block_guess( FD_EXEC_EARLY_VERIFY );
   test_cross_block_mispredict();
+  test_guess_drain();
   for( int mode=0; mode<3; mode++ ) test_random( rng, mode );
   test_data_rooms( FD_EXEC_EARLY_ON     );
   test_data_rooms( FD_EXEC_EARLY_VERIFY );

@@ -27,14 +27,14 @@
 
 /* Results of one tile: how many, and memory for all of them.  One result
    takes at most a quarter of it. */
-#define RES_MAX     (256UL)
+#define RES_MAX     (1024UL)
 #define RES_MEM_SZ  (32UL<<20)
 
 /* Accounts that a run copies, all together */
 #define COPY_SZ     (16UL<<20)
 
 /* How long a tile waits for its next transaction before it runs ahead */
-#define QUIET_NS    (20000UL)
+#define QUIET_NS    (8000UL)
 
 /* Address space for one account that a run writes.  Programs may grow an
    account up to 10 MiB. */
@@ -79,14 +79,15 @@ FD_STATIC_ASSERT( TRACK_SHIFT_MIN>=FD_EXEC_PAYER_VM_SHIFT_MIN, track );
    block's transactions change what the next ones read, most results are
    stale and most runs still under way when their turn comes.  So once
    the turns of at least BRAKE_MIN transactions that were begun early are
-   known, and fewer than one in BRAKE_LEAST took a result, twice in a row,
+   known, and fewer than BRAKE_NUM in BRAKE_DEN took a result, twice in a row,
    the next BRAKE_BLOCKS blocks do without, also without guesses for the
    block after them: what these read is no more likely to stay.  (Once
    may be chance: on mainnet, where three in four are taken, it happened
    in one of five runs of 200 blocks.)  Then a block tries again, and if
    it is no better, once is enough. */
 #define BRAKE_MIN    (256UL)
-#define BRAKE_LEAST  (4UL)
+#define BRAKE_NUM    (2UL)
+#define BRAKE_DEN    (5UL)
 #define BRAKE_BLOCKS (15UL)
 
 /* Tag bit distinguishing cross-block guess handles in tile->shm->on */
@@ -392,6 +393,7 @@ struct __attribute__((aligned(FD_EXEC_EARLY_ALIGN))) fd_exec_early_private {
   /* Armed cross-block guess: (guess_seq<<8) | (child_block_slot + 1),
      or 0.  Tiles tag t->on with ON_GUESS_BIT when running under guess. */
   ulong guess __attribute__((aligned(128)));
+  ulong draining; /* what tiles on a guess that guess_drain_begin has closed have in on, until guess_close has waited for them, or 0 */
   ulong next_guess_seq;
   ulong guess_mispredict_cnt;
   ulong dropped_cnt; /* see fd_exec_early_metrics_t */
@@ -547,6 +549,7 @@ fd_exec_early_new( void * mem,
   early->mode                 = mode;
   early->open                 = 0UL;
   early->guess                = 0UL;
+  early->draining             = 0UL;
   early->next_guess_seq       = 0UL;
   early->guess_mispredict_cnt = 0UL;
   early->dropped_cnt          = 0UL;
@@ -557,7 +560,7 @@ fd_exec_early_new( void * mem,
   early->was_bad              = 0UL;
   early->idle                 = tile_cnt==64UL ? ULONG_MAX : ( 1UL<<tile_cnt )-1UL;
   early->running              = 0UL;
-  early->frontier_cnt         = tile_cnt>=6UL ? 2UL : tile_cnt>=4UL ? 1UL : 0UL;
+  early->frontier_cnt         = tile_cnt>=4UL ? 1UL : 0UL;
   early->running_max          = tile_cnt>early->frontier_cnt ? tile_cnt-early->frontier_cnt : 1UL;
   early->quiet_ns             = QUIET_NS;
   early->prewarm_pending      = 0U;
@@ -769,15 +772,10 @@ fd_exec_early_publish_memo( fd_exec_early_t *  early,
   memcpy( p+1, txn->payload, txn->payload_sz );
   memcpy( (uchar *)p+desc_at, desc, desc_sz );
 
-  /* Record static writable accounts for write-probability gating, and
-     flag any loader reference so cross-block guesses know a program may
-     change. */
+  /* Record static writable accounts for write-probability gating.  That
+     a program changed is seen at the commit. */
   fd_pubkey_t const * accts = (fd_pubkey_t const *)( txn->payload+desc->acct_addr_off );
   for( ushort a=0; a<desc->acct_addr_cnt; a++ ) {
-    if( FD_UNLIKELY( fd_pubkey_eq( &accts[ a ], &fd_solana_bpf_loader_upgradeable_program_id ) ||
-                     fd_pubkey_eq( &accts[ a ], &fd_solana_bpf_loader_v4_program_id ) ) ) {
-      FD_VOLATILE( b->prog_written ) = 1U;
-    }
     if( a && fd_txn_is_writable( desc, a ) ) {
       ulong row = tag_idx_of( &accts[ a ] );
       b->wr_used[ row ] = 1;
@@ -833,25 +831,34 @@ fd_exec_early_dispatched( fd_exec_early_t * early,
   if( FD_VOLATILE_CONST( e->state )==ENT_NONE ) FD_ATOMIC_CAS( &e->state, ENT_NONE, ENT_SKIP );
 }
 
-/* Drains any active cross-block guess window and waits until no tile
-   is executing under it. */
-static ulong
-guess_close( fd_exec_early_t * early ) {
+void
+fd_exec_early_guess_drain_begin( fd_exec_early_t * early ) {
   ulong guess = FD_VOLATILE_CONST( early->guess );
-  if( FD_LIKELY( !guess ) ) return 0UL;
+  if( FD_LIKELY( !guess ) ) return;
   ulong tag = guess | ON_GUESS_BIT;
+  early->draining = tag;
   FD_VOLATILE( early->guess ) = 0UL;
   FD_HW_MFENCE(); /* StoreLoad: closed before we look who is on it */
-  long t0 = fd_tickcount();
   for( ulong i=0UL; i<early->tile_cnt; i++ ) {
     early_tile_shm_t * t = tile_shm( early, i );
     if( FD_UNLIKELY( FD_VOLATILE_CONST( t->on )==tag ) ) FD_VOLATILE( t->stop ) = 1U;
   }
+}
+
+/* Drains any active cross-block guess window and waits until no tile
+   is executing under it. */
+static ulong
+guess_close( fd_exec_early_t * early ) {
+  fd_exec_early_guess_drain_begin( early );
+  ulong tag = early->draining;
+  if( FD_LIKELY( !tag ) ) return 0UL;
+  long t0 = fd_tickcount();
   for( ulong i=0UL; i<early->tile_cnt; i++ ) {
     early_tile_shm_t const * t = tile_shm( early, i );
     while( FD_VOLATILE_CONST( t->on )==tag ) FD_SPIN_PAUSE();
   }
   FD_COMPILER_MFENCE();
+  early->draining = 0UL;
   return (ulong)( fd_tickcount()-t0 );
 }
 
@@ -1051,7 +1058,7 @@ brake_next( fd_exec_early_t * early ) {
   if( brake ) brake--; /* what comes from blocks that were braked is not judged */
   else if( n<BRAKE_MIN ) return;
   else {
-    ulong bad = (ulong)( t*BRAKE_LEAST<n );
+    ulong bad = (ulong)( t*BRAKE_DEN<n*BRAKE_NUM );
     if( bad & early->was_bad ) brake = BRAKE_BLOCKS;
     early->was_bad = bad;
   }
@@ -1196,7 +1203,7 @@ ulong
 fd_exec_early_close( fd_exec_early_t * early,
                      ulong             bank_idx ) {
   ulong ticks = 0UL;
-  if( FD_UNLIKELY( FD_VOLATILE_CONST( early->guess ) &&
+  if( FD_UNLIKELY( ( FD_VOLATILE_CONST( early->guess ) || early->draining ) &&
                    ( early->guess_state.child_bank_idx==bank_idx || early->guess_state.parent_bank_idx==bank_idx ) ) ) {
     ticks += guess_close( early );
     early->guess_state.child_bank_idx  = ULONG_MAX;
@@ -2663,11 +2670,12 @@ find_suspect( fd_exec_early_tile_t * tile,
               fd_runtime_t *         rt,
               fd_bank_t *            bank,
               early_block_t *        b,
+              ulong                  lead,
               int *                  looked ) {
   ulong low  = FD_VOLATILE_CONST( b->low );
   ulong left = LOOK_MAX;
   *looked = 0;
-  for( ulong at=low; at<low+TAG_SPAN; ) {
+  for( ulong at=low+lead; at<low+TAG_SPAN; ) {
     ulong * w    = &b->suspect[ ( at%TAG_SPAN )/64UL ];
     ulong   bits = FD_VOLATILE_CONST( *w )>>( at%64UL );
     if( FD_LIKELY( !bits ) ) { at = ( at|63UL )+1UL; continue; }
@@ -2801,7 +2809,8 @@ pull_score( early_hint_t const * hint,
 static ulong
 find_new( fd_exec_early_tile_t * tile,
           fd_exec_early_t *      early,
-          early_block_t *        b ) {
+          early_block_t *        b,
+          ulong                  lead ) {
   ulong cnt  = FD_VOLATILE_CONST( b->txn_cnt );
   ulong low  = FD_VOLATILE_CONST( b->low );
   ulong clow = FD_VOLATILE_CONST( b->commit_low );
@@ -2820,7 +2829,8 @@ find_new( fd_exec_early_tile_t * tile,
   ulong left = FD_EXEC_EARLY_WINDOW;
   ulong run  = ENT_RUN_AT( tile->tile_idx );
   cnt = fd_ulong_min( cnt, first+TAG_SPAN );
-  ulong i    = first;
+  ulong start = first+lead;
+  ulong i     = start;
   while( i<cnt && left ) {
     ulong cand [ FD_EXEC_EARLY_WINDOW ];
     long  rank [ 2UL*FD_EXEC_EARLY_WINDOW ];
@@ -2828,7 +2838,7 @@ find_new( fd_exec_early_tile_t * tile,
     for( ; i<cnt && cand_cnt<left; i++ ) {
       ulong st = ENT_ST( FD_VOLATILE_CONST( b->ent[ i ].state ) );
       if( st==ENT_NONE ) {
-        if( FD_LIKELY( i>=first+FD_EXEC_EARLY_URGENT ) ) {
+        if( FD_LIKELY( i>=start+FD_EXEC_EARLY_URGENT ) ) {
           /* The low six bits break ties in favor of the earlier
              candidate and identify it even after others drop out.
              cu is a uint and distance is bounded by TAG_SPAN. */
@@ -2926,21 +2936,24 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
 
   /* Reserve our slot in early->running (and clear stop before publishing
      running) ahead of find_suspect/find_new. */
-  ulong bit = 1UL<<tile->tile_idx;
+  ulong bit      = 1UL<<tile->tile_idx;
+  ulong busy_cnt = 0UL;
   FD_VOLATILE( tile->shm->stop ) = 0U;
   for(;;) {
     ulong idle = FD_VOLATILE_CONST( early->idle );
     if( FD_UNLIKELY( !( idle & bit ) ) ) return 0;
     ulong idle_cnt = (ulong)fd_ulong_popcnt( idle );
+    busy_cnt = early->tile_cnt>idle_cnt ? early->tile_cnt-idle_cnt : 0UL;
     ulong cap;
     if( FD_UNLIKELY( early->tile_cnt<=2UL ) ) {
       cap = fd_ulong_min( early->running_max, early->tile_cnt==1UL ? 1UL : ( idle_cnt>1UL ? idle_cnt-1UL : 0UL ) );
     } else if( FD_LIKELY( early->frontier_cnt ) ) {
-      /* Frontier tiles [0, frontier_cnt) never enter early->running; leave
-         2 idle tiles outside early->running so critical-path bursts and
-         memory bandwidth stay uncontended. */
-      ulong avail = idle_cnt>2UL ? idle_cnt-2UL : 0UL;
-      cap = fd_ulong_min( fd_ulong_min( early->running_max, 4UL ), avail );
+      /* Frontier tiles never enter early->running.  While a block is
+         open one idle tile stays free for its next transaction.  At the
+         block end up to 3 do, for the tasks that come all at once. */
+      ulong keep = open ? 1UL : fd_ulong_min( 3UL, early->tile_cnt/2UL );
+      ulong most = open ? early->running_max : fd_ulong_min( early->running_max, 4UL );
+      cap = fd_ulong_min( most, idle_cnt>keep ? idle_cnt-keep : 0UL );
     } else {
       ulong reserve = 2UL;
       ulong avail   = idle_cnt>reserve+1UL ? idle_cnt-reserve : 0UL;
@@ -2956,7 +2969,8 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
     return 0;
   }
 
-  int busy = 0;
+  int busy     = 0;
+  int ran_open = 0;
 
   /* ---- Phase 1: active block (early->open) ---- */
   if( FD_LIKELY( open ) ) {
@@ -2969,11 +2983,14 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                      !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector && !fd_bank_report_runtime_diffs( bank ) ) ) {
         long  t0     = fd_tickcount();
         int   looked = 0;
+        /* A run that begins right before its turn is not done by then */
+        ulong lead   = ( early->tile_cnt>2UL && busy_cnt ) ? fd_ulong_min( busy_cnt*3UL+2UL, 16UL ) : 0UL;
         res_collect( tile, b, bank->bank_seq );
-        ulong idx    = find_suspect( tile, rt, bank, b, &looked );
+        ulong idx    = find_suspect( tile, rt, bank, b, lead, &looked );
         int   again  = idx!=ULONG_MAX;
-        if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b );
-        busy = looked || idx!=ULONG_MAX;
+        if( !again && !FD_VOLATILE_CONST( tile->shm->stop ) ) idx = find_new( tile, early, b, lead );
+        busy     = looked || idx!=ULONG_MAX;
+        ran_open = idx!=ULONG_MAX;
         long  t1     = fd_tickcount();
         tile->metrics.check_ticks += (ulong)( t1-t0 );
         if( idx!=ULONG_MAX ) {
@@ -3023,7 +3040,7 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
   }
 
   /* ---- Phase 2: cross-block next-slot guess (early->guess) ---- */
-  if( !busy && !FD_VOLATILE_CONST( tile->shm->stop ) ) {
+  if( !ran_open && !FD_VOLATILE_CONST( tile->shm->stop ) ) {
     guess = FD_VOLATILE_CONST( early->guess );
     if( FD_UNLIKELY( guess ) ) {
       ulong guess_tag = guess | ON_GUESS_BIT;
@@ -3039,8 +3056,8 @@ fd_exec_early_poll( fd_exec_early_tile_t * tile,
                        !rt->log.capture_ctx && !rt->log.dump_proto_ctx && !rt->log.enable_log_collector &&
                        !fd_bank_report_runtime_diffs( parent ) ) ) {
           long  t0  = fd_tickcount();
-          ulong idx = find_new( tile, early, b );
-          busy = idx!=ULONG_MAX;
+          ulong idx = find_new( tile, early, b, 0UL );
+          busy |= idx!=ULONG_MAX;
           long  t1  = fd_tickcount();
           tile->metrics.check_ticks += (ulong)( t1-t0 );
           if( idx!=ULONG_MAX ) {
@@ -3459,9 +3476,9 @@ fd_exec_early_committed( fd_exec_early_tile_t * tile,
       fd_pubkey_t key; memcpy( key.uc, acc->pubkey, 32UL );
       wprob_record( tile->early, &key, !!acc->commit );
       if( FD_LIKELY( !acc->commit ) ) continue;
-      if( FD_UNLIKELY( acc->pd_write ||
-                       !memcmp( acc->owner, fd_solana_bpf_loader_upgradeable_program_id.key, 32UL ) ||
-                       !memcmp( acc->owner, fd_solana_bpf_loader_v4_program_id.key, 32UL ) ) ) {
+      if( FD_UNLIKELY( acc->pd_write || acc->executable || acc->prior_executable ||
+                       !memcmp( acc->owner,       fd_solana_bpf_loader_v4_program_id.key, 32UL ) ||
+                       !memcmp( acc->prior_owner, fd_solana_bpf_loader_v4_program_id.key, 32UL ) ) ) {
         FD_VOLATILE( b->prog_written ) = 1U;
       }
       ulong * tag = tag_of( b, &key );

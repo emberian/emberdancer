@@ -853,6 +853,9 @@ replay_block_start( fd_replay_tile_t * ctx,
   FD_CHECK_CRIT( bank, "invariant violation: bank is NULL" );
   FD_CHECK_CRIT( bank->state==FD_BANK_STATE_INIT, "invariant violation: bank is not in correct state" );
 
+  /* Guessing tiles stop while the block is prepared */
+  if( FD_LIKELY( ctx->early ) ) fd_exec_early_guess_drain_begin( ctx->early );
+
   bank->preparation_begin_nanos = before;
 
   fd_replay_footer_end_t * end = ctx->footer_end + bank_idx;

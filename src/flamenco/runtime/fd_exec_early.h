@@ -231,6 +231,13 @@ fd_exec_early_open( fd_exec_early_t * early,
                     ulong             bank_idx,
                     ulong             bank_seq );
 
+/* fd_exec_early_guess_drain_begin closes the guess for the next block
+   and stops who runs under it, without waiting.  The next open, arm or
+   close waits. */
+
+void
+fd_exec_early_guess_drain_begin( fd_exec_early_t * early );
+
 /* fd_exec_early_open_bank verifies any cross-block predicted sysvars
    for bank against its real accdb/bank state (promoting valid pre-run
    results or resetting on misprediction) and opens bank for early runs. */
