@@ -2561,10 +2561,11 @@ telemetry = true
 
         # Idle execution tiles hash the accounts that a block has
         # changed while it still executes, instead of all at its end.
-        # The bank hash is the same.  An account that is written again
-        # afterwards is hashed again, so this is more work in total for
+        # They also store it in the accounts database then.  The bank
+        # hash is the same.  An account that is written again afterwards
+        # is hashed and stored again, so this is more work in total for
         # less of it at the end of the block.
-        early_account_hashes = false
+        early_account_hashes = true
 
         # The jit tiles also make code for one shape of the calls of a
         # program that is called often: the accounts, their sizes and
