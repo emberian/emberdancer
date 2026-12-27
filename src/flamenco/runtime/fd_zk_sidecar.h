@@ -50,7 +50,60 @@ struct fd_zk_sidecar_stats {
 };
 typedef struct fd_zk_sidecar_stats fd_zk_sidecar_stats_t;
 
+typedef struct {
+  uchar pubkey[32];
+  uchar prev_present;
+  uchar prev_executable;
+  uchar post_present;
+  uchar post_executable;
+  uchar prev_owner[32];
+  uchar post_owner[32];
+  ulong prev_lamports;
+  ulong post_lamports;
+  ulong prev_data_off;
+  ulong prev_data_len;
+  ulong post_data_off;
+  ulong post_data_len;
+} fd_zk_change_rec_t;
+
+/* Pre-allocated SPSC ring slot handed from consensus thread to bg writer */
+typedef struct {
+  ulong               slot;
+  ulong               parent_slot;
+  ulong               signature_count;
+  ulong               txn_count;
+  ulong               handoff_ns;
+  int                 has_parent_inner;
+  uchar               parent_bank_hash[32];
+  uchar               parent_inner_hash[32];
+  uchar               last_blockhash[32];
+  uchar               bank_hash[32];
+  uchar               parent_lthash[2048];
+  uchar               child_lthash[2048];
+
+  fd_zk_change_rec_t * changes;
+  ulong                change_cnt;
+  ulong                change_cap;
+
+  uchar *              data_arena;
+  ulong                data_used;
+  ulong                data_cap;
+
+  uchar *              wire_buf;
+  ulong                wire_used;
+  ulong                wire_cap;
+} fd_zk_ring_item_t;
+
 FD_PROTOTYPES_BEGIN
+
+/* Writer thread only. All offsets in changes refer to data_arena. */
+int fd_zk_sidecar_export( fd_zk_ring_item_t * it, char const * dir,
+                          void const * execwit, ulong execwit_sz );
+
+/* The harness already knows the complete wire list before prepare. */
+void fd_zk_sidecar_set_txns( fd_txn_p_t const * txns, ulong cnt );
+void fd_zk_sidecar_finish( fd_bank_t * bank, fd_accdb_t * accdb );
+
 
 /* Returns 1 when `EMBERDANCER_ZK_SIDECAR_DIR` is non-empty, 0 otherwise. */
 int

@@ -1,3 +1,4 @@
+#include "../fd_zk_execwit.h"
 #include "fd_solfuzz_private.h"
 #include "../fd_cost_tracker.h"
 #include "../fd_slot_params.h"
@@ -559,6 +560,8 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
       char const * gpu_lthash = getenv( "EMBERDANCER_GPU_LTHASH" );
       if( !( gpu_lthash && gpu_lthash[0]=='0' ) ) fd_exec_gpu_lthash_slot_begin( runner->bank );
     }
+    fd_zk_execwit_local();
+    fd_zk_sidecar_set_txns( txn_ptrs, txn_cnt );
     fd_zk_sidecar_slot_begin( runner->bank );
 
     fd_rewards_recalculate_partitioned_rewards( runner->bank, runner->accdb, runner->runtime_stack, capture_ctx );
@@ -628,7 +631,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
         fd_txn_p_t * txn = &txn_ptrs[i];
 
         res = FD_RUNTIME_EXECUTE_SUCCESS;
-        fd_txn_in_t  txn_in = { .txn = txn, .bundle.is_bundle = 0 };
+        fd_txn_in_t  txn_in = { .txn = txn, .index_in_slot = i, .bundle.is_bundle = 0 };
         fd_runtime_t * runtime = runner->runtime;
         fd_log_collector_t log[1];
         runtime->log.log_collector = log;
@@ -648,7 +651,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
           continue;
         }
 
-        fd_runtime_commit_txn( runtime, runner->bank, NULL, txn_out );
+        fd_runtime_commit_txn( runtime, runner->bank, &txn_in, txn_out );
 
         if( FD_UNLIKELY( !txn_out->err.is_committable ) ) {
           has_err = 1;
@@ -668,7 +671,7 @@ fd_solfuzz_block_ctx_exec( fd_solfuzz_runner_t * runner,
     } else {
       fd_runtime_block_execute_finalize( runner->bank, runner->accdb, capture_ctx, NULL, (ushort)0, NULL );
     }
-    fd_zk_sidecar_slot_finalize( runner->bank, runner->accdb, txn_ptrs, txn_cnt );
+    FD_TEST( fd_zk_execwit_flush() );
     if( bench_metrics && used_wave ) {
       double fin_ms = (double)(fd_log_wallclock() - t_fin0) / 1e6;
       if( fd_exec_gpu_is_enabled() && !wstats.lthash_used_gpu ) {

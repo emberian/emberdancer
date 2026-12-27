@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "../../../../flamenco/accdb/fd_wavestate.h"
+#include "../../../../flamenco/runtime/fd_zk_execwit.h"
 #include "run.h"
 #include "../../../../flamenco/accdb/fd_accdb.h"
 #include "../../../../flamenco/stakes/fd_epoch_credits.h"
@@ -585,6 +587,13 @@ main_pid_namespace( void * _args ) {
     }
   }
 
+  ulong witness_id = fd_pod_query_ulong( config->topo.props, "zk_execwit", ULONG_MAX );
+  int witness_fd = -1;
+  if( witness_id!=ULONG_MAX ) {
+    witness_fd = dup( FD_ACCDB_FD_RO );
+    FD_TEST( witness_fd>=0 );
+  }
+
     if( FD_UNLIKELY( -1==close( FD_ACCDB_FD_RW ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( FD_ACCDB_FD_RO ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( -1==close( FD_TXNCACHE_FD ) ) ) FD_LOG_ERR(( "close() failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -637,6 +646,44 @@ main_pid_namespace( void * _args ) {
     }
   }
 
+  /* The supervisor watches the exporter just like a tile. It needs a
+     filesystem and a private accdb join to retire orphaned lines. Keep
+     that work outside replay and execrp. The worker inherits no signing
+     or network descriptors and joins only these three workspaces. */
+  ulong boot_child_cnt = child_cnt;
+  if( witness_id!=ULONG_MAX ) {
+    int alive[2];
+    FD_TEST( child_cnt<FD_TOPO_MAX_TILES && !pipe2( alive, O_CLOEXEC ) );
+    pid_t supervisor = getpid();
+    pid_t exporter = fork();
+    FD_TEST( exporter>=0 );
+    if( !exporter ) {
+      FD_TEST( !close( alive[0] ) && !close( args->pipefd[1] ) );
+      for( ulong j=0UL; j<child_cnt; j++ ) FD_TEST( !close( fds[j].fd ) );
+      fd_sandbox_switch_uid_gid( config->uid, config->gid );
+      FD_TEST( !prctl( PR_SET_PDEATHSIG, SIGTERM ) && getppid()==supervisor );
+      fd_log_thread_set( "execwit" );
+      fd_topo_t * topo = (fd_topo_t *)&config->topo;
+      ulong ids[3] = { witness_id, fd_pod_query_ulong( topo->props, "accdb", ULONG_MAX ),
+                       fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX ) };
+      for( ulong j=0UL; j<3UL; j++ ) {
+        FD_TEST( ids[j]<topo->obj_cnt );
+        fd_topo_wksp_t * wksp = &topo->workspaces[topo->objs[ids[j]].wksp_id];
+        fd_topo_join_workspace( topo, wksp, FD_SHMEM_JOIN_MODE_READ_WRITE, 0 );
+      }
+      fd_accdb_shmem_t * db = fd_accdb_shmem_join( fd_topo_obj_laddr( topo, ids[1] ) );
+      fd_wavestate_t * ws = fd_wavestate_join( fd_topo_obj_laddr( topo, ids[2] ) );
+      fd_zk_execwit_start_db( fd_topo_obj_laddr( topo, witness_id ), db, ws, witness_fd );
+      for(;;) pause();
+    }
+    FD_TEST( !close( witness_fd ) && !close( alive[1] ) );
+    actual_pids[child_cnt] = (ulong)exporter;
+    child_idxs[child_cnt] = ULONG_MAX;
+    strcpy( child_names[child_cnt], "execwit" );
+    fds[child_cnt++] = (struct pollfd){ .fd=alive[0] };
+    allow_fds[allow_fds_cnt++] = alive[0];
+  }
+
   struct sock_filter seccomp_filter[ 128UL ];
   unsigned int instr_cnt;
   #if defined(__aarch64__) || defined(__riscv)
@@ -670,7 +717,7 @@ main_pid_namespace( void * _args ) {
   /* Reap child process PIDs so they don't show up in `ps` etc.  All of
      these children should have exited immediately after clone(2)'ing
      another child with a huge page based stack. */
-  for( ulong i=0UL; i<child_cnt; i++ ) {
+  for( ulong i=0UL; i<boot_child_cnt; i++ ) {
     int wstatus;
     int exited_pid = wait4( child_pids[ i ], &wstatus, (int)__WALL, NULL );
     if( FD_UNLIKELY( -1==exited_pid ) ) {
@@ -724,7 +771,7 @@ main_pid_namespace( void * _args ) {
 
       char * tile_name = child_names[ i ];
       ulong  tile_idx = child_idxs[ i ];
-      ulong  tile_id = config->topo.tiles[ tile_idx ].kind_id;
+      ulong  tile_id = tile_idx==ULONG_MAX ? 0UL : config->topo.tiles[ tile_idx ].kind_id;
 
       if( FD_UNLIKELY( !WIFEXITED( wstatus ) ) ) {
         FD_LOG_ERR_NOEXIT(( "tile %s%s:%lu%s exited with signal %d %s(%s)%s", fd_log_style_bold(), tile_name, tile_id, fd_log_style_normal(), WTERMSIG( wstatus ), fd_log_style_dim(), fd_io_strsignal( WTERMSIG( wstatus ) ), fd_log_style_normal() ));

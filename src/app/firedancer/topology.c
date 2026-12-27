@@ -1,3 +1,4 @@
+#include "../../flamenco/runtime/fd_zk_execwit.h"
 #include "topology.h"
 #include "../../disco/keyguard/fd_keyload.h"
 #include "../shared/fd_config_json.h"
@@ -265,6 +266,15 @@ setup_topo_wavestate( fd_topo_t *         topo,
   ulong block_max  = fd_ulong_max( config->firedancer.runtime.max_live_slots, 32UL );
   ulong seed       = 0UL;
   FD_TEST( getrandom( &seed, sizeof(seed), 0 )==sizeof(seed) );
+  char const * dir = getenv( "EMBERDANCER_ZK_EXECWIT_DIR" );
+  if( dir && *dir ) {
+    fd_topob_wksp( topo, "zk_execwit" );
+    fd_topo_obj_t * ring = fd_topob_obj( topo, "zk_execwit", "zk_execwit" );
+    FD_TEST( fd_pod_insert_ulong( topo->props, "zk_execwit", ring->id ) );
+    fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], ring, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    for( ulong i=0UL; i<execrp_cnt; i++ )
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], ring, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  }
   fd_topob_wksp( topo, "wavestate" );
   fd_topo_obj_t * obj = fd_topob_obj( topo, "wavestate", "wavestate" );
   FD_TEST( fd_pod_insertf_ulong( topo->props, rec_max,   "obj.%lu.rec_max",   obj->id ) );
@@ -493,6 +503,8 @@ setup_topo_accdb( fd_topo_t *  topo,
                   ulong        joiner_cnt,
                   ulong        max_incremental_accounts ) {
   fd_topo_obj_t * obj = fd_topob_obj( topo, "accdb", wksp_name );
+  char const * dir = getenv( "EMBERDANCER_ZK_EXECWIT_DIR" );
+  if( dir && *dir ) joiner_cnt++; /* separate join for export pin release */
 
   ulong seed;
   FD_TEST( fd_rng_secure( &seed, sizeof( ulong ) ) );

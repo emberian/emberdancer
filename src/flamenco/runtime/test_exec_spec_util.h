@@ -428,7 +428,7 @@ run_sequential( fd_runtime_t *              rt,
     if( !comm ) {
       fd_runtime_cancel_txn( rt, NULL, NULL, txn_out );
     } else {
-      fd_runtime_commit_txn( rt, bank, NULL, txn_out );
+      fd_runtime_commit_txn( rt, bank, &txn_in, txn_out );
       comm = (uchar)!!txn_out->err.is_committable;
     }
     out_sums[ i ] = (fd_exec_wave_tx_summary_t){

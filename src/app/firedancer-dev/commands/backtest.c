@@ -11,6 +11,8 @@
                 genesi_out
 */
 #define _GNU_SOURCE
+#include "../../../flamenco/accdb/fd_wavestate.h"
+#include "../../../flamenco/runtime/fd_zk_execwit.h"
 #include "../../firedancer/topology.h"
 #include "../../shared/commands/configure/configure.h"
 #include "../../shared/commands/run/run.h" /* initialize_workspaces */
@@ -577,6 +579,13 @@ backtest_cmd_fn( args_t *   args,
 
   fd_topo_join_workspaces( &config->topo, FD_SHMEM_JOIN_MODE_READ_WRITE, FD_TOPO_CORE_DUMP_LEVEL_DISABLED );
   fd_topo_fill( &config->topo );
+  fd_topo_t * witness_topo = &config->topo;
+  ulong wit_id = fd_pod_query_ulong( witness_topo->props, "zk_execwit", ULONG_MAX );
+  if( wit_id!=ULONG_MAX ) {
+    fd_wavestate_t * ws = fd_wavestate_join( fd_topo_obj_laddr( witness_topo, fd_pod_query_ulong( witness_topo->props, "wavestate", ULONG_MAX ) ) );
+    fd_accdb_shmem_t * db = fd_accdb_shmem_join( fd_topo_obj_laddr( witness_topo, fd_pod_query_ulong( witness_topo->props, "accdb", ULONG_MAX ) ) );
+    fd_zk_execwit_start_db( fd_topo_obj_laddr( witness_topo, wit_id ), db, ws, FD_ACCDB_FD_RW );
+  }
 
   args_t watch_args;
   int pipefd[2];

@@ -71,50 +71,6 @@ typedef struct {
 
 FD_STATIC_ASSERT( sizeof(fd_zk_inner_tab_t)<=FD_FORK_JOURNAL_REGION_USER_SZ, fd_zk_inner_tab_sz );
 
-typedef struct {
-  uchar pubkey[32];
-  uchar prev_present;
-  uchar prev_executable;
-  uchar post_present;
-  uchar post_executable;
-  uchar prev_owner[32];
-  uchar post_owner[32];
-  ulong prev_lamports;
-  ulong post_lamports;
-  ulong prev_data_off;
-  ulong prev_data_len;
-  ulong post_data_off;
-  ulong post_data_len;
-} fd_zk_change_rec_t;
-
-/* Pre-allocated SPSC ring slot handed from consensus thread to bg writer */
-typedef struct {
-  ulong               slot;
-  ulong               parent_slot;
-  ulong               signature_count;
-  ulong               txn_count;
-  ulong               handoff_ns;
-  int                 has_parent_inner;
-  uchar               parent_bank_hash[32];
-  uchar               parent_inner_hash[32];
-  uchar               last_blockhash[32];
-  uchar               bank_hash[32];
-  uchar               parent_lthash[2048];
-  uchar               child_lthash[2048];
-
-  fd_zk_change_rec_t * changes;
-  ulong                change_cnt;
-  ulong                change_cap;
-
-  uchar *              data_arena;
-  ulong                data_used;
-  ulong                data_cap;
-
-  uchar *              wire_buf;
-  ulong                wire_used;
-  ulong                wire_cap;
-} fd_zk_ring_item_t;
-
 /* Header of `<dir>/block-<slot>.zkwit` (`EMBDZK01`, 176 bytes little-endian) */
 typedef struct __attribute__((packed)) {
   char  magic[8];              /* "EMBDZK01" */
@@ -218,6 +174,23 @@ write_all_fd( int fd, void const * buf, ulong len ) {
   return 0;
 }
 
+/* Many deployments reserve 10 MiB for a much smaller ELF. Preserve
+   the entire account, including its padding, with sparse zero runs. */
+static int
+write_image( int fd, uchar const * buf, ulong len ) {
+  static uchar const zeros[65536];
+  ulong start = 0UL;
+  for( ulong at=0UL; at+sizeof(zeros)<=len; at+=sizeof(zeros) ) {
+    if( memcmp( buf+at, zeros, sizeof(zeros) ) ) continue;
+    if( at>start && write_all_fd( fd, buf+start, at-start ) ) return -1;
+    while( at+2UL*sizeof(zeros)<=len && !memcmp( buf+at+sizeof(zeros), zeros, sizeof(zeros) ) ) at += sizeof(zeros);
+    start = at+sizeof(zeros);
+    if( lseek( fd, (off_t)start, SEEK_SET )<0 ) return -1;
+  }
+  if( start<len ) return write_all_fd( fd, buf+start, len-start );
+  return ftruncate( fd, (off_t)len );
+}
+
 static void
 compute_inner_hash( uchar const prev_bank_hash[32],
                     ulong       sig_count,
@@ -262,11 +235,11 @@ changes_ok( fd_zk_ring_item_t const * it ) {
    that neither overwrites the other. */
 
 static void
-block_name( fd_zk_ring_item_t const * it,
+block_name( char const * dir, fd_zk_ring_item_t const * it,
             char                      out[ static 64 ] ) {
   snprintf( out, 64UL, "block-%lu", it->slot );
   char path[ 1280 ];
-  snprintf( path, sizeof(path), "%s/%s.zkwit", g_zk.out_dir, out );
+  snprintf( path, sizeof(path), "%s/%s.zkwit", dir, out );
   int fd = open( path, O_RDONLY );
   if( fd < 0 ) return;
   fd_zk_wit_hdr_t wh;
@@ -278,8 +251,8 @@ block_name( fd_zk_ring_item_t const * it,
   }
 }
 
-static void
-zk_export_item( fd_zk_ring_item_t * it ) {
+static int
+zk_export_item( fd_zk_ring_item_t * it, char const * dir, void const * image, ulong image_sz ) {
   ulong const t0 = zk_now_ns();
 
   if( it->change_cnt > 1UL ) {
@@ -322,13 +295,15 @@ zk_export_item( fd_zk_ring_item_t * it ) {
     FD_LOG_WARNING(( "fd_zk_sidecar: the change table of slot %lu does not account for the change of its LtHash", it->slot ));
   }
 
+  if( image && (!complete || !sbnk_ok) ) return 0;
+
   char name[ 64 ];
-  block_name( it, name );
+  block_name( dir, it, name );
 
   /* 1. Write `SBNK` v2 `block-<slot>.bank` atomically */
   char tmp_path[ 1280 ], dst_path[ 1280 ];
-  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.bank.tmp.%d", g_zk.out_dir, name, (int)getpid() );
-  snprintf( dst_path, sizeof(dst_path), "%s/%s.bank", g_zk.out_dir, name );
+  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.bank.tmp.%d", dir, name, (int)getpid() );
+  snprintf( dst_path, sizeof(dst_path), "%s/%s.bank", dir, name );
 
   int fd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
   if( fd >= 0 ) {
@@ -381,22 +356,35 @@ zk_export_item( fd_zk_ring_item_t * it ) {
         if( c->post_data_len && write_all_fd( fd, it->data_arena + c->post_data_off, c->post_data_len ) != 0 ) { ok = 0; break; }
       }
     }
-    close( fd );
-    if( ok ) (void)rename( tmp_path, dst_path );
-    else     (void)unlink( tmp_path );
-  }
+    if( close( fd ) || !ok || rename( tmp_path, dst_path ) ) {
+      (void)unlink( tmp_path );
+      return 0;
+    }
+  } else return 0;
 
   /* 2. Write `SVMWIRE1` `block-<slot>.wire` atomically when present */
   int wrote_wire = 0;
   if( it->wire_used >= 8UL ) {
-    snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.wire.tmp.%d", g_zk.out_dir, name, (int)getpid() );
-    snprintf( dst_path, sizeof(dst_path), "%s/%s.wire", g_zk.out_dir, name );
+    snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.wire.tmp.%d", dir, name, (int)getpid() );
+    snprintf( dst_path, sizeof(dst_path), "%s/%s.wire", dir, name );
     int wfd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
     if( wfd >= 0 ) {
       int ok = (write_all_fd( wfd, it->wire_buf, it->wire_used ) == 0);
-      close( wfd );
-      if( ok && rename( tmp_path, dst_path ) == 0 ) wrote_wire = 1;
+      if( !close( wfd ) && ok && rename( tmp_path, dst_path ) == 0 ) wrote_wire = 1;
       else (void)unlink( tmp_path );
+    }
+  }
+
+  if( it->wire_used && !wrote_wire ) return 0;
+  if( image ) {
+    snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.execwit.tmp.%d", dir, name, (int)getpid() );
+    snprintf( dst_path, sizeof(dst_path), "%s/%s.execwit", dir, name );
+    int efd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
+    if( efd<0 ) return 0;
+    int ok = !write_image( efd, image, image_sz );
+    if( close( efd ) || !ok || rename( tmp_path, dst_path ) ) {
+      (void)unlink( tmp_path );
+      return 0;
     }
   }
 
@@ -420,15 +408,16 @@ zk_export_item( fd_zk_ring_item_t * it ) {
   memcpy( wh.last_blockhash,    it->last_blockhash,    32UL );
   memcpy( wh.bank_hash,         it->bank_hash,         32UL );
 
-  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.zkwit.tmp.%d", g_zk.out_dir, name, (int)getpid() );
-  snprintf( dst_path, sizeof(dst_path), "%s/%s.zkwit", g_zk.out_dir, name );
+  snprintf( tmp_path, sizeof(tmp_path), "%s/.%s.zkwit.tmp.%d", dir, name, (int)getpid() );
+  snprintf( dst_path, sizeof(dst_path), "%s/%s.zkwit", dir, name );
   int zfd = open( tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644 );
   if( zfd >= 0 ) {
     int ok = (write_all_fd( zfd, &wh, sizeof(wh) ) == 0);
-    close( zfd );
-    if( ok ) (void)rename( tmp_path, dst_path );
-    else     (void)unlink( tmp_path );
-  }
+    if( close( zfd ) || !ok || rename( tmp_path, dst_path ) ) {
+      (void)unlink( tmp_path );
+      return 0;
+    }
+  } else return 0;
 
   ulong const dt = zk_now_ns() - t0;
   __atomic_fetch_add( &g_zk.stats.slots_written,       1UL,            __ATOMIC_RELAXED );
@@ -437,6 +426,26 @@ zk_export_item( fd_zk_ring_item_t * it ) {
   __atomic_fetch_add( &g_zk.stats.total_changed_accts, it->change_cnt, __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_zk.stats.total_spl_deltas,    spl_deltas,     __ATOMIC_RELAXED );
   __atomic_fetch_add( &g_zk.stats.total_t22_deltas,    t22_deltas,     __ATOMIC_RELAXED );
+  return 1;
+}
+
+int
+fd_zk_sidecar_export( fd_zk_ring_item_t * it, char const * dir, void const * image, ulong image_sz ) {
+  /* Sole exporter. Keep only the inner hashes, without a fork journal. */
+  static fd_zk_inner_tab_t history;
+  for( ulong i=0UL; i<fd_ulong_min( history.cnt, FD_ZK_INNER_CNT ); i++ ) {
+    if( memcmp( history.ele[i].bank_hash, it->parent_bank_hash, 32UL ) ) continue;
+    memcpy( it->parent_inner_hash, history.ele[i].inner_hash, 32UL );
+    it->has_parent_inner = 1;
+    break;
+  }
+  if( !it->has_parent_inner )
+    it->has_parent_inner = !parse_hex32( getenv( "EMBERDANCER_ZK_PARENT_INNER_HEX" ), it->parent_inner_hash );
+  if( !zk_export_item( it, dir, image, image_sz ) ) return 0;
+  fd_zk_inner_t * e = &history.ele[ history.cnt++ % FD_ZK_INNER_CNT ];
+  memcpy( e->bank_hash, it->bank_hash, 32UL );
+  compute_inner_hash( it->parent_bank_hash, it->signature_count, it->last_blockhash, e->inner_hash );
+  return 1;
 }
 
 static void *
@@ -452,7 +461,7 @@ zk_sidecar_bg_main( void * arg ) {
     g_zk.bg_writing = 1;
     pthread_mutex_unlock( &g_zk.ring_mu );
 
-    zk_export_item( &g_zk.ring[ idx ] );
+    if( !zk_export_item( &g_zk.ring[ idx ], g_zk.out_dir, NULL, 0UL ) ) FD_LOG_WARNING(( "sidecar export failed" ));
 
     pthread_mutex_lock( &g_zk.ring_mu );
     g_zk.ring_tail++;
@@ -482,6 +491,8 @@ zk_sidecar_atfork_child( void ) {
 
 static void
 zk_sidecar_init_once( void ) {
+  char const * native = getenv( "EMBERDANCER_ZK_EXECWIT_DIR" );
+  if( native && *native ) return; /* native writer already produces all three files */
   char const * dir = getenv( "EMBERDANCER_ZK_SIDECAR_DIR" );
   if( !dir || !dir[0] ) {
     g_zk.enabled = 0;
@@ -875,4 +886,19 @@ void
 fd_zk_sidecar_get_stats( fd_zk_sidecar_stats_t * out ) {
   if( !out ) return;
   *out = g_zk.stats;
+}
+
+static FD_TL fd_txn_p_t const * wire_txns;
+static FD_TL ulong wire_cnt;
+
+void
+fd_zk_sidecar_set_txns( fd_txn_p_t const * txns, ulong cnt ) {
+  wire_txns = txns;
+  wire_cnt  = cnt;
+}
+
+void
+fd_zk_sidecar_finish( fd_bank_t * bank, fd_accdb_t * accdb ) {
+  fd_zk_sidecar_slot_finalize( bank, accdb, wire_txns, wire_cnt );
+  fd_zk_sidecar_set_txns( NULL, 0UL );
 }

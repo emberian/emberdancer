@@ -242,6 +242,10 @@ test_block( fd_svm_mini_t * mini,
   fd_svm_mini_params_t params[ 1 ];
   fd_svm_mini_params_default( params );
   params->root_slot = 100UL+seed; /* a new epoch would undo the feature set below */
+  if( getenv( "EMBERDANCER_ZK_EXECWIT_DIR" ) ) {
+    params->mock_validator_cnt = 2UL;
+    params->slots_per_epoch = 4096UL;
+  }
   ulong              root_idx  = fd_svm_mini_reset( mini, params );
   fd_bank_t *        root_bank = fd_svm_mini_bank( mini, root_idx );
   fd_accdb_fork_id_t root_fk   = fd_svm_mini_fork_id( mini, root_idx );
@@ -310,6 +314,11 @@ test_block( fd_svm_mini_t * mini,
                         s1->path_txns-s0->path_txns, s1->full_txns-s0->full_txns, s1->confirmed-s0->confirmed, failed, slip, got->n[ 8 ] ));
         FD_TEST( slip && slip<BLK_CNT/2UL );
       }
+    }
+    if( FD_UNLIKELY( fd_zk_execwit && all_ok ) ) {
+      ulong before = fd_zk_execwit_written();
+      fd_svm_mini_freeze( mini, idx );
+      FD_TEST( fd_zk_execwit_flush() && fd_zk_execwit_written()==before+1UL );
     }
     fd_svm_mini_cancel_fork( mini, idx );
   }
@@ -1078,6 +1087,15 @@ main( int     argc,
     return 77; /* skipped, see contrib/test/run_unit_tests.sh */
   }
   fd_exec_fission_set_tuning( 1, 1 );
+
+  if( getenv( "EMBERDANCER_ZK_EXECWIT_DIR" ) ) {
+    fd_zk_execwit_local();
+    test_block( mini, sha, 1UL,  0UL, 0, 1, 1U, FD_EXEC_FISSION_ON,     1 );
+    test_block( mini, sha, 2UL, 10UL, 0, 1, 4U, FD_EXEC_FISSION_VERIFY, 1 );
+    FD_LOG_NOTICE(( "pass: fission witnesses" ));
+    fd_svm_test_halt( mini );
+    return 0;
+  }
 
   test_chain_chunks( mini, sha );
   test_chain_program_closed( mini, sha, 1UL, 1U, FD_EXEC_FISSION_ON     );

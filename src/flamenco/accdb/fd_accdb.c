@@ -5054,6 +5054,13 @@ ws_write( fd_accdb_t * accdb,
   ws_unlock( rec, v );
 }
 
+static fd_accdb_write_observer_t write_observer;
+
+void
+fd_accdb_observe_writes( fd_accdb_write_observer_t fn ) {
+  __atomic_store_n( &write_observer, fn, __ATOMIC_RELEASE );
+}
+
 /* release_inner commits or discards one group of acquired accounts. */
 
 static void
@@ -5071,6 +5078,8 @@ release_inner( fd_accdb_t * accdb,
 #endif
     /* Discard: free the staging line */
     if( FD_LIKELY( !a->_writable ) ) continue;
+    fd_accdb_write_observer_t observe = __atomic_load_n( &write_observer, __ATOMIC_ACQUIRE );
+    if( FD_UNLIKELY( observe && a->commit ) ) observe( a );
     if( FD_UNLIKELY( a->_lazy==FD_ACCDB_LAZY_OWN ) ) accdb->metrics->bytes_copied += a->prior_data_len;
     if( FD_LIKELY( a->_rec!=FD_WAVESTATE_REC_NULL ) ) {
       if( FD_UNLIKELY( a->commit ) ) {
@@ -7497,6 +7506,45 @@ fd_wavestate_read( fd_accdb_t *         accdb,
     return 1;
   }
   return 0;
+}
+
+int
+fd_wavestate_export_pin( fd_accdb_t * accdb, fd_accdb_fork_id_t fork_id,
+                         uchar const * key, uint * id, fd_wavestate_rec_t * snap ) {
+  fd_wavestate_t * ws = accdb->ws;
+  if( !ws ) return 0;
+  fd_wavestate_cur_t cur = fd_wavestate_cur( ws );
+  if( cur.fork!=fork_id.val ) return 0;
+  uint r = fd_wavestate_find( ws, key );
+  if( r==FD_WAVESTATE_REC_NULL ) return 0;
+  if( !fd_wavestate_read( accdb, r, snap, NULL ) || snap->era!=cur.era ||
+      memcmp( snap->key, key, 32UL ) || fd_wavestate_cur( ws ).u!=cur.u ) return 0;
+  *id = r;
+  if( !snap->data_len ) { snap->line = FD_WAVESTATE_REC_NOLINE; return 1; }
+  if( snap->line==FD_WAVESTATE_REC_NOLINE ) return -1;
+
+  /* Only retain an existing pin. A line that went away and came
+     back in the meantime may be another account's. Validate the
+     record again after acquiring the pin, before using any data.
+     The exporter never takes the record lock or pins a free line. */
+  fd_accdb_cache_line_t * l = line_at( accdb, snap->line );
+  uchar n = FD_VOLATILE_CONST( l->pin_cnt );
+  while( n && n<UCHAR_MAX ) {
+    uchar prev = FD_ATOMIC_CAS( &l->pin_cnt, n, (uchar)(n+1) );
+    if( prev!=n ) { n = prev; continue; }
+    fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, r );
+    if( FD_VOLATILE_CONST( rec->ver )==snap->ver && fd_wavestate_cur( ws ).u==cur.u ) return 1;
+    ws_pin_sub( accdb, snap->line );
+    snap->line = FD_WAVESTATE_REC_NOLINE;
+    return 0;
+  }
+  snap->line = FD_WAVESTATE_REC_NOLINE;
+  return -1;
+}
+
+void
+fd_wavestate_export_unpin( fd_accdb_t * accdb, uint line ) {
+  ws_pin_sub( accdb, line );
 }
 
 /* ws_way_hit asks one way of a stamp about schema at version v.  A

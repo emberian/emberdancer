@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "fd_zk_execwit.h"
 #include "fd_exec_fission.h"
 #include "fd_emberdancer_cfg.h"
 #include "fd_exec_fission_lib.h"
@@ -262,6 +263,7 @@ struct fission {
   fission_outcome_t * outcome;
   ulong               outcome_cnt;
   ulong               outcome_cap;
+  sim_post_t **       witness_post; /* by full outcome tag, whole-block engine only */
   ulong               full_cnt;   /* transactions executed by the runtime for want of a path, in this reduction */
   ulong               full_max;
   int                 reducing;
@@ -1298,6 +1300,22 @@ fission_execute( void *             user,
       }
     }
     run->n_post = n;
+    if( FD_UNLIKELY( f->witness_post && f->reducing && ok ) ) {
+      /* A full fallback can include staged hot accounts whose buffers
+         the next execution reuses. Retain just this result's writes. */
+      sim_post_t * saved = fission_alloc( &k->arena, 8UL, n*sizeof(sim_post_t) );
+      if( saved ) {
+        memcpy( saved, run->post, n*sizeof(sim_post_t) );
+        for( uint i=0U; i<n; i++ ) {
+          if( !saved[i].exists || !saved[i].data_len ) continue;
+          uchar * bytes = fission_alloc( &k->arena, 8UL, saved[i].data_len );
+          if( !bytes ) { saved = NULL; break; }
+          memcpy( bytes, saved[i].data, saved[i].data_len );
+          saved[i].data = bytes;
+        }
+        f->witness_post[o_idx] = saved;
+      }
+    }
   }
 
   if( out->accounts.is_setup ) {
@@ -1653,6 +1671,108 @@ fission_worth_it( fission_t * f,
   return lone_cnt<f->full_max;
 }
 
+/* The batch engine commits all transactions at once. Replay only the
+   selected reducer operations into a private arena, using the existing
+   full runs for fallback writes. The first n_hot changes are in arena
+   order. Each hot slot holds lamports then 8-aligned account data.
+   Check the complete final image before accepting any of these rows. */
+static int
+fission_witness( fission_t * f, ulong hot_cnt ) {
+  if( !f->lib.arena || !f->lib.digests || !f->lib.outs || !f->lib.eval || !f->witness_post ) return 0;
+  ulong digest_cnt, sz;
+  fission_digest_t const * digests = f->lib.digests( f->engine, &digest_cnt );
+  fission_out_t const * outs = f->lib.outs( f->engine );
+  (void)f->lib.arena( f->engine, &sz );
+  if( !digests || !outs || hot_cnt>f->changed_cnt ) return 0;
+  uchar * arena = calloc( 1UL, sz+64UL );
+  ulong * off = calloc( f->tab_cap, sizeof(ulong) );
+  sim_acct_t * now = calloc( f->tab_cap, sizeof(sim_acct_t) );
+  int ok = 0;
+  if( !arena || !off || !now ) goto done;
+  ulong at = 0UL;
+  for( ulong i=0UL; i<f->changed_cnt; i++ ) {
+    sim_acct_t const * a = &f->changed[i];
+    ulong j = fission_slot( f, (fd_pubkey_t const *)a->pubkey );
+    if( j==ULONG_MAX ) goto done;
+    if( i>=hot_cnt ) { now[j] = *a; continue; }
+    sim_acct_t const * base = &f->rec[j];
+    if( at+8UL+base->data_len>sz ) goto done;
+    FD_STORE( ulong, arena+at, base->lamports );
+    off[j] = at+8UL;
+    if( base->data_len ) memcpy( arena+off[j], base->data, base->data_len );
+    now[j] = *base;
+    now[j].data = arena+off[j];
+    at += 8UL+fd_ulong_align_up( base->data_len, 8UL );
+  }
+  if( at!=sz ) goto done;
+  fd_accdb_t * db = fission_rt( f, 0U )->accdb;
+  for( ulong i=0UL; i<f->txn_cnt; i++ ) {
+    fd_exec_wave_txn_t const * meta = &f->meta[i];
+    fission_result_t const * result = &f->result[i];
+    fission_outcome_t const * o = &f->outcome[result->tag];
+    int full = result->how==FISSION_HOW_FULL;
+    sim_post_t const * saved = f->witness_post[result->tag];
+    if( !full ) {
+      ulong words[64];
+      if( outs[i].taken>=digest_cnt || !f->lib.eval( f->engine, digests+outs[i].taken, arena, words ) ) goto done;
+    }
+    ulong post_idx = 0UL;
+    for( ulong a=0UL; a<meta->acct_cnt; a++ ) {
+      if( !meta->is_writable[a] ) continue;
+      ulong j = fission_slot( f, &meta->keys[a] );
+      if( j==ULONG_MAX || !now[j].pubkey ) goto done;
+      sim_post_t const * p = saved ? &saved[post_idx] : NULL;
+      post_idx++;
+      if( !off[j] ) continue; /* a private account has only one writer */
+      if( full && p ) {
+        if( memcmp( p->pubkey, meta->keys[a].uc, 32UL ) ) goto done;
+        now[j].lamports = p->exists ? p->lamports : 0UL;
+        now[j].owner = p->owner;
+        now[j].executable = p->executable;
+        now[j].data_len = p->exists ? p->data_len : 0UL;
+        now[j].data = p->data;
+        FD_STORE( ulong, arena+off[j]-8UL, now[j].lamports );
+        if( now[j].data_len==f->rec[j].data_len && now[j].data_len )
+          memcpy( arena+off[j], p->data, now[j].data_len );
+      } else if( full ) {
+        /* A settled failure charges only the fee payer. */
+        if( !o->txn_err ) goto done;
+        if( !a ) {
+          now[j].lamports -= result->fee_lamports;
+          FD_STORE( ulong, arena+off[j]-8UL, now[j].lamports );
+        }
+      } else {
+        now[j].lamports = FD_LOAD( ulong, arena+off[j]-8UL );
+        now[j].data = arena+off[j];
+      }
+    }
+    fd_zk_execwit_msg_t * msg = fd_zk_execwit_step( f->bank, &f->txns[i], i, -1, meta->acct_cnt,
+                                                     o->txn_err, result->fee_lamports, result->units_consumed );
+    if( !msg ) goto done;
+    for( ulong a=0UL; a<meta->acct_cnt; a++ ) {
+      int wr = meta->is_writable[a];
+      sim_acct_t const * r = wr ? &now[fission_slot( f, &meta->keys[a] )] : NULL;
+      fd_zk_execwit_step_account( msg, db, f->bank, meta->keys[a].uc, wr, wr,
+                                  r ? r->lamports : 0UL, r ? r->owner : NULL, r ? r->executable : 0,
+                                  r ? r->data : NULL, r ? r->data_len : 0UL );
+    }
+    fd_zk_execwit_post( msg, db, f->bank );
+  }
+  for( ulong i=0UL; i<hot_cnt; i++ ) {
+    sim_acct_t const * a = &f->changed[i];
+    sim_acct_t const * r = &now[fission_slot( f, (fd_pubkey_t const *)a->pubkey )];
+    if( a->lamports!=r->lamports || (a->lamports &&
+        (a->data_len!=r->data_len || !!a->executable!=!!r->executable || memcmp( a->owner, r->owner, 32UL ) ||
+         (a->data_len && memcmp( a->data, r->data, a->data_len )))) ) goto done;
+  }
+  ok = 1;
+done:
+  free( now );
+  free( off );
+  free( arena );
+  return ok;
+}
+
 int
 fd_exec_fission_try_execute_block( fd_exec_wave_pool_t *       pool,
                                    fd_bank_t *                 bank,
@@ -1731,6 +1851,7 @@ fd_exec_fission_try_execute_block( fd_exec_wave_pool_t *       pool,
   if( FD_UNLIKELY( f->special_cnt | f->tip_cnt ) ) fission_parallel( f, fission_special_work );
   t2 = fission_now_ns();
 
+  if( FD_UNLIKELY( fd_zk_execwit ) ) f->witness_post = calloc( f->outcome_cap, sizeof(sim_post_t *) );
   int rc = fission_run( f );
   if( FD_UNLIKELY( rc ) ) { why = rc-1; goto decline; }
   t3 = fission_now_ns();
@@ -1805,6 +1926,11 @@ fd_exec_fission_try_execute_block( fd_exec_wave_pool_t *       pool,
   /* From here on there is no way back, and no need for one */
   FD_ATOMIC_FETCH_AND_ADD( &bank->f.tips, tips );
   (void)fd_runtime_add_txn_totals( bank, &totals );
+  if( FD_UNLIKELY( fd_zk_execwit ) ) {
+    if( !fission_witness( f, st->n_hot ) ) fd_zk_execwit_incomplete( bank );
+    free( f->witness_post );
+    f->witness_post = NULL;
+  }
   fission_parallel( f, fission_commit_work );
   *out_all_committable = 1;
   t4 = fission_now_ns();
@@ -1830,6 +1956,8 @@ fd_exec_fission_try_execute_block( fd_exec_wave_pool_t *       pool,
 
 decline:
   if( f->snap ) f->lib.snap_free( f->snap );
+  free( f->witness_post );
+  f->witness_post = NULL;
   f->snap = NULL;
   g_fission_stats.declined[ why ]++;
   /* Blocks resemble the ones before them.  One that had to be recorded
@@ -3320,6 +3448,23 @@ chain_txn( fission_t *        f,
   if( FD_UNLIKELY( kind->held+kind->full>=1024U ) ) { kind->held /= 2U; kind->full /= 2U; }
   if( f->shm ) fission_shm_note_kind( f->shm, kind->key, held, f->block );
   if( held ) chain_kind_news( f, kind->key, f->block, 1, 1U );
+  if( FD_UNLIKELY( fd_zk_execwit ) ) {
+    fd_zk_execwit_msg_t * m = fd_zk_execwit_step( f->bank, &f->txns[t], t, !!f->tile_result,
+                                                   cnt, oc->txn_err, o->fee_lamports, o->units_consumed );
+    if( m ) {
+      /* rec[] follows the simulator permutation, which places ALT
+         writables before static read-only keys. Export in message order
+         so that every flag stays with its key. */
+      if( ran && fd_zk_execwit_cpi_enabled ) fd_zk_execwit_step_cpi( m, out );
+      for( ulong j=0UL; j<cnt; j++ ) {
+        chain_acct_t const * r = chain_acct_query( f, &f->meta[t].keys[j], NULL );
+        FD_TEST( r );
+        fd_zk_execwit_step_account( m, rt->accdb, f->bank, r->key.uc, f->meta[t].is_writable[j],
+                                    r->dirty, r->a.lamports, r->owner, r->a.executable, r->a.data, r->a.data_len );
+      }
+      fd_zk_execwit_post( m, rt->accdb, f->bank );
+    }
+  }
   if( f->tile_result ) { f->tile_result[ t ].tick_start = tick0; f->tile_result[ t ].tick_end = fd_tickcount(); }
   chain_lap( c, &lap, CHAIN_STAGE_SETTLE );
   return CHAIN_TXN_DONE;
@@ -3356,6 +3501,7 @@ chain_run( fission_t * f,
   ulong held = 0UL, full = 0UL;
   uint  t    = first;
   int   rc   = CHAIN_TXN_STOP;
+  if( FD_UNLIKELY( fd_zk_execwit ) ) fd_zk_execwit_group_begin();
   if( FD_LIKELY( fd_sysvar_cache_clock_read( rt->sysvar_cache, clock ) ) ) {
     c->clock = (sim_clock_t){ clock->slot, clock->epoch_start_timestamp, clock->epoch, clock->leader_schedule_epoch, clock->unix_timestamp };
     while( t!=UINT_MAX ) {
@@ -3414,6 +3560,7 @@ chain_run( fission_t * f,
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chain_nonce, c->run_nonce );
     FD_ATOMIC_FETCH_AND_ADD( &g_fission_stats.chain_full, full );
   }
+  if( FD_UNLIKELY( fd_zk_execwit ) ) fd_zk_execwit_group_end( bank, done );
   chain_lap( c, &lap, CHAIN_STAGE_STORE );
   c->block_ns += fission_now_ns()-t0;
   pthread_mutex_unlock( &c->lock );

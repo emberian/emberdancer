@@ -908,7 +908,7 @@ opt_vault_exec_serial_w0( fd_opt_vault_cohort_t * cohort,
         }
       }
     }
-    fd_runtime_commit_txn( rt, bank, NULL, out );
+    fd_runtime_commit_txn( rt, bank, &txn_in, out );
     if( FD_UNLIKELY( !out->err.is_committable ) ) {
       *io_has_err = 1;
       committable = 0U;
@@ -1452,7 +1452,7 @@ fd_exec_opt_vault_try_execute_block( fd_exec_wave_pool_t *        pool,
               if( wout->accounts.is_writable[ j ] && j != wout->accounts.nonce_idx_in_txn ) failed_arb++;
             }
           }
-          fd_runtime_commit_txn( wrt, bank, NULL, wout );
+          fd_runtime_commit_txn( wrt, bank, &(fd_txn_in_t){ .txn=&txn_ptrs[tidx], .index_in_slot=tidx }, wout );
           if( FD_UNLIKELY( !wout->err.is_committable ) ) {
             has_err     = 1;
             committable = 0U;

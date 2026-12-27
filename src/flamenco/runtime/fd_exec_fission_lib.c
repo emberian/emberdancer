@@ -92,6 +92,17 @@ fission_load_lib( fission_lib_t * lib,
     if( FD_UNLIKELY( !p ) ) FD_LOG_ERR(( "kept paths and call traces need another trjitt library: %s has no %s", path, sym[ i ].name ));
     memcpy( sym[ i ].fn, &p, sizeof(void *) );
   }
+  /* Optional reducer API used only by the block witness. */
+  {
+    void * p = dlsym( handle, "trjitt_fission_digests" );
+    memcpy( &lib->digests, &p, sizeof(void *) );
+    p = dlsym( handle, "trjitt_fission_outs" );
+    memcpy( &lib->outs, &p, sizeof(void *) );
+    p = dlsym( handle, "trjitt_fission_arena" );
+    memcpy( &lib->arena, &p, sizeof(void *) );
+    p = dlsym( handle, "trjitt_fission_eval" );
+    memcpy( &lib->eval, &p, sizeof(void *) );
+  }
   {
     void * p = dlsym( handle, "trjitt_path_run_write" );
     memcpy( &lib->path_run_write, &p, sizeof(void *) );

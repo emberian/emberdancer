@@ -1,3 +1,4 @@
+#include "../../runtime/fd_zk_execwit.h"
 /* This file contains all the logic that is common to both the C and Rust
    CPI syscalls (sol_invoke_signed_{rust/c}). As such, all of the functions in
    here are templated and will be instantiated for both the C and Rust CPI ABIs.
@@ -1000,6 +1001,7 @@ execute:
   long const regime1 = fd_tickcount();
 
   /* Execute the CPI instruction in the runtime */
+  ulong witness_cu = vm->cu;
   int err_exec = fd_execute_instr( vm->instr_ctx->runtime, vm->instr_ctx->bank, vm->instr_ctx->txn_in, vm->instr_ctx->txn_out, instruction_to_execute );
   ulong instr_exec_res = (ulong)err_exec;
 
@@ -1011,6 +1013,12 @@ execute:
   vm->cu = vm->instr_ctx->txn_out->details.compute_budget.compute_meter;
 
   vm->reg[0] = instr_exec_res;
+  if( FD_UNLIKELY( fd_zk_execwit_cpi_enabled ) ) {
+    fd_zk_execwit_cpi( vm->instr_ctx->txn_out,
+                       (ulong)(vm->instr_ctx->instr-vm->instr_ctx->runtime->instr.trace),
+                       vm->instr_ctx->txn_out->accounts.keys[instruction_to_execute->program_id].uc,
+                       instr_exec_res, witness_cu, vm->cu );
+  }
 
   /* Errors are propagated in fd_execute_instr. */
   if( FD_UNLIKELY( err_exec ) ) return err_exec;

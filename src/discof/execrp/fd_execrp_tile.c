@@ -1,3 +1,4 @@
+#include "../../flamenco/runtime/fd_zk_execwit.h"
 #include "../execle/fd_execle_err.h"
 #include "../../util/pod/fd_pod_format.h"
 #include "../../disco/metrics/fd_metrics.h"
@@ -388,6 +389,7 @@ execute_txn( fd_execrp_tile_t *  ctx,
   if( FD_LIKELY( ctx->ws && txn_idx<ctx->ws->txn_max ) ) {
     fd_wavestate_expect( ctx->accdb, fd_wavestate_txn( ctx->ws, txn_idx ) );
   }
+  if( FD_UNLIKELY( fd_zk_execwit_cpi_enabled ) ) fd_zk_execwit_cpi_reset( &ctx->txn_out );
   if( FD_LIKELY( ctx->early ) ) fd_exec_early_execute( ctx->early, ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
   else                          fd_runtime_prepare_and_execute_txn( ctx->runtime, ctx->bank, &ctx->txn_in, &ctx->txn_out );
 
@@ -443,6 +445,7 @@ execute_chain( fd_execrp_tile_t *  ctx,
         begin = i;
         for( end=i+1UL; end<cnt && chain->ele[ end ].on_path; end++ );
         for( ulong j=begin; j<end; j++ ) ctx->chain_memo[ j ] = txn_memo_ref( ctx, chain->ele[ j ].txn_idx, chain->ele[ j ].memo_seq );
+        if( FD_UNLIKELY( fd_zk_execwit ) ) for( ulong j=begin; j<end; j++ ) fd_zk_execwit_index( j, chain->ele[j].index_in_slot );
       }
       long start = fd_tickcount();
       ulong next = fd_exec_fission_tile_run( ctx->fission, ctx->runtime, &ctx->txn_out, ctx->bank, chain->txn, ctx->chain_memo, begin, i, end, ctx->chain_result );
@@ -1021,6 +1024,8 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->accdb );
   if( FD_LIKELY( ctx->ws ) ) {
     fd_wavestate_attach( ctx->accdb, ctx->ws );
+    ulong wit_id = fd_pod_query_ulong( topo->props, "zk_execwit", ULONG_MAX );
+    if( wit_id!=ULONG_MAX ) fd_zk_execwit_attach( fd_topo_obj_laddr( topo, wit_id ) );
     fd_wavestate_set_stage( ctx->accdb, ctx->ws_stage, 0 );
   }
 

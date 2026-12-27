@@ -222,6 +222,9 @@ typedef struct {
 #define PATH_BAIL_FULL     (102L)
 #define PATH_BAIL_UNPROVED (103L)
 
+typedef struct { uint shape, next, param_off, n_params; } fission_digest_t;
+typedef struct { uint taken, out_off; } fission_out_t;
+
 struct fission_lib {
   ulong    (* path_abi         )( void );
   void *   (* path_store_new   )( sim_options_t const * sim, uint keep_rent_exempt, uint max_paths );
@@ -279,6 +282,10 @@ struct fission_lib {
   fission_result_t const * (* results)( void const * b );
   void     (* stats            )( void const * b, fission_stats_t * out );
   size_t   (* changed          )( void const * b, sim_acct_t const ** out );
+  fission_digest_t const * (* digests)( void const * b, size_t * cnt );
+  fission_out_t const *    (* outs   )( void const * b );
+  uchar const *            (* arena  )( void const * b, size_t * sz );
+  int                      (* eval   )( void const * b, fission_digest_t const * d, uchar * arena, ulong * out );
 };
 typedef struct fission_lib fission_lib_t;
 

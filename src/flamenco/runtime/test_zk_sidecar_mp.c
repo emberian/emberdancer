@@ -194,8 +194,10 @@ run( fd_svm_mini_t * mini,
   fd_bank_t * bank[2] = { fd_svm_mini_bank( mini, idx[0] ), fd_svm_mini_bank( mini, idx[1] ) };
   FD_TEST( fd_zk_sidecar_active( bank[0] ) && fd_zk_sidecar_active( bank[1] ) );
   mp_execute( mini, bank, mode==MODE_PRIVATE ? worker_private : attach ? worker_attach : NULL );
-  fd_svm_mini_freeze( mini, idx[0] );
-  fd_svm_mini_freeze( mini, idx[1] );
+  if( mode!=MODE_CHILD_FIN ) {
+    fd_svm_mini_freeze( mini, idx[0] );
+    fd_svm_mini_freeze( mini, idx[1] );
+  }
 
   /* A child on each fork.  Its packet needs the inner hash of its own
      parent, not of whichever block was finalized last. */
@@ -204,6 +206,9 @@ run( fd_svm_mini_t * mini,
     pid_t pid = fork();
     FD_TEST( pid>=0 );
     if( !pid ) {
+      FD_TEST( fd_zk_sidecar_active( bank[0] ) && fd_zk_sidecar_active( bank[1] ) );
+      fd_svm_mini_freeze( mini, idx[0] );
+      fd_svm_mini_freeze( mini, idx[1] );
       finalize( mini, bank[0] );
       finalize( mini, bank[1] );
       fd_zk_sidecar_flush();
@@ -263,7 +268,8 @@ main( int     argc,
       char ** argv ) {
   /* The sidecar and the GPU path read their settings once */
   unsetenv( "EMBERDANCER_GPU" );
-  snprintf( g_dir, sizeof(g_dir), "/tmp/test_zk_sidecar_mp.%d", (int)getpid() );
+  char const * tmp = getenv( "TMPDIR" );
+  FD_TEST( fd_cstr_printf_check( g_dir, sizeof(g_dir), NULL, "%s/test_zk_sidecar_mp.%d", tmp ? tmp : ".", (int)getpid() ) );
   FD_TEST( !mkdir( g_dir, 0700 ) );
   FD_TEST( !setenv( "EMBERDANCER_ZK_SIDECAR_DIR", g_dir, 1 ) && !setenv( "EMBERDANCER_ZK_LOSSLESS", "1", 1 ) );
 

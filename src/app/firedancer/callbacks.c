@@ -1,3 +1,4 @@
+#include "../../flamenco/runtime/fd_zk_execwit.h"
 #include "../../util/pod/fd_pod_format.h"
 
 #include "../../disco/topo/fd_topo.h"
@@ -195,6 +196,25 @@ fd_topo_obj_callbacks_t fd_obj_cb_exec_early = {
   .footprint = exec_early_footprint,
   .align     = exec_early_align,
   .new       = exec_early_new,
+};
+
+static ulong
+execwit_footprint( fd_topo_t const * topo FD_FN_UNUSED, fd_topo_obj_t const * obj FD_FN_UNUSED ) {
+  return fd_zk_execwit_footprint();
+}
+
+static ulong
+execwit_align( fd_topo_t const * topo FD_FN_UNUSED, fd_topo_obj_t const * obj FD_FN_UNUSED ) {
+  return 128UL;
+}
+
+static void
+execwit_new( fd_topo_t const * topo, fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_zk_execwit_new( fd_topo_obj_laddr( topo, obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_zk_execwit = {
+  .name = "zk_execwit", .footprint = execwit_footprint, .align = execwit_align, .new = execwit_new,
 };
 
 static ulong

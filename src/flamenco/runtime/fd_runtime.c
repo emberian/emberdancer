@@ -1,3 +1,4 @@
+#include "fd_zk_execwit.h"
 #include "fd_runtime.h"
 #include "fd_bank.h"
 #include "../events/fd_event_runtime.h"
@@ -882,6 +883,7 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   /* Begin telescoping GPU slot-end LtHash accumulation when active. */
   fd_exec_gpu_lthash_slot_begin( bank );
   fd_zk_sidecar_slot_begin( bank );
+  fd_zk_execwit_begin( bank );
 
   /* Cache the Alpenglow migration slot inside the bank so that we can
      read it inside transaction execution. */
@@ -912,6 +914,8 @@ fd_runtime_block_execute_prepare( fd_banks_t *         banks,
   }
   fd_runtime_block_sysvar_update_pre_execute( bank, accdb, capture_ctx );
   FD_TEST( fd_sysvar_cache_validate( bank, accdb ) );
+  fd_zk_execwit_sysvars( bank, accdb );
+  fd_zk_execwit_phase( bank, 0 );
 }
 
 static void
@@ -1334,9 +1338,11 @@ fd_runtime_commit_txn( fd_runtime_t *      runtime,
   if( FD_UNLIKELY( fd_bank_report_runtime_diffs( bank ) ) ) fd_event_runtime_txn_emit( txn_in, txn_out, bank );
 
   if( FD_LIKELY( !txn_out->accounts.is_bundle ) ) {
+    fd_zk_execwit_msg_t * witness = FD_UNLIKELY( fd_zk_execwit ) ? fd_zk_execwit_pre( runtime, bank, txn_in, txn_out ) : NULL;
     fd_accdb_release_ab( runtime->accdb,
                          runtime->accounts.account_cnt, runtime->accounts.account,
                          runtime->accounts.executable_cnt, runtime->accounts.executable );
+    if( FD_UNLIKELY( witness ) ) fd_zk_execwit_post( witness, runtime->accdb, bank );
     runtime->accounts.executable_cnt = 0UL;
   }
 }
@@ -1455,6 +1461,7 @@ fd_runtime_prepare_and_execute_txn( fd_runtime_t *      runtime,
   fd_runtime_sysvar_cache_refresh( runtime, bank );
 
   fd_runtime_new_txn_out( txn_in, txn_out );
+  if( FD_UNLIKELY( fd_zk_execwit_cpi_enabled ) ) fd_zk_execwit_cpi_reset( txn_out );
 
   uchar dump_txn = !!(runtime->log.dump_proto_ctx &&
                       bank->f.slot >= runtime->log.dump_proto_ctx->dump_proto_start_slot &&
@@ -1872,11 +1879,14 @@ fd_runtime_block_execute_finalize( fd_bank_t *               bank,
                                    fd_block_footer_t const * footer,
                                    ushort                    shred_version,
                                    fd_footer_cache_t *       cache ) {
+  fd_zk_execwit_phase( bank, 1 );
   if( FD_UNLIKELY( footer && apply_footer( bank, accdb, capture_ctx, footer, 1, shred_version, cache ) ) ) return -1;
   fd_runtime_freeze_sysvars( bank, accdb, capture_ctx );
   fd_runtime_freeze_fees( bank, accdb, capture_ctx );
   fd_exec_gpu_lthash_slot_finalize( bank, accdb );
   fd_runtime_update_bank_hash( bank, capture_ctx );
+  fd_zk_execwit_end( bank );
+  fd_zk_sidecar_finish( bank, accdb );
   return 0;
 }
 
@@ -1886,6 +1896,7 @@ fd_runtime_block_footer_begin( fd_bank_t *                   bank,
                                fd_block_footer_t const *     footer,
                                fd_alpenglow_rewards_plan_t * plan ) {
   FD_TEST( footer && !bank->is_leader && !fd_bank_report_runtime_diffs( bank ) );
+  fd_zk_execwit_phase( bank, 1 );
   if( FD_UNLIKELY( apply_footer_clock( bank, accdb, NULL, footer ) ) ) return -1;
   return fd_alpenglow_rewards_plan( bank, accdb, footer, plan );
 }
@@ -1904,7 +1915,8 @@ fd_runtime_block_footer_end( fd_bank_t *                         bank,
   fd_runtime_freeze_fees( bank, accdb, NULL );
   fd_exec_gpu_lthash_slot_finalize( bank, accdb );
   fd_runtime_update_bank_hash( bank, NULL );
-  fd_zk_sidecar_slot_finalize( bank, accdb, NULL, 0UL );
+  fd_zk_execwit_end( bank );
+  fd_zk_sidecar_finish( bank, accdb );
 }
 
 /* Mirrors Agave function solana_sdk::transaction_context::find_index_of_account

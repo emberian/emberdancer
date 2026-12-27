@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #define _GNU_SOURCE
+#include "fd_zk_execwit.h"
 #include "fd_exec_early.h"
 #include "../accdb/fd_wavestate.h"
 #include "fd_exec_conveyor.h"
@@ -1811,6 +1812,8 @@ result_keep( fd_exec_early_tile_t * tile,
   uint   runs[ ACCT_MAX ];
   ulong  store_cnt = 0UL;
   ulong  sz        = fd_ulong_align_up( sizeof(early_out_t), 8UL );
+  ulong  cpi_off   = sz;
+  if( FD_UNLIKELY( fd_zk_execwit_cpi_enabled ) ) sz += fd_zk_execwit_cpi_save( out, NULL );
   ulong  key_off   = sz; sz += ( cnt+pd_cnt )*sizeof(fd_pubkey_t);
   ulong  name_off  = sz; sz += ( cnt+pd_cnt )*sizeof(ulong);
   ulong  meta_off  = sz; sz += cnt*sizeof(early_acct_meta_t);
@@ -1901,6 +1904,7 @@ result_keep( fd_exec_early_tile_t * tile,
   }
   r->room_cnt = room_cnt;
   r->key_off                     = (uint)key_off;
+  if( FD_UNLIKELY( key_off>cpi_off ) ) fd_zk_execwit_cpi_save( out, (uchar *)r+cpi_off );
   r->name_off                    = (uint)name_off;
   r->meta_off                    = (uint)meta_off;
   r->ov_in_off                   = (uint)ov_in_off;
@@ -3185,6 +3189,10 @@ result_apply( fd_runtime_t *      rt,
 
   out->err     = r->err;
   out->details = r->details;
+  if( FD_UNLIKELY( fd_zk_execwit_cpi_enabled ) ) {
+    ulong off = fd_ulong_align_up( sizeof(early_out_t), 8UL );
+    fd_zk_execwit_cpi_restore( out, base+off, r->key_off-off );
+  }
   out->details.load_start_ticks   = start;
   out->details.commit_start_ticks = LONG_MAX;
   out->accounts.is_setup               = 1;

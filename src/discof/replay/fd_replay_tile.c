@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "../../flamenco/runtime/fd_zk_execwit.h"
 #include <linux/futex.h> /* FUTEX_WAKE */
 #include <sys/syscall.h> /* SYS_futex */
 #include <unistd.h> /* syscall(2) */
@@ -5470,6 +5471,8 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->accdb );
   if( FD_LIKELY( ctx->ws ) ) {
     fd_wavestate_attach( ctx->accdb, ctx->ws );
+    ulong wit_id = fd_pod_query_ulong( topo->props, "zk_execwit", ULONG_MAX );
+    if( wit_id!=ULONG_MAX ) fd_zk_execwit_attach( fd_topo_obj_laddr( topo, wit_id ) );
     fd_wavestate_set_stage( ctx->accdb, ctx->ws_stage, 0 );
   }
 

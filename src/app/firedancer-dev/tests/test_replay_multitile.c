@@ -78,6 +78,8 @@
 
 #if __has_include("../../../flamenco/vm/fd_vm_jitcode.h")
 #define IS_UPSTREAM 0
+#include "../../../flamenco/runtime/fd_zk_execwit.h"
+#include "../../../flamenco/accdb/fd_wavestate.h"
 #include "../../../flamenco/runtime/fd_emberdancer_cfg.h"
 #include "../../../flamenco/runtime/fd_exec_early.h"
 #include "../../../flamenco/runtime/fd_exec_conveyor.h"
@@ -189,6 +191,7 @@ typedef struct {
 } topo_plan_t;
 
 static topo_plan_t topo_plan;
+static cpu_set_t exec_pool;
 
 /* Capture files ******************************************************/
 
@@ -418,7 +421,9 @@ static ulong
 block_entries( block_t const * b,
                entry_ref_t *   out,
                ulong           max,
-               ulong *         out_footer_fec ) {
+               ulong *         out_footer_fec,
+               uchar const **  wire,
+               uchar const *   wire_end ) {
   ulong cnt   = 0UL;
   ulong off   = 0UL;
   *out_footer_fec = ULONG_MAX;
@@ -433,17 +438,23 @@ block_entries( block_t const * b,
       if( !fd_block_marker_de( marker, b->mem+off, end-off ) && marker->kind==FD_BLOCK_MARKER_KIND_FOOTER ) *out_footer_fec = f;
     }
     for( ulong i=0UL; i<n; i++ ) {
-      FD_TEST( cnt<max && p+48UL<=end );
-      FD_TEST( FD_LOAD( ulong, b->mem+p )==1UL );
-      entry_ref_t * e = &out[ cnt++ ];
+      FD_TEST( (wire || cnt<max) && p+48UL<=end );
+      if( !wire ) FD_TEST( FD_LOAD( ulong, b->mem+p )==1UL );
+      entry_ref_t tmp;
+      entry_ref_t * e = wire ? &tmp : &out[ cnt++ ];
       e->hash_off = p+8UL;
       e->txn_cnt  = FD_LOAD( ulong, b->mem+p+40UL );
       p += 48UL;
       for( ulong t=0UL; t<e->txn_cnt; t++ ) {
         uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
         ulong txn_sz = 0UL;
-        FD_TEST( fd_txn_parse_core( b->mem+p, fd_ulong_min( FD_TXN_MTU, end-p ), txn_mem, NULL, &txn_sz ) );
+        FD_TEST( fd_txn_parse_core( b->mem+p, fd_ulong_min( wire ? FD_TPU_MTU : FD_TXN_MTU, end-p ), txn_mem, NULL, &txn_sz ) );
         if( !t ) { e->txn0_off = p; e->txn0_sz = txn_sz; }
+        if( wire ) {
+          FD_TEST( (ulong)(wire_end-*wire)>=2UL+txn_sz && FD_LOAD( ushort, *wire )==txn_sz );
+          FD_TEST( !memcmp( (*wire)+2, b->mem+p, txn_sz ) );
+          *wire += 2UL+txn_sz;
+        }
         p += txn_sz;
       }
     }
@@ -451,7 +462,7 @@ block_entries( block_t const * b,
     off = end;
     f   = f1;
   }
-  FD_TEST( *out_footer_fec!=ULONG_MAX );
+  if( !wire ) FD_TEST( *out_footer_fec!=ULONG_MAX );
   return cnt;
 }
 
@@ -487,7 +498,7 @@ block_add_copy( block_t *       dst,
   ulong const e_max = sizeof(e)/sizeof(e[ 0 ]);
 
   ulong footer_fec;
-  ulong e_cnt = block_entries( from, e, e_max, &footer_fec );
+  ulong e_cnt = block_entries( from, e, e_max, &footer_fec, NULL, NULL );
   ulong pick  = 0UL;
   while( pick<e_cnt && !e[ pick ].txn_cnt ) pick++;
   FD_TEST( pick<e_cnt );
@@ -495,7 +506,7 @@ block_add_copy( block_t *       dst,
   ulong txn_sz = e[ pick ].txn0_sz;
   memcpy( txn, from->mem+e[ pick ].txn0_off, txn_sz );
 
-  e_cnt = block_entries( src, e, e_max, &footer_fec );
+  e_cnt = block_entries( src, e, e_max, &footer_fec, NULL, NULL );
   FD_TEST( e_cnt>=2UL && !e[ e_cnt-1UL ].txn_cnt );
   uchar const * last = src->mem+e[ e_cnt-2UL ].hash_off;
   uchar         tick[ 32 ];
@@ -1121,6 +1132,8 @@ topo_plan_build( char const * cpu_list,
     }
   }
   if( !pool_cnt ) return;
+  CPU_ZERO( &exec_pool );
+  for( ulong i=0UL; i<pool_cnt; i++ ) CPU_SET( (ulong)pool[i], &exec_pool );
 
   static topo_core_t cores[ TOPO_CPU_MAX ];
   ulong core_cnt = 0UL;
@@ -2172,6 +2185,19 @@ main( int     argc,
 
   topo_plan.main_cpu = pin_cpu( topo_plan.main_cpu, topo_plan.main_cpu_fallback );
   tiles_start( threads, sandbox );
+#if !IS_UPSTREAM
+  ulong wit_id = fd_pod_query_ulong( topo->props, "zk_execwit", ULONG_MAX );
+  if( wit_id!=ULONG_MAX ) {
+    fd_wavestate_t * ws = fd_wavestate_join( fd_topo_obj_laddr( topo, fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX ) ) );
+    /* Writers share the execution budget. Do not inherit a CPU
+       dedicated to checking, or force both onto the reader's CPU. */
+    cpu_set_t saved;
+    FD_TEST( !sched_getaffinity( 0, sizeof(saved), &saved ) );
+    if( topo_plan.enabled ) FD_TEST( !sched_setaffinity( 0, sizeof(exec_pool), &exec_pool ) );
+    fd_zk_execwit_start_db( fd_topo_obj_laddr( topo, wit_id ), accdb_shmem, ws, FD_ACCDB_FD_RW );
+    FD_TEST( !sched_setaffinity( 0, sizeof(saved), &saved ) );
+  }
+#endif
 
   out_link_t genesi[ 1 ] = { out_link( "genesi_out" ) };
   fd_genesis_meta_t * meta = out_buf( genesi );
@@ -2325,6 +2351,28 @@ main( int     argc,
     play_wait_completed( pl, orig );
     FD_LOG_NOTICE(( "slot %lu: rejected with a copy of a transaction (%s), accepted without", orig->slot, dup ));
   }
+
+#if !IS_UPSTREAM
+  if( wit_id!=ULONG_MAX ) {
+    FD_TEST( fd_zk_execwit_flush() && fd_zk_execwit_written()==slot_cnt );
+    FD_LOG_NOTICE(( "execwit: clock through file drain %.3f ms", (double)(fd_log_wallclock()-t0)/1e6 ));
+    double rate = fd_tempo_tick_per_ns( NULL );
+    FD_LOG_NOTICE(( "execwit: producer %.3f ns/tx, excluding ring waits %.3f ns/tx",
+                    fd_zk_execwit_ticks_per_tx( 1 )/rate, fd_zk_execwit_ticks_per_tx( 0 )/rate ));
+    /* Check against the original FEC payloads, independently of
+       EXECWIT1. The archive ring may already have wrapped. */
+    if( !archive_dir ) for( ulong i=0UL; i<slot_cnt; i++ ) {
+      char name[64];
+      FD_TEST( fd_cstr_printf_check( name, sizeof(name), NULL, "block-%lu.wire", rows[i].slot ) );
+      ulong wire_sz, footer;
+      uchar const * wire = map_file( getenv( "EMBERDANCER_ZK_EXECWIT_DIR" ), name, &wire_sz );
+      FD_TEST( wire_sz>=8UL && !memcmp( wire, "SVMWIRE1", 8UL ) );
+      uchar const * at = wire+8;
+      block_entries( &blocks[i], NULL, 0UL, &footer, &at, wire+wire_sz );
+      FD_TEST( at==wire+wire_sz && !munmap( (void *)wire, wire_sz ) );
+    }
+  }
+#endif
 
   /* Report */
 

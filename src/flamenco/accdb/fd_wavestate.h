@@ -919,6 +919,20 @@ uchar const *
 fd_wavestate_line_data( fd_accdb_t * accdb,
                         uint         cidx );
 
+/* Call with the transaction's account locks held. Returns 1 for a
+   snapshot owning one extra pin if it has data. A different join may
+   release that pin, even after settlement or sweep. Returns -1 for a
+   version without a line (caller copies the data) and 0 for no record. */
+int
+fd_wavestate_export_pin( fd_accdb_t * accdb, fd_accdb_fork_id_t fork_id,
+                         uchar const * key, uint * id, fd_wavestate_rec_t * snap );
+void
+fd_wavestate_export_unpin( fd_accdb_t * accdb, uint line );
+
+/* Optional observer for block preparation and footer writes. */
+typedef void (*fd_accdb_write_observer_t)( fd_acc_t const * acc );
+void fd_accdb_observe_writes( fd_accdb_write_observer_t fn );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_accdb_fd_wavestate_h */

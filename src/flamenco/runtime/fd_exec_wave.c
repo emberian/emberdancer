@@ -1528,7 +1528,7 @@ wave_worker_run_dag_exec( fd_wave_worker_t * w ) {
           }
           if( next != UINT_MAX ) fd_accdb_prefetch( w->accdb, bank->accdb_fork_id, pool->txn_meta[ next ].acct_cnt, pool->txn_meta[ next ].keys );
         }
-        fd_runtime_commit_txn( rt, bank, NULL, out );
+        fd_runtime_commit_txn( rt, bank, &txn_in, out );
         if( FD_UNLIKELY( !out->err.is_committable ) ) {
           __atomic_store_n( &pool->block_has_err, 1, __ATOMIC_RELAXED );
           committable = 0U;
