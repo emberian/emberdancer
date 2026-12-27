@@ -67,6 +67,11 @@ void run_cmd_perm( args_t * args, fd_cap_chk_t * chk, config_t const * config );
 void run_cmd_fn  ( args_t * args, config_t * config );
 
 
+/* Use a private guarded stack when tile initialization forks. */
+void *
+fd_run1_stack( char const *           app_name,
+               fd_topo_tile_t const * tile );
+
 void run1_cmd_args( int * pargc, char *** pargv, args_t * args );
 void run1_cmd_fn  ( args_t * args, config_t * config );
 

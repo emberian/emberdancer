@@ -55,6 +55,15 @@ tile_main( void * _args ) {
   return 0;
 }
 
+void *
+fd_run1_stack( char const *           app_name,
+               fd_topo_tile_t const * tile ) {
+  /* jit warms the compiler, then forks.  Its waiting parent and the
+     child still initializing must not write to the same stack. */
+  if( FD_UNLIKELY( !strcmp( tile->name, "jit" ) ) ) return create_clone_stack();
+  return fd_topo_tile_stack_join( app_name, tile->name, tile->kind_id );
+}
+
 void
 run1_cmd_fn( args_t *   args,
              config_t * config ) {
@@ -80,7 +89,7 @@ run1_cmd_fn( args_t *   args,
     cpu_idx = 0UL;
   }
 
-  void * stack = fd_topo_tile_stack_join( config->name, tile->name, tile->kind_id );
+  void * stack = fd_run1_stack( config->name, tile );
 
   tile_main_args_t clone_args = {
     .config      = config,
