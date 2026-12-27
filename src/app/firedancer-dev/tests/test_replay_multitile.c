@@ -1737,14 +1737,16 @@ play_block( player_t *         pl,
   }
 }
 
-static void
+/* Returns nonzero if at least one record was consumed. */
+static int
 play_txns( player_t * pl ) {
-  ulong depth = fd_mcache_depth( pl->txn_mcache );
+  int   drained = 0;
+  ulong depth   = fd_mcache_depth( pl->txn_mcache );
   for(;;) {
     fd_frag_meta_t const * m = pl->txn_mcache+fd_mcache_line_idx( pl->txn_seq, depth );
     ulong seq = fd_frag_meta_seq_query( m );
     if( FD_LIKELY( seq!=pl->txn_seq ) ) {
-      if( FD_LIKELY( fd_seq_lt( seq, pl->txn_seq ) ) ) return;
+      if( FD_LIKELY( fd_seq_lt( seq, pl->txn_seq ) ) ) return drained;
       pl->txn_lost += fd_seq_diff( seq, pl->txn_seq )>0L ? (ulong)fd_seq_diff( seq, pl->txn_seq ) : 0UL;
       pl->txn_seq   = seq;
       continue;
@@ -1758,6 +1760,7 @@ play_txns( player_t * pl ) {
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( fd_frag_meta_seq_query( m )!=pl->txn_seq ) ) continue;
     pl->txn_seq = fd_seq_inc( pl->txn_seq, 1UL );
+    drained = 1;
     if( FD_UNLIKELY( sig==REPLAY_SIG_SLOT_STATES && pl->timeline ) ) {
       for( ulong i=0UL; i<fd_ulong_min( st->cnt, FD_SCHED_SLOT_STATE_MAX ); i++ ) {
         timeline_t l = { .kind = 1U, .idx = (uint)st->states[ i ].state, .slot = st->states[ i ].slot, .t = { st->states[ i ].start_tick, st->states[ i ].end_tick } };
@@ -1811,11 +1814,14 @@ play_wait( player_t * pl,
            long       timeout_ns ) {
   ulong depth    = fd_mcache_depth( pl->slot_mcache );
   long  deadline = fd_log_wallclock()+timeout_ns;
+  uint  idle_cnt = 0U;
   for( ulong i=0UL;; i++ ) {
-    play_txns( pl );
+    if( play_txns( pl ) ) idle_cnt = 0U;
+    else if( idle_cnt<64U ) idle_cnt++;
     fd_frag_meta_t const * m = pl->slot_mcache+fd_mcache_line_idx( pl->slot_seq, depth );
     ulong seq = fd_frag_meta_seq_query( m );
     if( FD_LIKELY( seq==pl->slot_seq ) ) {
+      idle_cnt = 0U;
       FD_COMPILER_MFENCE();
       *out_sig = m->sig;
       void const * msg = fd_chunk_to_laddr_const( pl->slot_mem, m->chunk );
@@ -1824,11 +1830,15 @@ play_wait( player_t * pl,
       if( *out_sig==REPLAY_SIG_SLOT_COMPLETED || *out_sig==REPLAY_SIG_SLOT_DEAD ) return msg;
       continue;
     }
-    if( FD_UNLIKELY( !( i&0xfffffUL ) ) ) {
+    /* A million polls can outlast the deadline when sleeping. */
+    if( FD_UNLIKELY( !( i&4095UL ) ) ) {
       childs_check();
       if( FD_UNLIKELY( fd_log_wallclock()>deadline ) ) FD_LOG_ERR(( "no progress for %ld s", timeout_ns/(long)1e9 ));
     }
-    FD_SPIN_PAUSE();
+    if( idle_cnt==64U ) {
+      struct timespec ts = { .tv_nsec = 25000L };
+      (void)clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
+    } else FD_SPIN_PAUSE();
   }
 }
 
