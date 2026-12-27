@@ -1,5 +1,6 @@
 #include "fd_alpenglow.h"
 #include "fd_vote_queue.h"
+#include "../../util/racesan/fd_racesan_target.h"
 #include "../accdb/fd_wavestate.h"
 #include "../rewards/fd_epoch_inflation_account.h"
 #include "../stakes/fd_stakes.h"
@@ -968,6 +969,8 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
 
 static inline ulong
 reward_claim( fd_footer_cache_t * cache ) {
+  /* This must be one atomic read-modify-write.  Separate loads and
+     stores let two workers take the same vote accounts. */
   return FD_ATOMIC_FETCH_AND_ADD( &cache->reward_next, 1UL );
 }
 
@@ -988,6 +991,7 @@ fd_alpenglow_rewards_apply_worker( fd_bank_t *                         bank,
   for(;;) {
     ulong i = reward_claim( cache );
     if( i>=REWARD_SLICE_CNT ) break;
+    fd_racesan_hook( "rewards:claimed" );
     if( FD_UNLIKELY( apply_slice( bank, accdb, NULL, cache, plan, i, REWARD_SLICE_CNT, q, leader_credits ) ) ) {
       fd_vote_queue_fini( q );
       return -1;

@@ -48,6 +48,54 @@ test_claims( void ) {
     fd_racesan_stack_destroy( stack[i], 65536UL );
   }
 }
+
+struct reward_worker {
+  fd_bank_t *                         bank;
+  fd_accdb_t *                        db;
+  fd_footer_cache_t *                 cache;
+  fd_alpenglow_rewards_plan_t const * plan;
+  ulong                               idx;
+  fd_lthash_value_t                   delta;
+  ulong                               credits;
+};
+
+static void
+run_worker( void * arg ) {
+  struct reward_worker * w = arg;
+  FD_TEST( !fd_alpenglow_rewards_apply_worker( w->bank, w->db, w->cache, w->plan, w->idx, 4UL, &w->delta, &w->credits ) );
+}
+
+/* Interleave the production workers at claim boundaries, where no
+   worker holds an open account on the shared test join.  A worker
+   can still have a partially filled hash queue pointing into the
+   memo when another runs. */
+static void
+interleave_workers( fd_bank_t *                         bank,
+                    fd_accdb_t *                        db,
+                    fd_footer_cache_t *                 cache,
+                    fd_alpenglow_rewards_plan_t const * plan,
+                    fd_lthash_value_t *                 delta,
+                    ulong *                             credits,
+                    int                                 sparse ) {
+  fd_racesan_async_t   fiber[4];
+  struct reward_worker w[4];
+  void *               stack[4];
+  for( ulong i=0UL; i<4UL; i++ ) {
+    w[i] = (struct reward_worker){ .bank=bank, .db=db, .cache=cache, .plan=plan, .idx=i };
+    stack[i] = fd_racesan_stack_create( 2UL<<20 );
+    fd_racesan_async_new( fiber+i, stack[i], 2UL<<20, run_worker, w+i );
+  }
+  for( ulong i=0UL; i<REWARD_SLICE_CNT; i++ )
+    FD_TEST( fd_racesan_async_step_until( fiber+(i%4UL), "rewards:claimed", 100000UL )==FD_RACESAN_ASYNC_RET_HOOK );
+  for( ulong i=4UL; i-->0UL; ) {
+    FD_TEST( fd_racesan_async_step_until( fiber+i, "rewards:claimed", 100000UL )==FD_RACESAN_ASYNC_RET_EXIT );
+    if( !sparse ) FD_TEST( w[i].credits );
+    *credits = fd_ulong_sat_add( *credits, w[i].credits );
+    fd_lthash_add( delta, &w[i].delta );
+    fd_racesan_async_delete( fiber+i );
+    fd_racesan_stack_destroy( stack[i], 2UL<<20 );
+  }
+}
 #endif
 
 static fd_validator_location_t const LOC_FRA = { 4051542, 618526, 4870645 };
@@ -600,6 +648,13 @@ test_rewards_slices( fd_svm_mini_t * mini,
     fd_lthash_zero( delta_b );
     ulong credits_b = 0UL;
     ulong visited = 0UL;
+#if FD_HAS_RACESAN
+    if( slice_cnt==4UL ) {
+      workers = 1;
+      run_cache = cache;
+      interleave_workers( bank_b, accdb, cache, plan, delta_b, &credits_b, sparse );
+    } else
+#endif
     for( ulong i=0UL; i<slice_cnt; i++ ) {
       if( workers ) {
         /* The first worker can drain every claim before its peers
