@@ -2760,6 +2760,124 @@ test_dirty_store( void ) {
   FD_LOG_NOTICE(( "pass: test_dirty_store" ));
 }
 
+/* fine_write writes the account once on fork f: what picks a small store
+   or several, all of it, only the balance, a store without a word about
+   where, or another size. */
+
+static void
+fine_write( fd_accdb_t *       db,
+            fd_accdb_fork_id_t f,
+            uchar const *      key,
+            ulong              len,
+            uint               what,
+            fd_rng_t *         rng ) {
+  uchar const *    pks[ 1 ] = { key };
+  int              wr [ 1 ] = { 1 };
+  fd_accdb_found_t fnd[ 1 ];
+  fd_acc_t         acc[ 1 ];
+  fd_accdb_find( db, f, 1UL, pks, fnd );
+  fd_accdb_acquire_ab( db, f, 1UL, pks, wr, fnd, acc, 0UL, NULL, NULL, NULL );
+  acc->lamports++;
+  if( what==0U ) {
+    fd_accdb_acc_own( acc );
+    for( ulong i=0UL; i<acc->data_len; i+=5000UL ) acc->data[ i ]++;
+  } else if( what==1U ) {        /* another size, or back to the first */
+    fd_accdb_acc_own( acc );
+    ulong was = acc->data_len;
+    acc->data_len = was==len ? len-1000UL : len;
+    if( acc->data_len>was ) memset( acc->data+was, 0x3c, acc->data_len-was );
+  } else if( what>3U ) {         /* 2 and 3 change the balance alone */
+    for( ulong n=1UL+fd_rng_ulong_roll( rng, 3UL ); n; n-- ) {
+      ulong at = fd_rng_ulong_roll( rng, acc->data_len );
+      ulong sz = fd_ulong_min( 1UL+fd_rng_ulong_roll( rng, 64UL ), acc->data_len-at );
+      fd_accdb_acc_own_range( acc, at, sz );
+      for( ulong i=0UL; i<sz; i++ ) acc->data[ at+i ]++;
+    }
+  }
+  acc->commit = 1;
+  fd_accdb_release_ab( db, 1UL, acc, 0UL, NULL );
+}
+
+/* The marks of a block's large accounts (fd_wavestate_fine) cover every
+   byte in which the block's version differs from its parent's, and the
+   name kept beside them is that of the parent's version.  The hash of
+   the block rests on both. */
+
+static void
+test_fine_marks( void ) {
+  static ulong const lens[ 4 ] = { 32768UL, 40003UL, 131073UL, 516UL<<10 };
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 23U, 0UL ) );
+  uchar keys[ 4 ][ 32 ], owner[ 32 ];
+  uchar * buf = malloc( 516UL<<10 );
+  FD_TEST( buf );
+  make_key( owner, 8800UL );
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    make_key( keys[ i ], 8801UL+i );
+    fill_pattern( buf, lens[ i ], i );
+    write_acct_ab( db, parent, keys[ i ], 100UL, owner, buf, lens[ i ], 0 );
+  }
+  ulong marked = 0UL, narrow = 0UL, named = 0UL;
+  for( ulong block=0UL; block<50UL; block++ ) {
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( db, parent );
+    fd_wavestate_follow( db, f, parent );
+    ulong writes[ 4 ];
+    uint  line  [ 4 ];
+    ulong seq   [ 4 ];  /* the parent's version, right before the first write: later its line may hold something else */
+    for( ulong i=0UL; i<4UL; i++ ) {
+      if( fd_rng_uint_roll( rng, 2U ) ) fd_wavestate_fill( db, fd_wavestate_make( e.ws, keys[ i ], fd_wavestate_metrics( db ) ) );
+      writes[ i ] = fd_rng_ulong_roll( rng, 5UL );
+      fd_acc_t ro = fd_accdb_read_one( db, parent, keys[ i ] );
+      FD_TEST( fd_accdb_acc_version( db, &ro, &line[ i ], &seq[ i ] ) );
+      fd_accdb_unread_one( db, &ro );
+      for( ulong w=0UL; w<writes[ i ]; w++ ) {
+        fine_write( e.joins[ fd_rng_ulong_roll( rng, 2UL ) ], f, keys[ i ], lens[ i ], fd_rng_uint_roll( rng, 24U ), rng );
+      }
+    }
+    for( ulong k=0UL; k<fd_wavestate_dirty_cnt( e.ws ); k++ ) {
+      fd_wavestate_rec_t const * rec = fd_wavestate_rec( e.ws, fd_wavestate_dirty( e.ws )[ k ].rec );
+      ushort                     fi  = fd_wavestate_fine_idx( e.ws )[ k ];
+      ulong                      i   = 0UL;
+      while( i<4UL && memcmp( rec->key, keys[ i ], 32UL ) ) i++;
+      FD_TEST( i<4UL && writes[ i ] );
+      if( fi==FD_WAVESTATE_FINE_NONE ) continue;
+      fd_wavestate_fine_t const * m  = fd_wavestate_fine( e.ws )+fi;
+      fd_acc_t                    was = fd_accdb_read_one( db, parent, keys[ i ] );
+      if( m->pre_line!=FD_ACCDB_ACC_VERSION_LINE_NULL ) {
+        FD_TEST( m->pre_line==line[ i ] && m->pre_seq==seq[ i ] );
+        named++;
+      }
+      ulong was_len = was.data_len;
+      FD_TEST( was_len<=516UL<<10 );
+      memcpy( buf, was.data, was_len );
+      fd_accdb_unread_one( db, &was );
+      fd_acc_t is = fd_accdb_read_one( db, f, keys[ i ] );
+      if( m->dirty_shift ) {
+        FD_TEST( is.data_len==was_len );
+        marked++;
+        ulong set = 0UL;
+        for( ulong w=0UL; w<4UL; w++ ) set += (ulong)fd_ulong_popcnt( m->dirty[ w ] );
+        narrow += ( set<<m->dirty_shift )*2UL<was_len;
+        for( ulong b=0UL; b<was_len; b++ ) {
+          ulong c = b>>m->dirty_shift;
+          if( FD_UNLIKELY( is.data[ b ]!=buf[ b ] ) ) FD_TEST( c<256UL && ( ( m->dirty[ c>>6 ]>>( c&63UL ) )&1UL ) );
+        }
+      }
+      fd_accdb_unread_one( db, &is );
+      fd_wavestate_dirty_entry_release( db, fd_wavestate_dirty( e.ws )+k );
+    }
+    fd_wavestate_settle( db, f );
+    parent = f;
+  }
+  FD_TEST( marked>40UL && narrow>20UL && named>40UL );
+  free( buf );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_fine_marks (%lu with marks, %lu of them few, %lu named)", marked, narrow, named ));
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
@@ -2779,6 +2897,7 @@ main( int argc, char ** argv ) {
   test_linear_chain_and_fork_switch();
   test_concurrent_stress();
   test_dirty_store();
+  test_fine_marks();
   test_fold_steps();
   test_fold_concurrent();
   test_dirty_chunks_and_read_meta_tier();

@@ -9,7 +9,7 @@
    key and next intact until after the head count changes. */
 
 struct ws_layout {
-  ulong rec, chain, use, queued, ring, txn, block, dirty, stamp, schema, fold, origin, footprint, chain_cnt;
+  ulong rec, chain, use, queued, ring, txn, block, dirty, stamp, schema, fold, origin, fine, fine_idx, footprint, chain_cnt;
 };
 typedef struct ws_layout ws_layout_t;
 
@@ -33,8 +33,10 @@ ws_layout( ws_layout_t * out,
   PUT( dirty,  FD_WAVESTATE_DIRTY_MAX,  fd_wavestate_dirty_t  );
   PUT( stamp,  rec_max,                 fd_wavestate_stamp_t  );
   PUT( schema, FD_WAVESTATE_SCHEMA_MAX, fd_wavestate_schema_t );
-  PUT( fold,   FD_WAVESTATE_JOIN_MAX,   fd_wavestate_fold_sum_t );
-  PUT( origin, rec_max,                 fd_wavestate_origin_t );
+  PUT( fold,     FD_WAVESTATE_JOIN_MAX,   fd_wavestate_fold_sum_t );
+  PUT( origin,   rec_max,                 fd_wavestate_origin_t   );
+  PUT( fine,     FD_WAVESTATE_FINE_MAX,   fd_wavestate_fine_t     );
+  PUT( fine_idx, FD_WAVESTATE_DIRTY_MAX,  ushort                  );
 # undef PUT
   out->footprint = l;
   return 1;
@@ -86,15 +88,18 @@ fd_wavestate_new( void * shmem,
   ws->dirty_off  = l->dirty;
   ws->stamp_off  = l->stamp;
   ws->schema_off = l->schema;
-  ws->fold_off   = l->fold;
-  ws->origin_off = l->origin;
+  ws->fold_off     = l->fold;
+  ws->origin_off   = l->origin;
+  ws->fine_off     = l->fine;
+  ws->fine_idx_off = l->fine_idx;
   ws->cur        = ( (fd_wavestate_cur_t){ .step = 0U, .era = 1U, .fork = USHORT_MAX } ).u;
   ws->free       = (ulong)FD_WAVESTATE_REC_NULL;
 
   ulong * chain = (ulong *)( (ulong)ws + ws->chain_off );
   for( ulong i=0UL; i<ws->chain_cnt; i++ ) chain[ i ] = (ulong)FD_WAVESTATE_REC_NULL;
-  memset( (uchar *)ws + ws->use_off,   0xFF, rec_max  *sizeof(uint) ); /* GONE */
-  memset( (uchar *)ws + ws->block_off, 0xFF, block_max*sizeof(uint) ); /* closed */
+  memset( (uchar *)ws + ws->use_off,      0xFF, rec_max               *sizeof(uint)   ); /* GONE */
+  memset( (uchar *)ws + ws->block_off,    0xFF, block_max             *sizeof(uint)   ); /* closed */
+  memset( (uchar *)ws + ws->fine_idx_off, 0xFF, FD_WAVESTATE_DIRTY_MAX*sizeof(ushort) ); /* NONE */
   for( uint r=0U; r<(uint)rec_max; r++ ) {
     fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
     rec->line       = FD_WAVESTATE_REC_NOLINE;

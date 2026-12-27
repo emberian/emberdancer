@@ -66,6 +66,7 @@ struct fd_execrp_tile {
   fd_footer_cache_t *      footer_cache;
   fd_lthash_memo_t *       lthash_memo;  /* NULL if the topology has none */
   fd_lthash_tree_cache_t * lthash_trees; /* same */
+  int                      lthash_tree_verify;
   fd_lthash_adder_t        lthash_adder[1]; /* empty between tasks */
   long                     fold_next;       /* do not look for accounts to hash early before this tick */
 
@@ -567,11 +568,356 @@ lthash_batch( fd_execrp_tile_t *     ctx,
   fd_accdb_release( ctx->accdb, cnt, acc );
 }
 
+/* lthash_verify stops at a hash of acc that is not the one its bytes
+   give */
+
+static void
+lthash_verify( fd_acc_t const *          acc,
+               fd_lthash_value_t const * got ) {
+  fd_lthash_value_t ref[ 1 ];
+  fd_hashes_account_lthash_simple( acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, ref );
+  FD_TEST( fd_lthash_eq( got, ref ) );
+}
+
+/* lthash_delta_cv_entry hashes one dirty entry with data_len >= 4 KiB
+   using the versioned CV-only BLAKE3 Merkle tree pool and WaveState's
+   per-block dirty-chunk bitmasks.  Never holds two fd_accdb_acquire
+   brackets at once.  Flushes and releases d before returning. */
+
+static void
+lthash_delta_cv_entry( fd_execrp_tile_t *  ctx,
+                       fd_bank_t const *   bank,
+                       fd_wavestate_t *    ws,
+                       ulong               d_idx,
+                       fd_lthash_value_t * sub_sum,
+                       fd_lthash_value_t * add_sum ) {
+  fd_wavestate_dirty_t *     d   = &fd_wavestate_dirty( ws )[ d_idx ];
+  fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, d->rec );
+
+  ulong dirty_bits[ 4 ] = { 0UL, 0UL, 0UL, 0UL };
+  uint  dirty_shift     = 0U;
+  uint  pre_hint_line   = FD_ACCDB_ACC_VERSION_LINE_NULL;
+  ulong pre_hint_seq    = 0UL;
+
+  ushort fi = fd_wavestate_fine_idx( ws )[ d_idx ];
+  if( fi!=FD_WAVESTATE_FINE_NONE ) {
+    fd_wavestate_fine_t const * f = &fd_wavestate_fine( ws )[ fi ];
+    pre_hint_line = f->pre_line;
+    pre_hint_seq  = f->pre_seq;
+    if( d->base_lamports && rec->lamports && d->base_data_len==rec->data_len && f->dirty_shift ) {
+      dirty_shift = f->dirty_shift;
+      fd_memcpy( dirty_bits, f->dirty, sizeof(dirty_bits) );
+    }
+  }
+  if( !dirty_shift && d->base_lamports && rec->lamports && d->base_data_len==rec->data_len &&
+      rec->dirty_chunks!=~0UL ) {
+    dirty_shift     = fd_wavestate_chunk_shift( rec->data_len );
+    dirty_bits[ 0 ] = rec->dirty_chunks;
+  }
+
+  int pre_pinned  = !d->base_lamports || !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE;
+  int post_pinned = !rec->lamports    || !rec->data_len    || rec->line   !=FD_WAVESTATE_REC_NOLINE;
+
+  /* Fast path 1: both pre and post are pinned in WaveState (4..32 KiB)
+     -> zero fd_accdb_acquire brackets. */
+  if( FD_LIKELY( pre_pinned && post_pinned ) ) {
+    fd_lthash_tree_acct_t pre_a = {
+      .pubkey     = rec->key,
+      .owner      = d->base_owner,
+      .data       = ( d->base_lamports && d->base_data_len ) ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL,
+      .data_len   = d->base_lamports ? d->base_data_len : 0UL,
+      .lamports   = d->base_lamports,
+      .executable = d->base_executable,
+      .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+      .line_seq   = 0UL,
+    };
+    if( pre_a.lamports && pre_a.data_len && fd_wavestate_line_version( ctx->accdb, d->base_line, &pre_a.line_seq ) ) {
+      pre_a.line = d->base_line;
+    }
+
+    fd_lthash_tree_acct_t post_a = {
+      .pubkey     = rec->key,
+      .owner      = rec->owner,
+      .data       = ( rec->lamports && rec->data_len ) ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL,
+      .data_len   = rec->lamports ? rec->data_len : 0UL,
+      .lamports   = rec->lamports,
+      .executable = !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ),
+      .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+      .line_seq   = 0UL,
+    };
+    if( post_a.lamports && post_a.data_len && fd_wavestate_line_version( ctx->accdb, rec->line, &post_a.line_seq ) ) {
+      post_a.line = rec->line;
+    }
+
+    fd_lthash_value_t h_pre[ 1 ], h_post[ 1 ];
+    ulong chunks = 0UL;
+    if( FD_LIKELY( fd_lthash_tree_cache_cv_delta( ctx->lthash_trees, &pre_a, &post_a, dirty_bits, dirty_shift, NULL, h_pre, h_post, &chunks ) ) ) {
+      if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) {
+        fd_lthash_value_t ref[ 1 ];
+        if( pre_a.lamports ) {
+          fd_hashes_account_lthash_simple( pre_a.pubkey, pre_a.owner, pre_a.lamports, pre_a.executable, pre_a.data, pre_a.data_len, ref );
+          FD_TEST( fd_lthash_eq( h_pre, ref ) );
+        }
+        if( post_a.lamports ) {
+          fd_hashes_account_lthash_simple( post_a.pubkey, post_a.owner, post_a.lamports, post_a.executable, post_a.data, post_a.data_len, ref );
+          FD_TEST( fd_lthash_eq( h_post, ref ) );
+        }
+      }
+      if( pre_a.lamports  ) fd_lthash_add( sub_sum, h_pre  );
+      if( post_a.lamports ) fd_lthash_add( add_sum, h_post );
+      ctx->metrics.lthash_hashed_cnt   += (ulong)( !!pre_a.lamports + !!post_a.lamports );
+      ctx->metrics.lthash_hashed_bytes += chunks<<10;
+    } else {
+      if( pre_a.lamports ) {
+        fd_hashes_account_lthash_simple( pre_a.pubkey, pre_a.owner, pre_a.lamports, pre_a.executable, pre_a.data, pre_a.data_len, h_pre );
+        fd_lthash_add( sub_sum, h_pre );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += pre_a.data_len;
+      }
+      if( post_a.lamports ) {
+        fd_hashes_account_lthash_simple( post_a.pubkey, post_a.owner, post_a.lamports, post_a.executable, post_a.data, post_a.data_len, h_post );
+        fd_lthash_add( add_sum, h_post );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += post_a.data_len;
+      }
+    }
+    fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
+    fd_wavestate_dirty_entry_release( ctx->accdb, d );
+    return;
+  }
+
+  /* Flush any REC_DIRTY state to accdb before acquiring from accdb;
+     keep d->base_line pinned until the end of this function. */
+  fd_wavestate_dirty_entry_flush( ctx->accdb, bank->accdb_fork_id, d );
+
+  /* Fast path 2 (zero-pre-read): large >32 KiB account with a warm CV
+     tree matching parent_fork's (pre_hint_line, pre_hint_seq) and a
+     non-opaque dirty bitmask -> skip acquiring parent_fork entirely. */
+  if( FD_LIKELY( !pre_pinned && rec->lamports && rec->data_len==d->base_data_len &&
+                 pre_hint_line!=FD_ACCDB_ACC_VERSION_LINE_NULL && dirty_shift ) ) {
+    fd_lthash_tree_acct_t pre_meta = {
+      .pubkey     = rec->key,
+      .owner      = d->base_owner,
+      .data       = NULL,
+      .data_len   = d->base_data_len,
+      .lamports   = d->base_lamports,
+      .executable = d->base_executable,
+      .line       = pre_hint_line,
+      .line_seq   = pre_hint_seq,
+    };
+    if( FD_LIKELY( fd_lthash_tree_cache_cv_match( ctx->lthash_trees, &pre_meta ) ) ) {
+      uchar const * pk = rec->key;
+      int           wr = 0;
+      fd_acc_t      post_ro;
+      fd_accdb_acquire( ctx->accdb, bank->accdb_fork_id, 1UL, &pk, &wr, &post_ro );
+      fd_lthash_tree_acct_t post_a = {
+        .pubkey     = post_ro.pubkey,
+        .owner      = post_ro.owner,
+        .data       = post_ro.data,
+        .data_len   = post_ro.lamports ? post_ro.data_len : 0UL,
+        .lamports   = post_ro.lamports,
+        .executable = post_ro.executable,
+        .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+        .line_seq   = 0UL,
+      };
+      fd_accdb_acc_version( ctx->accdb, &post_ro, &post_a.line, &post_a.line_seq );
+      fd_lthash_value_t h_pre[ 1 ], h_post[ 1 ];
+      ulong chunks = 0UL;
+      int ok = fd_lthash_tree_cache_cv_delta( ctx->lthash_trees, &pre_meta, &post_a, dirty_bits, dirty_shift, NULL, h_pre, h_post, &chunks );
+      if( FD_LIKELY( ok ) ) {
+        if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, &post_ro, h_post );
+        if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) lthash_verify( &post_ro, h_post );
+        fd_accdb_release( ctx->accdb, 1UL, &post_ro );
+        if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) {
+          fd_acc_t pre_ro;
+          fd_accdb_acquire( ctx->accdb, bank->parent_accdb_fork_id, 1UL, &pk, &wr, &pre_ro );
+          lthash_verify( &pre_ro, h_pre );
+          fd_accdb_release( ctx->accdb, 1UL, &pre_ro );
+        }
+        fd_lthash_add( sub_sum, h_pre  );
+        fd_lthash_add( add_sum, h_post );
+        ctx->metrics.lthash_remembered_cnt++;
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += chunks<<10;
+        fd_wavestate_dirty_entry_release( ctx->accdb, d );
+        return;
+      }
+      fd_accdb_release( ctx->accdb, 1UL, &post_ro );
+    }
+  }
+
+  /* Two-bracket path: Bracket 1 handles pre (parent_fork or pinned
+     base_line) and seeds the CV tree on a cold miss; Bracket 2 handles
+     post (cur_fork or pinned rec->line) and reuses pre's CV tree so
+     even a cold miss hashes only N+k chunks instead of 2N. */
+  fd_lthash_value_t     h_pre[ 1 ];
+  fd_lthash_tree_acct_t pre_meta = { 0 };
+  int                   have_pre = 0;
+
+  if( d->base_lamports ) {
+    if( pre_pinned ) {
+      pre_meta = (fd_lthash_tree_acct_t){
+        .pubkey     = rec->key,
+        .owner      = d->base_owner,
+        .data       = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL,
+        .data_len   = d->base_data_len,
+        .lamports   = d->base_lamports,
+        .executable = d->base_executable,
+        .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+        .line_seq   = 0UL,
+      };
+      if( pre_meta.data_len && fd_wavestate_line_version( ctx->accdb, d->base_line, &pre_meta.line_seq ) ) {
+        pre_meta.line = d->base_line;
+      }
+      ulong c_pre = 0UL;
+      if( pre_meta.data_len>=FD_LTHASH_TREE_CACHE_CV_DATA_MIN &&
+          fd_lthash_tree_cache_cv_seed( ctx->lthash_trees, &pre_meta, h_pre, &c_pre ) ) {
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += c_pre<<10;
+      } else {
+        fd_hashes_account_lthash_simple( pre_meta.pubkey, pre_meta.owner, pre_meta.lamports, pre_meta.executable, pre_meta.data, pre_meta.data_len, h_pre );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += pre_meta.data_len;
+      }
+      if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) {
+        fd_lthash_value_t ref[ 1 ];
+        fd_hashes_account_lthash_simple( pre_meta.pubkey, pre_meta.owner, pre_meta.lamports, pre_meta.executable, pre_meta.data, pre_meta.data_len, ref );
+        FD_TEST( fd_lthash_eq( h_pre, ref ) );
+      }
+      have_pre = 1;
+    } else {
+      uchar const * pk = rec->key;
+      int           wr = 0;
+      fd_acc_t      pre_ro;
+      fd_accdb_acquire( ctx->accdb, bank->parent_accdb_fork_id, 1UL, &pk, &wr, &pre_ro );
+      if( FD_LIKELY( pre_ro.lamports ) ) {
+        pre_meta = (fd_lthash_tree_acct_t){
+          .pubkey     = rec->key,
+          .owner      = d->base_owner,
+          .data       = pre_ro.data,
+          .data_len   = pre_ro.data_len,
+          .lamports   = pre_ro.lamports,
+          .executable = pre_ro.executable,
+          .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+          .line_seq   = 0UL,
+        };
+        fd_accdb_acc_version( ctx->accdb, &pre_ro, &pre_meta.line, &pre_meta.line_seq );
+        int memo_hit = ctx->lthash_memo && fd_lthash_memo_query( ctx->lthash_memo, ctx->accdb, &pre_ro, h_pre );
+        if( memo_hit ) {
+          ctx->metrics.lthash_remembered_cnt++;
+        } else {
+          ulong c_pre = 0UL;
+          if( pre_meta.data_len>=FD_LTHASH_TREE_CACHE_CV_DATA_MIN &&
+              fd_lthash_tree_cache_cv_seed( ctx->lthash_trees, &pre_meta, h_pre, &c_pre ) ) {
+            if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, &pre_ro, h_pre );
+            ctx->metrics.lthash_hashed_cnt++;
+            ctx->metrics.lthash_hashed_bytes += c_pre<<10;
+          } else if( pre_meta.data_len>=FD_LTHASH_TREE_CACHE_DATA_MIN &&
+                     fd_lthash_tree_cache_hash( ctx->lthash_trees, pre_ro.pubkey, pre_ro.owner, pre_ro.lamports, pre_ro.executable, pre_ro.data, pre_ro.data_len, h_pre, &c_pre ) ) {
+            if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, &pre_ro, h_pre );
+            ctx->metrics.lthash_hashed_cnt++;
+            ctx->metrics.lthash_hashed_bytes += c_pre<<10;
+          } else {
+            fd_hashes_account_lthash_simple( pre_ro.pubkey, pre_ro.owner, pre_ro.lamports, pre_ro.executable, pre_ro.data, pre_ro.data_len, h_pre );
+            if( ctx->lthash_memo ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, &pre_ro, h_pre );
+            ctx->metrics.lthash_hashed_cnt++;
+            ctx->metrics.lthash_hashed_bytes += pre_ro.data_len;
+          }
+        }
+        if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) {
+          fd_lthash_value_t ref[ 1 ];
+          fd_hashes_account_lthash_simple( pre_ro.pubkey, pre_ro.owner, pre_ro.lamports, pre_ro.executable, pre_ro.data, pre_ro.data_len, ref );
+          FD_TEST( fd_lthash_eq( h_pre, ref ) );
+        }
+        have_pre = 1;
+      }
+      fd_accdb_release( ctx->accdb, 1UL, &pre_ro );
+      pre_meta.data = NULL; /* no longer held */
+    }
+    if( have_pre ) fd_lthash_add( sub_sum, h_pre );
+  }
+
+  /* Bracket 2: post */
+  if( rec->lamports ) {
+    fd_acc_t              post_ro;
+    int                   post_acq = 0;
+    fd_lthash_tree_acct_t post_a;
+    if( post_pinned ) {
+      post_a = (fd_lthash_tree_acct_t){
+        .pubkey     = rec->key,
+        .owner      = rec->owner,
+        .data       = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL,
+        .data_len   = rec->data_len,
+        .lamports   = rec->lamports,
+        .executable = !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ),
+        .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+        .line_seq   = 0UL,
+      };
+      if( post_a.data_len && fd_wavestate_line_version( ctx->accdb, rec->line, &post_a.line_seq ) ) {
+        post_a.line = rec->line;
+      }
+    } else {
+      uchar const * pk = rec->key;
+      int           wr = 0;
+      fd_accdb_acquire( ctx->accdb, bank->accdb_fork_id, 1UL, &pk, &wr, &post_ro );
+      post_acq = 1;
+      post_a = (fd_lthash_tree_acct_t){
+        .pubkey     = post_ro.pubkey,
+        .owner      = post_ro.owner,
+        .data       = post_ro.data,
+        .data_len   = post_ro.lamports ? post_ro.data_len : 0UL,
+        .lamports   = post_ro.lamports,
+        .executable = post_ro.executable,
+        .line       = FD_ACCDB_ACC_VERSION_LINE_NULL,
+        .line_seq   = 0UL,
+      };
+      if( post_ro.lamports ) fd_accdb_acc_version( ctx->accdb, &post_ro, &post_a.line, &post_a.line_seq );
+    }
+
+    if( FD_LIKELY( post_a.lamports ) ) {
+      fd_lthash_value_t h_post[ 1 ];
+      ulong c_post = 0UL;
+      int done = 0;
+      if( post_a.data_len>=FD_LTHASH_TREE_CACHE_CV_DATA_MIN ) {
+        if( dirty_shift || !have_pre || pre_meta.data!=NULL || post_a.data_len!=pre_meta.data_len ) {
+          done = fd_lthash_tree_cache_cv_delta( ctx->lthash_trees,
+                                                have_pre ? &pre_meta : NULL,
+                                                &post_a, dirty_bits, dirty_shift,
+                                                have_pre ? h_pre : NULL,
+                                                NULL, h_post, &c_post );
+        }
+        if( FD_UNLIKELY( !done ) ) {
+          done = fd_lthash_tree_cache_cv_seed( ctx->lthash_trees, &post_a, h_post, &c_post );
+        }
+      }
+      if( FD_LIKELY( done ) ) {
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += c_post<<10;
+      } else {
+        fd_hashes_account_lthash_simple( post_a.pubkey, post_a.owner, post_a.lamports, post_a.executable, post_a.data, post_a.data_len, h_post );
+        ctx->metrics.lthash_hashed_cnt++;
+        ctx->metrics.lthash_hashed_bytes += post_a.data_len;
+      }
+      if( FD_UNLIKELY( ctx->lthash_tree_verify ) ) {
+        fd_lthash_value_t ref[ 1 ];
+        fd_hashes_account_lthash_simple( post_a.pubkey, post_a.owner, post_a.lamports, post_a.executable, post_a.data, post_a.data_len, ref );
+        FD_TEST( fd_lthash_eq( h_post, ref ) );
+      }
+      if( ctx->lthash_memo && post_acq ) fd_lthash_memo_insert( ctx->lthash_memo, ctx->accdb, &post_ro, h_post );
+      fd_lthash_add( add_sum, h_post );
+    }
+    if( post_acq ) fd_accdb_release( ctx->accdb, 1UL, &post_ro );
+  }
+
+  fd_wavestate_dirty_entry_release( ctx->accdb, d );
+}
+
 /* lthash_delta_slice computes ADD(current) - SUB(baseline) for dirty
    those of the dirty_cnt WaveState entries that this tile gets hold of
    (fd_wavestate_dirty_claim), and returns how many, skipping accounts whose
    end-of-block state equals their pre-block baseline, hashing small
-   accounts directly from pinned WaveState lines, adopting REC_DIRTY
+   accounts directly from pinned WaveState lines, incrementally hashing
+   >= 4 KiB accounts via versioned CV-only BLAKE3 trees, adopting REC_DIRTY
    records into fd_accdb in parallel, and releasing baseline pins. */
 
 static ulong
@@ -590,6 +936,7 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
   fd_acct_addr_t sub_fb[ LTHASH_ACQUIRE_MAX ];
   fd_acct_addr_t add_fb[ LTHASH_ACQUIRE_MAX ];
   ulong          chg   [ FD_WAVESTATE_BATCH_MAX ];
+  ulong          cv_chg[ FD_WAVESTATE_BATCH_MAX ];
   ulong          same  [ FD_WAVESTATE_BATCH_MAX ];
 
   ulong done_cnt = 0UL;
@@ -597,63 +944,88 @@ lthash_delta_slice( fd_execrp_tile_t *  ctx,
   ulong end_k;
   while( fd_wavestate_dirty_claim( ws, dirty_cnt, &base_k, &end_k ) ) {
     done_cnt += end_k-base_k;
-    ulong chg_cnt  = 0UL;
-    ulong same_cnt = 0UL;
+    ulong chg_cnt    = 0UL;
+    ulong cv_chg_cnt = 0UL;
+    ulong same_cnt   = 0UL;
     fd_wavestate_dirty_prefetch( ctx->accdb, base_k, end_k );
 
     for( ulong k=base_k; k<end_k; k++ ) {
-      if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, &dl[ k ] ) ) same[ same_cnt++ ] = k;
-      else                                                                chg [ chg_cnt++  ] = k;
+      if( fd_wavestate_dirty_entry_is_unchanged( ctx->accdb, &dl[ k ] ) ) {
+        same[ same_cnt++ ] = k;
+      } else {
+        fd_wavestate_dirty_t const * d   = &dl[ k ];
+        fd_wavestate_rec_t const *   rec = fd_wavestate_rec( ws, d->rec );
+        int is_large     = ( d->base_lamports && d->base_data_len>=FD_LTHASH_TREE_CACHE_DATA_MIN ) ||
+                           ( rec->lamports    && rec->data_len   >=FD_LTHASH_TREE_CACHE_DATA_MIN );
+        int is_med_delta = d->base_lamports && rec->lamports &&
+                           d->base_data_len==rec->data_len &&
+                           rec->data_len>=FD_LTHASH_TREE_CACHE_CV_DATA_MIN;
+        if( FD_UNLIKELY( ctx->lthash_trees && ( is_large || is_med_delta ) ) ) {
+          cv_chg[ cv_chg_cnt++ ] = k;
+        } else {
+          chg[ chg_cnt++ ] = k;
+        }
+      }
     }
     if( same_cnt ) fd_wavestate_dirty_store( ctx->accdb, bank->accdb_fork_id, same, same_cnt );
     fd_wavestate_metrics( ctx->accdb )->delta_skipped += same_cnt;
-    if( !chg_cnt ) continue;
+    if( !chg_cnt && !cv_chg_cnt ) continue;
 
-    /* Pass 1: SUB pre-block baselines */
-    ulong sub_fb_cnt = 0UL;
-    for( ulong c=0UL; c<chg_cnt; c++ ) {
-      fd_wavestate_dirty_t const * d   = &dl[ chg[ c ] ];
-      fd_wavestate_rec_t const *   rec = fd_wavestate_rec( ws, d->rec );
-      if( FD_UNLIKELY( !d->base_lamports ) ) continue;
-      /* A baseline that has moved is not in the parent fork any more */
-      if( FD_LIKELY( ( d->base_data_len<=LTHASH_SMALL_MAX || d->folded ) && ( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
-        uchar const * data = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL;
-        fd_lthash_adder_push_solana_account( ctx->lthash_adder, sub_sum, rec->key, data, d->base_data_len, d->base_lamports, d->base_executable, d->base_owner );
-        ctx->metrics.lthash_hashed_cnt++;
-        ctx->metrics.lthash_hashed_bytes += d->base_data_len;
-      } else {
-        fd_memcpy( sub_fb[ sub_fb_cnt++ ].b, rec->key, 32UL );
-        if( FD_UNLIKELY( sub_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
-          lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
-          sub_fb_cnt = 0UL;
+    /* Pass 1: SUB pre-block baselines (small/medium < 4 KiB) */
+    if( FD_LIKELY( chg_cnt ) ) {
+      ulong sub_fb_cnt = 0UL;
+      for( ulong c=0UL; c<chg_cnt; c++ ) {
+        fd_wavestate_dirty_t const * d   = &dl[ chg[ c ] ];
+        fd_wavestate_rec_t const *   rec = fd_wavestate_rec( ws, d->rec );
+        if( FD_UNLIKELY( !d->base_lamports ) ) continue;
+        /* A baseline that has moved is not in the parent fork any more */
+        if( FD_LIKELY( ( d->base_data_len<=LTHASH_SMALL_MAX || d->folded ) && ( !d->base_data_len || d->base_line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
+          uchar const * data = d->base_data_len ? fd_wavestate_line_data( ctx->accdb, d->base_line ) : NULL;
+          fd_lthash_adder_push_solana_account( ctx->lthash_adder, sub_sum, rec->key, data, d->base_data_len, d->base_lamports, d->base_executable, d->base_owner );
+          ctx->metrics.lthash_hashed_cnt++;
+          ctx->metrics.lthash_hashed_bytes += d->base_data_len;
+        } else {
+          fd_memcpy( sub_fb[ sub_fb_cnt++ ].b, rec->key, 32UL );
+          if( FD_UNLIKELY( sub_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
+            lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
+            sub_fb_cnt = 0UL;
+          }
         }
       }
-    }
-    if( sub_fb_cnt ) lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
-    fd_lthash_adder_flush( ctx->lthash_adder, sub_sum );
+      if( sub_fb_cnt ) lthash_batch( ctx, bank->parent_accdb_fork_id, sub_fb, sub_fb_cnt, sub_sum );
+      fd_lthash_adder_flush( ctx->lthash_adder, sub_sum );
 
-    /* Pass 2: flush REC_DIRTY, release baseline pins, ADD current state */
-    ulong add_fb_cnt = 0UL;
-    fd_wavestate_dirty_store( ctx->accdb, bank->accdb_fork_id, chg, chg_cnt );
-    fd_wavestate_metrics( ctx->accdb )->delta_hashed += chg_cnt;
-    for( ulong c=0UL; c<chg_cnt; c++ ) {
-      fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, dl[ chg[ c ] ].rec );
-      if( FD_UNLIKELY( !rec->lamports ) ) continue;
-      if( FD_LIKELY( rec->data_len<=LTHASH_SMALL_MAX && ( !rec->data_len || rec->line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
-        uchar const * data = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL;
-        fd_lthash_adder_push_solana_account( ctx->lthash_adder, add_sum, rec->key, data, rec->data_len, rec->lamports, (uchar)!!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ), rec->owner );
-        ctx->metrics.lthash_hashed_cnt++;
-        ctx->metrics.lthash_hashed_bytes += rec->data_len;
-      } else {
-        fd_memcpy( add_fb[ add_fb_cnt++ ].b, rec->key, 32UL );
-        if( FD_UNLIKELY( add_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
-          lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
-          add_fb_cnt = 0UL;
+      /* Pass 2: flush REC_DIRTY, release baseline pins, ADD current state */
+      ulong add_fb_cnt = 0UL;
+      fd_wavestate_dirty_store( ctx->accdb, bank->accdb_fork_id, chg, chg_cnt );
+      fd_wavestate_metrics( ctx->accdb )->delta_hashed += chg_cnt;
+      for( ulong c=0UL; c<chg_cnt; c++ ) {
+        fd_wavestate_rec_t const * rec = fd_wavestate_rec( ws, dl[ chg[ c ] ].rec );
+        if( FD_UNLIKELY( !rec->lamports ) ) continue;
+        if( FD_LIKELY( rec->data_len<=LTHASH_SMALL_MAX && ( !rec->data_len || rec->line!=FD_WAVESTATE_REC_NOLINE ) ) ) {
+          uchar const * data = rec->data_len ? fd_wavestate_line_data( ctx->accdb, rec->line ) : NULL;
+          fd_lthash_adder_push_solana_account( ctx->lthash_adder, add_sum, rec->key, data, rec->data_len, rec->lamports, (uchar)!!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ), rec->owner );
+          ctx->metrics.lthash_hashed_cnt++;
+          ctx->metrics.lthash_hashed_bytes += rec->data_len;
+        } else {
+          fd_memcpy( add_fb[ add_fb_cnt++ ].b, rec->key, 32UL );
+          if( FD_UNLIKELY( add_fb_cnt==LTHASH_ACQUIRE_MAX ) ) {
+            lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
+            add_fb_cnt = 0UL;
+          }
         }
       }
+      if( add_fb_cnt ) lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
+      fd_lthash_adder_flush( ctx->lthash_adder, add_sum );
     }
-    if( add_fb_cnt ) lthash_batch( ctx, bank->accdb_fork_id, add_fb, add_fb_cnt, add_sum );
-    fd_lthash_adder_flush( ctx->lthash_adder, add_sum );
+
+    /* Pass 3: incremental dirty-chunk CV-tree delta for >= 4 KiB accounts */
+    if( FD_UNLIKELY( cv_chg_cnt ) ) {
+      fd_wavestate_metrics( ctx->accdb )->delta_hashed += cv_chg_cnt;
+      for( ulong c=0UL; c<cv_chg_cnt; c++ ) {
+        lthash_delta_cv_entry( ctx, bank, ws, cv_chg[ c ], sub_sum, add_sum );
+      }
+    }
   }
 
   fd_lthash_sub( add_sum, sub_sum );
@@ -881,6 +1253,7 @@ privileged_init( fd_topo_t const *      topo,
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_execrp_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_execrp_tile_t), sizeof(fd_execrp_tile_t) );
+  ctx->lthash_tree_verify = fd_ed_env_verify( "EMBERDANCER_VERIFY_LTHASH_TREE" );
   FD_TEST( fd_rng_secure( &ctx->ed25519_cache_seed, sizeof(ulong) ) );
 
   fd_jit_attach( topo );

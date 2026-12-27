@@ -2553,6 +2553,7 @@ ws_dirty_release_all( fd_accdb_t * accdb ) {
   if( FD_UNLIKELY( accdb->orphan_cnt && !accdb->hazard_cnt ) ) orphans_free( accdb );
   FD_VOLATILE( ws->dirty_cnt      ) = 0UL;
   FD_VOLATILE( ws->dirty_overflow ) = 0U;
+  FD_VOLATILE( ws->fine_cnt       ) = 0UL;
 }
 
 static inline ulong
@@ -4490,6 +4491,7 @@ ws_dirty_record( fd_accdb_t *         accdb,
   } else {
     d->base_line = FD_WAVESTATE_REC_NOLINE;
   }
+  fd_wavestate_fine_idx( ws )[ idx ] = FD_WAVESTATE_FINE_NONE;
   rec->dirty_step = cur.step;
   rec->dirty_idx  = (uint)idx;
 }
@@ -4525,8 +4527,68 @@ ws_dirty_record_from_acc( fd_accdb_t *         accdb,
   } else {
     d->base_line = FD_WAVESTATE_REC_NOLINE;
   }
+  fd_wavestate_fine_idx( ws )[ idx ] = FD_WAVESTATE_FINE_NONE;
   rec->dirty_step = cur.step;
   rec->dirty_idx  = (uint)idx;
+}
+
+/* ws_fine_update records/accumulates 256-bit fine dirty chunks and the
+   parent fork's (line, seq) version stamp for large (>= TRACK_SZ_MIN)
+   accounts committed on cur.step.  Caller holds rec->ver LOCK. */
+
+static inline void
+ws_fine_update( fd_accdb_t *     accdb,
+                uint             dirty_idx,
+                fd_acc_t const * a,
+                int              first_write ) {
+  fd_wavestate_t * ws    = accdb->ws;
+  ushort *         fidxs = fd_wavestate_fine_idx( ws );
+  if( first_write ) {
+    if( FD_LIKELY( !a->prior_lamports || a->prior_data_len<TRACK_SZ_MIN ) ) return;
+    ulong fi = FD_ATOMIC_FETCH_AND_ADD( &ws->fine_cnt, 1UL );
+    if( FD_UNLIKELY( fi>=FD_WAVESTATE_FINE_MAX ) ) return;
+    fd_wavestate_fine_t * f = &fd_wavestate_fine( ws )[ fi ];
+    uint  pre_line = FD_ACCDB_ACC_VERSION_LINE_NULL;
+    ulong pre_seq  = 0UL;
+    if( FD_LIKELY( !a->_overwrite && fd_accdb_prior_version( accdb, a, &pre_line, &pre_seq ) ) ) {
+      f->pre_line = pre_line;
+      f->pre_seq  = pre_seq;
+    } else {
+      f->pre_line = FD_ACCDB_ACC_VERSION_LINE_NULL;
+      f->pre_seq  = 0UL;
+    }
+    /* If the block wrote it before this record saw it, its marks are not
+       all that has changed */
+    if( FD_LIKELY( a->lamports && a->data_len==a->prior_data_len && !a->_overwrite ) ) {
+      if( a->_lazy==FD_ACCDB_LAZY_UNOWN ) {
+        uint shift = TRACK_SHIFT_MIN;
+        while( ( a->data_len-1UL )>>shift>=256UL ) shift++;
+        f->dirty_shift = shift;
+        memset( f->dirty, 0, sizeof(f->dirty) );
+      } else if( a->_dirty_shift ) {
+        f->dirty_shift = a->_dirty_shift;
+        fd_memcpy( f->dirty, a->_dirty, sizeof(f->dirty) );
+      } else {
+        f->dirty_shift = 0U;
+      }
+    } else {
+      f->dirty_shift = 0U;
+    }
+    fidxs[ dirty_idx ] = (ushort)fi;
+    return;
+  }
+  ushort fi = fidxs[ dirty_idx ];
+  if( FD_LIKELY( fi==FD_WAVESTATE_FINE_NONE ) ) return;
+  fd_wavestate_fine_t * f = &fd_wavestate_fine( ws )[ fi ];
+  if( FD_UNLIKELY( !f->dirty_shift ) ) return;
+  if( FD_LIKELY( a->lamports && a->data_len==a->prior_data_len ) ) {
+    if( a->_lazy==FD_ACCDB_LAZY_UNOWN ) return;
+    if( FD_LIKELY( a->_dirty_shift==f->dirty_shift ) ) {
+      for( ulong k=0UL; k<4UL; k++ ) f->dirty[ k ] |= a->_dirty[ k ];
+      return;
+    }
+  }
+  f->dirty_shift = 0U;
 }
 
 static ulong
@@ -4693,8 +4755,10 @@ ws_commit_prepare( fd_accdb_t *     accdb,
   fd_wavestate_t *     ws  = accdb->ws;
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
   fd_wavestate_cur_t   cur = accdb->ws_cur;
+  int first_write = ( rec->dirty_step!=cur.step );
   if( FD_LIKELY( rec->era==cur.era ) ) ws_dirty_record( accdb, r, rec, cur );
   else                                 ws_dirty_record_from_acc( accdb, r, rec, cur, a );
+  if( FD_LIKELY( rec->dirty_step==cur.step ) ) ws_fine_update( accdb, rec->dirty_idx, a, first_write );
 
   ws_commit_info_t info;
   info.dirty = ws_dirty_chunks_of( accdb, a, rec, 0 );
@@ -4720,7 +4784,7 @@ ws_commit( fd_accdb_t *     accdb,
   uchar pd_bit  = ( rec->era==cur.era && rec->step==cur.step ? ( rec->flags & FD_WAVESTATE_REC_PD_WRITE ) : 0 )
                 | ( a->pd_write ? FD_WAVESTATE_REC_PD_WRITE : 0 );
   int   was_same_step = ( rec->era==cur.era && rec->step==cur.step );
-  int   was_unseen    = rec->era!=cur.era && a->_overwrite;  /* the block wrote it before, and nobody kept the chunks */
+  int   was_unseen    = !was_same_step && a->_overwrite;  /* the block wrote it before, and nobody kept the chunks */
   ulong commit_dirty  = info.dirty;
   uchar stamped = ws_stamp_commit( ws, r, rec, v, rec->era==cur.era, a, commit_dirty );
   rec->lamports = a->lamports;
@@ -4966,6 +5030,10 @@ ws_write( fd_accdb_t * accdb,
   ulong v = ws_lock( rec );
   if( FD_UNLIKELY( rec->era!=cur.era || memcmp( rec->key, a->pubkey, 32UL ) ) ) FD_LOG_CRIT(( "wavestate record %u was taken from under a commit", r ));
   ws_dirty_record( accdb, r, rec, cur );
+  if( FD_LIKELY( rec->dirty_step==cur.step ) ) {
+    ushort fi = fd_wavestate_fine_idx( ws )[ rec->dirty_idx ];
+    if( FD_UNLIKELY( fi!=FD_WAVESTATE_FINE_NONE ) ) fd_wavestate_fine( ws )[ fi ].dirty_shift = 0U;
+  }
 
   int   was_dirty = !!( rec->flags & FD_WAVESTATE_REC_DIRTY );
   uchar pd_bit    = ( rec->step==cur.step ? ( rec->flags & FD_WAVESTATE_REC_PD_WRITE ) : 0 )
@@ -7927,6 +7995,7 @@ fd_wavestate_settle_released( fd_accdb_t *       accdb,
 # endif
   FD_VOLATILE( ws->dirty_cnt      ) = 0UL;
   FD_VOLATILE( ws->dirty_overflow ) = 0U;
+  FD_VOLATILE( ws->fine_cnt       ) = 0UL;
 }
 
 void
@@ -8324,4 +8393,15 @@ fd_wavestate_line_data( fd_accdb_t * accdb,
                         uint         cidx ) {
   if( cidx==FD_WAVESTATE_REC_NOLINE ) return NULL;
   return (uchar const *)( line_at( accdb, cidx )+1UL );
+}
+
+int
+fd_wavestate_line_version( fd_accdb_t * accdb,
+                           uint         cidx,
+                           ulong *      out_seq ) {
+  if( FD_UNLIKELY( cidx==FD_WAVESTATE_REC_NOLINE ) ) return 0;
+  ulong seq = FD_VOLATILE_CONST( line_at( accdb, cidx )->seq );
+  if( FD_UNLIKELY( seq & 1UL ) ) return 0;
+  *out_seq = seq + ( FD_VOLATILE_CONST( accdb->shmem->cache_reset_cnt )<<44 );
+  return 1;
 }

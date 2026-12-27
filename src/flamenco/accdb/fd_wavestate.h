@@ -88,6 +88,12 @@
    fd_wavestate_settle_delta. */
 #define FD_WAVESTATE_DIRTY_MAX (FD_RUNTIME_MAX_ACC_WRITES_PER_SLOT)
 
+/* Fine-grained 256-bit per-block dirty chunk tracking + pre-block
+   (line, seq) version stamp for large accounts (>= 32 KiB) modified in
+   the current block step. */
+#define FD_WAVESTATE_FINE_MAX  (4096UL)
+#define FD_WAVESTATE_FINE_NONE (USHORT_MAX)
+
 /* fd_wavestate_rec_t.ver: upper 62 bits are monotonic version */
 #define FD_WAVESTATE_VER_LOCK (1UL)
 #define FD_WAVESTATE_VER_REDO (2UL) /* only with LOCK: concurrent db commit invalidated in-progress fill */
@@ -242,6 +248,17 @@ typedef struct fd_wavestate_dirty fd_wavestate_dirty_t;
 
 FD_STATIC_ASSERT( sizeof(fd_wavestate_dirty_t)==64UL, wavestate_dirty_layout );
 
+struct __attribute__((aligned(64))) fd_wavestate_fine {
+  uint  pre_line;    /* parent fork's accdb cache line cidx, or UINT_MAX */
+  uint  dirty_shift; /* 0 if opaque/all-dirty, else chunk shift (<= 256 chunks) */
+  ulong pre_seq;     /* parent fork's accdb line seq (with reset_cnt) */
+  ulong dirty[ 4 ];  /* 256-bit union of data chunks modified during current block step */
+  ulong _pad;
+};
+typedef struct fd_wavestate_fine fd_wavestate_fine_t;
+
+FD_STATIC_ASSERT( sizeof(fd_wavestate_fine_t)==64UL, wavestate_fine_layout );
+
 /* Active fork, 32-bit block step, and 16-bit era packed in one atomic word. */
 
 union fd_wavestate_cur {
@@ -278,6 +295,8 @@ struct __attribute__((aligned(128))) fd_wavestate {
   ulong schema_off;
   ulong fold_off;
   ulong origin_off;
+  ulong fine_off;
+  ulong fine_idx_off;
 
   /* Replay-tile controlled active fork/era/step and block horizon */
   ulong cur __attribute__((aligned(128))); /* fd_wavestate_cur_t */
@@ -299,6 +318,7 @@ struct __attribute__((aligned(128))) fd_wavestate {
   /* Per-block dirty baseline list for block-delta LtHash */
   ulong dirty_cnt      __attribute__((aligned(128)));
   uint  dirty_overflow;
+  ulong fine_cnt       __attribute__((aligned(64)));
 
   /* Pinned cache lines per fd_accdb size class (unique pinned lines, not refcount) */
   struct __attribute__((aligned(64))) { ulong val; } pin[ FD_ACCDB_CACHE_CLASS_CNT ];
@@ -419,6 +439,16 @@ fd_wavestate_txn( fd_wavestate_t * ws,
 static inline fd_wavestate_dirty_t *
 fd_wavestate_dirty( fd_wavestate_t * ws ) {
   return (fd_wavestate_dirty_t *)( (ulong)ws + ws->dirty_off );
+}
+
+static inline fd_wavestate_fine_t *
+fd_wavestate_fine( fd_wavestate_t * ws ) {
+  return (fd_wavestate_fine_t *)( (ulong)ws + ws->fine_off );
+}
+
+static inline ushort *
+fd_wavestate_fine_idx( fd_wavestate_t * ws ) {
+  return (ushort *)( (ulong)ws + ws->fine_idx_off );
 }
 
 static inline fd_wavestate_stamp_t *
@@ -932,6 +962,16 @@ fd_wavestate_export_unpin( fd_accdb_t * accdb, uint line );
 /* Optional observer for block preparation and footer writes. */
 typedef void (*fd_accdb_write_observer_t)( fd_acc_t const * acc );
 void fd_accdb_observe_writes( fd_accdb_write_observer_t fn );
+
+/* fd_wavestate_line_version returns 1 and sets *out_seq to the even
+   sequence number (with cache_reset_cnt in high bits) of pinned cache
+   line cidx, matching fd_accdb_acc_version's encoding, or 0 if cidx is
+   NOLINE or unstable. */
+
+int
+fd_wavestate_line_version( fd_accdb_t * accdb,
+                           uint         cidx,
+                           ulong *      out_seq );
 
 FD_PROTOTYPES_END
 
