@@ -3,6 +3,9 @@
 #include "../../runtime/fd_borrowed_account.h"
 #include "../../runtime/fd_system_ids.h"
 #include "../../runtime/fd_executor.h"
+#include "../../runtime/fd_emberdancer_cfg.h"
+#include "../../runtime/fd_exec_conveyor.h"
+#include "../../runtime/fd_exec_payer.h"
 
 static inline int
 fd_vm_syscall_cpi_is_signer( fd_pubkey_t const * account,
@@ -391,6 +394,48 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
   return FD_VM_SUCCESS;
 }
 
+/* fd_vm_cpi_update_caller brings the accounts of a CPI that succeeded
+   back to the caller in one pass: lamports and owner, and whether the
+   caller may still write the data.  Returns 0 if an account is borrowed
+   or has another length than before.  The two passes that Agave makes
+   have to be made then, which write what was written here again. */
+static inline int
+fd_vm_cpi_update_caller( fd_vm_t *                              vm,
+                         fd_vm_cpi_translated_account_t const * accounts,
+                         ulong                                  cnt ) {
+  if( FD_UNLIKELY( vm->is_deprecated ) ) return 0;
+  fd_exec_instr_ctx_t const * ctx     = vm->instr_ctx;
+  fd_instr_info_t const *     caller  = ctx->instr;
+  fd_pubkey_t const *         program = &ctx->txn_out->accounts.keys[ caller->program_id ];
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_vm_cpi_translated_account_t const * a = &accounts[ i ];
+    if( !a->update_caller_account_region ) continue;
+    fd_instruction_account_t const * c   = &caller->accounts[ a->index_in_caller ];
+    ulong                            t   = (ulong)c->index_in_transaction;
+    fd_acc_t const *                 acc = ctx->txn_out->accounts.account[ t ];
+    if( FD_UNLIKELY( ctx->runtime->accounts.refcnt[ t ] || FD_LOAD( ulong, a->caller_account.ref_to_len_in_vm )!=acc->data_len ) ) return 0;
+
+    if( FD_LIKELY( a->update_caller_account_info ) ) {
+      FD_STORE( ulong, a->caller_account.lamports, acc->lamports );
+      memcpy( a->caller_account.owner, acc->owner, sizeof(fd_pubkey_t) );
+    }
+
+    fd_vm_input_region_t * region      = &vm->input_mem_regions[ vm->acc_region_metas[ a->index_in_caller ].region_idx+1UL ];
+    uint                   region_sz   = (uint)acc->data_len;
+    uchar                  is_writable = (uchar)( c->is_writable && fd_pubkey_eq( fd_type_pun_const( acc->owner ), program ) );
+    if( FD_UNLIKELY( region->region_sz!=region_sz || (uchar)region->is_writable!=is_writable ) ) {
+      region->region_sz   = region_sz;
+      region->is_writable = is_writable;
+      if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = (uint)( region-vm->input_mem_regions );
+      vm->region_changed_cnt++;
+    }
+  }
+  /* CPI can change cached input bounds and write permissions. */
+  vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;
+  vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
+  return 1;
+}
+
 /**********************************************************************
   CROSS PROGRAM INVOCATION HELPERS
  **********************************************************************/
@@ -456,6 +501,149 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 }
 
 /**********************************************************************
+  CROSS PROGRAM INVOCATION IN ONE PASS
+ **********************************************************************/
+
+/* A plan (fd_vm_syscall_cpi_plan_{rust,c}) takes calls of up to this
+   many accounts and account infos */
+#define FD_VM_CPI_PLAN_META_MAX (64UL)
+#define FD_VM_CPI_PLAN_INFO_MAX (64UL)
+
+FD_TL fd_vm_cpi_plan_stat_t fd_vm_cpi_plan_stat;
+
+static int fd_vm_cpi_plan_cfg = FD_VM_CPI_PLAN_ON;
+
+void
+fd_vm_cpi_plan_set_mode( int mode ) {
+  __atomic_store_n( &fd_vm_cpi_plan_cfg, mode, __ATOMIC_RELAXED );
+}
+
+/* When the process starts: a tile in its sandbox has no environment */
+static __attribute__((constructor)) void
+fd_vm_cpi_plan_cfg_init( void ) {
+  char const * env  = fd_ed_env_cstr( "EMBERDANCER_CPI_PLAN" );
+  int          mode = !env || !*env ? FD_VM_CPI_PLAN_ON : !strcmp( env, "verify" ) ? FD_VM_CPI_PLAN_VERIFY : !strcmp( env, "0" ) ? FD_VM_CPI_PLAN_OFF : FD_VM_CPI_PLAN_ON;
+  fd_vm_cpi_plan_set_mode( mode );
+}
+
+/* What EMBERDANCER_CPI_PLAN=verify keeps of a plan until the steps of
+   the syscall are done */
+static FD_TL struct {
+  int                            pending;
+  ulong                          cu; /* left after the plan's cost */
+  ulong                          cnt;
+  fd_instr_info_t                instr;
+  fd_vm_cpi_translated_account_t acct[ FD_VM_CPI_PLAN_META_MAX ];
+} fd_vm_cpi_plan_kept;
+
+/* FD_VM_CPI_PLAN_* for a CPI of vm.  Whoever watches what a program
+   reads, or runs it with accounts that are not its own, gets the steps
+   of the syscall. */
+static inline int
+fd_vm_cpi_plan_mode( fd_vm_t const * vm ) {
+  int mode = __atomic_load_n( &fd_vm_cpi_plan_cfg, __ATOMIC_RELAXED );
+  if( FD_UNLIKELY( mode==FD_VM_CPI_PLAN_VERIFY && fd_vm_cpi_plan_kept.pending ) ) FD_LOG_CRIT(( "a CPI failed that had a plan" ));
+  if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook || fd_exec_payer_tls || fd_exec_spec_tls_bind || vm->is_deprecated || !vm->acc_region_metas ||
+                   vm->instr_ctx->runtime->instr.trace_length>=FD_MAX_INSTRUCTION_TRACE_LENGTH ) ) return FD_VM_CPI_PLAN_OFF;
+  return mode;
+}
+
+static __attribute__((noinline,cold)) void
+fd_vm_cpi_plan_keep( fd_vm_t const *                        vm,
+                     fd_instr_info_t const *                instr,
+                     fd_vm_cpi_translated_account_t const * acct,
+                     ulong                                  cnt,
+                     ulong                                  cu ) {
+  fd_vm_cpi_plan_kept.pending = 1;
+  fd_vm_cpi_plan_kept.cu      = vm->cu-cu;
+  fd_vm_cpi_plan_kept.cnt     = cnt;
+  fd_vm_cpi_plan_kept.instr   = *instr;
+  memcpy( fd_vm_cpi_plan_kept.acct, acct, cnt*sizeof(fd_vm_cpi_translated_account_t) );
+}
+
+/* Aborts unless the steps of the syscall came to what the plan says */
+static __attribute__((noinline,cold)) void
+fd_vm_cpi_plan_compare( fd_vm_t const *                        vm,
+                        fd_instr_info_t const *                instr,
+                        fd_vm_cpi_translated_account_t const * acct,
+                        ulong                                  cnt ) {
+  if( !fd_vm_cpi_plan_kept.pending ) return;
+  fd_vm_cpi_plan_kept.pending = 0;
+  fd_instr_info_t const * p = &fd_vm_cpi_plan_kept.instr;
+# define SAME( x ) do { if( FD_UNLIKELY( !(x) ) ) FD_LOG_CRIT(( "the plan of a CPI differs: not %s", #x )); } while(0)
+  SAME( vm->cu==fd_vm_cpi_plan_kept.cu );
+  SAME( p->program_id==instr->program_id && p->stack_height==instr->stack_height );
+  SAME( p->acct_cnt==instr->acct_cnt && p->data_sz==instr->data_sz );
+  SAME( !memcmp( p->data, instr->data, instr->data_sz ) );
+  for( ulong i=0UL; i<instr->acct_cnt; i++ ) {
+    SAME( !memcmp( &p->accounts[ i ], &instr->accounts[ i ], sizeof(fd_instruction_account_t) ) );
+    SAME( !p->is_duplicate[ i ]==!instr->is_duplicate[ i ] );
+  }
+  SAME( cnt==fd_vm_cpi_plan_kept.cnt );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_vm_cpi_translated_account_t const * a = &fd_vm_cpi_plan_kept.acct[ i ];
+    fd_vm_cpi_translated_account_t const * b = &acct[ i ];
+    SAME( a->index_in_caller                ==b->index_in_caller                 );
+    SAME( a->caller_account.lamports        ==b->caller_account.lamports         );
+    SAME( a->caller_account.owner           ==b->caller_account.owner            );
+    SAME( a->caller_account.orig_data_len   ==b->caller_account.orig_data_len    );
+    SAME( a->caller_account.vm_data_vaddr   ==b->caller_account.vm_data_vaddr    );
+    SAME( a->caller_account.ref_to_len_in_vm==b->caller_account.ref_to_len_in_vm );
+    SAME( a->update_caller_account_info     ==b->update_caller_account_info      );
+    SAME( a->update_caller_account_region   ==b->update_caller_account_region    );
+  }
+# undef SAME
+  if( FD_UNLIKELY( fd_ulong_is_pow2( ++fd_vm_cpi_plan_stat.verified ) ) ) {
+    FD_LOG_NOTICE(( "%lu plans of CPIs verified, %lu CPIs without one", fd_vm_cpi_plan_stat.verified, fd_vm_cpi_plan_stat.stock ));
+  }
+}
+
+/* Host address of a public key anywhere in VM memory, or 0 */
+static inline ulong
+fd_vm_cpi_plan_key( fd_vm_t * vm,
+                    ulong     vaddr,
+                    ushort *  caller_idx ) {
+  ulong haddr = fd_vm_cpi_key_haddr( vm, vaddr, caller_idx );
+  if( FD_LIKELY( haddr ) ) return haddr;
+  return fd_vm_mem_haddr( vm, vaddr, sizeof(fd_pubkey_t), vm->region_haddr, vm->region_ld_sz, 0, 0UL );
+}
+
+/* Where the program says that an account's lamports, data and data
+   length are.  info_va is the address of info.  Returns 0 if that cannot
+   be read. */
+static inline int
+fd_vm_cpi_plan_info_c( fd_vm_t *                      vm FD_PARAM_UNUSED,
+                       fd_vm_c_account_info_t const * info,
+                       ulong                          info_va,
+                       ulong *                        lamports_va,
+                       ulong *                        data_va,
+                       ulong *                        len_va ) {
+  *lamports_va = info->lamports_addr;
+  *data_va     = info->data_addr;
+  *len_va      = info_va+offsetof(fd_vm_c_account_info_t, data_sz);
+  return 1;
+}
+
+static inline int
+fd_vm_cpi_plan_info_rust( fd_vm_t *                         vm,
+                          fd_vm_rust_account_info_t const * info,
+                          ulong                             info_va FD_PARAM_UNUSED,
+                          ulong *                           lamports_va,
+                          ulong *                           data_va,
+                          ulong *                           len_va ) {
+  ulong lamports_box = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( info->lamports_box_addr );
+  ulong data_box     = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( info->data_box_addr     );
+  if( FD_UNLIKELY( ( lamports_box>=FD_VM_MEM_MAP_INPUT_REGION_START ) | ( data_box>=FD_VM_MEM_MAP_INPUT_REGION_START ) ) ) return 0;
+  ulong l = fd_vm_mem_haddr( vm, lamports_box, sizeof(ulong),       vm->region_haddr, vm->region_ld_sz, 0, 0UL );
+  ulong d = fd_vm_mem_haddr( vm, data_box,     sizeof(fd_vm_vec_t), vm->region_haddr, vm->region_ld_sz, 0, 0UL );
+  if( FD_UNLIKELY( !l || !d || !fd_ulong_is_aligned( l|d, FD_VM_RC_REFCELL_ALIGN ) ) ) return 0;
+  *lamports_va = FD_LOAD( ulong, (void const *)l );
+  *data_va     = ((fd_vm_vec_t const *)d)->addr;
+  *len_va      = data_box+sizeof(ulong);
+  return 1;
+}
+
+/**********************************************************************
   CROSS PROGRAM INVOCATION (C ABI)
  **********************************************************************/
 
@@ -497,6 +685,11 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
   ulong FD_EXPAND_THEN_CONCAT2(decl, _vm_addr) = acc_info->data_addr; \
   ulong FD_EXPAND_THEN_CONCAT2(decl, _len) = acc_info->data_sz;
 
+/* The same without errors, for a plan */
+#define VM_SYSCALL_CPI_PLAN_PROGRAM_ID( vm, instr, caller_idx )  fd_vm_cpi_plan_key( vm, instr->program_id_addr, &caller_idx )
+#define VM_SYSCALL_CPI_PLAN_META_KEY( vm, acc_meta, caller_idx ) fd_vm_cpi_plan_key( vm, acc_meta->pubkey_addr, &caller_idx )
+#define VM_SYSCALL_CPI_PLAN_INFO                                 fd_vm_cpi_plan_info_c
+
 #include "fd_vm_syscall_cpi_common.c"
 
 #undef VM_SYSCALL_CPI_ABI
@@ -521,6 +714,9 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
+#undef VM_SYSCALL_CPI_PLAN_PROGRAM_ID
+#undef VM_SYSCALL_CPI_PLAN_META_KEY
+#undef VM_SYSCALL_CPI_PLAN_INFO
 
 /**********************************************************************
    CROSS PROGRAM INVOCATION (Rust ABI)
@@ -596,6 +792,11 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #define VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR( vm, acc_info, decl ) \
     ulong decl = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( acc_info->data_box_addr );
 
+/* The same without errors, for a plan */
+#define VM_SYSCALL_CPI_PLAN_PROGRAM_ID( vm, instr, caller_idx )  (ulong)instr->pubkey
+#define VM_SYSCALL_CPI_PLAN_META_KEY( vm, acc_meta, caller_idx ) (ulong)acc_meta->pubkey
+#define VM_SYSCALL_CPI_PLAN_INFO                                 fd_vm_cpi_plan_info_rust
+
 #include "fd_vm_syscall_cpi_common.c"
 
 #undef VM_SYSCALL_CPI_ABI
@@ -621,5 +822,8 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_LEN_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
+#undef VM_SYSCALL_CPI_PLAN_PROGRAM_ID
+#undef VM_SYSCALL_CPI_PLAN_META_KEY
+#undef VM_SYSCALL_CPI_PLAN_INFO
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_RC_REFCELL_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR

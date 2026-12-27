@@ -481,6 +481,227 @@ VM_SYSCALL_CPI_UPDATE_CALLER_ACC_FUNC( fd_vm_t *                          vm,
   return FD_VM_SUCCESS;
 }
 
+/* fd_vm_syscall_cpi_plan_{rust/c} makes all checks of a CPI up to the call
+   in one pass over its accounts.  It answers only for calls that pass
+   all of them and need nothing done to an account first.  If it returns
+   0, nothing has changed that a program or the runtime could tell, and
+   the syscall does its steps one by one: they find which error comes
+   first, what it costs and what it logs.
+
+   On success, instr is the instruction to execute, out[0,*out_cnt) are
+   the accounts to bring back to the caller, and *out_cu is the cost up
+   to the call.  All are what the steps of the syscall would have made
+   (EMBERDANCER_CPI_PLAN=verify compares them). */
+#define VM_SYSCALL_CPI_PLAN_FUNC FD_EXPAND_THEN_CONCAT2(fd_vm_syscall_cpi_plan_, VM_SYSCALL_CPI_ABI)
+static int
+VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *                        vm,
+                          ulong                            instruction_va,
+                          ulong                            acct_infos_va,
+                          ulong                            acct_info_cnt,
+                          ulong                            signers_seeds_va,
+                          ulong                            signers_seeds_cnt,
+                          fd_instr_info_t *                instr,
+                          fd_vm_cpi_translated_account_t * out,
+                          ulong *                          out_cnt,
+                          ulong *                          out_cu ) {
+  fd_exec_instr_ctx_t const * ctx     = vm->instr_ctx;
+  fd_instr_info_t const *     caller  = ctx->instr;
+  fd_txn_out_t const *        txn_out = ctx->txn_out;
+  fd_pubkey_t const *         keys    = txn_out->accounts.keys;
+
+# define PROBE( va, sz )          fd_vm_mem_haddr( vm, (va), (sz), vm->region_haddr, vm->region_ld_sz, 0, 0UL )
+# define PROBE_ALIGNED( T, var, va, align, sz )                             \
+  T const * var = (T const *)PROBE( (va), (sz) );                           \
+  if( FD_UNLIKELY( !var || !fd_ulong_is_aligned( (ulong)var, (align) ) ) ) return 0
+
+  /* The instruction */
+  PROBE_ALIGNED( VM_SYSCALL_CPI_INSTR_T, ix, instruction_va, VM_SYSCALL_CPI_INSTR_ALIGN, VM_SYSCALL_CPI_INSTR_SIZE );
+  ulong const meta_cnt = VM_SYSCALL_CPI_INSTR_ACCS_LEN( ix );
+  ulong const data_sz  = VM_SYSCALL_CPI_INSTR_DATA_LEN( ix );
+  if( FD_UNLIKELY( !meta_cnt || meta_cnt>FD_VM_CPI_PLAN_META_MAX || data_sz>FD_RUNTIME_CPI_MAX_INSTR_DATA_LEN ||
+                   !acct_info_cnt || acct_info_cnt>FD_VM_CPI_PLAN_INFO_MAX || signers_seeds_cnt>FD_CPI_MAX_SIGNER_CNT ) ) return 0;
+  PROBE_ALIGNED( VM_SYSCALL_CPI_ACC_META_T, metas, VM_SYSCALL_CPI_INSTR_ACCS_ADDR( ix ), VM_SYSCALL_CPI_ACC_META_ALIGN, meta_cnt*VM_SYSCALL_CPI_ACC_META_SIZE );
+  uchar const * data = NULL;
+  if( FD_LIKELY( data_sz ) ) {
+    data = (uchar const *)PROBE( VM_SYSCALL_CPI_INSTR_DATA_ADDR( ix ), data_sz );
+    if( FD_UNLIKELY( !data ) ) return 0;
+  }
+
+  /* The account infos.  info_of[ t ] is 1 + the first one with the key
+     of the transaction's account t. */
+  ulong const infos_sz = acct_info_cnt*VM_SYSCALL_CPI_ACC_INFO_SIZE;
+  if( FD_UNLIKELY( fd_ulong_sat_add( acct_infos_va, infos_sz )>=FD_VM_MEM_MAP_INPUT_REGION_START ) ) return 0;
+  PROBE_ALIGNED( VM_SYSCALL_CPI_ACC_INFO_T, infos, acct_infos_va, VM_SYSCALL_CPI_ACC_INFO_ALIGN, infos_sz );
+
+  uchar info_of[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+  uchar info_txn[ FD_VM_CPI_PLAN_INFO_MAX ];
+  fd_vm_cpi_key_dir_fill( vm );
+  for( ulong j=0UL; j<acct_info_cnt; j++ ) {
+    /* Nearly every info points to the key of one of the caller's
+       accounts, where it was serialized */
+    ushort k     = USHORT_MAX;
+    ulong  haddr = fd_vm_cpi_key_haddr( vm, infos[ j ].pubkey_addr, &k );
+    if( FD_UNLIKELY( !haddr ) ) return 0;
+    ulong t = (ulong)caller->accounts[ k ].index_in_transaction;
+    if( FD_UNLIKELY( t>=txn_out->accounts.cnt || !fd_pubkey_eq( (fd_pubkey_t const *)haddr, &keys[ t ] ) ) ) return 0;
+    info_txn[ j ] = (uchar)t;
+    if( FD_LIKELY( !info_of[ t ] ) ) info_of[ t ] = (uchar)( j+1UL );
+  }
+
+  /* Where in the caller's accounts each of the transaction's is, first */
+  ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
+  fd_exec_instr_ctx_instr_account_map( ctx, caller_map );
+
+  /* The program */
+  ushort              prog_hint = USHORT_MAX;
+  fd_pubkey_t const * prog_key  = NULL;
+  {
+    ulong haddr = VM_SYSCALL_CPI_PLAN_PROGRAM_ID( vm, ix, prog_hint );
+    if( FD_UNLIKELY( !haddr ) ) return 0;
+    prog_key = (fd_pubkey_t const *)haddr;
+  }
+  int                indexed = 0;
+  fd_cpi_key_index_t txn_index;
+  int const          use_index = meta_cnt>=8UL && txn_out->accounts.cnt>=8UL;
+  ulong prog_idx = fd_vm_cpi_txn_idx( vm, prog_key, prog_hint, use_index, &indexed, &txn_index );
+  if( FD_UNLIKELY( prog_idx>=(ulong)UCHAR_MAX || caller_map[ prog_idx ]==USHORT_MAX ) ) return 0;
+  if( FD_UNLIKELY( !fd_vm_syscall_cpi_check_authorized_program( prog_key, data, data_sz ) ) ) return 0;
+
+  /* The signers */
+  fd_pubkey_t signers[ FD_CPI_MAX_SIGNER_CNT ];
+  if( signers_seeds_cnt ) {
+    PROBE_ALIGNED( fd_vm_vec_t, lists, signers_seeds_va, FD_VM_ALIGN_RUST_SLICE_U8_REF, signers_seeds_cnt*FD_VM_VEC_SIZE );
+    for( ulong q=0UL; q<signers_seeds_cnt; q++ ) {
+      void const * seed   [ FD_VM_PDA_SEEDS_MAX ];
+      ulong        seed_sz[ FD_VM_PDA_SEEDS_MAX ];
+      ulong const  seed_cnt = lists[ q ].len;
+      if( FD_UNLIKELY( !seed_cnt || seed_cnt>FD_VM_PDA_SEEDS_MAX ) ) return 0;
+      PROBE_ALIGNED( fd_vm_vec_t, seeds, lists[ q ].addr, FD_VM_ALIGN_RUST_SLICE_U8_REF, seed_cnt*FD_VM_VEC_SIZE );
+      for( ulong r=0UL; r<seed_cnt; r++ ) {
+        seed   [ r ] = NULL;
+        seed_sz[ r ] = seeds[ r ].len;
+        if( FD_UNLIKELY( seed_sz[ r ]>FD_VM_PDA_SEED_MEM_MAX ) ) return 0;
+        if( FD_UNLIKELY( !seed_sz[ r ] ) ) continue;
+        seed[ r ] = (void const *)PROBE( seeds[ r ].addr, seed_sz[ r ] );
+        if( FD_UNLIKELY( !seed[ r ] ) ) return 0;
+      }
+      if( FD_UNLIKELY( fd_vm_derive_pda_memo( vm, &keys[ caller->program_id ], seed, seed_sz, seed_cnt, &signers[ q ] ) ) ) return 0;
+    }
+  }
+
+  /* The accounts of the instruction, and what each may do: all that any
+     mention of it asks for */
+  uchar first[ FD_TXN_ACCT_ADDR_MAX ] = {0}; /* 1 + position of the first mention */
+  int   dups = 0;
+  for( ulong i=0UL; i<meta_cnt; i++ ) {
+    VM_SYSCALL_CPI_ACC_META_T const * meta = &metas[ i ];
+    uchar const is_signer   = VM_SYSCALL_CPI_ACC_META_IS_SIGNER  ( meta );
+    uchar const is_writable = VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( meta );
+    if( FD_UNLIKELY( ( is_signer|is_writable )>1 ) ) return 0;
+
+    ushort hint  = USHORT_MAX;
+    ulong  haddr = VM_SYSCALL_CPI_PLAN_META_KEY( vm, meta, hint );
+    if( FD_UNLIKELY( !haddr ) ) return 0;
+    fd_pubkey_t const * key = (fd_pubkey_t const *)haddr;
+    /* Programs tend to pass the infos in the order of the metas */
+    ulong t = i<acct_info_cnt ? (ulong)info_txn[ i ] : ULONG_MAX;
+    if( FD_UNLIKELY( t==ULONG_MAX || !fd_pubkey_eq( key, &keys[ t ] ) ) ) {
+      t = fd_vm_cpi_txn_idx( vm, key, hint, use_index, &indexed, &txn_index );
+      if( FD_UNLIKELY( t==ULONG_MAX ) ) return 0;
+    }
+    ushort const c = caller_map[ t ];
+    if( FD_UNLIKELY( c==USHORT_MAX ) ) return 0;
+
+    instr->accounts[ i ]     = fd_instruction_account_init( (ushort)t, c, (ushort)i, is_writable, is_signer );
+    instr->is_duplicate[ i ] = (uchar)!!first[ t ];
+    if( FD_UNLIKELY( first[ t ] ) ) {
+      fd_instruction_account_t * f = &instr->accounts[ first[ t ]-1U ];
+      f->is_writable = (uchar)( f->is_writable|is_writable );
+      f->is_signer   = (uchar)( f->is_signer  |is_signer   );
+      dups = 1;
+    } else {
+      first[ t ] = (uchar)( i+1UL );
+    }
+  }
+  if( FD_UNLIKELY( dups ) ) {
+    for( ulong i=0UL; i<meta_cnt; i++ ) {
+      fd_instruction_account_t const * f = &instr->accounts[ first[ instr->accounts[ i ].index_in_transaction ]-1U ];
+      instr->accounts[ i ].is_writable = f->is_writable;
+      instr->accounts[ i ].is_signer   = f->is_signer;
+    }
+  }
+
+  ulong cu = get_cpi_invoke_unit_cost() +
+             data_sz/FD_VM_CPI_BYTES_PER_UNIT +
+             meta_cnt*FD_VM_RUST_ACCOUNT_META_SIZE/FD_VM_CPI_BYTES_PER_UNIT +
+             acct_info_cnt*FD_VM_ACCOUNT_INFO_BYTE_SIZE/FD_VM_CPI_BYTES_PER_UNIT;
+
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<meta_cnt; i++ ) {
+    if( FD_UNLIKELY( instr->is_duplicate[ i ] ) ) continue;
+    fd_instruction_account_t const * a = &instr->accounts[ i ];
+    ulong const                      t = (ulong)a->index_in_transaction;
+    fd_instruction_account_t const * c = &caller->accounts[ a->index_in_caller ];
+
+    /* What the callee may do, the caller has to be allowed to do, or
+       sign for */
+    if( FD_UNLIKELY( a->is_writable && !c->is_writable ) ) return 0;
+    if( FD_UNLIKELY( a->is_signer && !c->is_signer && !fd_vm_syscall_cpi_is_signer( &keys[ t ], signers, signers_seeds_cnt ) ) ) return 0;
+    if( FD_UNLIKELY( ctx->runtime->accounts.refcnt[ t ] ) ) return 0;
+
+    fd_acc_t const * acc = txn_out->accounts.account[ t ];
+    if( acc->executable ) {
+      cu += acc->data_len/FD_VM_CPI_BYTES_PER_UNIT;
+      continue;
+    }
+    if( FD_UNLIKELY( !info_of[ t ] ) ) return 0;
+    ulong const                       j    = (ulong)info_of[ t ]-1UL;
+    VM_SYSCALL_CPI_ACC_INFO_T const * info = &infos[ j ];
+    fd_vm_acc_region_meta_t const *   meta = &vm->acc_region_metas[ a->index_in_caller ];
+
+    ulong lamports_va, data_va, len_va;
+    if( FD_UNLIKELY( !VM_SYSCALL_CPI_PLAN_INFO( vm, info, acct_infos_va+j*VM_SYSCALL_CPI_ACC_INFO_SIZE, &lamports_va, &data_va, &len_va ) ) ) return 0;
+    if( FD_UNLIKELY( ( info->pubkey_addr!=meta->vm_key_addr      ) |
+                     ( info->owner_addr !=meta->vm_owner_addr    ) |
+                     ( lamports_va      !=meta->vm_lamports_addr ) |
+                     ( data_va          !=meta->vm_data_addr     ) |
+                     ( len_va           >=FD_VM_MEM_MAP_INPUT_REGION_START ) ) ) return 0;
+
+    ulong lamports = fd_vm_cpi_header_haddr( vm, meta, lamports_va,      sizeof(ulong)       );
+    ulong owner    = fd_vm_cpi_header_haddr( vm, meta, info->owner_addr, sizeof(fd_pubkey_t) );
+    ulong len      = fd_vm_mem_haddr( vm, len_va, sizeof(ulong), vm->region_haddr, vm->region_st_sz, 1, 0UL );
+    if( FD_UNLIKELY( !lamports || !fd_ulong_is_aligned( lamports, 8UL ) || !owner || !len ) ) return 0;
+
+    /* The account as the caller left it is the account as it is: there
+       is nothing to take over before the call */
+    ulong const data_len = FD_LOAD( ulong, (void const *)len );
+    if( FD_UNLIKELY( ( FD_LOAD( ulong, (void const *)lamports )!=acc->lamports ) |
+                     ( data_len                                !=acc->data_len ) |
+                     ( data_len>meta->original_data_len+MAX_PERMITTED_DATA_INCREASE ) ) ) return 0;
+    if( FD_UNLIKELY( !fd_pubkey_eq( (fd_pubkey_t const *)owner, fd_type_pun_const( acc->owner ) ) ) ) return 0;
+    cu += data_len/FD_VM_CPI_BYTES_PER_UNIT;
+
+    out[ cnt++ ] = (fd_vm_cpi_translated_account_t){
+      .index_in_caller              = a->index_in_caller,
+      .caller_account               = { .lamports = (void *)lamports, .owner = (fd_pubkey_t *)owner, .orig_data_len = meta->original_data_len,
+                                        .vm_data_vaddr = data_va, .ref_to_len_in_vm = (void *)len },
+      .update_caller_account_region = a->is_writable,
+      .update_caller_account_info   = a->is_writable };
+  }
+  if( FD_UNLIKELY( cu>vm->cu ) ) return 0;
+
+  instr->program_id   = (uchar)prog_idx;
+  instr->stack_height = (uchar)( ctx->runtime->instr.stack_sz+1 );
+  instr->data_sz      = (ushort)data_sz;
+  instr->acct_cnt     = (ushort)meta_cnt;
+  if( FD_LIKELY( data_sz ) ) fd_memcpy( instr->data, data, data_sz );
+  *out_cnt = cnt;
+  *out_cu  = cu;
+  return 1;
+# undef PROBE_ALIGNED
+# undef PROBE
+}
+
 /* fd_vm_syscall_cpi_{rust/c} is the entrypoint for the sol_invoke_signed_{rust/c} syscalls.
 
 The bulk of the high-level logic mirrors Solana's cpi_common entrypoint function at
@@ -511,6 +732,32 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   long const regime0 = fd_tickcount();
 
   fd_vm_t * vm = (fd_vm_t *)_vm;
+
+  int                            err;
+  fd_instr_info_t *              instruction_to_execute;
+  fd_vm_cpi_translated_account_t translated_accounts[ FD_TXN_INSTR_ACCT_MAX ];
+  ulong                          translated_accounts_len = 0UL;
+  ulong                          own_cnt;
+
+  int const plan_mode = fd_vm_cpi_plan_mode( vm );
+  if( FD_LIKELY( plan_mode ) ) {
+    ulong plan_cu;
+    instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length ];
+    if( FD_LIKELY( VM_SYSCALL_CPI_PLAN_FUNC( vm, instruction_va, acct_infos_va, acct_info_cnt, signers_seeds_va, signers_seeds_cnt,
+                                             instruction_to_execute, translated_accounts, &translated_accounts_len, &plan_cu ) ) ) {
+      fd_vm_cpi_plan_stat.planned++;
+      if( FD_LIKELY( plan_mode==FD_VM_CPI_PLAN_ON ) ) {
+        vm->instr_ctx->runtime->instr.trace_length++;
+        vm->cu -= plan_cu;
+        own_cnt = fd_accdb_own_cnt;
+        goto execute;
+      }
+      fd_vm_cpi_plan_keep( vm, instruction_to_execute, translated_accounts, translated_accounts_len, plan_cu );
+    } else {
+      fd_vm_cpi_plan_stat.stock++;
+    }
+    translated_accounts_len = 0UL;
+  }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L994-L995 */
   FD_VM_CU_UPDATE( vm, get_cpi_invoke_unit_cost() );
@@ -555,7 +802,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      Rust ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L663
      C    ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L802 */
 
-  int err = fd_vm_syscall_cpi_check_instruction( VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instruction ), VM_SYSCALL_CPI_INSTR_DATA_LEN( cpi_instruction ) );
+  err = fd_vm_syscall_cpi_check_instruction( VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instruction ), VM_SYSCALL_CPI_INSTR_DATA_LEN( cpi_instruction ) );
   if( FD_UNLIKELY( err ) ) {
     FD_VM_ERR_FOR_LOG_SYSCALL( vm, err );
     return err;
@@ -648,7 +895,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      the translated CPI ABI inputs.
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1014 */
   fd_pubkey_t cpi_instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ];
-  fd_instr_info_t * instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length++ ];
+  instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length++ ];
 
   ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
   err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, caller_map, cpi_instruction, cpi_account_metas, meta_keys, meta_callers, program_id, program_caller, data, instruction_to_execute, cpi_instr_acct_keys );
@@ -711,8 +958,6 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
 
   /* translate_accounts_common ***************************************************************
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1151-L1263 */
-  fd_vm_cpi_translated_account_t translated_accounts[ FD_TXN_INSTR_ACCT_MAX ];
-  ulong translated_accounts_len = 0UL;
   err = VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
     vm,
     instruction_accounts,
@@ -729,7 +974,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   /* errors are propagated in the function itself. */
   if( FD_UNLIKELY( err ) ) return err;
 
-  ulong const own_cnt = fd_accdb_own_cnt;
+  own_cnt = fd_accdb_own_cnt;
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1020-L1040 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {
@@ -745,6 +990,9 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
         (uchar)( translated_account->update_caller_account_info || update_caller );
   }
 
+  if( FD_UNLIKELY( plan_mode==FD_VM_CPI_PLAN_VERIFY ) ) fd_vm_cpi_plan_compare( vm, instruction_to_execute, translated_accounts, translated_accounts_len );
+
+execute:
   /* Set the transaction compute meter to be the same as the VM's compute meter,
      so that the callee cannot use compute units that the caller has already used. */
   vm->instr_ctx->txn_out->details.compute_budget.compute_meter = vm->cu;
@@ -768,6 +1016,11 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   if( FD_UNLIKELY( err_exec ) ) return err_exec;
 
   if( FD_UNLIKELY( fd_accdb_own_cnt!=own_cnt ) ) fd_vm_cpi_remap_moved_accounts( vm );
+
+  if( FD_LIKELY( plan_mode==FD_VM_CPI_PLAN_ON && fd_vm_cpi_update_caller( vm, translated_accounts, translated_accounts_len ) ) ) {
+    vm->instr_ctx->runtime->metrics.cpi_commit_cum_ticks += (ulong)( fd_tickcount()-regime2 );
+    return FD_VM_SUCCESS;
+  }
 
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1051-L1067 */
   for( ulong i=0UL; i<translated_accounts_len; i++ ) {
@@ -803,6 +1056,7 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   return FD_VM_SUCCESS;
 }
 
+#undef VM_SYSCALL_CPI_PLAN_FUNC
 #undef VM_SYSCALL_CPI_UPDATE_CALLER_ACC_FUNC
 #undef VM_SYSCALL_CPI_FROM_ACC_INFO_FUNC
 #undef VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC

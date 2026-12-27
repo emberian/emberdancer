@@ -72,4 +72,22 @@ fd_cpi_info_key_find( fd_cpi_key_index_t const * index,
   return USHORT_MAX;
 }
 
+/* Whether a CPI is planned in one pass (see fd_vm_syscall_cpi_plan_c).
+   From EMBERDANCER_CPI_PLAN: 0, 1 (default) or verify. */
+#define FD_VM_CPI_PLAN_OFF    (0)
+#define FD_VM_CPI_PLAN_ON     (1)
+#define FD_VM_CPI_PLAN_VERIFY (2) /* take the steps, and abort if a plan differs from them */
+
+void
+fd_vm_cpi_plan_set_mode( int mode );
+
+/* Totals of the calling thread */
+typedef struct {
+  ulong planned;  /* CPIs that had a plan */
+  ulong stock;    /* that were looked at and had none */
+  ulong verified; /* plans that the steps agreed with */
+} fd_vm_cpi_plan_stat_t;
+
+extern FD_TL fd_vm_cpi_plan_stat_t fd_vm_cpi_plan_stat;
+
 #endif /* HEADER_fd_src_flamenco_vm_syscall_fd_vm_syscall_cpi_private_h */

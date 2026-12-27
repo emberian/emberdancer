@@ -1,6 +1,7 @@
 /* Unit tests for CPI semantics. */
 
 #include "fd_vm_syscall.h"
+#include "fd_vm_syscall_cpi_private.h"
 #include "../test_vm_util.h"
 #include "../fd_vm_trjitt.h"
 #include "../../runtime/fd_system_ids.h"
@@ -2640,6 +2641,73 @@ typedef struct {
 /* What to break before the call */
 typedef struct { uint what; ulong at; ulong with; } known_fault_t;
 
+/* What else to set up before the call, for test_cpi_plan */
+static struct {
+  int                 on;
+  ulong               cu;       /* compute units the caller has left */
+  ulong               borrowed; /* transaction index of an account that is borrowed, 0 for none */
+  fd_pubkey_t const * program;  /* called instead of callee_program_pubkey, or NULL */
+  ulong               owner_at; /* 1 + the info that points to a key instead of the owner, 0 for none */
+  uint                twist;    /* one more thing that is not allowed, see known_twist, 0 for none */
+  ulong               twist_at; /* the meta or info that has it */
+} known_more;
+
+static uchar known_far[ 1024 ] __attribute__((aligned(16))); /* the input region's end, if there is a twist */
+
+/* Does what a program may not do, or may do only with an account that
+   the call does not look at */
+static void
+known_twist( fd_vm_t * vm,
+             int       rust_abi,
+             ulong     instr_va,
+             ulong *   infos_va,
+             ulong     n_infos ) {
+  uchar * heap = vm->heap;
+  ulong   at   = known_more.twist_at%n_infos;
+  fd_vm_input_region_t * far = &known_regs[ vm->input_mem_regions_cnt-1U ];
+  ulong far_va = FD_VM_MEM_MAP_INPUT_REGION_START+far->vaddr_offset;
+  memset( known_far, 0, sizeof(known_far) );
+  far->haddr                  = (ulong)known_far;
+  far->region_sz              = (uint)sizeof(known_far);
+  far->address_space_reserved = sizeof(known_far);
+
+  uchar * instr = heap+( instr_va-HEAP_VA( 0UL ) );
+  uchar * infos = heap+( *infos_va-HEAP_VA( 0UL ) );
+  switch( known_more.twist ) {
+  case 1U: /* a flag that is neither 0 nor 1 */
+  case 2U:
+    if( rust_abi ) {
+      fd_vm_rust_account_meta_t * m = (fd_vm_rust_account_meta_t *)( heap+( ((fd_vm_rust_instruction_t *)instr)->accounts.addr-HEAP_VA( 0UL ) ) )+at;
+      if( known_more.twist==1U ) m->is_signer = 2; else m->is_writable = 2;
+    } else {
+      fd_vm_c_account_meta_t *    m = (fd_vm_c_account_meta_t    *)( heap+( ((fd_vm_c_instruction_t    *)instr)->accounts_addr-HEAP_VA( 0UL ) ) )+at;
+      if( known_more.twist==1U ) m->is_signer = 2; else m->is_writable = 2;
+    }
+    break;
+  case 3U: /* the program is in the transaction and not among the caller's accounts */
+    vm->instr_ctx->runtime->instr.trace[ 0 ].accounts[ 0 ].index_in_transaction = USHORT_MAX;
+    break;
+  case 4U: { /* the infos in the input region */
+    ulong sz = n_infos*( rust_abi ? sizeof(fd_vm_rust_account_info_t) : sizeof(fd_vm_c_account_info_t) );
+    FD_TEST( sz<=sizeof(known_far) );
+    memcpy( known_far, infos, sz );
+    *infos_va = far_va;
+    break;
+  }
+  default: { /* the box of the lamports or of the data in the input region, or not aligned */
+    if( !rust_abi ) break;
+    int     data = known_more.twist&1U;
+    int     in   = known_more.twist<7U;
+    fd_vm_rust_account_info_t * a = (fd_vm_rust_account_info_t *)infos+at;
+    ulong   box  = data ? a->data_box_addr : a->lamports_box_addr;
+    memcpy( in ? known_far : heap+3601UL, heap+( box-HEAP_VA( 0UL ) ), data ? sizeof(fd_vm_rc_refcell_vec_t) : sizeof(fd_vm_rc_refcell_ref_t) );
+    box = in ? far_va : HEAP_VA( 3601UL );
+    if( data ) a->data_box_addr = box; else a->lamports_box_addr = box;
+    break;
+  }
+  }
+}
+
 static void
 known_run( fd_svm_mini_t *       mini,
            cpi_test_cfg_t *      cfg,
@@ -2681,9 +2749,29 @@ known_run( fd_svm_mini_t *       mini,
     }
   }
 
+  ulong seeds_va = 0UL;
+  if( known_more.on ) {
+    vm->cu = known_more.cu;
+    if( known_more.borrowed ) vm->instr_ctx->runtime->accounts.refcnt[ known_more.borrowed ] = 1UL;
+    if( known_more.program ) {
+      void * at = rust_abi ? (void *)((fd_vm_rust_instruction_t *)( vm->heap+( instr_va-HEAP_VA( 0UL ) ) ))->pubkey
+                           : (void *)( vm->heap+( ((fd_vm_c_instruction_t *)( vm->heap+( instr_va-HEAP_VA( 0UL ) ) ))->program_id_addr-HEAP_VA( 0UL ) ) );
+      memcpy( at, known_more.program, sizeof(fd_pubkey_t) );
+    }
+    if( known_more.owner_at ) {
+      uchar * infos = vm->heap+( infos_va-HEAP_VA( 0UL ) );
+      if( rust_abi ) { fd_vm_rust_account_info_t * a = (fd_vm_rust_account_info_t *)infos+( known_more.owner_at-1UL ); a->owner_addr = a->pubkey_addr; }
+      else           { fd_vm_c_account_info_t    * a = (fd_vm_c_account_info_t    *)infos+( known_more.owner_at-1UL ); a->owner_addr = a->pubkey_addr; }
+    }
+    ulong h = 3072UL, seeds_cnt;
+    seeds_va = build_signers_in_heap( vm, cfg, &h, &seeds_cnt );
+    FD_TEST( h<=3600UL );
+    if( known_more.twist ) known_twist( vm, rust_abi, instr_va, &infos_va, n_infos );
+  }
+
   fd_vm_mvcc_tls_access_hook = hooked ? known_hook : NULL;
   memset( out, 0, sizeof(known_result_t) );
-  out->ret = ( rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c )( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
+  out->ret = ( rust_abi ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c )( vm, instr_va, infos_va, n_infos, seeds_va, known_more.on ? cfg->n_signers : 0UL );
   fd_vm_mvcc_tls_access_hook = NULL;
 
   fd_txn_out_t const * txn_out = vm->instr_ctx->txn_out;
@@ -2761,6 +2849,124 @@ test_cpi_known_addresses( fd_svm_mini_t * mini ) {
   }
   FD_LOG_NOTICE(( "known addresses: %lu calls succeeded, %lu failed", ok_cnt, err_cnt ));
   FD_TEST( ok_cnt>=200UL && err_cnt>=200UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+/* A program that takes 5 lamports from the instruction's first account
+   and gives them to the account that begins at offset to, if any, or
+   that gives the first account another owner. */
+static ulong
+build_change_text( ulong * buf,
+                   int     owner,
+                   ulong   to ) {
+  ulong ic = 0UL;
+# define PUT( op, d, s, off, im ) buf[ ic++ ] = fd_sbpf_ulong( (fd_sbpf_instr_t){ .opcode={.raw=(op)}, .dst_reg=(d)&15U, .src_reg=(s)&15U, .offset=(short)(off), .imm=(uint)(im) } )
+  if( owner ) {
+    PUT( FD_SBPF_OP_MOV64_IMM, 2, 0, 0,  77       );
+    PUT( FD_SBPF_OP_STXDW,     1, 2, 48, 0        );
+  } else {
+    PUT( FD_SBPF_OP_MOV64_IMM, 2, 0, 0,  LAMPORTS-5UL );
+    PUT( FD_SBPF_OP_STXDW,     1, 2, 80, 0        );
+    if( to ) {
+      PUT( FD_SBPF_OP_MOV64_IMM, 2, 0, 0,     LAMPORTS+5UL );
+      PUT( FD_SBPF_OP_STXDW,     1, 2, to+72, 0            );
+    }
+  }
+  PUT( FD_SBPF_OP_MOV64_IMM, 0, 0, 0, 0 );
+  PUT( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
+# undef PUT
+  return ic*8UL;
+}
+
+/* A CPI that is planned in one pass has to end like one that is not, for
+   all that a plan decides: what an account may do, by every mention of
+   it, signers, who is called, borrowed and executable accounts, where
+   the infos and what they point to may be, and compute units.  With an access hook there is no plan.  Without one,
+   each call that succeeds has to have had a plan, and once more with the
+   steps beside it that has to agree with them. */
+static void
+test_cpi_plan( fd_svm_mini_t * mini ) {
+  static uchar const        seed[] = "test_cpi_plan";
+  static known_result_t     want[1], got[1];
+  static fd_pubkey_t        pda;
+  uchar                     bump;
+  find_pda_two_seeds( seed, sizeof(seed)-1UL, &pda, &bump );
+  fd_pubkey_t const * const keys  [ MAX_CFG_ACCTS-1UL ] = { &acct1_pubkey, &acct2_pubkey, &acct3_pubkey, &acct4_pubkey, &pda, &acct6_pubkey, &fd_solana_bpf_loader_program_id };
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2027U, 0UL ) );
+# define ONE_IN( n ) ( !fd_rng_uint_roll( rng, (n) ) )
+  ulong ok_cnt = 0UL, err_cnt = 0UL;
+  ulong twist_err[ 9 ] = {0};
+  known_more.on = 1;
+
+  for( ulong iter=0UL; iter<1500UL; iter++ ) {
+    cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
+    cfg->n_accts = 1UL+fd_rng_ulong_roll( rng, MAX_CFG_ACCTS-1UL );
+    int const odd = ONE_IN( 2U ); /* else nothing is likely to be wrong */
+    for( ulong i=0UL; i<cfg->n_accts; i++ ) {
+      int exe = i && ONE_IN( 6U );
+      cfg->accts[ i ] = (acct_spec_t){ .pubkey = keys[ i ], .owner = exe ? &fd_solana_bpf_loader_program_id : ONE_IN( 8U ) ? keys[ i ] : &callee_program_pubkey, .lamports = LAMPORTS,
+                                       .dlen = ONE_IN( 3U ) ? 8UL*fd_rng_ulong_roll( rng, 250UL ) : 8UL*fd_rng_ulong_roll( rng, 5UL ), .data_fill = (uchar)i, .executable = (uint)exe&1U };
+    }
+    cfg->n_outer = cfg->n_infos = fd_ulong_min( MAX_CFG_ACCTS-1UL, cfg->n_accts+fd_rng_ulong_roll( rng, 3UL ) );
+    if( ONE_IN( 2U ) ) {
+      cfg->n_signers              = 1UL;
+      cfg->signers[ 0 ].num_seeds = 2U;
+      cfg->signers[ 0 ].seed_lens[ 0 ] = (uchar)( sizeof(seed)-1UL );
+      cfg->signers[ 0 ].seed_lens[ 1 ] = 1U;
+      memcpy( cfg->signers[ 0 ].seed_data[ 0 ], seed, sizeof(seed)-1UL );
+      cfg->signers[ 0 ].seed_data[ 1 ][ 0 ] = bump;
+    }
+    for( ulong i=0UL; i<cfg->n_outer; i++ ) {
+      uchar acct = (uchar)( i<cfg->n_accts ? i : fd_rng_ulong_roll( rng, cfg->n_accts ) );
+      uchar w    = i<cfg->n_accts ? (uchar)( !cfg->accts[ acct ].executable && ( !i || fd_rng_uint_roll( rng, 2U ) ) ) : cfg->outer[ acct ].is_writable;
+      uchar g    = i<cfg->n_accts ? (uchar)ONE_IN( 3U ) : cfg->outer[ acct ].is_signer;
+      cfg->outer            [ i ] = (outer_acct_spec_t){ .acct_idx = acct, .is_writable = w&1U, .is_signer = g&1U };
+      cfg->infos            [ i ] = (info_spec_t){ .acct_idx = acct };
+      cfg->cpi_meta_writable[ i ] = (uchar)( ( w && ( !i || !ONE_IN( 3U ) ) )                                    || ( odd && ONE_IN( 16U ) ) );
+      cfg->cpi_meta_signer  [ i ] = (uchar)( ( ( g || ( keys[ acct ]==&pda && cfg->n_signers ) ) && ONE_IN( 2U ) ) || ( odd && ONE_IN( 16U ) ) );
+    }
+    ulong second = cfg->n_accts>1UL && !cfg->accts[ 1 ].executable ? 8UL+88UL+cfg->accts[ 0 ].dlen+MAX_PERMITTED_DATA_INCREASE+( fd_ulong_align_up( cfg->accts[ 0 ].dlen, 16UL )-cfg->accts[ 0 ].dlen )+8UL : 0UL;
+    switch( fd_rng_uint_roll( rng, 4U ) ) {
+    case 0U: cfg->text_sz = build_change_text( cfg->text_buf, 0, second ); break;
+    case 1U: cfg->text_sz = build_change_text( cfg->text_buf, 1, 0UL    ); break;
+    case 2U: cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 8UL*fd_rng_ulong_roll( rng, 9UL ) ); break;
+    default: cfg->text_sz = build_noop_text( cfg->text_buf ); break;
+    }
+
+    known_more.cu       = odd && ONE_IN( 2U ) ? FD_VM_INVOKE_UNITS-5UL+fd_rng_ulong_roll( rng, 40UL ) : FD_VM_COMPUTE_UNIT_LIMIT;
+    known_more.borrowed = odd && ONE_IN( 8U ) ? 1UL+fd_rng_ulong_roll( rng, cfg->n_accts ) : 0UL;
+    known_more.owner_at = ONE_IN( 8U ) ? 1UL+fd_rng_ulong_roll( rng, cfg->n_outer ) : 0UL;
+    /* The last key is a loader's, which nobody may call */
+    known_more.program  = !odd || !ONE_IN( 4U ) ? NULL : cfg->n_accts==MAX_CFG_ACCTS-1UL && ONE_IN( 2U ) ? keys[ MAX_CFG_ACCTS-2UL ] : keys[ fd_rng_ulong_roll( rng, cfg->n_accts ) ];
+
+    known_more.twist    = !odd && ONE_IN( 3U ) ? 1U+fd_rng_uint_roll( rng, 8U ) : 0U;
+    known_more.twist_at = fd_rng_ulong_roll( rng, cfg->n_outer );
+
+    int   rust_abi = (int)( iter&1UL );
+    known_run( mini, cfg, rust_abi, NULL, 0UL, 1, want );
+    for( int mode=FD_VM_CPI_PLAN_ON; mode<=FD_VM_CPI_PLAN_VERIFY; mode++ ) {
+      fd_vm_cpi_plan_set_mode( mode );
+      fd_vm_cpi_plan_stat_t before = fd_vm_cpi_plan_stat;
+      known_run( mini, cfg, rust_abi, NULL, 0UL, 0, got );
+      ulong planned  = fd_vm_cpi_plan_stat.planned -before.planned;
+      ulong verified = fd_vm_cpi_plan_stat.verified-before.verified;
+      if( FD_UNLIKELY( memcmp( want, got, sizeof(known_result_t) ) ) ) {
+        FD_LOG_ERR(( "iteration %lu (%s, %s, mode %i): returned %i and %i, error %i and %i, cu %lu and %lu", iter, rust_abi ? "rust" : "c", planned ? "planned" : "no plan", mode,
+                     want->ret, got->ret, want->exec_err, got->exec_err, want->cu, got->cu ));
+      }
+      if( !got->ret ) FD_TEST( planned==1UL );
+      FD_TEST( verified==( mode==FD_VM_CPI_PLAN_VERIFY ? planned : 0UL ) );
+    }
+    if( got->ret ) { err_cnt++; twist_err[ known_more.twist ]++; }
+    else           ok_cnt++;
+  }
+  known_more.on    = 0;
+  known_more.twist = 0U;
+  for( ulong i=1UL; i<9UL; i++ ) FD_TEST( twist_err[ i ] );
+  fd_vm_cpi_plan_set_mode( FD_VM_CPI_PLAN_ON );
+  FD_LOG_NOTICE(( "plans: %lu calls succeeded, all planned, %lu failed", ok_cnt, err_cnt ));
+  FD_TEST( ok_cnt>=300UL && err_cnt>=300UL );
+# undef ONE_IN
   fd_rng_delete( fd_rng_leave( rng ) );
 }
 
@@ -2875,6 +3081,7 @@ main( int argc, char ** argv ) {
 
   /* ===== Addresses known from serialization ===== */
   test_cpi_known_addresses( mini );
+  test_cpi_plan( mini );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
