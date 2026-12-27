@@ -4498,6 +4498,17 @@ test_lazy_cache_init_dirty_mem( void ) {
   FD_TEST( r.lamports==12345UL && r.data_len==sizeof(payload) && !memcmp( r.data, payload, sizeof(payload) ) );
   fd_accdb_unread_one( accdb, &r );
 
+  /* Whoever takes a line for the first time clears all of its header:
+     with a pin left from before nobody could ever evict it. */
+  ulong touched = 0UL;
+  for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) {
+    for( ulong i=0UL; i<shmem->cache_class_init[ c ].val; i++, touched++ ) {
+      fd_accdb_cache_line_t const * l = (fd_accdb_cache_line_t const *)( (uchar const *)shmem + shmem->cache_region_off[ c ] + i*fd_accdb_cache_slot_sz[ c ] );
+      FD_TEST( !l->pin_cnt && !l->pin_dead && l->state!=0xAA );
+    }
+  }
+  FD_TEST( touched );
+
   /* Trailing unused line in class 0 is STILL untouched 0xAA. */
   FD_TEST( shmem->cache_class_init[ 0 ].val>0UL && shmem->cache_class_init[ 0 ].val<shmem->cache_class_max[ 0 ] );
   uchar const * tail0 = (uchar const *)shmem + shmem->cache_region_off[ 0 ] + ( shmem->cache_class_max[ 0 ]-1UL )*fd_accdb_cache_slot_sz[ 0 ];
@@ -4664,6 +4675,43 @@ test_lazy_cache_init_dirty_mem( void ) {
   free( accdb_mem );
   free( shmem_mem );
   close( fd );
+}
+
+/* Every start of a validator resets the database while the accdb tile
+   runs and other tiles have joined. */
+static void
+test_reset_beside_tile( void ) {
+  int fd;
+  fd_accdb_t * a = test_setup_ex( &fd, 1024UL, 16UL, 256UL, 64UL, 32UL<<20, TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, 3UL, 0UL );
+  fd_accdb_t * b = test_join_writer( fd );
+  fd_accdb_t * c = test_join_writer( fd );
+  test_background_ctx_t bg = { .accdb = a, .stop = 0 };
+  pthread_t t;
+  FD_TEST( !pthread_create( &t, NULL, run_background, &bg ) );
+  for( ulong round=0UL; round<200UL; round++ ) {
+    fd_accdb_reset( b );
+    fd_accdb_fork_id_t fork = fd_accdb_attach_child( b, SENTINEL );
+    for( ulong level=0UL; level<3UL; level++ ) {
+      if( level ) {
+        fd_accdb_fork_id_t next = fd_accdb_attach_child( b, fork );
+        for( ulong i=0UL; i<24UL; i++ ) {
+          uchar k[ 32 ] = { (uchar)( i+1UL ), 0x5A };
+          accdb_write( i&1UL ? b : c, next, k, round*1000UL+level*100UL+i+1UL, NULL, 0UL, owner2 );
+        }
+        fd_accdb_advance_root( b, next );
+        fork = next;
+      }
+      for( ulong i=0UL; level && i<24UL; i++ ) {
+        uchar k[ 32 ] = { (uchar)( i+1UL ), 0x5A };
+        FD_TEST( fd_accdb_lamports( i&1UL ? c : b, fork, k )==round*1000UL+level*100UL+i+1UL );
+      }
+    }
+  }
+  FD_VOLATILE( bg.stop ) = 1;
+  FD_TEST( !pthread_join( t, NULL ) );
+  free( b );
+  free( c );
+  test_teardown( a, fd );
 }
 
 int
@@ -4862,6 +4910,9 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_lazy_cache_init_dirty_mem ..." ));
   test_lazy_cache_init_dirty_mem();
+
+  FD_LOG_NOTICE(( "test_reset_beside_tile ..." ));
+  test_reset_beside_tile();
 
   FD_LOG_NOTICE(( "success" ));
 
