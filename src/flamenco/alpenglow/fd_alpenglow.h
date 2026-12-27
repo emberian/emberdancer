@@ -175,6 +175,21 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
                                   fd_lthash_value_t *                 delta,
                                   ulong *                             leader_credits );
 
+/* An exec tile's share of the plan.  With the memo enabled, replay
+   zeroes cache->reward_next before dispatch and the workers claim
+   slices until none remain.  Without it each worker runs its fixed
+   slice, leaving another bank's cache and counter alone. */
+
+int
+fd_alpenglow_rewards_apply_worker( fd_bank_t *                         bank,
+                                   fd_accdb_t *                        accdb,
+                                   fd_footer_cache_t *                 cache,
+                                   fd_alpenglow_rewards_plan_t const * plan,
+                                   ulong                               worker_idx,
+                                   ulong                               worker_cnt,
+                                   fd_lthash_value_t *                 delta,
+                                   ulong *                             leader_credits );
+
 /* fd_alpenglow_rewards_apply_leader applies the plan to the leader's
    vote account.  The account gets its own signer updates and then the
    leader's credits, which are leader_credits as the slices summed them

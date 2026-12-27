@@ -1,6 +1,55 @@
 #include "fd_alpenglow.c"
 #include "../runtime/tests/fd_svm_mini.h"
 
+#if FD_HAS_RACESAN
+#include "../../util/racesan/fd_racesan_weave.h"
+#include "../../util/racesan/fd_racesan_target.h"
+
+struct claim_test {
+  fd_footer_cache_t cache;
+  ulong             seen[ REWARD_SLICE_CNT ];
+};
+
+static void
+claim_worker( void * arg ) {
+  struct claim_test * test = arg;
+  for(;;) {
+    fd_racesan_hook( "reward:before_claim" );
+    ulong i = reward_claim( &test->cache );
+    fd_racesan_hook( "reward:after_claim" );
+    if( i>=REWARD_SLICE_CNT ) return;
+    FD_TEST( !test->seen[i]++ );
+  }
+}
+
+static void
+test_claims( void ) {
+  static struct claim_test test;
+  fd_racesan_weave_t weave[1];
+  fd_racesan_weave_new( weave );
+  fd_racesan_async_t worker[8];
+  void * stack[8];
+  for( ulong i=0UL; i<8UL; i++ ) {
+    stack[i] = fd_racesan_stack_create( 65536UL );
+    fd_racesan_async_new( worker+i, stack[i], 65536UL, claim_worker, &test );
+    fd_racesan_weave_add( weave, worker+i );
+  }
+  for( ulong seed=0UL; seed<64UL; seed++ ) {
+    test.cache.reward_next = 0UL;
+    memset( test.seen, 0, sizeof(test.seen) );
+    fd_racesan_weave_exec_rand( weave, seed, 512UL );
+    FD_TEST( !weave->rem_cnt );
+    for( ulong i=0UL; i<REWARD_SLICE_CNT; i++ ) FD_TEST( test.seen[i]==1UL );
+    FD_TEST( test.cache.reward_next==REWARD_SLICE_CNT+8UL );
+  }
+  fd_racesan_weave_delete( weave );
+  for( ulong i=0UL; i<8UL; i++ ) {
+    fd_racesan_async_delete( worker+i );
+    fd_racesan_stack_destroy( stack[i], 65536UL );
+  }
+}
+#endif
+
 static fd_validator_location_t const LOC_FRA = { 4051542, 618526, 4870645 };
 
 static int
@@ -543,13 +592,27 @@ test_rewards_slices( fd_svm_mini_t * mini,
   for( ulong k=0UL; k<sizeof(counts)/sizeof(counts[0]); k++ ) {
     ulong slice_cnt = counts[k];
     fd_bank_t * bank_b = fd_svm_mini_bank( mini, fd_svm_mini_attach_child( mini, root_idx, params->root_slot+slice_cnt ) );
-    fd_footer_cache_t * run_cache = slice_cnt<=3UL ? cache : NULL;
+    int workers = slice_cnt==2UL || slice_cnt==8UL;
+    fd_footer_cache_t * run_cache = slice_cnt<=3UL || workers ? cache : NULL;
+    cache->reward_next = slice_cnt==2UL ? 17UL : 0UL; /* another bank owns the memo for two tiles */
     plan->use_memo = slice_cnt!=2UL;
     fd_lthash_value_t delta_b[1];
     fd_lthash_zero( delta_b );
     ulong credits_b = 0UL;
     ulong visited = 0UL;
     for( ulong i=0UL; i<slice_cnt; i++ ) {
+      if( workers ) {
+        /* The first worker can drain every claim before its peers
+           start.  Delayed peers still return their own empty result. */
+        fd_lthash_value_t part[1];
+        fd_lthash_zero( part );
+        ulong share = 0UL;
+        FD_TEST( !fd_alpenglow_rewards_apply_worker( bank_b, accdb, cache, plan, i, slice_cnt, part, &share ) );
+        if( plan->use_memo && i ) FD_TEST( !share && fd_lthash_eq( part, &(fd_lthash_value_t){0} ) );
+        credits_b = fd_ulong_sat_add( credits_b, share );
+        fd_lthash_add( delta_b, part );
+        continue;
+      }
       fd_vote_stakes_reward_t votes[ SLICE_TEST_VAL_CNT ];
       ulong cnt = fd_vote_stakes_reward_slice( vote_stakes, fork_id, plan->reward_kind, plan->slice_seed, i, slice_cnt, votes );
       FD_TEST( cnt<=SLICE_TEST_VAL_CNT );
@@ -564,7 +627,8 @@ test_rewards_slices( fd_svm_mini_t * mini,
       FD_TEST( !fd_alpenglow_rewards_apply_slice( bank_b, accdb, NULL, run_cache, plan, i, slice_cnt, delta_b, &credits_b ) );
       FD_TEST( credits_b==expected );
     }
-    FD_TEST( visited==SLICE_TEST_VAL_CNT );
+    if( !workers ) FD_TEST( visited==SLICE_TEST_VAL_CNT );
+    else FD_TEST( cache->reward_next==(plan->use_memo ? REWARD_SLICE_CNT+slice_cnt : 17UL) );
     FD_TEST( credits_b==credits_a );
     fd_acc_t leader = fd_accdb_read_one( accdb, bank_b->accdb_fork_id, plan->leader_vote_pubkey.uc );
     FD_TEST( leader.data_len==data_sz[ 3 ] && fd_memeq( leader.data, data[ 3 ], leader.data_len ) );
@@ -611,6 +675,9 @@ main( int     argc,
   test_v5_update_matches_v4( rng );
   test_v4_view( rng );
   test_vote_queue( rng );
+#if FD_HAS_RACESAN
+  test_claims();
+#endif
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
   for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 

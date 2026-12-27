@@ -857,23 +857,17 @@ fd_alpenglow_rewards_plan( fd_bank_t *                   bank,
   return 0;
 }
 
-int
-fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
-                                  fd_accdb_t *                        accdb,
-                                  fd_capture_ctx_t *                  capture_ctx,
-                                  fd_footer_cache_t *                 cache,
-                                  fd_alpenglow_rewards_plan_t const * plan,
-                                  ulong                               slice_idx,
-                                  ulong                               slice_cnt,
-                                  fd_lthash_value_t *                 delta,
-                                  ulong *                             leader_credits ) {
-
+static int
+apply_slice( fd_bank_t *                         bank,
+             fd_accdb_t *                        accdb,
+             fd_capture_ctx_t *                  capture_ctx,
+             fd_footer_cache_t *                 cache,
+             fd_alpenglow_rewards_plan_t const * plan,
+             ulong                               slice_idx,
+             ulong                               slice_cnt,
+             fd_vote_queue_t *                   q,
+             ulong *                             leader_credits ) {
   ulong bank_slot = bank->f.slot;
-  if( FD_UNLIKELY( !plan->use_memo ) ) cache = NULL;
-
-  uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
-  fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
-
   /* When both certs draw on the same epoch set, one walk applies the
      reward and then the final update to each signer with a single
      store, as Agave's update_accounts does.  Otherwise the reward walk
@@ -892,7 +886,6 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
     if( FD_UNLIKELY( cnt==ULONG_MAX ) ) {
       if( rwd ) FD_LOG_WARNING(( "slot %lu: no ranked validators for reward slot %lu",    bank_slot, plan->reward_slot ));
       else      FD_LOG_WARNING(( "slot %lu: no ranked validators for finalized slot %lu", bank_slot, plan->final_slot  ));
-      fd_vote_queue_fini( q );
       return -1;
     }
     for( ulong i=0UL; i<cnt; i++ ) {
@@ -944,6 +937,62 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
     }
   }
 
+  return 0;
+}
+
+int
+fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
+                                  fd_accdb_t *                        accdb,
+                                  fd_capture_ctx_t *                  capture_ctx,
+                                  fd_footer_cache_t *                 cache,
+                                  fd_alpenglow_rewards_plan_t const * plan,
+                                  ulong                               slice_idx,
+                                  ulong                               slice_cnt,
+                                  fd_lthash_value_t *                 delta,
+                                  ulong *                             leader_credits ) {
+
+  uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
+  fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
+  int err = apply_slice( bank, accdb, capture_ctx, plan->use_memo ? cache : NULL, plan, slice_idx, slice_cnt, q, leader_credits );
+  fd_lthash_value_t const * sum = fd_vote_queue_fini( q );
+  if( FD_LIKELY( !err ) ) fd_lthash_add( delta, sum );
+  return err;
+}
+
+/* Each claim owns a partition of the pubkey chains in both snapshots,
+   so even across an epoch boundary both writes to a signer stay on
+   the same tile.  Keep the vote hash queue across claims.  With about
+   640 signers, 64 slices give roughly a batch per claim. */
+
+#define REWARD_SLICE_CNT (64UL)
+
+static inline ulong
+reward_claim( fd_footer_cache_t * cache ) {
+  return FD_ATOMIC_FETCH_AND_ADD( &cache->reward_next, 1UL );
+}
+
+int
+fd_alpenglow_rewards_apply_worker( fd_bank_t *                         bank,
+                                   fd_accdb_t *                        accdb,
+                                   fd_footer_cache_t *                 cache,
+                                   fd_alpenglow_rewards_plan_t const * plan,
+                                   ulong                               worker_idx,
+                                   ulong                               worker_cnt,
+                                   fd_lthash_value_t *                 delta,
+                                   ulong *                             leader_credits ) {
+  if( FD_UNLIKELY( !plan->use_memo || !cache || worker_cnt<=1UL || worker_cnt>=REWARD_SLICE_CNT ) )
+    return fd_alpenglow_rewards_apply_slice( bank, accdb, NULL, cache, plan, worker_idx, worker_cnt, delta, leader_credits );
+
+  uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];
+  fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
+  for(;;) {
+    ulong i = reward_claim( cache );
+    if( i>=REWARD_SLICE_CNT ) break;
+    if( FD_UNLIKELY( apply_slice( bank, accdb, NULL, cache, plan, i, REWARD_SLICE_CNT, q, leader_credits ) ) ) {
+      fd_vote_queue_fini( q );
+      return -1;
+    }
+  }
   fd_lthash_add( delta, fd_vote_queue_fini( q ) );
   return 0;
 }

@@ -46,6 +46,10 @@ struct __attribute__((aligned(FD_FOOTER_CACHE_ALIGN))) fd_footer_cache {
   } e[ FD_FOOTER_CACHE_MSG_CNT ];
 
   fd_footer_cache_memo_t memo[ FD_VOTOR_VAT_MAX ];
+
+  /* Owned by the same bank as the memo.  Replay resets it before
+     dispatch, then only that bank's reward workers may claim slices. */
+  ulong reward_next;
 };
 typedef struct fd_footer_cache fd_footer_cache_t;
 

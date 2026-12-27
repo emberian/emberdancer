@@ -2372,6 +2372,7 @@ replay_block_finalize( fd_replay_tile_t *  ctx,
      image there.  Slices of another bank, dead or not, may still be out
      on tiles, so this footer stays off the memo while any are. */
   end->plan.use_memo = !ctx->rewards_in_flight_cnt;
+  if( end->plan.use_memo && ctx->footer_cache ) ctx->footer_cache->reward_next = 0UL;
   if( FD_LIKELY( end->plan.has_reward || end->plan.has_final ) ) {
     ulong slice_tiles = fd_sched_footer_dispatch( ctx->sched, bank->idx, ULONG_MAX );
     ulong slice_cnt   = (ulong)fd_ulong_popcnt( slice_tiles );
