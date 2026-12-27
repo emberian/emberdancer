@@ -161,7 +161,12 @@ int   mock_sched_chain_next_fn  ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_chain
   return res;
 }
 void  mock_sched_chain_joined_fn( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_chain_next_t const * n FD_PARAM_UNUSED, int joined ) { mock_sched_chain_joined = joined; }
-ulong mock_sched_task_next_fn   ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_task_t * t FD_PARAM_UNUSED ) { return 0UL; }
+static fd_sched_task_t mock_sched_task; /* handed out once, FD_SCHED_TT_NULL if none */
+ulong mock_sched_task_next_fn   ( fd_sched_t * s FD_PARAM_UNUSED, fd_sched_task_t * t ) {
+  *t = mock_sched_task;
+  mock_sched_task.task_type = FD_SCHED_TT_NULL;
+  return t->task_type!=FD_SCHED_TT_NULL;
+}
 void  mock_sched_root_notify_fn ( fd_sched_t * s FD_PARAM_UNUSED, ulong i ) {
   mock_sched_root_notify_cnt++;
   mock_sched_root_notify_idx = i;
@@ -375,6 +380,9 @@ mock_sched_footer_dispatch_fn( fd_sched_t * s FD_PARAM_UNUSED,
   return tiles;
 }
 #define fd_sched_footer_dispatch mock_sched_footer_dispatch_fn
+static ulong             mock_settle_delta_cnt;
+static fd_lthash_value_t mock_settle_delta[ 1 ]; /* what the block wrote */
+#define fd_wavestate_settle_delta(a,f,p,d) do { (void)(a); (void)(f); (void)(p); mock_settle_delta_cnt++; *(d) = *mock_settle_delta; } while(0)
 
 /* ---- Include the tile under test ---- */
 
@@ -2828,6 +2836,72 @@ test_root_from_footer( fd_wksp_t * wksp ) {
   mock_footer_finalize = 0;
 
   FD_LOG_NOTICE(( "pass: test_root_from_footer" ));
+}
+
+/* The scheduler leaves a block that waits for FEC sets and starts one of
+   another fork.  Early runs of the first have to end before.  When it
+   goes on and ends, WaveState belongs to the other one, and its lthash
+   needs what it wrote all the same. */
+
+static void
+test_interrupted_block( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 100UL } };
+  fd_hash_t id_a    = { .ul = { 201UL } };
+  fd_bank_t * root = setup_rooting_ctx( ctx, wksp, &root_id );
+  fd_blockhash_queues_insert( fd_bank_blockhash_queues( root ), root->blockhash_queues_fork_id, &root_id, 0UL );
+  ctx->is_booted     = 1;
+  ctx->shred_version = 1;
+  mock_leader_for_slot_override = 1;
+  mock_leader_schedule_loaded   = 1;
+
+  void * early_mem = fd_wksp_alloc_laddr( wksp, FD_EXEC_EARLY_ALIGN, fd_exec_early_footprint( 1UL ), 1UL );
+  FD_TEST( early_mem );
+  ctx->early = fd_exec_early_join( fd_exec_early_new( early_mem, 1UL, FD_EXEC_EARLY_ON ) );
+  FD_TEST( ctx->early );
+
+  fd_bank_t * bank[ 2 ];
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( (bank[ i ]=fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 )) );
+    mock_sched_task.task_type                    = FD_SCHED_TT_BLOCK_START;
+    mock_sched_task.block_start->bank_idx        = bank[ i ]->idx;
+    mock_sched_task.block_start->parent_bank_idx = root->idx;
+    mock_sched_task.block_start->slot            = 1UL+i;
+    mock_sched_task.block_start->lthash_inband   = 0;
+    FD_TEST( try_replay( ctx, test_stem ) );
+    FD_TEST( bank[ i ]->state==FD_BANK_STATE_REPLAYABLE );
+    FD_TEST( fd_exec_early_open_bank_idx( ctx->early )==bank[ i ]->idx );
+  }
+
+  /* The first one ends */
+  static fd_wavestate_t ws[ 1 ];
+  fd_wavestate_cur_t cur = { .u = 0UL };
+  cur.fork = bank[ 1 ]->accdb_fork_id.val;
+  ws->cur  = cur.u;
+  ctx->ws  = ws;
+  mock_footer_finalize = 1;
+  memset( mock_footer, 0, sizeof(fd_block_footer_t) );
+  fd_lthash_zero( mock_sched_lthash_delta );
+  fd_memset( mock_settle_delta, 0x5a, sizeof(fd_lthash_value_t) );
+  mock_settle_delta_cnt = 0UL;
+  ctx->block_id_arr[ bank[ 0 ]->idx ].dmr = id_a;
+
+  fd_lthash_value_t expect[ 1 ];
+  fd_memcpy( expect, fd_bank_lthash_locking_query( bank[ 0 ] ), sizeof(fd_lthash_value_t) ); fd_bank_lthash_end_locking_query( bank[ 0 ] );
+  fd_lthash_add( expect, mock_settle_delta );
+  mock_sched_task.task_type                = FD_SCHED_TT_BLOCK_END;
+  mock_sched_task.block_end->bank_idx      = bank[ 0 ]->idx;
+  mock_sched_task.block_end->cert_disp_cnt = 0UL;
+  FD_TEST( try_replay( ctx, test_stem ) );
+  FD_TEST( bank[ 0 ]->state==FD_BANK_STATE_FROZEN );
+  FD_TEST( fd_lthash_eq( fd_bank_lthash_locking_query( bank[ 0 ] ), expect ) ); fd_bank_lthash_end_locking_query( bank[ 0 ] );
+  FD_TEST( mock_settle_delta_cnt==1UL );
+  FD_TEST( fd_exec_early_open_bank_idx( ctx->early )==bank[ 1 ]->idx );
+
+  mock_footer_finalize          = 0;
+  mock_leader_for_slot_override = 0;
+  mock_leader_schedule_loaded   = 0;
+  FD_LOG_NOTICE(( "pass: test_interrupted_block" ));
 }
 
 /* test_footer_cert_tasks drives replay_block_finalize with real signed
@@ -5950,6 +6024,7 @@ main( int     argc,
   test_root_lagging_replay( wksp );                 fd_wksp_reset( wksp, 42U );
   test_root_newer_first( wksp );                    fd_wksp_reset( wksp, 42U );
   test_root_from_footer( wksp );                    fd_wksp_reset( wksp, 42U );
+  test_interrupted_block( wksp );                   fd_wksp_reset( wksp, 42U );
   test_footer_cert_tasks( wksp );                   fd_wksp_reset( wksp, 42U );
   test_slot_completed_keeps_leader_sentinel( wksp ); fd_wksp_reset( wksp, 42U );
   test_drain_rotor_fecs( wksp );                    fd_wksp_reset( wksp, 42U );

@@ -819,6 +819,18 @@ early_close( fd_replay_tile_t * ctx,
   if( FD_LIKELY( ctx->early ) ) ctx->metrics.early_wait_ticks += fd_exec_early_close( ctx->early, bank_idx );
 }
 
+/* Ends early runs before another block starts.  One may be open still:
+   the scheduler leaves a block that waits for FEC sets for one of
+   another fork, and an abandoned one that has tasks in flight.  A block
+   that goes on later does so without early runs. */
+static inline void
+early_close_open( fd_replay_tile_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->early ) ) return;
+  fd_exec_early_guess_drain_begin( ctx->early );
+  ulong open_idx = fd_exec_early_open_bank_idx( ctx->early );
+  if( FD_UNLIKELY( open_idx!=ULONG_MAX ) ) early_close( ctx, open_idx );
+}
+
 /* Arms cross-block early execution for parent_idx's sole unstarted
    child once parent_idx's footer and final PoH are parsed. */
 static void
@@ -854,8 +866,7 @@ replay_block_start( fd_replay_tile_t * ctx,
   FD_CHECK_CRIT( bank, "invariant violation: bank is NULL" );
   FD_CHECK_CRIT( bank->state==FD_BANK_STATE_INIT, "invariant violation: bank is not in correct state" );
 
-  /* Guessing tiles stop while the block is prepared */
-  if( FD_LIKELY( ctx->early ) ) fd_exec_early_guess_drain_begin( ctx->early );
+  early_close_open( ctx ); /* guessing tiles stop while the block is prepared */
 
   bank->preparation_begin_nanos = before;
 
@@ -3556,6 +3567,17 @@ try_replay( fd_replay_tile_t *  ctx,
         } else {
           fd_wavestate_settle( ctx->accdb, bank->accdb_fork_id );
         }
+      } else if( FD_UNLIKELY( ctx->ws && bank->state==FD_BANK_STATE_REPLAYABLE && bank->lthash_mode==FD_BANK_LTHASH_MODE_OOB_SKIP ) ) {
+        /* A block of another fork started before this one was complete,
+           and WaveState with its dirty list went to that.  What this
+           block had written until then was stored when it did, and the
+           rest went straight to the accounts database, so that has all
+           of it.  What was hashed early is not used. */
+        fd_lthash_value_t sum[ 1 ];
+        fd_wavestate_settle_delta( ctx->accdb, bank->accdb_fork_id, bank->parent_accdb_fork_id, sum );
+        fd_lthash_add( fd_bank_lthash_locking_modify( bank ), sum );
+        fd_bank_lthash_end_locking_modify( bank );
+        bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
       }
       if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE ) ) dead = replay_block_finalize( ctx, stem, bank, task->block_end->cert_disp_cnt );
       fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL );
@@ -4565,6 +4587,7 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
       fd_banks_mark_bank_dead( ctx->banks, opt_idx, ctx->dead_idxs, &dead_idxs_cnt );
       for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
         fd_block_id_ele_t * dead = &ctx->block_id_arr[ ctx->dead_idxs[ i ] ];
+        early_close( ctx, ctx->dead_idxs[ i ] );
         timing_slot_release( ctx, ctx->dead_idxs[ i ] );
         report_block_incomplete( ctx, dead->slot, dead->block_id_seen ? &dead->dmr : &dead->latest_mr, fd_banks_bank_query( ctx->banks, ctx->dead_idxs[ i ] ),
                                  FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_REPARENTED );
@@ -5061,6 +5084,7 @@ returnable_frag( fd_replay_tile_t *  ctx,
           for( ulong i=0UL; i<dead_idxs_cnt; i++ ) {
             fd_block_id_ele_t * dead = &ctx->block_id_arr[ ctx->dead_idxs[ i ] ];
             if( FD_LIKELY( fd_block_id_map_ele_query( ctx->block_id_map, &dead->block_info, NULL, ctx->block_id_arr )==dead ) ) FD_TEST( fd_block_id_map_ele_remove( ctx->block_id_map, &dead->block_info, NULL, ctx->block_id_arr ) );
+            early_close( ctx, ctx->dead_idxs[ i ] );
             timing_slot_release( ctx, ctx->dead_idxs[ i ] );
             report_block_incomplete( ctx, dead->slot, dead->block_id_seen ? &dead->dmr : &dead->latest_mr, fd_banks_bank_query( ctx->banks, ctx->dead_idxs[ i ] ),
                                      FD_EVENT_BLOCK_COMPLETED_DEAD_REASON_NOT_DEAD, FD_EVENT_BLOCK_COMPLETED_ABANDONED_REASON_PRUNED );

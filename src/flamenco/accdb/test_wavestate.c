@@ -2329,6 +2329,79 @@ test_sparse_delta( void ) {
   env_fini( &e );
 }
 
+/* Blocks of three forks that take turns.  WaveState goes to each when it
+   starts, and what the others write after that goes past it.  The delta
+   of each has to be whole, and taking one must not touch the dirty list
+   of the fork that has WaveState. */
+static void
+test_interrupted_delta( void ) {
+# define TURN_KEY_CNT (400UL)
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t *             db = e.joins[ 0 ];
+  fd_wavestate_metrics_t * m  = fd_wavestate_metrics( db );
+  static fd_lthash_adder_t adder[ 1 ];
+  FD_TEST( fd_lthash_adder_new( adder ) );
+  static fd_pubkey_t  keys[ TURN_KEY_CNT ];
+  static over_state_t pre [ TURN_KEY_CNT ];
+  static over_state_t post[ 3 ][ TURN_KEY_CNT ];
+  over_state_t const none = {0};
+
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  for( ulong i=0UL; i<TURN_KEY_CNT; i++ ) {
+    make_key( keys[ i ].uc, 70000UL+i );
+    pre[ i ] = none;
+    if( i%4UL ) {
+      pre[ i ] = (over_state_t){ .lamports=1000UL+i, .data_len=i%100UL==1UL ? OVER_SZ_MAX : (i*53UL)%2000UL, .tag=i&7UL };
+      over_write( db, parent, &keys[ i ], &pre[ i ] );
+    }
+    for( ulong f=0UL; f<3UL; f++ ) post[ f ][ i ] = pre[ i ];
+  }
+
+  /* Who writes in which turn; the first turn of each starts it.  0 is
+     interrupted twice, 1 once, and 2 keeps WaveState. */
+  static ulong const turn[ 9 ] = { 0UL, 1UL, 0UL, 1UL, 2UL, 0UL, 1UL, 2UL, 0UL };
+  fd_accdb_fork_id_t fork[ 3 ];
+  int                started[ 3 ] = {0};
+  for( ulong t=0UL; t<9UL; t++ ) {
+    ulong f = turn[ t ];
+    if( !started[ f ] ) {
+      started[ f ] = 1;
+      fork[ f ] = fd_accdb_attach_child( db, parent );
+      fd_wavestate_follow( db, fork[ f ], parent );
+      fd_wavestate_fold_open( db, fork[ f ] );
+      FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) );
+    }
+    for( ulong i=t; i<TURN_KEY_CNT; i+=1UL+(t&3UL) ) {
+      over_state_t s = { .lamports=5000UL+100UL*t+i, .data_len=(i*37UL+t)%3000UL, .tag=8UL+t };
+      if( (i+t)%9UL==0UL ) s = none;
+      if( (i+t)%9UL==1UL ) s = pre[ i ]; /* as it was */
+      over_write( db, fork[ f ], &keys[ i ], &s );
+      post[ f ][ i ] = s;
+      if( !(i&15UL) ) fold_once( db, adder, 0L ); /* hashes for the fork that has WaveState */
+    }
+  }
+  FD_TEST( m->fold_add );
+
+  fd_lthash_value_t delta[ 1 ], ref[ 1 ], h[ 1 ];
+  for( ulong f=0UL; f<3UL; f++ ) {
+    ulong dirty = fd_wavestate_dirty_cnt( e.ws );
+    FD_TEST( dirty && fd_wavestate_cur( e.ws ).fork==fork[ 2 ].val );
+    fd_wavestate_settle_delta( db, fork[ f ], parent, delta );
+    FD_TEST( fd_wavestate_dirty_cnt( e.ws )==( f==2UL ? 0UL : dirty ) );
+    fd_lthash_zero( ref );
+    for( ulong i=0UL; i<TURN_KEY_CNT; i++ ) {
+      over_hash( &keys[ i ], &post[ f ][ i ], h ); fd_lthash_add( ref, h );
+      over_hash( &keys[ i ], &pre [ i ],      h ); fd_lthash_sub( ref, h );
+    }
+    FD_TEST( fd_lthash_eq( delta, ref ) && !fd_lthash_is_zero( ref ) );
+  }
+  fd_lthash_adder_delete( adder );
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_interrupted_delta" ));
+# undef TURN_KEY_CNT
+}
+
 static void
 test_table_full_delta( void ) {
   env_t e;
@@ -2912,6 +2985,7 @@ main( int argc, char ** argv ) {
   test_dirty_list_holds_block();
   test_sparse_delta();
   test_table_full_delta();
+  test_interrupted_delta();
   test_sweep_held();
   test_sweep_then_fill();
   test_fold_sweep();
