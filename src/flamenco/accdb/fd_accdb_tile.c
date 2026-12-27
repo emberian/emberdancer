@@ -34,7 +34,8 @@ struct fd_accdb_tile_ctx {
 
   fd_startup_gate_t startup_gate[1];
 
-  int busy;
+  int  busy;
+  uint idle_cnt;
 
   ulong seed;
 };
@@ -121,7 +122,16 @@ before_credit( fd_accdb_tile_ctx_t * ctx,
   fd_accdb_background( ctx->accdb, charge_busy );
   if( FD_LIKELY( ctx->progcache_enabled ) ) *charge_busy |= !!fd_progcache_housekeeping( ctx->progcache, ctx->progcache_metrics );
   ctx->busy = *charge_busy;
-  if( FD_LIKELY( !*charge_busy ) ) fd_startup_gate_idle( ctx->startup_gate, stem->caught_up );
+  /* Spin through short gaps in a burst.  Leave parking to stem when
+     the tile has a wakeup mechanism. */
+  if( *charge_busy || !fd_startup_gate_idle( ctx->startup_gate, stem->caught_up ) || !stem->caught_up || stem->sleep ) {
+    ctx->idle_cnt = 0U;
+  } else if( ctx->idle_cnt<63U ) {
+    ctx->idle_cnt++;
+  } else {
+    struct timespec ts = { .tv_nsec = 25000L };
+    (void)clock_nanosleep( CLOCK_REALTIME, 0, &ts, NULL );
+  }
 }
 
 static inline int
@@ -193,6 +203,7 @@ unprivileged_init( fd_topo_t const *      topo,
   if( FD_LIKELY( ctx->progcache_enabled ) ) FD_TEST( fd_progcache_shmem_join( ctx->progcache, fd_topo_obj_laddr( topo, progcache_obj_id ) ) );
   memset( ctx->progcache_metrics, 0, sizeof(ctx->progcache_metrics) );
 
+  ctx->idle_cnt = 0U;
   fd_startup_gate_init( ctx->startup_gate, topo );
 
   ulong scratch_top = FD_SCRATCH_ALLOC_FINI( l, 1UL );
