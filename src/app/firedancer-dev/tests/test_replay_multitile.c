@@ -1726,6 +1726,7 @@ struct player {
   fd_wksp_t *            txn_mem;
   ulong                  txn_seq;
   ulong                  txn_lost;
+  ulong                  missing; /* times that replay asked for blocks again */
   ulong                  slot0; /* leave earlier slots out of the means below */
   ulong                  row_cnt;
   FILE *                 txn_file;
@@ -1822,6 +1823,7 @@ play_txns( player_t * pl ) {
         FD_TEST( 1UL==fwrite( &l, sizeof(l), 1UL, pl->timeline ) );
       }
     }
+    pl->missing += (ulong)( sig==REPLAY_SIG_MISSING_FEC );
     if( FD_UNLIKELY( sig!=REPLAY_SIG_TXN_EXECUTED ) ) continue;
     if( judge->rec ) judge_txn( t, pl->row_cnt );
     if( pl->timeline ) {
@@ -1947,14 +1949,28 @@ play_wait_completed( player_t *      pl,
      LATE   the first part of the recorded block, given up because its
             time is over (SKIP_TIMEOUT).  Then the block comes again as a
             repaired one.
+     SAME   the recorded block with its own id, as a repaired copy that
+            comes beside the one from turbine
+     CUT    the block without its last entries, or a block on such a
+            one.  Nobody has recorded what its bank hash is.  It comes
+            with a wrong one first and dies for it, and this process
+            looks up what replay had computed.
+     RIGHT  the same with that bank hash.  Has to be accepted.
+
+   A TWIN leaves the accounts as the recorded block does.  Only the forks
+   behind a CUT differ, so that an account from another fork shows.  The
+   bank hashes found are logged: they must not depend on how the
+   transactions are run.
 
    Blocks for the next slot may be built on these too.  The certificates
    in the recorded footers finalize the recorded blocks, so the root goes
    on behind them and everything else is pruned, whatever state it is in.
 
    The recorded blocks all have to complete, with their bank hashes, and
-   nothing that is wrong may.  What comes when follows from the seed, but
-   not what replay is doing at that time. */
+   nothing that is wrong may.  If replay has given up a bank for want of
+   room, or misses a parent, the recorded blocks are sent again.  What
+   comes when follows from the seed, but not what replay is doing at that
+   time. */
 
 #define CHAIN_REAL (0)
 #define CHAIN_PART (1)
@@ -1963,10 +1979,14 @@ play_wait_completed( player_t *      pl,
 #define CHAIN_HASH (4)
 #define CHAIN_COPY (5)
 #define CHAIN_CERT (6)
-#define CHAIN_LATE (7)
-#define CHAIN_KIND_CNT (8)
+#define CHAIN_CUT  (7)
+#define CHAIN_RIGHT (8)
+#define CHAIN_SAME (9)
+#define CHAIN_LATE (10)
+#define CHAIN_KIND_CNT (11)
 
 #define CHAIN_SIDE_MAX (3UL)
+#define CHAIN_HOLD     ((long)300e6)
 
 struct fork_block {
   int                 kind;
@@ -1974,12 +1994,18 @@ struct fork_block {
   int                 may_die;   /* it or one before it is wrong */
   int                 completed;
   int                 dead;
-  int                 over;      /* LATE: replay was told */
+  int                 over;      /* LATE: replay was told.  CUT: the bank hash is known */
   block_t const *     b;
   fd_hash_t           id;
   struct fork_block * parent;    /* NULL: the block before the first */
-  struct fork_block * after;     /* REAL: the LATE one that comes before it */
+  struct fork_block * after;     /* REAL: the LATE one that comes before it, RIGHT: the CUT */
+  struct fork_block * rival;     /* REAL: does not begin before this RIGHT one is through, or CHAIN_HOLD after its parent */
+  long                done_at;
   ulong               row;
+  ulong               txn_cnt;
+  fd_hash_t           poh;       /* CUT and RIGHT: the last hash, and where the bank hash is in the footer */
+  ulong               hash_at;
+  ulong               again;     /* times it was sent before */
   ulong               next;      /* FEC sets given to replay, and to be given */
   ulong               end;
   ulong               pause_at;
@@ -1998,6 +2024,102 @@ block_clone( block_t const * src ) {
   memcpy( b->mem, src->mem, src->sz );
   for( ulong f=0UL; f<b->fec_cnt; f++ ) b->fec[ f ].data = b->mem+( src->fec[ f ].data-src->mem );
   return b;
+}
+
+/* The hash of an entry with cnt transactions at txns */
+static void
+entry_hash_all( uchar         out[ 32 ],
+                uchar const * prev,
+                uchar const * txns,
+                ulong         cnt ) {
+  uchar buf[ 64 ];
+  memcpy( buf, prev, 32UL );
+  if( !cnt ) { fd_sha256_hash( buf, 32UL, out ); return; }
+  static uchar tree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( 0 ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+  fd_bmtree_commit_t * tree = fd_bmtree_commit_init( tree_mem, 32UL, 1UL, 0UL );
+  for( ulong t=0UL; t<cnt; t++ ) {
+    uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
+    ulong sz = 0UL;
+    FD_TEST( fd_txn_parse_core( txns, FD_TXN_MTU, txn_mem, NULL, &sz ) );
+    fd_txn_t const * txn = (fd_txn_t const *)txn_mem;
+    for( ulong i=0UL; i<txn->signature_cnt; i++ ) {
+      fd_bmtree_node_t leaf[ 1 ];
+      fd_bmtree_hash_leaf( leaf, txns+txn->signature_off+64UL*i, 64UL, 1UL );
+      fd_bmtree_commit_append( tree, leaf, 1UL );
+    }
+    txns += sz;
+  }
+  memcpy( buf+32, fd_bmtree_commit_fini( tree ), 32UL );
+  fd_sha256_hash( buf, 64UL, out );
+}
+
+/* The block src up to a batch of entries, if cut is set, built on a block
+   that ends with the hash prev.  Sets what v has to know about it.
+   Returns NULL if there is not enough of it. */
+static block_t const *
+block_rebuild( fork_block_t *    v,
+               block_t const *   src,
+               fd_hash_t const * prev,
+               int               cut,
+               ulong             pick ) {
+  static entry_ref_t e[ FD_MAX_TXN_PER_SLOT+64UL ];
+  ulong const e_max = sizeof(e)/sizeof(e[ 0 ]);
+  ulong       footer_fec;
+  ulong       cnt = block_entries( src, e, e_max, &footer_fec, NULL, NULL );
+  ulong       at  = (ulong)( src->fec[ footer_fec ].data-src->mem );
+  if( cnt<2UL || e[ cnt-1UL ].hash_off<at || e[ cnt-2UL ].hash_off>at ) return NULL;
+
+  block_t * b = block_clone( src );
+  if( cut ) {
+    /* Batches that have entries begin with their number, which is not 0 */
+    ulong first[ 64 ];
+    ulong n    = 0UL;
+    int   head = 1;
+    for( ulong f=0UL; f<footer_fec && n<64UL; f++ ) {
+      if( head && FD_LOAD( ulong, src->fec[ f ].data ) ) first[ n++ ] = f;
+      head = src->fec[ f ].data_complete;
+    }
+    if( n<4UL ) { free( b->mem ); free( b ); return NULL; }
+    ulong f0     = first[ n/2UL+pick%( n-n/2UL ) ];
+    ulong off    = (ulong)( src->fec[ f0 ].data-src->mem );
+    ulong gone   = at-off;
+    memmove( b->mem+off, b->mem+at, src->sz-at );
+    b->sz -= gone;
+    memmove( &b->fec[ f0 ], &b->fec[ footer_fec ], ( src->fec_cnt-footer_fec )*sizeof(fec_t) );
+    b->fec_cnt -= footer_fec-f0;
+    ulong o = 0UL;
+    for( ulong f=0UL; f<b->fec_cnt; f++ ) { b->fec[ f ].data = b->mem+o; o += b->fec[ f ].sz; }
+    FD_TEST( o==b->sz );
+    cnt = block_entries( b, e, e_max, &footer_fec, NULL, NULL );
+    at  = off;
+  }
+
+  uchar const * last = prev->uc;
+  v->txn_cnt = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    entry_hash_all( b->mem+e[ i ].hash_off, last, b->mem+e[ i ].txn0_off, e[ i ].txn_cnt );
+    last        = b->mem+e[ i ].hash_off;
+    v->txn_cnt += e[ i ].txn_cnt;
+  }
+  memcpy( v->poh.uc, last, 32UL );
+  fd_block_marker_t marker[ 1 ];
+  FD_TEST( !fd_block_marker_de( marker, b->mem+at, b->sz-at ) );
+  uchar * p = memmem( b->mem+at, b->sz-at, marker->footer.bank_hash.uc, 32UL );
+  FD_TEST( p );
+  v->hash_at  = (ulong)( p-b->mem );
+  p[ 0 ]     ^= 1U; /* wrong even if the block were the same */
+  return b;
+}
+
+/* The last hash of a recorded block */
+static fd_hash_t
+block_poh( block_t const * b ) {
+  static entry_ref_t e[ FD_MAX_TXN_PER_SLOT+64UL ];
+  ulong     footer_fec;
+  ulong     cnt = block_entries( b, e, sizeof(e)/sizeof(e[ 0 ]), &footer_fec, NULL, NULL );
+  fd_hash_t h;
+  memcpy( h.uc, b->mem+e[ cnt-1UL ].hash_off, 32UL );
+  return h;
 }
 
 /* A block like src in which one thing is wrong, or NULL if it has no
@@ -2048,7 +2170,9 @@ chain_poll( player_t *      pl,
             fork_block_t *  all,
             ulong           all_cnt,
             fork_block_t ** real,
-            ulong *         done ) {
+            ulong *         done,
+            fd_bank_t *     banks,
+            ulong           bank_cnt ) {
   play_txns( pl );
   for(;;) {
     ulong        sig;
@@ -2059,21 +2183,41 @@ chain_poll( player_t *      pl,
       fd_replay_slot_dead_t const * m = msg;
       for( ulong i=0UL; i<all_cnt; i++ ) {
         fork_block_t * v = &all[ i ];
-        if( v->b->slot!=m->slot || memcmp( v->id.uc, m->block_id.uc, 32UL ) ) continue;
+        if( v->b->slot!=m->slot || memcmp( v->id.uc, m->block_id.uc, 32UL ) || v->kind==CHAIN_SAME ) continue;
         if( FD_UNLIKELY( v->kind==CHAIN_REAL || !v->may_die ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d, id %lx) is dead", m->slot, v->kind, v->id.ul[ 0 ] ));
         v->dead = 1;
+        if( v->kind!=CHAIN_CUT || v->over ) continue;
+        /* The bank stays as it was until another block gets it */
+        for( ulong j=0UL; j<bank_cnt; j++ ) {
+          fd_bank_t const * bank = &banks[ j ];
+          if( bank->f.slot!=m->slot || memcmp( bank->f.poh.uc, v->poh.uc, 32UL ) ) continue;
+          fd_hash_t hash = bank->f.bank_hash;
+          fd_hash_t none = {0};
+          FD_COMPILER_MFENCE();
+          if( bank->f.slot!=m->slot || !memcmp( hash.uc, none.uc, 32UL ) ) continue;
+          fork_block_t * r = v+1;
+          FD_TEST( r->kind==CHAIN_RIGHT && r->after==v );
+          memcpy( (uchar *)r->b->mem+r->hash_at, hash.uc, 32UL );
+          v->over = 1;
+          FD_BASE58_ENCODE_32_BYTES( hash.uc, hash_b58 );
+          FD_BASE58_ENCODE_32_BYTES( v->poh.uc, poh_b58 );
+          FD_LOG_NOTICE(( "found: slot %lu, last hash %s: %lu transactions, bank hash %s", m->slot, poh_b58, v->txn_cnt, hash_b58 ));
+          break;
+        }
       }
       continue;
     }
     fd_replay_slot_completed_t const * m = msg;
     fork_block_t * v = NULL;
-    for( ulong i=0UL; i<all_cnt; i++ ) if( all[ i ].b->slot==m->slot && all[ i ].kind!=CHAIN_LATE && !memcmp( all[ i ].id.uc, m->block_id.uc, 32UL ) ) v = &all[ i ];
+    for( ulong i=0UL; i<all_cnt; i++ ) if( all[ i ].b->slot==m->slot && all[ i ].kind<CHAIN_SAME && !memcmp( all[ i ].id.uc, m->block_id.uc, 32UL ) ) v = &all[ i ];
     if( FD_UNLIKELY( !v ) ) FD_LOG_ERR(( "chain: slot %lu completed with an unknown id", m->slot ));
     ulong txn_cnt = m->vote_success+m->vote_failed+m->nonvote_success+m->nonvote_failed;
-    if( FD_UNLIKELY( v->may_die || v->completed || ( v->kind!=CHAIN_REAL && v->kind!=CHAIN_TWIN ) ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) completed", m->slot, v->kind ));
-    if( FD_UNLIKELY( !memmem( v->b->mem, v->b->sz, m->bank_hash.uc, 32UL ) || txn_cnt!=rows[ v->row ].txn_cnt ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) has a wrong bank hash or %lu transactions, not %lu", m->slot, v->kind, txn_cnt, rows[ v->row ].txn_cnt ));
+    if( FD_UNLIKELY( v->may_die || ( v->kind!=CHAIN_REAL && ( v->completed || ( v->kind!=CHAIN_TWIN && v->kind!=CHAIN_RIGHT ) ) ) ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) completed", m->slot, v->kind ));
+    if( FD_UNLIKELY( !memmem( v->b->mem, v->b->sz, m->bank_hash.uc, 32UL ) || txn_cnt!=v->txn_cnt ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) has a wrong bank hash or %lu transactions, not %lu", m->slot, v->kind, txn_cnt, v->txn_cnt ));
+    int before = v->completed;
     v->completed = 1;
-    if( v->kind==CHAIN_REAL ) {
+    v->done_at   = fd_log_wallclock();
+    if( v->kind==CHAIN_REAL && !before ) {
       FD_TEST( v==real[ *done ] );
       (*done)++;
     }
@@ -2093,10 +2237,12 @@ chain_run( player_t *      pl,
            block_t const * blocks,
            ulong           cnt,
            ulong           seed,
-           ulong           ahead ) {
+           ulong           ahead,
+           fd_bank_t *     banks,
+           ulong           bank_cnt ) {
   fd_rng_t _rng[ 1 ];
   fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 0UL ) );
-  fork_block_t *  all  = calloc( cnt*( 2UL+CHAIN_SIDE_MAX ), sizeof(fork_block_t) );
+  fork_block_t *  all  = calloc( cnt*( 3UL+2UL*CHAIN_SIDE_MAX ), sizeof(fork_block_t) );
   fork_block_t ** real = calloc( cnt, sizeof(fork_block_t *) );
   FD_TEST( all && real );
   ulong all_cnt = 0UL;
@@ -2126,21 +2272,53 @@ chain_run( player_t *      pl,
       l->end   = 1UL+fd_rng_ulong_roll( rng, b->fec_cnt-1UL );
       r->after = l;
       r->is_known = 1;
+    } else if( !r->is_known && !fd_rng_uint_roll( rng, 6U ) ) {
+      fork_block_t * c = &all[ all_cnt++ ];
+      *c          = *r;
+      c->kind     = CHAIN_SAME;
+      c->is_known = 1;
+      c->begin    = (long)fd_rng_uint_roll( rng, 10000000U );
     }
     for( ulong s=0UL; s<side_cnt; s++ ) {
-      static int const pick[ 12 ] = { CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_TWIN, CHAIN_TWIN, CHAIN_TWIN, CHAIN_SIG, CHAIN_HASH, CHAIN_COPY, CHAIN_CERT, CHAIN_CERT };
+      static int const pick[ 18 ] = { CHAIN_CUT, CHAIN_CUT, CHAIN_CUT, CHAIN_CUT, CHAIN_CUT, CHAIN_CUT, CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_TWIN, CHAIN_TWIN, CHAIN_TWIN, CHAIN_SIG, CHAIN_HASH, CHAIN_COPY, CHAIN_CERT, CHAIN_CERT };
       fork_block_t * v = &all[ all_cnt ];
-      v->kind     = pick[ fd_rng_uint_roll( rng, 12U ) ];
+      v->kind     = pick[ fd_rng_uint_roll( rng, 18U ) ];
       v->is_known = 1;
       v->id       = (fd_hash_t){ .ul = { b->slot, all_cnt, 0xf0f0UL, seed } };
-      v->b        = v->kind>=CHAIN_SIG ? block_spoil( b, v->kind, fd_rng_ulong( rng ) ) : b;
+      v->b        = v->kind>=CHAIN_SIG && v->kind<CHAIN_CUT ? block_spoil( b, v->kind, fd_rng_ulong( rng ) ) : b;
       if( FD_UNLIKELY( !v->b ) ) { v->kind = CHAIN_TWIN; v->b = b; } /* no certificate */
       v->end      = v->kind==CHAIN_PART ? 1UL+fd_rng_ulong_roll( rng, b->fec_cnt-1UL ) : v->b->fec_cnt;
       v->begin    = (long)fd_rng_uint_roll( rng, 3000000U );
       v->parent   = r->parent;
       if( prev1>prev0 && fd_rng_uint_roll( rng, 3U ) ) { /* on another fork, if there is one */
         fork_block_t * p = &all[ prev0+fd_rng_ulong_roll( rng, prev1-prev0 ) ];
-        if( p->kind!=CHAIN_PART && p->kind!=CHAIN_LATE ) v->parent = p;
+        if( p->kind!=CHAIN_PART && p->kind<CHAIN_SAME && p->kind!=CHAIN_CUT ) v->parent = p;
+      }
+      /* On a block that was cut only a rebuilt one fits */
+      if( v->parent && v->parent->kind==CHAIN_RIGHT ) v->kind = CHAIN_CUT;
+      if( v->kind==CHAIN_CUT ) {
+        fd_hash_t       prev  = !v->parent ? (fd_hash_t){0} : v->parent->kind==CHAIN_RIGHT ? v->parent->poh : block_poh( v->parent->b );
+        ulong           which = fd_rng_ulong( rng );
+        int             whole = v->parent && v->parent->kind==CHAIN_RIGHT;
+        block_t const * c     = !v->parent || v->parent->may_die ? NULL : block_rebuild( v, b, &prev, !whole, which );
+        if( c ) {
+          v->b       = c;
+          v->end     = c->fec_cnt;
+          v->may_die = 1;
+          fork_block_t * w = v+1;
+          *w         = *v;
+          w->kind    = CHAIN_RIGHT;
+          w->id.ul[ 1 ]++;
+          w->b       = block_clone( c );
+          w->after   = v;
+          w->may_die = 0;
+          all_cnt   += 2UL;
+          continue;
+        }
+        v->kind = CHAIN_TWIN;
+        if( whole ) v->parent = r->parent;
+        v->b    = b;
+        v->end  = b->fec_cnt;
       }
       v->may_die  = v->kind>=CHAIN_SIG || ( v->parent && v->parent->may_die );
       all_cnt++;
@@ -2148,9 +2326,15 @@ chain_run( player_t *      pl,
     for( ulong i=first; i<all_cnt; i++ ) {
       fork_block_t * v = &all[ i ];
       v->row      = k;
+      if( v->kind!=CHAIN_CUT && v->kind!=CHAIN_RIGHT ) v->txn_cnt = rows[ k ].txn_cnt;
       v->pause_at = fd_rng_uint_roll( rng, 2U ) ? 1UL+fd_rng_ulong_roll( rng, v->b->fec_cnt ) : ULONG_MAX;
       v->pause    = (long)fd_rng_uint_roll( rng, 12000000U );
       v->due      = LONG_MAX;
+      if( v->kind==CHAIN_CUT || v->kind==CHAIN_RIGHT ) {
+        v->begin    = 0L;
+        v->pause_at = ULONG_MAX;
+        if( v->kind==CHAIN_RIGHT && fd_rng_uint_roll( rng, 4U ) ) r->rival = v;
+      }
       kind_cnt[ v->kind ]++;
     }
     prev0 = first;
@@ -2173,10 +2357,13 @@ chain_run( player_t *      pl,
   ulong open = 0UL; /* slots that could begin */
   ulong told = 0UL;
   ulong lo   = 0UL; /* blocks before that are all given */
+  ulong asked = pl->missing;
+  ulong resent = 0UL;
+  ulong until  = 0UL; /* all that was sent again is out when this many slots are done */
   ulong last_done = 0UL;
   long  moved     = fd_log_wallclock();
   while( done<cnt ) {
-    chain_poll( pl, all, all_cnt, real, &done );
+    chain_poll( pl, all, all_cnt, real, &done, banks, bank_cnt );
     long now = fd_log_wallclock();
     if( done!=last_done ) { last_done = done; moved = now; }
     childs_check();
@@ -2188,6 +2375,24 @@ chain_run( player_t *      pl,
     }
 
     while( lo<all_cnt && all[ lo ].next==all[ lo ].end && ( all[ lo ].kind!=CHAIN_LATE || all[ lo ].over ) ) lo++;
+    /* What was sent again so far comes first */
+    if( FD_UNLIKELY( pl->missing!=asked && real[ until ]->next==real[ until ]->end ) ) {
+      asked = pl->missing;
+      resent++;
+      until = done;
+      for( ulong k=done>16UL ? done-16UL : 0UL; k<open; k++ ) {
+        fork_block_t * r = real[ k ];
+        if( !r->next || ( r->after && !r->after->over ) ) break;
+        r->next     = 0UL;
+        r->is_known = 1;
+        r->due      = now;
+        r->pause_at = ULONG_MAX;
+        r->again++;
+        until       = k;
+      }
+      lo = 0UL;
+    }
+
     fork_block_t * v = NULL;
     uint           n = 0U;
     for( ulong i=lo; i<all_cnt && all[ i ].row<open; i++ ) {
@@ -2195,6 +2400,7 @@ chain_run( player_t *      pl,
       if( c->next==c->end || c->due>now ) continue;
       if( c->parent && c->parent->next<c->parent->b->fec_cnt ) continue;
       if( c->after && !c->after->over ) continue;
+      if( c->rival && !c->next && !c->rival->completed && !( c->parent->completed && now-c->parent->done_at>CHAIN_HOLD ) ) continue;
       if( !fd_rng_uint_roll( rng, ++n ) ) v = c;
     }
     if( !v ) { FD_SPIN_PAUSE(); continue; }
@@ -2204,7 +2410,7 @@ chain_run( player_t *      pl,
     while( burst-- && v->next<v->end ) {
       if( v->next==v->pause_at ) { v->pause_at = ULONG_MAX; v->due = now+v->pause; break; }
       fd_hash_t const * parent_id = v->parent ? &v->parent->id : &rows[ 0 ].parent_block_id;
-      play_fec( pl, v->b, v->next, &v->id, parent_id, v->is_known, 16UL+ele );
+      play_fec( pl, v->b, v->next, &v->id, parent_id, v->is_known, 16UL+ele+( v->again<<32 ) );
       v->next++;
     }
 
@@ -2212,24 +2418,25 @@ chain_run( player_t *      pl,
       /* The timeout must not come before what it is about, nor after the
          block has begun again */
       long wait = (long)fd_rng_uint_roll( rng, 3000000U );
-      while( link_read( "repair_out" )!=pl->repair->seq ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take FEC sets" )); }
-      for( long t=fd_log_wallclock(); fd_log_wallclock()-t<wait; ) chain_poll( pl, all, all_cnt, real, &done );
+      while( link_read( "repair_out" )!=pl->repair->seq ) { chain_poll( pl, all, all_cnt, real, &done, banks, bank_cnt ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take FEC sets" )); }
+      for( long t=fd_log_wallclock(); fd_log_wallclock()-t<wait; ) chain_poll( pl, all, all_cnt, real, &done, banks, bank_cnt );
       fd_votor_skip_timeout_t * m = out_buf( votor );
       m->slot = v->b->slot;
       out_publish( votor, FD_VOTOR_SIG_SKIP_TIMEOUT, sizeof(*m), sizeof(*m) );
-      while( link_read( "votor_out" )!=votor->seq ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take a timeout" )); }
+      while( link_read( "votor_out" )!=votor->seq ) { chain_poll( pl, all, all_cnt, real, &done, banks, bank_cnt ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take a timeout" )); }
       v->over = 1;
       told++;
     }
   }
 
   /* What is left may still be in the works */
-  for( long t=fd_log_wallclock(); fd_log_wallclock()-t<(long)300e6; ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); }
+  for( long t=fd_log_wallclock(); fd_log_wallclock()-t<(long)300e6; ) { chain_poll( pl, all, all_cnt, real, &done, banks, bank_cnt ); childs_check(); }
 
   fd_sha256_t sha[ 1 ];
   fd_sha256_init( fd_sha256_join( fd_sha256_new( sha ) ) );
-  ulong twin = 0UL, dead = 0UL, txn_cnt = 0UL;
-  for( ulong i=0UL; i<all_cnt; i++ ) { twin += (ulong)( all[ i ].kind==CHAIN_TWIN && all[ i ].completed ); dead += (ulong)all[ i ].dead; }
+  ulong twin = 0UL, dead = 0UL, txn_cnt = 0UL, found = 0UL, right = 0UL;
+  for( ulong i=0UL; i<all_cnt; i++ ) { twin += (ulong)( all[ i ].kind==CHAIN_TWIN && all[ i ].completed ); dead += (ulong)all[ i ].dead;
+    found += (ulong)( all[ i ].kind==CHAIN_CUT && all[ i ].over ); right += (ulong)( all[ i ].kind==CHAIN_RIGHT && all[ i ].completed ); }
   for( ulong k=0UL; k<cnt; k++ ) txn_cnt += rows[ k ].txn_cnt;
   ulong paused   = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_BLOCK_DEACTIVATED_NO_WORK_OFF );
   ulong minority = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_BLOCK_DEACTIVATED_MINORITY_FORK_OFF );
@@ -2237,6 +2444,9 @@ chain_run( player_t *      pl,
   ulong switched = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_LANE_SWITCHED_OFF );
   FD_LOG_NOTICE(( "chain: seed %lu slots %lu txns %lu: all recorded blocks completed.  Beside them %lu partial, %lu twins (%lu completed), %lu with a wrong signature, %lu with a wrong hash, %lu with a copy, %lu with a wrong certificate, %lu timed out; %lu dead",
                   seed, cnt, txn_cnt, kind_cnt[ CHAIN_PART ], kind_cnt[ CHAIN_TWIN ], twin, kind_cnt[ CHAIN_SIG ], kind_cnt[ CHAIN_HASH ], kind_cnt[ CHAIN_COPY ], kind_cnt[ CHAIN_CERT ], told, dead ));
+  FD_LOG_NOTICE(( "chain: %lu blocks cut or built on one, bank hash found for %lu, %lu completed with it; %lu copies from two sources; sent again %lu times (%lu FEC sets had no parent bank, %lu polls had no free bank)",
+                  kind_cnt[ CHAIN_CUT ], found, right, kind_cnt[ CHAIN_SAME ], resent,
+                  tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_PARENT_MISSING_DROPPED_OFF ), tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_FEC_POLL_SKIPPED_BANK_FULL_OFF ) ));
   FD_LOG_NOTICE(( "chain: %lu times a block ran out of work, %lu times its fork was pruned while it ran, %lu blocks abandoned, %lu fork switches", paused, minority, given_up, switched ));
   if( cnt>=40UL ) FD_TEST( twin && dead && told && paused && given_up && switched );
 }
@@ -2594,7 +2804,7 @@ main( int     argc,
 
   if( chain!=ULONG_MAX ) {
     FD_TEST( !archive_dir && !dup && !receipts );
-    chain_run( pl, blocks, slot_cnt, chain, ahead );
+    chain_run( pl, blocks, slot_cnt, chain, ahead, bank, config->firedancer.runtime.max_live_slots );
 #if !IS_UPSTREAM
     if( early ) early_report();
 #endif
