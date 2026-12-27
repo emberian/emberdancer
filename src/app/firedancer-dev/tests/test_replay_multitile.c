@@ -33,6 +33,9 @@
    are valid, so the status cache is what has to reject it.  The
    original block must still go through afterwards.
 
+   With --chain SEED the blocks come as they do to a validator that
+   follows a chain, see chain_run.
+
    The capture is not in the repository.  Without --pack DIR (written by
    contrib/emberdancer-bench/pack_capture.py) the test does nothing.
    Workspaces go below --shmem-path, which should be on a tmpfs, and
@@ -61,6 +64,7 @@
 #include "../../../discof/replay/fd_replay_tile.h"
 #include "../../../discof/restore/utils/fd_ssload.h"
 #include "../../../discof/restore/utils/fd_ssmsg.h"
+#include "../../../discof/votor/fd_votor_tile.h"
 #include "../../../flamenco/accdb/fd_accdb.h"
 #include "../../../flamenco/accdb/fd_accdb_private.h"
 #include "../../../flamenco/alpenglow/fd_block_marker_serde.h"
@@ -1665,6 +1669,29 @@ native_check( void ) {
 }
 #endif
 
+#if !IS_UPSTREAM
+static void
+early_report( void ) {
+  fd_topo_t * topo = &config->topo;
+  ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );
+  if( early_obj_id!=ULONG_MAX ) {
+    fd_exec_early_metrics_t es[ 1 ];
+    fd_exec_early_stats_sum( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), es );
+    FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu) copied_mib %lu; "
+                    "wavefront: ov_reads %lu ov_taken %lu gated_waits %lu tier1 %lu tier3 %lu data_moved %lu; cross_block: runs %lu taken %lu mispredict %lu; blocks without %lu",
+                    es->turn[ FD_EXEC_EARLY_TURN_TAKEN ], es->turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
+                    es->turn[ FD_EXEC_EARLY_TURN_STALE ], es->turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
+                    es->turn[ FD_EXEC_EARLY_TURN_RUNNING ], es->turn[ FD_EXEC_EARLY_TURN_REFUSED ],
+                    es->turn[ FD_EXEC_EARLY_TURN_NONE ], es->again, es->looked,
+                    es->run[ FD_EXEC_EARLY_RUN_LATE ], es->run[ FD_EXEC_EARLY_RUN_STOPPED ],
+                    es->copied_bytes>>20,
+                    es->overlay_reads, es->overlay_taken, es->gated_waits,
+                    es->tier1_taken, es->tier3_taken, es->data_moved_taken,
+                    es->cross_runs, es->cross_taken, es->cross_mispredict, es->braked ));
+  }
+}
+#endif
+
 /* Replay *************************************************************/
 
 /* A line of --timeline-out, all times in ticks of the CPU's counter.
@@ -1720,8 +1747,41 @@ struct player {
 };
 typedef struct player player_t;
 
-/* Publishes a block as repair does.  variant tells apart two versions
-   of a slot. */
+/* Publishes a FEC set of a block as repair does.  variant tells apart
+   two versions of a slot. */
+static void
+play_fec( player_t *         pl,
+          block_t const *    b,
+          ulong              f,
+          fd_hash_t const *  block_id,
+          fd_hash_t const *  parent_block_id,
+          int                is_known,
+          ulong              variant ) {
+  fec_t const * fec = &b->fec[ f ];
+  fd_hash_t     mr  = { .ul = { b->slot, f, variant, 0x6d74UL } };
+
+  uint    data_idx;
+  uchar * data = fd_store_fec_data_reserve( pl->store, FD_STORE_FD_RW, &data_idx, NULL );
+  FD_TEST( data && fec->sz<=pl->store->fec_data_max );
+  fd_memcpy( data, fec->data, fec->sz );
+  fd_store_fec_t * ele;
+  FD_TEST( !fd_store_insert( pl->store, pl->store_map, &mr, b->slot, 0UL, data_idx, fec->sz, fec->shred_sz, &ele ) && ele );
+
+  fd_repair_out_fec_t * msg = out_buf( pl->repair );
+  memset( msg, 0, sizeof(*msg) );
+  msg->slot            = b->slot;
+  msg->fec_set_idx     = (uint)( f*FD_FEC_SHRED_CNT );
+  msg->mr              = mr;
+  msg->parent_slot     = b->parent_slot;
+  msg->parent_block_id = *parent_block_id;
+  msg->is_known        = !!is_known;
+  msg->data_complete   = !!fec->data_complete;
+  msg->slot_complete   = f+1UL==b->fec_cnt;
+  if( is_known || msg->slot_complete ) msg->block_id = *block_id;
+  msg->highest_fec_complete_slot = b->slot;
+  out_publish( pl->repair, REPAIR_SIG_FEC, sizeof(*msg), sizeof(*msg) );
+}
+
 static void
 play_block( player_t *         pl,
             block_t const *    b,
@@ -1729,31 +1789,7 @@ play_block( player_t *         pl,
             fd_hash_t const *  parent_block_id,
             int                is_known,
             ulong              variant ) {
-  for( ulong f=0UL; f<b->fec_cnt; f++ ) {
-    fec_t const * fec = &b->fec[ f ];
-    fd_hash_t     mr  = { .ul = { b->slot, f, variant, 0x6d74UL } };
-
-    uint    data_idx;
-    uchar * data = fd_store_fec_data_reserve( pl->store, FD_STORE_FD_RW, &data_idx, NULL );
-    FD_TEST( data && fec->sz<=pl->store->fec_data_max );
-    fd_memcpy( data, fec->data, fec->sz );
-    fd_store_fec_t * ele;
-    FD_TEST( !fd_store_insert( pl->store, pl->store_map, &mr, b->slot, 0UL, data_idx, fec->sz, fec->shred_sz, &ele ) && ele );
-
-    fd_repair_out_fec_t * msg = out_buf( pl->repair );
-    memset( msg, 0, sizeof(*msg) );
-    msg->slot            = b->slot;
-    msg->fec_set_idx     = (uint)( f*FD_FEC_SHRED_CNT );
-    msg->mr              = mr;
-    msg->parent_slot     = b->parent_slot;
-    msg->parent_block_id = *parent_block_id;
-    msg->is_known        = !!is_known;
-    msg->data_complete   = !!fec->data_complete;
-    msg->slot_complete   = f+1UL==b->fec_cnt;
-    if( is_known || msg->slot_complete ) msg->block_id = *block_id;
-    msg->highest_fec_complete_slot = b->slot;
-    out_publish( pl->repair, REPAIR_SIG_FEC, sizeof(*msg), sizeof(*msg) );
-  }
+  for( ulong f=0UL; f<b->fec_cnt; f++ ) play_fec( pl, b, f, block_id, parent_block_id, is_known, variant );
 }
 
 /* Returns nonzero if at least one record was consumed. */
@@ -1826,29 +1862,39 @@ play_txns( player_t * pl ) {
   }
 }
 
-/* Returns the next message about a slot that completed or died. */
+/* Returns the next message about a slot that completed or died, if it is
+   there.  Sets *got if there was any message. */
+static void const *
+play_poll( player_t * pl,
+           ulong *    out_sig,
+           int *      got ) {
+  for(;;) {
+    fd_frag_meta_t const * m = pl->slot_mcache+fd_mcache_line_idx( pl->slot_seq, fd_mcache_depth( pl->slot_mcache ) );
+    if( FD_LIKELY( fd_frag_meta_seq_query( m )!=pl->slot_seq ) ) return NULL;
+    *got = 1;
+    FD_COMPILER_MFENCE();
+    *out_sig = m->sig;
+    void const * msg = fd_chunk_to_laddr_const( pl->slot_mem, m->chunk );
+    pl->slot_seq = fd_seq_inc( pl->slot_seq, 1UL );
+    fd_fseq_update( pl->slot_fseq, pl->slot_seq );
+    if( *out_sig==REPLAY_SIG_SLOT_COMPLETED || *out_sig==REPLAY_SIG_SLOT_DEAD ) return msg;
+  }
+}
+
+/* Waits for the next such message. */
 static void const *
 play_wait( player_t * pl,
            ulong *    out_sig,
            long       timeout_ns ) {
-  ulong depth    = fd_mcache_depth( pl->slot_mcache );
   long  deadline = fd_log_wallclock()+timeout_ns;
   uint  idle_cnt = 0U;
   for( ulong i=0UL;; i++ ) {
     if( play_txns( pl ) ) idle_cnt = 0U;
     else if( idle_cnt<64U ) idle_cnt++;
-    fd_frag_meta_t const * m = pl->slot_mcache+fd_mcache_line_idx( pl->slot_seq, depth );
-    ulong seq = fd_frag_meta_seq_query( m );
-    if( FD_LIKELY( seq==pl->slot_seq ) ) {
-      idle_cnt = 0U;
-      FD_COMPILER_MFENCE();
-      *out_sig = m->sig;
-      void const * msg = fd_chunk_to_laddr_const( pl->slot_mem, m->chunk );
-      pl->slot_seq = fd_seq_inc( pl->slot_seq, 1UL );
-      fd_fseq_update( pl->slot_fseq, pl->slot_seq );
-      if( *out_sig==REPLAY_SIG_SLOT_COMPLETED || *out_sig==REPLAY_SIG_SLOT_DEAD ) return msg;
-      continue;
-    }
+    int          got = 0;
+    void const * msg = play_poll( pl, out_sig, &got );
+    if( FD_LIKELY( msg ) ) return msg;
+    if( got ) { idle_cnt = 0U; continue; }
     /* A million polls can outlast the deadline when sleeping. */
     if( FD_UNLIKELY( !( i&4095UL ) ) ) {
       childs_check();
@@ -1882,6 +1928,317 @@ play_wait_completed( player_t *      pl,
   if( FD_UNLIKELY( b && done->slot!=b->slot ) ) FD_LOG_ERR(( "slot %lu completed instead of %lu", done->slot, b->slot ));
   if( b ) FD_TEST( memmem( b->mem, b->sz, done->bank_hash.uc, 32UL ) );
   return done;
+}
+
+/* A chain with forks *************************************************/
+
+/* chain_run gives replay the recorded blocks the way a chain does.  The
+   FEC sets of a block come a few at a time and with pauses, those of
+   several blocks mixed.  Beside a recorded block there may be others for
+   its slot, made from it, with ids of their own:
+
+     PART   ends somewhere and never goes on
+     TWIN   the same block.  Has to give the same bank hash if it gets to
+            its end.
+     SIG    a wrong signature in the middle
+     HASH   a wrong bank hash in the footer
+     COPY   a transaction that was processed already, at the end
+     CERT   a wrong signature of a certificate in the footer
+     LATE   the first part of the recorded block, given up because its
+            time is over (SKIP_TIMEOUT).  Then the block comes again as a
+            repaired one.
+
+   Blocks for the next slot may be built on these too.  The certificates
+   in the recorded footers finalize the recorded blocks, so the root goes
+   on behind them and everything else is pruned, whatever state it is in.
+
+   The recorded blocks all have to complete, with their bank hashes, and
+   nothing that is wrong may.  What comes when follows from the seed, but
+   not what replay is doing at that time. */
+
+#define CHAIN_REAL (0)
+#define CHAIN_PART (1)
+#define CHAIN_TWIN (2)
+#define CHAIN_SIG  (3)
+#define CHAIN_HASH (4)
+#define CHAIN_COPY (5)
+#define CHAIN_CERT (6)
+#define CHAIN_LATE (7)
+#define CHAIN_KIND_CNT (8)
+
+#define CHAIN_SIDE_MAX (3UL)
+
+struct fork_block {
+  int                 kind;
+  int                 is_known;
+  int                 may_die;   /* it or one before it is wrong */
+  int                 completed;
+  int                 dead;
+  int                 over;      /* LATE: replay was told */
+  block_t const *     b;
+  fd_hash_t           id;
+  struct fork_block * parent;    /* NULL: the block before the first */
+  struct fork_block * after;     /* REAL: the LATE one that comes before it */
+  ulong               row;
+  ulong               next;      /* FEC sets given to replay, and to be given */
+  ulong               end;
+  ulong               pause_at;
+  long                pause;
+  long                begin;     /* after its slot could begin */
+  long                due;
+};
+typedef struct fork_block fork_block_t;
+
+static block_t *
+block_clone( block_t const * src ) {
+  block_t * b = malloc( sizeof(block_t) );
+  FD_TEST( b );
+  *b = *src;
+  FD_TEST( (b->mem=malloc( src->sz )) );
+  memcpy( b->mem, src->mem, src->sz );
+  for( ulong f=0UL; f<b->fec_cnt; f++ ) b->fec[ f ].data = b->mem+( src->fec[ f ].data-src->mem );
+  return b;
+}
+
+/* A block like src in which one thing is wrong, or NULL if it has no
+   such thing */
+static block_t const *
+block_spoil( block_t const * src,
+             int             kind,
+             ulong           pick ) {
+  if( kind==CHAIN_COPY ) {
+    block_t * b = malloc( sizeof(block_t) );
+    FD_TEST( b );
+    block_add_copy( b, src, src );
+    return b;
+  }
+  static entry_ref_t e[ FD_MAX_TXN_PER_SLOT+64UL ];
+  ulong     footer_fec;
+  ulong     cnt = block_entries( src, e, sizeof(e)/sizeof(e[ 0 ]), &footer_fec, NULL, NULL );
+  block_t * b   = block_clone( src );
+  if( kind==CHAIN_SIG ) {
+    ulong i = cnt/8UL + pick%( cnt/2UL+1UL );
+    while( i<cnt && !e[ i ].txn_cnt ) i++;
+    if( i==cnt ) for( i=0UL; !e[ i ].txn_cnt; i++ ) FD_TEST( i+1UL<cnt );
+    b->mem[ e[ i ].txn0_off+1UL+pick%64UL ] ^= 1U;
+  } else {
+    fd_block_marker_t marker[ 1 ];
+    ulong   at  = (ulong)( src->fec[ footer_fec ].data-src->mem );
+    FD_TEST( !fd_block_marker_de( marker, src->mem+at, src->sz-at ) );
+    fd_block_footer_t const * footer = &marker->footer;
+    uchar const * what = footer->bank_hash.uc;
+    ulong         sz   = 32UL;
+    if( kind==CHAIN_CERT ) {
+      sz = FD_BLS_SIG_COMPRESSED_SZ;
+      if(      footer->has_fast_final_cert   ) what = footer->fast_final_cert.sig;
+      else if( footer->has_final_cert        ) what = footer->final_cert.sig;
+      else if( footer->has_notar_reward_cert ) what = footer->notar_reward_cert.sig;
+      else return NULL;
+    }
+    uchar * p = memmem( b->mem+at, src->sz-at, what, sz );
+    FD_TEST( p );
+    p[ 8UL+pick%( sz-8UL ) ] ^= 1U;
+  }
+  return b;
+}
+
+/* Reads what replay says about slots and compares */
+static void
+chain_poll( player_t *      pl,
+            fork_block_t *  all,
+            ulong           all_cnt,
+            fork_block_t ** real,
+            ulong *         done ) {
+  play_txns( pl );
+  for(;;) {
+    ulong        sig;
+    int          got = 0;
+    void const * msg = play_poll( pl, &sig, &got );
+    if( !msg ) return;
+    if( sig==REPLAY_SIG_SLOT_DEAD ) {
+      fd_replay_slot_dead_t const * m = msg;
+      for( ulong i=0UL; i<all_cnt; i++ ) {
+        fork_block_t * v = &all[ i ];
+        if( v->b->slot!=m->slot || memcmp( v->id.uc, m->block_id.uc, 32UL ) ) continue;
+        if( FD_UNLIKELY( v->kind==CHAIN_REAL || !v->may_die ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d, id %lx) is dead", m->slot, v->kind, v->id.ul[ 0 ] ));
+        v->dead = 1;
+      }
+      continue;
+    }
+    fd_replay_slot_completed_t const * m = msg;
+    fork_block_t * v = NULL;
+    for( ulong i=0UL; i<all_cnt; i++ ) if( all[ i ].b->slot==m->slot && all[ i ].kind!=CHAIN_LATE && !memcmp( all[ i ].id.uc, m->block_id.uc, 32UL ) ) v = &all[ i ];
+    if( FD_UNLIKELY( !v ) ) FD_LOG_ERR(( "chain: slot %lu completed with an unknown id", m->slot ));
+    ulong txn_cnt = m->vote_success+m->vote_failed+m->nonvote_success+m->nonvote_failed;
+    if( FD_UNLIKELY( v->may_die || v->completed || ( v->kind!=CHAIN_REAL && v->kind!=CHAIN_TWIN ) ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) completed", m->slot, v->kind ));
+    if( FD_UNLIKELY( !memmem( v->b->mem, v->b->sz, m->bank_hash.uc, 32UL ) || txn_cnt!=rows[ v->row ].txn_cnt ) ) FD_LOG_ERR(( "chain: slot %lu (kind %d) has a wrong bank hash or %lu transactions, not %lu", m->slot, v->kind, txn_cnt, rows[ v->row ].txn_cnt ));
+    v->completed = 1;
+    if( v->kind==CHAIN_REAL ) {
+      FD_TEST( v==real[ *done ] );
+      (*done)++;
+    }
+  }
+}
+
+/* Where replay is in one of its input links */
+static ulong
+link_read( char const * name ) {
+  fd_topo_t *            topo = &config->topo;
+  fd_topo_tile_t const * tile = &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ];
+  return fd_fseq_query( tile->in_link_fseq[ fd_topo_find_tile_in_link( topo, tile, name, 0UL ) ] );
+}
+
+static void
+chain_run( player_t *      pl,
+           block_t const * blocks,
+           ulong           cnt,
+           ulong           seed,
+           ulong           ahead ) {
+  fd_rng_t _rng[ 1 ];
+  fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, (uint)seed, 0UL ) );
+  fork_block_t *  all  = calloc( cnt*( 2UL+CHAIN_SIDE_MAX ), sizeof(fork_block_t) );
+  fork_block_t ** real = calloc( cnt, sizeof(fork_block_t *) );
+  FD_TEST( all && real );
+  ulong all_cnt = 0UL;
+  ulong kind_cnt[ CHAIN_KIND_CNT ] = { 0UL };
+
+  /* What there will be */
+  ulong prev0 = 0UL, prev1 = 0UL; /* those of the slot before */
+  for( ulong k=0UL; k<cnt; k++ ) {
+    ulong           first = all_cnt;
+    block_t const * b     = &blocks[ k ];
+    FD_TEST( b->fec_cnt>=2UL );
+    ulong side_cnt = fd_rng_uint_roll( rng, 3U ) ? fd_rng_uint_roll( rng, (uint)CHAIN_SIDE_MAX+1U ) : 0UL;
+    fork_block_t * r = &all[ all_cnt++ ];
+    r->kind     = CHAIN_REAL;
+    r->id       = rows[ k ].block_id;
+    r->is_known = !fd_rng_uint_roll( rng, 3U );
+    r->b        = b;
+    r->parent   = k ? real[ k-1UL ] : NULL;
+    r->end      = b->fec_cnt;
+    r->begin    = side_cnt && fd_rng_uint_roll( rng, 4U ) ? (long)fd_rng_uint_roll( rng, 25000000U ) : 0L; /* the others would be pruned before they do anything */
+    real[ k ]   = r;
+    if( !fd_rng_uint_roll( rng, 12U ) ) {
+      fork_block_t * l = &all[ all_cnt++ ];
+      *l       = *r;
+      l->kind  = CHAIN_LATE;
+      l->is_known = 0;
+      l->end   = 1UL+fd_rng_ulong_roll( rng, b->fec_cnt-1UL );
+      r->after = l;
+      r->is_known = 1;
+    }
+    for( ulong s=0UL; s<side_cnt; s++ ) {
+      static int const pick[ 12 ] = { CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_PART, CHAIN_TWIN, CHAIN_TWIN, CHAIN_TWIN, CHAIN_SIG, CHAIN_HASH, CHAIN_COPY, CHAIN_CERT, CHAIN_CERT };
+      fork_block_t * v = &all[ all_cnt ];
+      v->kind     = pick[ fd_rng_uint_roll( rng, 12U ) ];
+      v->is_known = 1;
+      v->id       = (fd_hash_t){ .ul = { b->slot, all_cnt, 0xf0f0UL, seed } };
+      v->b        = v->kind>=CHAIN_SIG ? block_spoil( b, v->kind, fd_rng_ulong( rng ) ) : b;
+      if( FD_UNLIKELY( !v->b ) ) { v->kind = CHAIN_TWIN; v->b = b; } /* no certificate */
+      v->end      = v->kind==CHAIN_PART ? 1UL+fd_rng_ulong_roll( rng, b->fec_cnt-1UL ) : v->b->fec_cnt;
+      v->begin    = (long)fd_rng_uint_roll( rng, 3000000U );
+      v->parent   = r->parent;
+      if( prev1>prev0 && fd_rng_uint_roll( rng, 3U ) ) { /* on another fork, if there is one */
+        fork_block_t * p = &all[ prev0+fd_rng_ulong_roll( rng, prev1-prev0 ) ];
+        if( p->kind!=CHAIN_PART && p->kind!=CHAIN_LATE ) v->parent = p;
+      }
+      v->may_die  = v->kind>=CHAIN_SIG || ( v->parent && v->parent->may_die );
+      all_cnt++;
+    }
+    for( ulong i=first; i<all_cnt; i++ ) {
+      fork_block_t * v = &all[ i ];
+      v->row      = k;
+      v->pause_at = fd_rng_uint_roll( rng, 2U ) ? 1UL+fd_rng_ulong_roll( rng, v->b->fec_cnt ) : ULONG_MAX;
+      v->pause    = (long)fd_rng_uint_roll( rng, 12000000U );
+      v->due      = LONG_MAX;
+      kind_cnt[ v->kind ]++;
+    }
+    prev0 = first;
+    prev1 = all_cnt;
+  }
+
+  /* Votor finalized the block before the first.  Without that replay does
+     not listen to SKIP_TIMEOUT. */
+  out_link_t votor[ 1 ] = { out_link( "votor_out" ) };
+  {
+    fd_votor_certed_t * m = out_buf( votor );
+    memset( m, 0, sizeof(*m) );
+    m->kind     = FD_CERT_KIND_FINAL;
+    m->slot     = rows[ 0 ].parent_slot;
+    m->block_id = rows[ 0 ].parent_block_id;
+    out_publish( votor, FD_VOTOR_SIG_CERTED, sizeof(*m), sizeof(*m) );
+  }
+
+  ulong done = 0UL;
+  ulong open = 0UL; /* slots that could begin */
+  ulong told = 0UL;
+  ulong lo   = 0UL; /* blocks before that are all given */
+  ulong last_done = 0UL;
+  long  moved     = fd_log_wallclock();
+  while( done<cnt ) {
+    chain_poll( pl, all, all_cnt, real, &done );
+    long now = fd_log_wallclock();
+    if( done!=last_done ) { last_done = done; moved = now; }
+    childs_check();
+    if( FD_UNLIKELY( now-moved>(long)60e9 ) ) FD_LOG_ERR(( "chain: no progress for 60 s, slot %lu, %lu of %lu FEC sets given, repair link %lu of %lu read", rows[ done ].slot, real[ done ]->next, real[ done ]->end, link_read( "repair_out" ), pl->repair->seq ));
+
+    while( open<cnt && open<done+ahead ) {
+      for( ulong i=0UL; i<all_cnt; i++ ) if( all[ i ].row==open ) all[ i ].due = now+all[ i ].begin;
+      open++;
+    }
+
+    while( lo<all_cnt && all[ lo ].next==all[ lo ].end && ( all[ lo ].kind!=CHAIN_LATE || all[ lo ].over ) ) lo++;
+    fork_block_t * v = NULL;
+    uint           n = 0U;
+    for( ulong i=lo; i<all_cnt && all[ i ].row<open; i++ ) {
+      fork_block_t * c = &all[ i ];
+      if( c->next==c->end || c->due>now ) continue;
+      if( c->parent && c->parent->next<c->parent->b->fec_cnt ) continue;
+      if( c->after && !c->after->over ) continue;
+      if( !fd_rng_uint_roll( rng, ++n ) ) v = c;
+    }
+    if( !v ) { FD_SPIN_PAUSE(); continue; }
+
+    ulong burst = fd_rng_uint_roll( rng, 4U ) ? 1UL+fd_rng_ulong_roll( rng, 8UL ) : ULONG_MAX;
+    ulong ele   = (ulong)( v-all );
+    while( burst-- && v->next<v->end ) {
+      if( v->next==v->pause_at ) { v->pause_at = ULONG_MAX; v->due = now+v->pause; break; }
+      fd_hash_t const * parent_id = v->parent ? &v->parent->id : &rows[ 0 ].parent_block_id;
+      play_fec( pl, v->b, v->next, &v->id, parent_id, v->is_known, 16UL+ele );
+      v->next++;
+    }
+
+    if( v->kind==CHAIN_LATE && v->next==v->end ) {
+      /* The timeout must not come before what it is about, nor after the
+         block has begun again */
+      long wait = (long)fd_rng_uint_roll( rng, 3000000U );
+      while( link_read( "repair_out" )!=pl->repair->seq ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take FEC sets" )); }
+      for( long t=fd_log_wallclock(); fd_log_wallclock()-t<wait; ) chain_poll( pl, all, all_cnt, real, &done );
+      fd_votor_skip_timeout_t * m = out_buf( votor );
+      m->slot = v->b->slot;
+      out_publish( votor, FD_VOTOR_SIG_SKIP_TIMEOUT, sizeof(*m), sizeof(*m) );
+      while( link_read( "votor_out" )!=votor->seq ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); if( fd_log_wallclock()-moved>(long)60e9 ) FD_LOG_ERR(( "chain: replay does not take a timeout" )); }
+      v->over = 1;
+      told++;
+    }
+  }
+
+  /* What is left may still be in the works */
+  for( long t=fd_log_wallclock(); fd_log_wallclock()-t<(long)300e6; ) { chain_poll( pl, all, all_cnt, real, &done ); childs_check(); }
+
+  fd_sha256_t sha[ 1 ];
+  fd_sha256_init( fd_sha256_join( fd_sha256_new( sha ) ) );
+  ulong twin = 0UL, dead = 0UL, txn_cnt = 0UL;
+  for( ulong i=0UL; i<all_cnt; i++ ) { twin += (ulong)( all[ i ].kind==CHAIN_TWIN && all[ i ].completed ); dead += (ulong)all[ i ].dead; }
+  for( ulong k=0UL; k<cnt; k++ ) txn_cnt += rows[ k ].txn_cnt;
+  ulong paused   = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_BLOCK_DEACTIVATED_NO_WORK_OFF );
+  ulong minority = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_BLOCK_DEACTIVATED_MINORITY_FORK_OFF );
+  ulong given_up = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_BLOCK_ABANDONED_OFF );
+  ulong switched = tile_metric( "replay", FD_METRICS_COUNTER_REPLAY_SCHED_LANE_SWITCHED_OFF );
+  FD_LOG_NOTICE(( "chain: seed %lu slots %lu txns %lu: all recorded blocks completed.  Beside them %lu partial, %lu twins (%lu completed), %lu with a wrong signature, %lu with a wrong hash, %lu with a copy, %lu with a wrong certificate, %lu timed out; %lu dead",
+                  seed, cnt, txn_cnt, kind_cnt[ CHAIN_PART ], kind_cnt[ CHAIN_TWIN ], twin, kind_cnt[ CHAIN_SIG ], kind_cnt[ CHAIN_HASH ], kind_cnt[ CHAIN_COPY ], kind_cnt[ CHAIN_CERT ], told, dead ));
+  FD_LOG_NOTICE(( "chain: %lu times a block ran out of work, %lu times its fork was pruned while it ran, %lu blocks abandoned, %lu fork switches", paused, minority, given_up, switched ));
+  if( cnt>=40UL ) FD_TEST( twin && dead && told && paused && given_up && switched );
 }
 
 static int
@@ -1977,6 +2334,7 @@ main( int     argc,
   int          sandbox    = fd_env_strip_cmdline_int  ( &argc, &argv, "--sandbox",        NULL, 1        );
   int          threads    = fd_env_strip_cmdline_contains( &argc, &argv, "--threads" );
   char const * dup        = fd_env_strip_cmdline_cstr ( &argc, &argv, "--dup",            NULL, NULL     );
+  ulong        chain      = fd_env_strip_cmdline_ulong( &argc, &argv, "--chain",          NULL, ULONG_MAX ); /* see chain_run */
   char const * txn_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--txn-out",        NULL, NULL     ); /* slot, index, error, committable, tile in ticks start, load, execute, commit, and program of every transaction */
   char const * line_out   = fd_env_strip_cmdline_cstr ( &argc, &argv, "--timeline-out",   NULL, NULL     ); /* when each transaction went through each stage, see timeline_t */
   char const * met_out    = fd_env_strip_cmdline_cstr ( &argc, &argv, "--metrics-out",    NULL, NULL     ); /* every counter of the tiles, at the end */
@@ -2232,6 +2590,22 @@ main( int     argc,
       if( FD_UNLIKELY( fd_log_wallclock()>up_deadline ) ) FD_LOG_ERR(( "tile %s:%lu did not start", topo->tiles[ i ].name, topo->tiles[ i ].kind_id ));
       FD_SPIN_PAUSE();
     }
+  }
+
+  if( chain!=ULONG_MAX ) {
+    FD_TEST( !archive_dir && !dup && !receipts );
+    chain_run( pl, blocks, slot_cnt, chain, ahead );
+#if !IS_UPSTREAM
+    if( early ) early_report();
+#endif
+    if( met_out ) metrics_dump( met_out, 1.0/fd_tempo_tick_per_ns( NULL ) );
+    childs_stop();
+    workspaces_unlink();
+    owner = 0;
+    FD_LOG_NOTICE(( "pass" ));
+    if( threads ) _exit( 0 );
+    fd_halt();
+    return 0;
   }
 
   /* Replay */
@@ -2523,24 +2897,7 @@ main( int     argc,
     if( FD_UNLIKELY( slot_cnt>=120UL && !st->held ) ) FD_LOG_NOTICE(( "kept paths: no transaction of these blocks fitted one" ));
   }
 
-  if( early ) {
-    ulong early_obj_id = fd_pod_query_ulong( topo->props, "exec_early", ULONG_MAX );
-    if( early_obj_id!=ULONG_MAX ) {
-      fd_exec_early_metrics_t es[ 1 ];
-      fd_exec_early_stats_sum( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), es );
-      FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu) copied_mib %lu; "
-                      "wavefront: ov_reads %lu ov_taken %lu gated_waits %lu tier1 %lu tier3 %lu data_moved %lu; cross_block: runs %lu taken %lu mispredict %lu; blocks without %lu",
-                      es->turn[ FD_EXEC_EARLY_TURN_TAKEN ], es->turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
-                      es->turn[ FD_EXEC_EARLY_TURN_STALE ], es->turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
-                      es->turn[ FD_EXEC_EARLY_TURN_RUNNING ], es->turn[ FD_EXEC_EARLY_TURN_REFUSED ],
-                      es->turn[ FD_EXEC_EARLY_TURN_NONE ], es->again, es->looked,
-                      es->run[ FD_EXEC_EARLY_RUN_LATE ], es->run[ FD_EXEC_EARLY_RUN_STOPPED ],
-                      es->copied_bytes>>20,
-                      es->overlay_reads, es->overlay_taken, es->gated_waits,
-                      es->tier1_taken, es->tier3_taken, es->data_moved_taken,
-                      es->cross_runs, es->cross_taken, es->cross_mispredict, es->braked ));
-    }
-  }
+  if( early ) early_report();
 
   if( threads ) { /* counted in the memory of the execution tiles */
     fd_exec_conveyor_stats_t st[ 1 ];
