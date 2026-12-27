@@ -4042,11 +4042,11 @@ fd_sched_block_is_discarded( fd_sched_t * sched, ulong bank_idx ) {
 }
 
 int
-fd_sched_block_is_dying( fd_sched_t * sched, ulong bank_idx ) {
+fd_sched_block_is_draining( fd_sched_t * sched, ulong bank_idx ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   FD_TEST( bank_idx<sched->block_cnt_max );
   fd_sched_block_t * block = block_pool_ele( sched, bank_idx );
-  return block->in_sched && block->dying;
+  return block->in_sched && block->dying && block_is_in_flight( block );
 }
 
 void

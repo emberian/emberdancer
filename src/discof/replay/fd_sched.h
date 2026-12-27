@@ -690,10 +690,10 @@ fd_sched_get_dead_reason( fd_sched_t * sched, ulong bank_idx );
 int
 fd_sched_block_is_discarded( fd_sched_t * sched, ulong bank_idx );
 
-/* fd_sched_block_is_dying returns 1 if the block was abandoned, for
-   whatever reason.  Tasks of it may still be in flight. */
+/* fd_sched_block_is_draining returns 1 if the block was abandoned, for
+   whatever reason, and tasks of it are still in flight. */
 int
-fd_sched_block_is_dying( fd_sched_t * sched, ulong bank_idx );
+fd_sched_block_is_draining( fd_sched_t * sched, ulong bank_idx );
 
 /* Prune the given block including descendants of it. */
 void

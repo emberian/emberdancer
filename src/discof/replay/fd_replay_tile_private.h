@@ -252,7 +252,7 @@ struct fd_replay_tile {
 
   fd_accdb_t *    accdb;
   fd_wavestate_t * ws;
-  ulong            ws_delta_bank_idx; /* bank whose LtHash slices are out on exec tiles, or ULONG_MAX */
+  ulong            last_start_bank_idx; /* bank of the block that started last, which has WaveState, or ULONG_MAX */
   int              lthash_early; /* idle execrp tiles hash accounts while their block still executes */
   void *          ws_stage;
   fd_txncache_t * txncache;

@@ -867,6 +867,7 @@ replay_block_start( fd_replay_tile_t * ctx,
   FD_CHECK_CRIT( bank->state==FD_BANK_STATE_INIT, "invariant violation: bank is not in correct state" );
 
   early_close_open( ctx ); /* guessing tiles stop while the block is prepared */
+  ctx->last_start_bank_idx = bank_idx;
 
   bank->preparation_begin_nanos = before;
 
@@ -3512,9 +3513,12 @@ try_replay( fd_replay_tile_t *  ctx,
      footer certs verify under it. */
   if( FD_UNLIKELY( !ctx->shred_version ) ) return 0;
 
-  /* The LtHash slices of a block that was given up still take entries
-     from WaveState's dirty list, which the next block would clear. */
-  if( FD_UNLIKELY( ctx->ws_delta_bank_idx!=ULONG_MAX && fd_sched_block_is_dying( ctx->sched, ctx->ws_delta_bank_idx ) ) ) return 0;
+  /* WaveState leaves its block when the next one starts, and stores what
+     that wrote.  Until this is done, a tile that still has a task of the
+     block would read old accounts, or take entries from a dirty list
+     that is not the block's any more.  A live block has no task in
+     flight when another starts, one that was given up may. */
+  if( FD_UNLIKELY( ctx->last_start_bank_idx!=ULONG_MAX && fd_sched_block_is_draining( ctx->sched, ctx->last_start_bank_idx ) ) ) return 0;
 
   int charge_busy = 0;
   fd_sched_task_t task[ 1 ];
@@ -3562,7 +3566,6 @@ try_replay( fd_replay_tile_t *  ctx,
               fd_replay_footer_end_t * end = ctx->footer_end + bank->idx;
               end->ws_delta_in_flight     = slice_cnt;
               end->ws_delta_cert_disp_cnt = task->block_end->cert_disp_cnt;
-              ctx->ws_delta_bank_idx      = bank->idx;
               fd_wavestate_dirty_claim_open( ctx->ws );
               for( ; slice_tiles; slice_tiles=fd_ulong_pop_lsb( slice_tiles ) ) {
                 ulong t  = (ulong)fd_ulong_find_lsb( slice_tiles );
@@ -4483,11 +4486,10 @@ process_exec_task_done( fd_replay_tile_t *          ctx,
         end->ws_delta_in_flight--;
         if( FD_UNLIKELY( !end->ws_delta_in_flight ) ) {
           fd_wavestate_settle_released( ctx->accdb, bank->accdb_fork_id ); /* the slices released every entry */
-          bank->lthash_mode      = FD_BANK_LTHASH_MODE_INBAND;
-          ctx->ws_delta_bank_idx = ULONG_MAX;
+          bank->lthash_mode = FD_BANK_LTHASH_MODE_INBAND;
           int dead = 0;
           /* It may have been given up since, and is not active then */
-          if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE && !fd_sched_block_is_dying( ctx->sched, bank->idx ) ) ) dead = replay_block_finalize( ctx, stem, bank, end->ws_delta_cert_disp_cnt );
+          if( FD_LIKELY( bank->state==FD_BANK_STATE_REPLAYABLE && !fd_sched_block_is_draining( ctx->sched, bank->idx ) ) ) dead = replay_block_finalize( ctx, stem, bank, end->ws_delta_cert_disp_cnt );
           fd_sched_task_done( ctx->sched, FD_SCHED_TT_BLOCK_END, bank->idx, ULONG_MAX, NULL );
           if( FD_UNLIKELY( dead ) ) fd_sched_block_abandon( ctx->sched, bank->idx, FD_SCHED_ABANDON_INVALID );
         }
@@ -5331,8 +5333,8 @@ privileged_init( fd_topo_t const *      topo,
   FD_TEST( fd_rng_secure( &ctx->initial_block_id,     sizeof(fd_hash_t) )     );
   FD_TEST( fd_rng_secure( &ctx->runtime_stack_seed,   sizeof(ulong) )         );
 
-  ctx->ws                = NULL;
-  ctx->ws_delta_bank_idx = ULONG_MAX;
+  ctx->ws                  = NULL;
+  ctx->last_start_bank_idx = ULONG_MAX;
   ctx->lthash_early = fd_pod_query_int( topo->props, "emberdancer.lthash_early", 0 );
   ctx->ws_stage = NULL;
   ulong ws_obj_id = fd_pod_query_ulong( topo->props, "wavestate", ULONG_MAX );

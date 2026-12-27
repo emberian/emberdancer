@@ -4340,12 +4340,15 @@ run_chain_ahead_limit_case( int abandon ) {
     if( done==cnt ) continue;
     if( abandon && next_tag>=10UL ) {
       FD_TEST( cnt-done==3UL );
+      FD_TEST( !fd_sched_block_is_draining( sched, 2UL ) );
       fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
       FD_TEST( !fd_sched_chain_next( sched, next ) );
       for( ; done<cnt; done++ ) {
+        FD_TEST( fd_sched_block_is_draining( sched, 2UL ) );
         FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
         FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, idx[ done ], tile, NULL ) );
       }
+      FD_TEST( !fd_sched_block_is_draining( sched, 2UL ) );
       FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
       FD_TEST( fd_sched_is_drained( sched ) );
       delete_sched( sched );
@@ -5631,7 +5634,9 @@ run_lane_wait_idle_handover_case( void ) {
    claimed tiles stay busy, the block is not done, and its child does
    not start until the last cert task is done.  An abandon while they
    run takes the child, alone on its own lane with nothing in flight,
-   down at once and drains the block on the last one. */
+   down at once and drains the block on the last one.  If it is given up
+   (3) while tiles still hash its accounts, it drains until its end is
+   done. */
 static void
 run_cert_verify_case( int abandon ) {
   fd_sched_t * sched = new_sched( 8UL );
@@ -5707,6 +5712,20 @@ run_cert_verify_case( int abandon ) {
   FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
   ulong tiles = fd_sched_footer_dispatch( sched, 2UL, 2UL );
   FD_TEST( fd_ulong_popcnt( tiles )==2 && fd_sched_has_in_flight_exec( sched ) );
+  if( abandon==3 ) {
+    fd_sched_block_abandon( sched, 2UL, FD_SCHED_ABANDON_INVALID );
+    for( ; tiles; tiles=fd_ulong_pop_lsb( tiles ) ) {
+      FD_TEST( fd_sched_block_is_draining( sched, 2UL ) );
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, (ulong)fd_ulong_find_lsb( tiles ), NULL ) );
+    }
+    FD_TEST( fd_sched_block_is_draining( sched, 2UL ) ); /* it still ends */
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, 2UL, ULONG_MAX, NULL ) );
+    FD_TEST( !fd_sched_block_is_draining( sched, 2UL ) );
+    FD_TEST( !fd_sched_task_next_ready( sched, task ) );
+    FD_TEST( fd_sched_is_drained( sched ) );
+    delete_sched( sched );
+    return;
+  }
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL ) );
   ingest_lthash_fec( sched, 3UL, 2UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT+1UL, NULL, 0UL, 1, 0 );
   FD_TEST( !fd_sched_task_next_ready( sched, task ) ); /* child waits, no CRIT */
@@ -5717,14 +5736,17 @@ run_cert_verify_case( int abandon ) {
     FD_TEST( fd_sched_pruned_block_next( sched )==3UL ); /* the child only, 2 released at BLOCK_END */
     FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
   }
+  FD_TEST( fd_sched_block_is_draining( sched, 2UL )==abandon );
   int t0 = fd_ulong_find_lsb( tiles );
   int t1 = fd_ulong_find_msb( tiles );
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, (ulong)t0, NULL ) );
   FD_TEST( !fd_sched_task_next_ready( sched, task ) );
   FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
   FD_TEST( fd_sched_has_in_flight_exec( sched ) ); /* only a reward slice remains */
+  FD_TEST( fd_sched_block_is_draining( sched, 2UL )==abandon );
   FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, (ulong)t1, NULL ) ); /* a reward slice completes like a cert */
   FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
+  FD_TEST( !fd_sched_block_is_draining( sched, 2UL ) );
   if( abandon ) {
     FD_TEST( fd_sched_pruned_block_next( sched )==ULONG_MAX );
     FD_TEST( !fd_sched_task_next_ready( sched, task ) );
@@ -6531,6 +6553,7 @@ run_cases( void ) {
   run_cert_verify_case( 0 );
   run_cert_verify_case( 1 );
   run_cert_verify_case( 2 );
+  run_cert_verify_case( 3 );
   test_cert_dispatch();
   test_cert_wakes_deactivated_block( 1 );
   test_cert_wakes_deactivated_block( 0 );

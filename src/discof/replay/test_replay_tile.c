@@ -383,8 +383,8 @@ mock_sched_footer_dispatch_fn( fd_sched_t * s FD_PARAM_UNUSED,
   return tiles;
 }
 #define fd_sched_footer_dispatch mock_sched_footer_dispatch_fn
-static ulong mock_dying_idx = ULONG_MAX; /* the one block that was abandoned */
-#define fd_sched_block_is_dying(s,b) ((void)(s), (b)==mock_dying_idx)
+static ulong mock_draining_idx = ULONG_MAX; /* the one block that was abandoned and has tasks in flight */
+#define fd_sched_block_is_draining(s,b) ((void)(s), (b)==mock_draining_idx)
 static ulong             mock_settle_delta_cnt;
 static fd_lthash_value_t mock_settle_delta[ 1 ]; /* what the block wrote */
 #define fd_wavestate_settle_released(a,f) do { if( a ) (fd_wavestate_settle_released)(a,f); } while(0)
@@ -2904,15 +2904,15 @@ test_interrupted_block( fd_wksp_t * wksp ) {
   FD_TEST( mock_settle_delta_cnt==1UL );
   FD_TEST( fd_exec_early_open_bank_idx( ctx->early )==bank[ 1 ]->idx );
 
-  /* The other one is abandoned while exec tiles hash what it wrote.  No
-     block starts before they are done, and its end is told by its
-     index, for it is not the active one any more. */
+  /* The other one is abandoned while exec tiles have tasks of it, here
+     to hash what it wrote.  No block starts before they are done, for
+     WaveState would leave it.  Its end is told by its index, for it is
+     not the active one any more. */
   static fd_execrp_result_t result[ 1 ];
   ctx->execrp_result     = result;
-  ctx->ws_delta_bank_idx = bank[ 1 ]->idx;
   ctx->footer_end[ bank[ 1 ]->idx ].ws_delta_in_flight = 1UL;
   bank[ 1 ]->refcnt++;
-  mock_dying_idx            = bank[ 1 ]->idx;
+  mock_draining_idx         = bank[ 1 ]->idx;
   mock_sched_task.task_type = FD_SCHED_TT_BLOCK_START;
   FD_TEST( !try_replay( ctx, test_stem ) );
   FD_TEST( mock_sched_task.task_type==FD_SCHED_TT_BLOCK_START );
@@ -2922,8 +2922,17 @@ test_interrupted_block( fd_wksp_t * wksp ) {
   done->bank_idx = bank[ 1 ]->idx;
   process_exec_task_done( ctx, test_stem, done, sizeof(fd_execrp_task_done_msg_t), (FD_EXECRP_TT_LTHASH_ADD<<32) | 0UL );
   FD_TEST( mock_sched_task_done_type==FD_SCHED_TT_BLOCK_END && mock_sched_task_done_txn_idx==bank[ 1 ]->idx );
-  FD_TEST( bank[ 1 ]->state==FD_BANK_STATE_REPLAYABLE && ctx->ws_delta_bank_idx==ULONG_MAX );
-  mock_dying_idx = ULONG_MAX;
+  FD_TEST( bank[ 1 ]->state==FD_BANK_STATE_REPLAYABLE );
+  mock_draining_idx         = ULONG_MAX;
+  ctx->ws                   = NULL;
+  fd_bank_t * next = fd_banks_new_bank( ctx->banks, root->idx, 0L, 0 );
+  FD_TEST( next );
+  mock_sched_task.task_type                    = FD_SCHED_TT_BLOCK_START;
+  mock_sched_task.block_start->bank_idx        = next->idx;
+  mock_sched_task.block_start->parent_bank_idx = root->idx;
+  mock_sched_task.block_start->slot            = 3UL;
+  mock_sched_task.block_start->lthash_inband   = 0;
+  FD_TEST( try_replay( ctx, test_stem ) && next->state==FD_BANK_STATE_REPLAYABLE );
 
   mock_footer_finalize          = 0;
   mock_leader_for_slot_override = 0;
