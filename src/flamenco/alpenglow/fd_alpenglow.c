@@ -401,38 +401,124 @@ struct vote_update {
 };
 typedef struct vote_update vote_update_t;
 
+/* Only one vote account is open per thread.  decoded points to the
+   scratch state for the regular codec.  A V4 view also has a decoded
+   state when checking the edits against that codec. */
+
+typedef struct {
+  fd_vote_state_versioned_t * decoded;
+  uchar *                     vote;
+  fd_vote_epoch_credits_t *   tail;
+} vote_state_t;
+
+/* Find the mutable fields of a V4 account that needs no change to any
+   vector length.  See fd_vote_state_versioned_deserialize_inner.  V4
+   has no prior_voters.  All offsets up to the map are bounded by the
+   fixed account size and the one-byte BLS option. */
+
 static int
-vote_account_open( fd_bank_t *                 bank,
-                   fd_accdb_t *                accdb,
-                   fd_pubkey_t const *         pk,
-                   fd_vote_state_versioned_t * vs,
-                   fd_acc_t *                  acc ) {
+vote_state_v4_view( vote_state_t * state,
+                    uchar *        data,
+                    ulong          sz,
+                    ulong          epoch,
+                    ulong          migration_epoch ) {
+  if( FD_UNLIKELY( sz!=FD_VOTE_STATE_V4_SZ || FD_LOAD( uint, data )!=fd_vote_state_versioned_enum_v4 ||
+                   epoch==migration_epoch || epoch==ULONG_MAX ) ) return 0;
+
+  /* Tag, four public keys, two commissions, pending rewards. */
+  ulong bls = 4UL + 4UL*32UL + 2UL*2UL + 8UL;
+  if( FD_UNLIKELY( data[ bls ]>1 ) ) return 0;
+  ulong votes = bls+1UL+(ulong)data[ bls ]*FD_BLS_PUBKEY_COMPRESSED_SZ;
+  ulong root  = votes+8UL+13UL; /* latency, slot, confirmation count */
+  ulong auth  = root+1UL+8UL;
+  if( FD_UNLIKELY( auth+8UL>sz || FD_LOAD( ulong, data+votes )!=1UL || data[ root ]!=1 ) ) return 0;
+
+  /* A round trip through the map sorts and deduplicates epochs. */
+  ulong cnt = FD_LOAD( ulong, data+auth );
+  if( FD_UNLIKELY( cnt>MAX_AUTHORIZED_VOTERS ) ) return 0;
+  ulong ec = auth+8UL+cnt*40UL;
+  if( FD_UNLIKELY( ec+8UL>sz ) ) return 0;
+  for( ulong i=1UL; i<cnt; i++ ) {
+    uchar const * p = data+auth+8UL+i*40UL;
+    if( FD_UNLIKELY( FD_LOAD( ulong, p )<=FD_LOAD( ulong, p-40UL ) ) ) return 0;
+  }
+
+  cnt = FD_LOAD( ulong, data+ec );
+  if( FD_UNLIKELY( !cnt || cnt>MAX_EPOCH_CREDITS_HISTORY ) ) return 0;
+  ulong ts  = ec+8UL+cnt*sizeof(fd_vote_epoch_credits_t);
+  ulong end = ts+sizeof(fd_vote_block_timestamp_t);
+  if( FD_UNLIKELY( end>sz ) ) return 0;
+  fd_vote_epoch_credits_t * tail = (fd_vote_epoch_credits_t *)(data+ts-sizeof(fd_vote_epoch_credits_t));
+  if( FD_UNLIKELY( fd_vote_epoch_credits_is_alpenglow_marker( tail ) ||
+                   (tail->epoch!=epoch && tail->credits!=tail->prev_credits) ) ) return 0;
+
+  /* The footer serializes into a zeroed account.  A prior transaction
+     may have left bytes beyond the serialized timestamp. */
+  fd_memset( data+end, 0, sz-end );
+  state->vote = data+votes+8UL;
+  state->tail = tail;
+  return 1;
+}
+
+static void
+vote_update_apply_v4( vote_state_t *        state,
+                      vote_update_t const * upd ) {
+  uchar * vote = state->vote;
+  uchar * root = vote+13UL+1UL;
+  if( upd->update_votes ) {
+    ulong latest = fd_ulong_max( upd->vote_slot, FD_LOAD( ulong, vote+1UL ) );
+    vote[ 0 ] = 0;
+    FD_STORE( ulong, vote+1UL, fd_ulong_max( latest, FD_LOAD( ulong, root ) ) );
+    FD_STORE( uint,  vote+9UL, 1U );
+
+    uchar * ts = (uchar *)(state->tail+1);
+    long timestamp = upd->vote_ts_ns/1000000000L;
+    if( timestamp>FD_LOAD( long, ts+8UL ) ) {
+      FD_STORE( ulong, ts,     upd->vote_slot );
+      FD_STORE( long,  ts+8UL, timestamp );
+    }
+  }
+  if( upd->update_root ) FD_STORE( ulong, root, fd_ulong_max( upd->root_slot, FD_LOAD( ulong, root ) ) );
+  if( upd->credits ) {
+    state->tail->epoch   = upd->current_epoch;
+    state->tail->credits = fd_ulong_sat_add( state->tail->credits, upd->credits );
+  }
+}
+
+static int
+vote_account_open( fd_bank_t *         bank,
+                   fd_accdb_t *        accdb,
+                   fd_pubkey_t const * pk,
+                   ulong               epoch,
+                   ulong               migration_epoch,
+                   vote_state_t *      state,
+                   fd_acc_t *          acc ) {
   /* A signer's vote account can be closed and recreated with any data,
      so reject accounts that can't be vote accounts before copying their
      data. */
   if( FD_UNLIKELY( !fd_stakes_vote_account_sz_ok( accdb, bank->accdb_fork_id, pk ) ) ) return 0;
 
   *acc = fd_accdb_write_one( accdb, bank->accdb_fork_id, pk->uc );
-  if( acc->prior_lamports &&
-      fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->prior_data, acc->prior_data_len ) &&
-      fd_vote_account_is_valid_v5( acc->data, acc->data_len ) ) {
-    /* Vote State V5 accounts are updated in-place so no need to
-       deserialize. */
-    return 1;
-  }
   if( FD_UNLIKELY( !acc->prior_lamports ||
-                   !fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->prior_data, acc->prior_data_len ) ||
-                   !fd_vote_state_versioned_deserialize( vs, acc->prior_data, acc->prior_data_len ) ||
-                   vs->kind==fd_vote_state_versioned_enum_uninitialized ) ) {
+                   !fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->prior_data, acc->prior_data_len ) ) ) {
     fd_accdb_unwrite_one( accdb, acc );
     return 0;
   }
-  return 1;
-}
 
-static int
-vote_account_is_v5( fd_acc_t const * acc ) {
-  return FD_LOAD( uint, acc->data )==fd_vote_state_versioned_enum_v5;
+  *state = (vote_state_t){0};
+  if( fd_vote_account_is_valid_v5( acc->data, acc->data_len ) ) return 1;
+  int direct = vote_state_v4_view( state, acc->data, acc->data_len, epoch, migration_epoch );
+  if( direct && !fd_vote_queue_verify() ) return 1;
+
+  static FD_TL fd_vote_state_versioned_t vs[1];
+  if( FD_UNLIKELY( !fd_vote_state_versioned_deserialize( vs, acc->prior_data, acc->prior_data_len ) ||
+                   vs->kind==fd_vote_state_versioned_enum_uninitialized ) ) {
+    FD_TEST( !direct );
+    fd_accdb_unwrite_one( accdb, acc );
+    return 0;
+  }
+  state->decoded = vs;
+  return 1;
 }
 
 static void
@@ -454,13 +540,17 @@ vote_update_apply_v5( fd_vote_state_v5_t *  v5,
 }
 
 static void
-vote_update_apply( fd_vote_state_versioned_t * vs,
-                   fd_acc_t *                  acc,
-                   vote_update_t const *       upd ) {
-  if( vote_account_is_v5( acc ) ) {
+vote_update_apply( vote_state_t *        state,
+                   fd_acc_t *            acc,
+                   vote_update_t const * upd ) {
+  if( state->vote ) vote_update_apply_v4( state, upd );
+  else if( !state->decoded ) {
     vote_update_apply_v5( fd_vote_account_v5( acc->data ), upd );
     return;
   }
+
+  fd_vote_state_versioned_t * vs = state->decoded;
+  if( !vs ) return;
   if( upd->update_votes ) vs_maybe_update_votes( vs, upd->vote_slot, upd->vote_ts_ns );
   if( upd->update_root ) {
     ulong const * root = fd_vsv_get_root_slot( vs );
@@ -471,18 +561,20 @@ vote_update_apply( fd_vote_state_versioned_t * vs,
 }
 
 static void
-vote_account_store( fd_bank_t *                       bank,
-                    fd_accdb_t *                      accdb,
-                    fd_capture_ctx_t *                capture_ctx,
-                    fd_acc_t *                        acc,
-                    fd_vote_state_versioned_t const * vs,
-                    fd_footer_cache_memo_t *          memo,
-                    fd_vote_queue_t *                 q ) {
-  /* We do not need to serialize Vote State V5 accounts as they are
-     updated in-place. */
-  if( !vote_account_is_v5( acc ) ) {
+vote_account_store( fd_bank_t *              bank,
+                    fd_accdb_t *             accdb,
+                    fd_capture_ctx_t *       capture_ctx,
+                    fd_acc_t *               acc,
+                    vote_state_t const *     state,
+                    fd_footer_cache_memo_t * memo,
+                    fd_vote_queue_t *        q ) {
+  if( FD_UNLIKELY( state->vote && state->decoded ) ) {
+    uchar expected[ FD_VOTE_STATE_V4_SZ ] = {0};
+    FD_TEST( !fd_vote_state_versioned_serialize( state->decoded, expected, sizeof(expected) ) );
+    FD_TEST( fd_memeq( expected, acc->data, sizeof(expected) ) );
+  } else if( state->decoded ) {
     fd_memset( acc->data, 0, acc->data_len );
-    if( FD_UNLIKELY( fd_vote_state_versioned_serialize( vs, acc->data, acc->data_len ) ) ) {
+    if( FD_UNLIKELY( fd_vote_state_versioned_serialize( state->decoded, acc->data, acc->data_len ) ) ) {
       FD_BASE58_ENCODE_32_BYTES( acc->pubkey, pk_b58 );
       FD_LOG_WARNING(( "slot %lu: vote account %s failed to serialize; skipping", bank->f.slot, pk_b58 ));
       fd_accdb_unwrite_one( accdb, acc );
@@ -794,12 +886,12 @@ fd_alpenglow_rewards_apply_slice( fd_bank_t *                         bank,
          for all of them.  See fd_alpenglow_rewards_apply_leader(). */
       if( FD_UNLIKELY( fd_pubkey_eq( &ele->pubkey, &plan->leader_vote_pubkey ) ) ) continue;
 
-      static FD_TL fd_vote_state_versioned_t vs[1];
+      vote_state_t vs[1];
       fd_acc_t acc;
 
       /* Skip this node if the vote account cannot be deserialized
          https://github.com/anza-xyz/agave/blob/v4.3.0-beta.3/runtime/src/block_component_processor/vote_reward.rs#L378-L380 */
-      if( FD_UNLIKELY( !vote_account_open( bank, accdb, &ele->pubkey, vs, &acc ) ) ) continue;
+      if( FD_UNLIKELY( !vote_account_open( bank, accdb, &ele->pubkey, plan->current_epoch, plan->migration_epoch, vs, &acc ) ) ) continue;
 
       if( in_rwd ) {
         ulong validator_reward, leader_share;
@@ -878,9 +970,9 @@ fd_alpenglow_rewards_apply_leader( fd_bank_t *                         bank,
   }
   if( !upd_cnt ) return;
 
-  static FD_TL fd_vote_state_versioned_t vs[1];
+  vote_state_t vs[1];
   fd_acc_t acc;
-  if( FD_UNLIKELY( !vote_account_open( bank, accdb, &plan->leader_vote_pubkey, vs, &acc ) ) ) return;
+  if( FD_UNLIKELY( !vote_account_open( bank, accdb, &plan->leader_vote_pubkey, plan->current_epoch, plan->migration_epoch, vs, &acc ) ) ) return;
   for( ulong i=0UL; i<upd_cnt; i++ ) vote_update_apply( vs, &acc, upd+i );
 
   uchar __attribute__((aligned(FD_VOTE_QUEUE_ALIGN))) q_mem[ FD_VOTE_QUEUE_FOOTPRINT ];

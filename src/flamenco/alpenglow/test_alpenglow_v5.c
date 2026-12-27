@@ -35,6 +35,109 @@ random_v4( fd_vote_state_versioned_t * vsv,
   return marker<ec_cnt;
 }
 
+/* Exercise both the view and its refusal cases.  The reference always
+   decodes the original bytes and serializes into a fresh zero buffer. */
+
+static void
+test_v4_view( fd_rng_t * rng ) {
+  static fd_vote_state_versioned_t v4[1], ref[1];
+  uchar data[ FD_VOTE_STATE_V4_SZ ], before[ FD_VOTE_STATE_V4_SZ ], expected[ FD_VOTE_STATE_V4_SZ ];
+
+  for( ulong iter=0UL; iter<4096UL; iter++ ) {
+    ulong mode = iter%16UL;
+    ulong epoch = 100UL;
+    ulong migration = mode==1UL ? epoch : 99UL;
+    FD_TEST( fd_vote_state_versioned_new( v4, fd_vote_state_versioned_enum_v4 ) );
+    fd_vote_state_v4_t * s = &v4->v4;
+    s->has_bls_pubkey_compressed = (uchar)(fd_rng_uint( rng )&1U);
+    s->has_root_slot             = (uchar)(mode!=2UL);
+    s->root_slot                 = fd_rng_ulong( rng );
+    s->last_timestamp            = (fd_vote_block_timestamp_t){ .slot=13UL, .timestamp=(long)fd_rng_ulong_roll( rng, 6UL )-3L };
+    s->pending_delegator_rewards = fd_rng_ulong( rng );
+    ulong votes = mode==3UL ? 0UL : mode==4UL ? MAX_LOCKOUT_HISTORY : 1UL;
+    for( ulong i=0UL; i<votes; i++ ) {
+      deq_fd_landed_vote_t_push_tail( s->votes, (fd_landed_vote_t){
+        .latency=fd_rng_uchar( rng ), .lockout={ .slot=fd_rng_ulong( rng ), .confirmation_count=fd_rng_uint( rng ) } } );
+    }
+    ulong auth = fd_rng_ulong_roll( rng, MAX_AUTHORIZED_VOTERS+1UL );
+    for( ulong i=0UL; i<auth; i++ ) {
+      fd_vote_authorized_voter_t * v = fd_vote_authorized_voters_pool_ele_acquire( s->authorized_voters.pool );
+      v->epoch  = i;
+      v->pubkey = (fd_pubkey_t){ .ul={ fd_rng_ulong( rng ) } };
+      v->prio   = v->pubkey.uc[0];
+      fd_vote_authorized_voters_treap_ele_insert( s->authorized_voters.treap, v, s->authorized_voters.pool );
+    }
+    ulong cnt = mode==5UL ? 0UL : mode==15UL ? MAX_EPOCH_CREDITS_HISTORY : 1UL+fd_rng_ulong_roll( rng, MAX_EPOCH_CREDITS_HISTORY );
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_vote_epoch_credits_t ec = { .epoch=epoch+1UL-cnt+i, .credits=i+1UL, .prev_credits=i };
+      if( i+1UL==cnt ) {
+        if( mode==6UL ) ec = (fd_vote_epoch_credits_t){ ULONG_MAX, ULONG_MAX, ULONG_MAX };
+        if( mode==7UL || mode==8UL ) ec.epoch--;
+        if( mode==8UL ) ec.credits = ec.prev_credits;
+        if( mode==9UL ) ec.credits = ULONG_MAX-1UL;
+      }
+      deq_fd_vote_epoch_credits_t_push_tail( s->epoch_credits, ec );
+    }
+
+    fd_memset( data, (iter&16UL) ? 0 : 0xa5, sizeof(data) );
+    FD_TEST( !fd_vote_state_versioned_serialize( v4, data, sizeof(data) ) );
+    fd_memcpy( before, data, sizeof(data) );
+    FD_TEST( fd_vote_state_versioned_deserialize( ref, before, sizeof(before) ) );
+    vote_state_t state[1] = {{0}};
+    int direct = vote_state_v4_view( state, data, sizeof(data), epoch, migration );
+    FD_TEST( direct==(mode==0UL || mode>=8UL) );
+    if( !direct ) {
+      FD_TEST( fd_memeq( before, data, sizeof(data) ) );
+      FD_TEST( fd_vote_state_versioned_deserialize( v4, data, sizeof(data) ) );
+      state->decoded = v4;
+    }
+    fd_acc_t acc = { .data=data, .data_len=sizeof(data) };
+    for( ulong step=0UL; step<3UL; step++ ) {
+      vote_update_t upd = {
+        .update_votes    = step!=2UL,
+        .vote_slot       = fd_rng_ulong( rng ),
+        .vote_ts_ns      = (long)fd_rng_ulong_roll( rng, 8000000001UL )-4000000000L,
+        .update_root     = step==1UL,
+        .root_slot       = fd_rng_ulong( rng ),
+        .credits         = step==1UL || mode==10UL ? 0UL : fd_rng_ulong( rng ),
+        .current_epoch   = epoch,
+        .migration_epoch = migration,
+      };
+      vote_update_apply( state, &acc, &upd );
+      vote_update_apply( &(vote_state_t){ .decoded=ref }, &acc, &upd );
+      if( !direct ) {
+        fd_memset( data, 0, sizeof(data) );
+        FD_TEST( !fd_vote_state_versioned_serialize( v4, data, sizeof(data) ) );
+      }
+      fd_memset( expected, 0, sizeof(expected) );
+      FD_TEST( !fd_vote_state_versioned_serialize( ref, expected, sizeof(expected) ) );
+      FD_TEST( fd_memeq( data, expected, sizeof(data) ) );
+    }
+  }
+
+  /* One vote, root present, no BLS key, two authorized voters. */
+  fd_memset( data, 0, sizeof(data) );
+  FD_STORE( uint,  data,       fd_vote_state_versioned_enum_v4 );
+  FD_STORE( ulong, data+145UL, 1UL );
+  data[166] = 1;
+  FD_STORE( ulong, data+175UL, 2UL );
+  FD_STORE( ulong, data+183UL, 2UL );
+  FD_STORE( ulong, data+223UL, 3UL );
+  FD_STORE( ulong, data+263UL, 1UL );
+  vote_state_t view[1];
+  FD_TEST( vote_state_v4_view( view, data, sizeof(data), 1UL, 0UL ) );
+  FD_TEST( !vote_state_v4_view( view, data, sizeof(data)-1UL, 1UL, 0UL ) );
+  FD_TEST( !vote_state_v4_view( view, data, 0UL, 1UL, 0UL ) );
+  ulong const off[] = { 0UL, 144UL, 145UL, 166UL, 175UL, 223UL, 223UL, 263UL };
+  uchar const bad[] = { 2,   2,     32,    2,     5,     2,     1,     65    };
+  for( ulong i=0UL; i<sizeof(bad); i++ ) {
+    uchar save = data[ off[i] ];
+    data[ off[i] ] = bad[i];
+    FD_TEST( !vote_state_v4_view( view, data, sizeof(data), 1UL, 0UL ) );
+    data[ off[i] ] = save;
+  }
+}
+
 static void
 convert_copy( fd_vote_state_versioned_t const * src,
               fd_vote_state_versioned_t *       dst,
@@ -71,7 +174,7 @@ test_v5_update_matches_v4( fd_rng_t * rng ) {
         .current_epoch   = epoch,
       };
       fd_acc_t acc4 = { .data = data, .data_len = FD_VOTE_STATE_V4_SZ };
-      vote_update_apply( v4, &acc4, &upd );
+      vote_update_apply( &(vote_state_t){ .decoded=v4 }, &acc4, &upd );
       vote_update_apply_v5( v5, &upd );
       convert_copy( v4, scratch, data );
       FD_TEST( fd_memeq( &scratch->v5, v5, sizeof(fd_vote_state_v5_t) ) );
@@ -96,9 +199,9 @@ modify_vote_account( fd_bank_t *           bank,
                      fd_pubkey_t const *   pk,
                      vote_update_t const * upd,
                      fd_vote_queue_t *     q ) {
-  static fd_vote_state_versioned_t vs[1];
+  vote_state_t vs[1];
   fd_acc_t acc;
-  if( !vote_account_open( bank, accdb, pk, vs, &acc ) ) return;
+  if( !vote_account_open( bank, accdb, pk, upd->current_epoch, upd->migration_epoch, vs, &acc ) ) return;
   vote_update_apply( vs, &acc, upd );
   vote_account_store( bank, accdb, NULL, &acc, vs, NULL, q );
 }
@@ -365,6 +468,7 @@ main( int     argc,
   fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1234U, 0UL ) );
 
   test_v5_update_matches_v4( rng );
+  test_v4_view( rng );
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
   for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 

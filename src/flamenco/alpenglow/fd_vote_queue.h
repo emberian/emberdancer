@@ -16,6 +16,11 @@ typedef struct fd_vote_queue fd_vote_queue_t;
 
 FD_PROTOTYPES_BEGIN
 
+/* Check direct V4 writes and the vote hash queue against the full
+   codec and full account hashes. */
+int
+fd_vote_queue_verify( void );
+
 /* fd_vote_queue_init formats mem as an empty queue. */
 
 fd_vote_queue_t *

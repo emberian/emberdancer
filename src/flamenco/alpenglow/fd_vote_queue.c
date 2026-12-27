@@ -1,5 +1,13 @@
 #include "fd_vote_queue.h"
 #include "../runtime/fd_hashes.h"
+#include "../runtime/fd_emberdancer_cfg.h"
+
+int
+fd_vote_queue_verify( void ) {
+  static FD_TL int verify = -1;
+  if( FD_UNLIKELY( verify<0 ) ) verify = fd_ed_env_verify( "EMBERDANCER_VERIFY_VOTE_FOOTER" );
+  return verify;
+}
 
 /* Images kept by a memo slot (memo[i]!=NULL) are read from and hashed
    into the slot; others point into the account being stored (acc_cnt

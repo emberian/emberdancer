@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include "../../flamenco/runtime/fd_hashes.h"
+#include "../../flamenco/alpenglow/fd_vote_queue.h"
 #include "../genesis/fd_genesi_tile.h"
 #include "../poh/fd_poh.h"
 #include "../votor/fd_votor_tile.h"
@@ -5238,6 +5239,7 @@ out1( fd_topo_t const *      topo,
 static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
+  (void)fd_vote_queue_verify(); /* cache the setting before the sandbox clears the environment */
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
 
   FD_SCRATCH_ALLOC_INIT( l, scratch );

@@ -18,6 +18,7 @@
 #include "../../flamenco/vm/fd_vm_trjitt.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
 #include "../../flamenco/runtime/fd_hashes.h"
+#include "../../flamenco/alpenglow/fd_vote_queue.h"
 #include "../../ballet/blake3/fd_blake3.h" /* for FD_BLAKE3_XN_MAX */
 #include "../../ballet/lthash/fd_lthash_adder.h"
 #include "../../ballet/lthash/fd_lthash_tree_cache.h"
@@ -873,6 +874,7 @@ extern FD_TL int fd_wksp_oom_silent;
 static void
 privileged_init( fd_topo_t const *      topo,
                  fd_topo_tile_t const * tile ) {
+  (void)fd_vote_queue_verify(); /* cache the setting before the sandbox clears the environment */
   void * scratch = fd_topo_obj_laddr( topo, tile->tile_obj_id );
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_execrp_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_execrp_tile_t), sizeof(fd_execrp_tile_t) );
