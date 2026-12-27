@@ -539,8 +539,8 @@ test_late( void ) {
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   early_block_t * b = &early->block[ ( early->open&255UL )-1UL ];
-  FD_TEST( !find_new( H, early, b, 0UL ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
-  FD_TEST( find_new( H, early, b, 0UL )==ULONG_MAX );
+  FD_TEST( !find_new_ex( H, early, b, 0UL , NULL, 0 ) && ENT_ST( b->ent[ 0 ].state )==ENT_RUN && ENT_TILE( b->ent[ 0 ].state )==1UL );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==ULONG_MAX );
   early->running = 2UL;
   H->shm->stop   = 0U;
   ulong before = T->metrics.turn[ FD_EXEC_EARLY_TURN_RUNNING ];
@@ -1805,7 +1805,7 @@ test_chunk_random( fd_rng_t * rng,
   FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
   env->slab_sz = SLAB_SZ;
   ulong merged = T->metrics.merged_taken, stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ], n = 0UL;
-  for( ulong rep=0UL; rep<60UL; rep++ ) {
+  for( ulong rep=0UL; rep<80UL; rep++ ) {
     static data_op_t ops[ TXNS ][ OP_MAX ];
     memset( ops, 0, sizeof(ops) );
     ulong cnt = 24UL;
@@ -2567,10 +2567,10 @@ test_far( void ) {
     fd_exec_early_publish( early, bank->idx, i, &g_txn[ i==10UL || i==12UL || i==8UL+TAG_SPAN ? 1UL : 0UL ], 1 );
   }
   b = block_query( early, bank->idx );
-  FD_TEST( !should_wait_for( early, b, 10UL, 0UL ) ); /* not for 8 */
-  FD_TEST(  should_wait_for( early, b, 12UL, 0UL ) ); /* for 10 */
+  FD_TEST( !should_wait_for_at( early, b, 10UL, 0UL , 0UL ) ); /* not for 8 */
+  FD_TEST(  should_wait_for_at( early, b, 12UL, 0UL , 0UL ) ); /* for 10 */
   b->ent[ 8 ].state = ENT_COMMITTED;
-  FD_TEST( !should_wait_for( early, b, 10UL, 0UL ) );
+  FD_TEST( !should_wait_for_at( early, b, 10UL, 0UL , 0UL ) );
   FD_TEST( b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]>>8 & 1UL ); /* that of 8+TAG_SPAN */
   memset( early->wprob, 0, sizeof(early->wprob) );
   fd_exec_early_close( early, bank->idx );
@@ -2623,18 +2623,18 @@ test_pull( void ) {
 
   ulong ahead = H->metrics.pull_ahead;
   H->last_prog = h[ U+1UL ].prog;
-  for( ulong i=0UL; i<U; i++ ) FD_TEST( find_new( H, early, b, 0UL )==i ); /* the nearest, whatever they are */
+  for( ulong i=0UL; i<U; i++ ) FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==i ); /* the nearest, whatever they are */
   FD_TEST( H->metrics.pull_ahead==ahead );
   static ulong const want[ 6 ] = { 2UL, 1UL, 4UL, 5UL, 0UL, 3UL }; /* long, warm, warm, less long, near, far */
-  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( find_new( H, early, b, 0UL )==U+want[ i ] );
-  FD_TEST( find_new( H, early, b, 0UL )==ULONG_MAX );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==U+want[ i ] );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==ULONG_MAX );
   FD_TEST( H->metrics.pull_ahead-ahead==4UL );
 
   /* A turn moves the urgent ones on: the longest can wait no longer than
      that */
   for( ulong i=0UL; i<U+6UL; i++ ) b->ent[ i ].state = ENT_NONE;
   for( ulong i=0UL; i<4UL;   i++ ) b->ent[ i ].state = ENT_COMMITTED;
-  for( ulong i=4UL; i<U+4UL; i++ ) FD_TEST( find_new( H, early, b, 0UL )==i );
+  for( ulong i=4UL; i<U+4UL; i++ ) FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==i );
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -3411,7 +3411,7 @@ test_brake( void ) {
   transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
   fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
   fd_exec_early_open_bank( early, NULL, bank, 0 );
-  FD_TEST( !find_new( g_tile[ FD_EXEC_EARLY_ON ][ 1 ], early, block_query( early, bank->idx ), 0UL ) );
+  FD_TEST( !find_new_ex( g_tile[ FD_EXEC_EARLY_ON ][ 1 ], early, block_query( early, bank->idx ), 0UL, NULL, 0 ) );
   FD_TEST( !turn( g_tile[ FD_EXEC_EARLY_ON ][ 0 ], bank, 0UL ) );
   fd_exec_early_close( early, bank->idx );
   FD_TEST( a->took==1UL && a->lost==1UL && !b->took && !b->lost );
@@ -3486,20 +3486,20 @@ test_wprob_gating( void ) {
 
   /* Tile 0 claims tx 0 (hot writer -> ENT_RUN).  Tile 1 must gate tx 1
      and immediately claim tx 2 instead! */
-  FD_TEST( find_new( T, early, b, 0UL )==0UL );
-  FD_TEST( should_wait_for( early, b, 1UL, 0UL )==1 );
+  FD_TEST( find_new_ex( T, early, b, 0UL , NULL, 0 )==0UL );
+  FD_TEST( should_wait_for_at( early, b, 1UL, 0UL , 0UL )==1 );
   ulong gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b, 0UL )==2UL );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==2UL );
   FD_TEST( H->metrics.gated_waits==gw0+1UL );
 
   /* tx 2 is ENT_RUN on false_wr (2): tx 3 must NOT be gated! */
-  FD_TEST( should_wait_for( early, b, 3UL, 0UL )==0 );
-  FD_TEST( find_new( H, early, b, 0UL )==3UL );
+  FD_TEST( should_wait_for_at( early, b, 3UL, 0UL , 0UL )==0 );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==3UL );
 
   /* Once tx 0 finishes (ENT_DONE), tx 1 unblocks immediately to chain! */
   b->ent[ 0 ].state = ENT_DONE_AT( 0UL, 0UL );
-  FD_TEST( should_wait_for( early, b, 1UL, 0UL )==0 );
-  FD_TEST( find_new( H, early, b, 0UL )==1UL );
+  FD_TEST( should_wait_for_at( early, b, 1UL, 0UL , 0UL )==0 );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==1UL );
 
   /* Beyond the urgent window, the best score has to wait for tx 1.
      The remaining two tie.  The earlier one is now first in line. */
@@ -3513,7 +3513,7 @@ test_wprob_gating( void ) {
   b->hint[ u+2UL ].cu = 1000U+(uint)PULL_PER_TURN;
   ulong ahead = H->metrics.pull_ahead;
   gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b, 0UL )==u+1UL );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==u+1UL );
   FD_TEST( H->metrics.gated_waits==gw0+1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
@@ -3532,7 +3532,7 @@ test_wprob_gating( void ) {
     b->hint[ j ].cu   = (uint)( (j-u)*PULL_PER_TURN ); /* equal negative scores */
   }
   gw0 = H->metrics.gated_waits;
-  FD_TEST( find_new( H, early, b, 0UL )==last );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==last );
   FD_TEST( H->metrics.gated_waits-gw0==FD_EXEC_EARLY_WINDOW-1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
@@ -3829,15 +3829,215 @@ test_guess_drain( void ) {
   }
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   b = block_query( early, bank->idx );
-  FD_TEST( find_new( H, early, b, 4UL )==4UL && find_new( H, early, b, 4UL )==5UL && find_new( H, early, b, 4UL )==ULONG_MAX );
+  FD_TEST( find_new_ex( H, early, b, 4UL , NULL, 0 )==4UL && find_new_ex( H, early, b, 4UL , NULL, 0 )==5UL && find_new_ex( H, early, b, 4UL , NULL, 0 )==ULONG_MAX );
   int looked;
   b->ent[ 0 ].state = ENT_NONE;
   set_insert( b->suspect, 0UL );
   FD_TEST( find_suspect( H, rt, bank, b, 4UL, &looked )==ULONG_MAX && ( b->suspect[ 0 ]&1UL ) );
   FD_TEST( find_suspect( H, rt, bank, b, 0UL, &looked )==ULONG_MAX && !( b->suspect[ 0 ]&1UL ) );
-  FD_TEST( find_new( H, early, b, 0UL )==0UL );
+  FD_TEST( find_new_ex( H, early, b, 0UL , NULL, 0 )==0UL );
   for( ulong i=0UL; i<6UL; i++ ) b->ent[ i ].state = ENT_NONE;
   fd_exec_early_close( early, bank->idx );
+}
+
+
+/* Planted-conflict correctness suite: proves that stale reads,
+   write-races, overlay-chain mismatches, payer-balance violations,
+   chunk collisions (read-write & write-write), and gated-memo /
+   ENT_TURN transitions are always caught and rejected at turn (never
+   producing a diverging bank hash). */
+static void
+test_planted_conflicts( int mode ) {
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  chunk_env_t env[ 1 ];
+  FD_TEST( (env->ws_mem = aligned_alloc( fd_wavestate_align(), fd_wavestate_footprint( 4096UL, 256UL, 8UL ) )) );
+  env->slab_sz = SLAB_SZ;
+
+  /* 1. Planted overlay-chain invalidation + stale read:
+        tx 0 (skipped) puts 0xAA at POOL[10];
+        tx 1 runs early on pre-tx-0 POOL, reads POOL[10], stores to POOL[10];
+        tx 2 runs early chaining onto tx 1's ENT_DONE overlay of POOL,
+        reads POOL[10] and writes POOL[20].
+        At turn: tx 0 commits 0xAA, tx 1 is rejected (STALE) and runs on
+        0xAA, then tx 2 arrives BEFORE H refreshes: tx 2's overlay witness
+        MUST fail byte-for-byte check (STALE) and re-execute cleanly. */
+  {
+    static data_op_t const ops[ 3 ][ OP_MAX ] = {
+      { { .acct=POOL, .off=10UL, .put=1, .byte=0xAA } },
+      { { .acct=POOL, .off=10UL, .store=1UL, .read_off=10UL, .read_sz=1UL, .byte=0x11, .own=1 } },
+      { { .acct=POOL, .off=20UL, .store=1UL, .read_off=10UL, .read_sz=1UL, .byte=0x22, .own=1 } },
+    };
+    chunk_begin( env, mode, ops, 3UL );
+    fd_exec_early_publish( early, env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    fd_exec_early_publish( early, env->bank->idx, 2UL, &g_txn[ 2 ],  1 );
+    ulong ov_r0 = H->metrics.overlay_reads;
+    while( poll( H ) ) {}
+    FD_TEST( H->metrics.overlay_reads>ov_r0 ); /* tx 2 chained onto tx 1 overlay */
+
+    ulong st0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    turn( T, env->bank, 0UL );
+    FD_TEST( !turn( T, env->bank, 1UL ) );
+    FD_TEST( !turn( T, env->bank, 2UL ) );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-st0==2UL );
+    chunk_end( env, mode, 3UL );
+  }
+
+  /* 2. Planted write-race & owner change (non-plain-SOL mutation):
+        tx 0 (skipped) assigns a new owner to POOL; tx 1 ran early touching
+        POOL -> must be rejected as STALE, never absorbed as plain-SOL. */
+  {
+    static data_op_t const ops[ 2 ][ OP_MAX ] = {
+      { { .acct=POOL, .assign=0x5AU } },
+      { { .acct=POOL, .off=16UL, .put=1, .byte=0x33 } },
+    };
+    chunk_begin( env, mode, ops, 2UL );
+    fd_exec_early_publish( early, env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    while( poll( H ) ) {}
+    ulong st0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    turn( T, env->bank, 0UL );
+    FD_TEST( !turn( T, env->bank, 1UL ) );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-st0==1UL );
+    chunk_end( env, mode, 2UL );
+  }
+
+  /* 3. Planted WaveState chunk collisions on SLAB (512 B chunks):
+        (a) read-write same chunk: tx 0 stores [512..520), tx 1 reads [520..528)
+            (same chunk 1) and stores [4096..4104);
+        (b) write-write same chunk: tx 0 stores [1024..1032), tx 1 stores
+            [1032..1040) (same chunk 2, no read).
+        Both MUST be rejected as STALE, never merged! */
+  {
+    static data_op_t const ops[ 3 ][ OP_MAX ] = {
+      { { .acct=SLAB, .off=512UL,  .store=8UL, .byte=0x77 },
+        { .acct=SLAB, .off=1024UL, .store=8UL, .byte=0x88 } },
+      { { .acct=SLAB, .off=4096UL, .store=8UL, .byte=0x99, .read_off=520UL, .read_sz=8UL } },
+      { { .acct=SLAB, .off=1032UL, .store=8UL, .byte=0x66 } },
+    };
+    chunk_begin( env, mode, ops, 3UL );
+    fd_exec_early_publish( early, env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    fd_exec_early_publish( early, env->bank->idx, 2UL, &g_txn[ 2 ],  1 );
+    while( poll( H ) ) {}
+    ulong st0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    ulong mg0 = T->metrics.merged_taken;
+    turn( T, env->bank, 0UL );
+    FD_TEST( !turn( T, env->bank, 1UL ) );
+    FD_TEST( !turn( T, env->bank, 2UL ) );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-st0==2UL );
+    FD_TEST( T->metrics.merged_taken==mg0 );
+    chunk_end( env, mode, 3UL );
+  }
+
+  /* 4. Planted mid-account write under conservative read_all (models
+        lazy_min_shift disabling VM LAZY_READ on < 8 KiB accounts):
+        tx 0 (skipped) mutates byte 250 of POOL; tx 1 marks POOL read_all
+        via put at byte 4 -> MUST be rejected as STALE. */
+  {
+    static data_op_t const ops[ 2 ][ OP_MAX ] = {
+      { { .acct=POOL, .off=250UL, .put=1, .byte=0xEE } },
+      { { .acct=POOL, .off=4UL,   .put=1, .byte=0xDD } },
+    };
+    chunk_begin( env, mode, ops, 2UL );
+    fd_exec_early_publish( early, env->bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, env->bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    while( poll( H ) ) {}
+    ulong st0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    turn( T, env->bank, 0UL );
+    FD_TEST( !turn( T, env->bank, 1UL ) );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]-st0==1UL );
+    chunk_end( env, mode, 2UL );
+  }
+
+  /* 5. Planted payer-balance drain (STALE_PAYER) + gated_memo/ov_gen wakeup */
+  if( mode==FD_EXEC_EARLY_ON ) {
+    ulong       root = reset();
+    fd_hash_t   bh;
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    memset( early->wprob, 0, sizeof(early->wprob) );
+    fd_pubkey_t hot = key_of( 1UL );
+    for( ulong k=0UL; k<6UL; k++ ) wprob_record( early, &hot, 1 );
+    transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,    0 );
+    transfer( &g_txn[ 1 ], &bh, 0UL, 1UL, FUNDS-5000UL, 0 );
+    fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+    fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ], 1 );
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    early_block_t * b = block_query( early, bank->idx );
+
+    /* Mark tx 0 ENT_TURN: tx 1 must stay gated AND populate gated_open memo */
+    b->ent[ 0 ].state = ENT_TURN;
+    H->gated_open.block = NULL;
+    FD_TEST( find_new_ex( H, early, b, 0UL, &H->gated_open, 0 )==ULONG_MAX );
+    FD_TEST( H->gated_open.block==b );
+    /* Repeated lookup hits memo in O(1) until ov_gen/turns advances */
+    ulong gw0 = H->metrics.gated_waits;
+    FD_TEST( find_new_ex( H, early, b, 0UL, &H->gated_open, 0 )==ULONG_MAX );
+    FD_TEST( H->metrics.gated_waits==gw0 );
+
+    /* Reset tx 0 to skipped so tx 1 runs early on pre-drain balance */
+    b->ent[ 0 ].state = ENT_SKIP;
+    FD_ATOMIC_FETCH_AND_ADD( &b->ov_gen, 1U );
+    while( poll( H ) ) {}
+    FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+    ulong sp0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ];
+    ulong st0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    turn( T, bank, 0UL ); turn( NULL, ref, 0UL );
+    FD_TEST( !turn( T, bank, 1UL ) ); turn( NULL, ref, 1UL );
+    FD_TEST( ( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ]-sp0 ) +
+             ( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE       ]-st0 ) == 1UL );
+    same_state( bank, ref );
+    fd_exec_early_close( early, bank->idx );
+
+    /* 6. Planted pshow predictor soundness + 1-in-64 adaptive re-probe:
+          once a program has faulted on fee-payer lamports (>90% over >=16
+          runs), pshow_predict sets bit 0, returns 0 on every 64th call to
+          re-probe, and any payer balance change is STILL rejected as
+          STALE_PAYER (never takes a stale lamport balance). */
+    memset( early->pshow, 0, sizeof(early->pshow) );
+    uint const prog = 0x13572468U;
+    for( uint r=0U; r<20U; r++ ) pshow_record( early, prog, 1U );
+    for( uint k=1U; k<64U; k++ ) FD_TEST( ( pshow_predict( early, prog ) & 1U )==1U );
+    FD_TEST( pshow_predict( early, prog )==0U ); /* 64th call probes with show_mask=0 */
+    FD_TEST( ( pshow_predict( early, prog ) & 1U )==1U );
+    /* Extra-hole prediction triggers after >=4 runs with >50% px faults */
+    uint const prog_x = 0x24681357U;
+    for( uint r=0U; r<5U; r++ ) pshow_record( early, prog_x, 2U );
+    FD_TEST( pshow_predict( early, prog_x )==~1U );
+    /* Mixed program (60% p0 faults) must NOT force show bit 0 */
+    uint const prog_mix = 0x99887766U;
+    for( uint r=0U; r<20U; r++ ) pshow_record( early, prog_mix, r<12U ? 1U : 0U );
+    FD_TEST( ( pshow_predict( early, prog_mix ) & 1U )==0U );
+
+    /* End-to-end: force prog's predicted show_mask=1U on tx 1 (different
+       recipient from tx 0 so ONLY payer 0 changes!), run tx 1 early, then
+       commit tx 0 draining payer 0 by 1M lamports -> tx 1 MUST reject with
+       STALE_PAYER because show_mask=1U collapsed payer's room to [start,start]. */
+    root = reset();
+    bank = bank_new( root, 2UL, &bh );
+    ref  = bank_new( root, 2UL, &bh );
+    transfer( &g_txn[ 0 ], &bh, 0UL, 2UL, 1000000UL, 0 );
+    transfer( &g_txn[ 1 ], &bh, 0UL, 3UL, 1000000UL, 0 );
+    fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
+    fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+    b = block_query( early, bank->idx );
+    b->hint[ 1 ].prog = prog;
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    while( poll( H ) ) {}
+    FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
+    sp0 = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ];
+    turn( T, bank, 0UL ); turn( NULL, ref, 0UL );
+    FD_TEST( !turn( T, bank, 1UL ) ); turn( NULL, ref, 1UL );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ]==sp0+1UL );
+    same_state( bank, ref );
+    fd_exec_early_close( early, bank->idx );
+    memset( early->pshow, 0, sizeof(early->pshow) );
+  }
+
+  free( env->ws_mem );
 }
 
 int
@@ -3892,6 +4092,8 @@ main( int     argc,
   test_overlay_chain( FD_EXEC_EARLY_ON     );
   test_overlay_chain( FD_EXEC_EARLY_VERIFY );
   test_wprob_gating();
+  test_planted_conflicts( FD_EXEC_EARLY_ON     );
+  test_planted_conflicts( FD_EXEC_EARLY_VERIFY );
   test_brake();
   test_cross_block_guess( FD_EXEC_EARLY_ON     );
   test_cross_block_guess( FD_EXEC_EARLY_VERIFY );
