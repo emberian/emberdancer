@@ -103,6 +103,22 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
     memo->lamports = 0UL;
     return 0;
   }
+  /* Only the full-sized image has four cached chunks.  Compare the
+     entire input of each before reusing its chaining value. */
+  if( memo->lamports && memo->data_len==FD_FOOTER_CACHE_MEMO_DATA_MAX && data_len==memo->data_len ) {
+    ulong const first = FD_BLAKE3_CHUNK_SZ-sizeof(ulong);
+    ulong const last  = first+2UL*FD_BLAKE3_CHUNK_SZ;
+    if( memo->lamports!=lamports || !fd_memeq( memo->data, data, first ) ) memo->dirty |= 1U;
+    for( ulong i=1UL; i<3UL; i++ ) {
+      ulong off = i*FD_BLAKE3_CHUNK_SZ-sizeof(ulong);
+      if( !fd_memeq( memo->data+off, data+off, FD_BLAKE3_CHUNK_SZ ) ) memo->dirty |= 1U<<i;
+    }
+    if( memo->executable!=!!executable || !fd_memeq( memo->owner, owner, 32UL ) ||
+        !fd_memeq( memo->pubkey, pubkey, 32UL ) || !fd_memeq( memo->data+last, data+last, data_len-last ) ) memo->dirty |= 8U;
+  } else {
+    memo->dirty = 15U;
+  }
+
   fd_memcpy( memo->pubkey, pubkey, 32UL );
   fd_memcpy( memo->owner,  owner,  32UL );
   memo->lamports   = lamports;

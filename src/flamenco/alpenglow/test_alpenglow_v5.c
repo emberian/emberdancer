@@ -138,6 +138,63 @@ test_v4_view( fd_rng_t * rng ) {
   }
 }
 
+/* Reuse each slot across batches, sometimes twice before a flush.
+   Include cache misses, changes outside the data, and edits on both
+   sides of every chunk boundary. */
+static void
+test_vote_queue( fd_rng_t * rng ) {
+  static fd_footer_cache_memo_t memo[ 11 ];
+  static uchar data[ 11 ][ FD_VOTE_STATE_V4_SZ ];
+  uchar q_mem[ FD_VOTE_QUEUE_FOOTPRINT ] __attribute__((aligned(FD_VOTE_QUEUE_ALIGN)));
+  ulong const offsets[] = { 0UL, 1015UL, 1016UL, 2039UL, 2040UL, 3063UL, 3064UL, FD_VOTE_STATE_V4_SZ-1UL };
+  for( ulong pass=0UL; pass<128UL; pass++ ) {
+    fd_lthash_value_t delta[1], h[1];
+    fd_lthash_zero( delta );
+    fd_vote_queue_t * q = fd_vote_queue_init( q_mem );
+    for( ulong i=0UL; i<11UL+(pass&1UL); i++ ) {
+      ulong idx = i==11UL ? 10UL : i;
+      fd_footer_cache_memo_t * m = memo+idx;
+      uchar prior[ FD_VOTE_STATE_V4_SZ ];
+      fd_memcpy( prior, data[idx], sizeof(prior) );
+      fd_acc_t acc = {
+        .prior_data=prior, .prior_data_len=m->lamports ? m->data_len : sizeof(prior),
+        .prior_lamports=m->lamports ? m->lamports : 7UL,
+        .prior_executable=m->executable,
+        .data=data[idx], .data_len=sizeof(prior),
+      };
+      fd_memcpy( acc.pubkey, m->pubkey, 32UL );
+      fd_memcpy( acc.prior_owner, m->owner, 32UL );
+      if( !pass ) acc.pubkey[0] = (uchar)idx;
+      if( pass%19UL==5UL ) prior[33] ^= 1;
+      if( pass%23UL==6UL ) acc.pubkey[31] ^= 1;
+      acc.lamports   = acc.prior_lamports;
+      acc.executable = acc.prior_executable;
+      fd_memcpy( acc.owner, acc.prior_owner, 32UL );
+      switch( pass%16UL ) {
+      case  8UL: acc.lamports++; break;
+      case  9UL: acc.executable ^= 1; break;
+      case 10UL: acc.owner[31] ^= 1; break;
+      case 11UL: break;
+      case 12UL: acc.data_len = FD_VOTE_STATE_V5_SZ; break;
+      default:
+        acc.data[ offsets[pass%8UL] ] ^= 1;
+        if( i&1UL ) acc.data[ fd_rng_ulong_roll( rng, sizeof(prior) ) ] ^= 1;
+      }
+      fd_hashes_account_lthash_simple( acc.pubkey, acc.prior_owner, acc.prior_lamports, acc.prior_executable, prior, acc.prior_data_len, h );
+      fd_lthash_sub( delta, h );
+      fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, h );
+      fd_lthash_add( delta, h );
+      fd_vote_queue_store( q, &acc, m );
+    }
+    FD_TEST( fd_lthash_eq( delta, fd_vote_queue_fini( q ) ) );
+    for( ulong i=0UL; i<11UL; i++ ) {
+      fd_footer_cache_memo_t * m = memo+i;
+      fd_hashes_account_lthash_simple( m->pubkey, m->owner, m->lamports, m->executable, m->data, m->data_len, h );
+      FD_TEST( fd_lthash_eq( h, &m->lthash ) );
+    }
+  }
+}
+
 static void
 convert_copy( fd_vote_state_versioned_t const * src,
               fd_vote_state_versioned_t *       dst,
@@ -469,6 +526,7 @@ main( int     argc,
 
   test_v5_update_matches_v4( rng );
   test_v4_view( rng );
+  test_vote_queue( rng );
   for( ulong iter=0UL; iter<16UL; iter++ ) test_v5_in_place( mini, rng );
   for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 

@@ -2,14 +2,14 @@
 #define HEADER_fd_src_flamenco_alpenglow_fd_vote_queue_h
 
 /* fd_vote_queue accumulates the lthash change of the footer vote
-   accounts a footer stores, hashing images FD_BLAKE3_XN_MAX per blake3
-   pass.  On a memo hit the prior image is not rehashed. */
+   accounts a footer stores.  On a memo hit the prior image is not
+   rehashed.  For full-sized accounts only changed chunks are hashed. */
 
 #include "fd_footer_cache.h"
 #include "../accdb/fd_accdb.h"
 
 #define FD_VOTE_QUEUE_ALIGN     (64UL)
-#define FD_VOTE_QUEUE_FOOTPRINT (10560UL)
+#define FD_VOTE_QUEUE_FOOTPRINT (4224UL)
 
 struct fd_vote_queue;
 typedef struct fd_vote_queue fd_vote_queue_t;

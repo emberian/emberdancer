@@ -13,7 +13,7 @@
 #include "../runtime/program/vote/fd_vote_codec.h"
 
 #define FD_FOOTER_CACHE_ALIGN   (64UL)
-#define FD_FOOTER_CACHE_MAGIC   (0xf17eda2cef0c0000UL) /* firedancer footer cache ver 0 */
+#define FD_FOOTER_CACHE_MAGIC   (0xf17eda2cef0c0001UL) /* firedancer footer cache ver 1 */
 
 #define FD_FOOTER_CACHE_MSG_MAX (64UL)
 #define FD_FOOTER_CACHE_MSG_CNT (64UL)
@@ -22,12 +22,16 @@
 
 struct __attribute__((aligned(64))) fd_footer_cache_memo {
   fd_lthash_value_t lthash;
-  uchar             pubkey[ 32 ];
-  uchar             owner [ 32 ];
+  uchar             cv[ 4 ][ FD_BLAKE3_OUTCHAIN_SZ ];
+  /* From lamports through pubkey this is the BLAKE3 input for a
+     full-sized vote account, including its serialized padding. */
   ulong             lamports; /* 0 if empty */
-  ulong             data_len;
-  int               executable;
   uchar             data[ FD_FOOTER_CACHE_MEMO_DATA_MAX ];
+  uchar             executable;
+  uchar             owner [ 32 ];
+  uchar             pubkey[ 32 ];
+  uint              dirty; /* bit i if cv[i] needs computing */
+  ulong             data_len;
 };
 typedef struct fd_footer_cache_memo fd_footer_cache_memo_t;
 
