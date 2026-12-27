@@ -3185,7 +3185,12 @@ lookahead_dispatch( fd_sched_t *       sched,
     /* Same-epoch footer certs (~1 ms each) depend only on the epoch's
        immutable t-2..t-5 validator set, so dispatch them ahead of PoH
        and sigverify while surplus tiles are idle. */
+    /* A descendant certificate can occupy a tile for the entire
+       reward pass.  While the last WaveState slices are out, offer
+       the shorter PoH and sigverify work below instead.  BLOCK_END
+       is acknowledged after replay assigns the reward slices. */
     if( sched->cert_dispatch &&
+        !(active_block->block_end_signaled && !active_block->block_end_done) &&
         active_block->block_start_done &&
         active_block->epoch_end_slot &&
         cand->footer_seen &&

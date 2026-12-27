@@ -5657,6 +5657,53 @@ run_cert_verify_case( int abandon ) {
   }
   FD_TEST( fd_sched_pruned_block_next( sched )==2UL );
 
+  if( abandon==2 ) {
+    /* Hold the child's long cert while WaveState slices return.
+       Its short tasks can still run before the reward assignment. */
+    fd_sched_set_epoch_end_slot( sched, 2UL, TEST_ROOT_SLOT+100UL );
+    ulong drain = fd_sched_footer_dispatch( sched, 2UL, TEST_EXEC_CNT );
+    FD_TEST( fd_ulong_popcnt( drain )==TEST_EXEC_CNT );
+    fd_pubkey_t acct = { .ul={ 999UL } };
+    uchar txn[ FD_TXN_MTU ], encoded[8192];
+    ulong sz = build_legacy_test_txn( txn, &acct, NULL, 0UL, 0x02 );
+    uchar const * txns[1] = { txn };
+    ulong len = encode_lthash_batch( encoded, txns, &sz, 1UL );
+    test_footer_fast_final = 1;
+    ingest_lthash_fec( sched, 3UL, 2UL, TEST_ROOT_SLOT+2UL, TEST_ROOT_SLOT+1UL, encoded, len, 1, 1 );
+    test_footer_fast_final = 0;
+    fd_sched_set_bypass_poh_verify( sched, 1 );
+    fd_sched_set_poh_params( sched, 3UL, TEST_ROOT_TICK_HEIGHT+1UL, TEST_ROOT_TICK_HEIGHT+2UL, start_poh );
+    static test_lthash_ctx_t ctx[1];
+    memset( ctx, 0, sizeof(test_lthash_ctx_t) );
+    int poh = 0, sv = 0;
+    for( ; drain; drain=fd_ulong_pop_lsb( drain ) ) {
+      FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, (ulong)fd_ulong_find_lsb( drain ), NULL ) );
+      if( !fd_ulong_pop_lsb( drain ) ) break;
+      while( fd_sched_task_next_ready( sched, task ) ) {
+        if( task->task_type==FD_SCHED_TT_POH_HASH ) {
+          FD_TEST( task->poh_hash->bank_idx==3UL );
+          poh++;
+        } else {
+          FD_TEST( task->task_type==FD_SCHED_TT_TXN_SIGVERIFY && task->txn_sigverify->bank_idx==3UL );
+          sv++;
+        }
+        lthash_drive_task( sched, task, ctx );
+      }
+    }
+    FD_TEST( poh && sv );
+    ulong rewards = fd_sched_footer_dispatch( sched, 2UL, TEST_EXEC_CNT );
+    FD_TEST( fd_ulong_popcnt( rewards )==TEST_EXEC_CNT );
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_BLOCK_END, ULONG_MAX, ULONG_MAX, NULL ) );
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, 0UL, NULL ) );
+    FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_CERT_VERIFY );
+    FD_TEST( task->cert_verify->bank_idx==3UL && task->cert_verify->exec_idx==0UL );
+    FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_CERT_VERIFY, ULONG_MAX, 0UL, NULL ) );
+    for( ulong i=1UL; i<TEST_EXEC_CNT; i++ ) FD_TEST( !fd_sched_task_done( sched, FD_SCHED_TT_REWARDS, ULONG_MAX, i, NULL ) );
+    FD_TEST( fd_sched_task_next_ready( sched, task ) && task->task_type==FD_SCHED_TT_BLOCK_START && task->block_start->bank_idx==3UL );
+    delete_sched( sched );
+    return;
+  }
+
   FD_TEST( !fd_sched_has_in_flight_exec( sched ) );
   ulong tiles = fd_sched_footer_dispatch( sched, 2UL, 2UL );
   FD_TEST( fd_ulong_popcnt( tiles )==2 && fd_sched_has_in_flight_exec( sched ) );
@@ -6483,6 +6530,7 @@ run_cases( void ) {
   run_entry_hash_mismatch_case();
   run_cert_verify_case( 0 );
   run_cert_verify_case( 1 );
+  run_cert_verify_case( 2 );
   test_cert_dispatch();
   test_cert_wakes_deactivated_block( 1 );
   test_cert_wakes_deactivated_block( 0 );
