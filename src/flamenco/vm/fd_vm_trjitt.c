@@ -7710,7 +7710,7 @@ fd_vm_trjitt_compiler( fd_vm_jitcode_compiler_t * out,
   }
   fd_sha256_t _sha[1];
   fd_sha256_t * sha = fd_sha256_init( fd_sha256_join( fd_sha256_new( _sha ) ) );
-  static uchar buf[ 1UL<<16 ];
+  uchar buf[ 8192 ];
   for(;;) {
     ulong n = fread( buf, 1UL, sizeof(buf), f );
     if( !n ) break;
