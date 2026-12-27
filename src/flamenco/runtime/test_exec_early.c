@@ -3840,6 +3840,255 @@ test_guess_drain( void ) {
   fd_exec_early_close( early, bank->idx );
 }
 
+/* What a guess for the next block must not get past.  second_guess runs
+   block 2 (g_txn[ 0 ]) and guesses for block 3 (g_txn[ 1,1+cnt )), and
+   second_open ends block 2 and starts block 3.  They use tiles 0 and 1. */
+
+struct second {
+  fd_bank_t *     parent;
+  ulong           child_idx;
+  early_block_t * child;
+};
+typedef struct second second_t;
+
+static fd_hash_t const *
+root_hash( ulong root ) {
+  fd_bank_t * bank = fd_svm_mini_bank( g_mini, root );
+  return fd_blockhash_queues_peek_last_hash( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id );
+}
+
+static second_t
+second_guess( ulong root,
+              ulong cnt ) {
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_accdb_t *           accdb = g_mini->runtime->accdb;
+  fd_hash_t              bh;
+
+  /* What block 2 will end with.  A bank hash that is wrong would show
+     when block 3 starts. */
+  fd_txncache_t * status_cache = g_mini->runtime->status_cache;
+  g_mini->runtime->status_cache = NULL;
+  fd_bank_t * ref = bank_new( root, 2UL, &bh );
+  turn( NULL, ref, 0UL );
+  fd_svm_mini_freeze( g_mini, ref->idx );
+  g_mini->runtime->status_cache = status_cache;
+  fd_sol_sysvar_clock_t clock;
+  FD_TEST( fd_sysvar_clock_read( accdb, ref->accdb_fork_id, &clock ) );
+  fd_block_footer_t footer;
+  memset( &footer, 0, sizeof(footer) );
+  footer.bank_hash                 = ref->f.bank_hash;
+  footer.block_producer_time_nanos = (ulong)clock.unix_timestamp*1000000000UL;
+  fd_hash_t poh = ref->f.poh;
+
+  second_t s = { .parent = bank_new( root, 2UL, &bh ) };
+  s.child_idx = s.parent->idx+1UL;
+  fd_exec_early_publish( early, s.parent->idx, 0UL, &g_txn[ 0 ], 1 );
+  for( ulong i=0UL; i<cnt; i++ ) fd_exec_early_publish( early, s.child_idx, i, &g_txn[ 1UL+i ], 1 );
+  fd_exec_early_open( early, s.parent->idx, s.parent->bank_seq );
+  turn( T, s.parent, 0UL );
+  T->quiet_until = H->quiet_until = 0L;
+  fd_exec_early_guess_arm( early, accdb, s.parent, s.child_idx, 3UL, &footer, &poh );
+  FD_TEST( early->guess );
+  while( poll( H ) ) {}
+  s.child = block_query( early, s.child_idx );
+  FD_TEST( s.child );
+  return s;
+}
+
+static fd_bank_t *
+second_begin( second_t const * s ) {
+  fd_hash_t bh;
+  fd_exec_early_close_block_end( g_early[ FD_EXEC_EARLY_ON ], s->parent->idx );
+  fd_svm_mini_freeze( g_mini, s->parent->idx );
+  fd_bank_t * bank = bank_new( s->parent->idx, 3UL, &bh );
+  FD_TEST( bank->idx==s->child_idx );
+  return bank;
+}
+
+static fd_bank_t *
+second_open( second_t const * s ) {
+  fd_bank_t * bank = second_begin( s );
+  fd_exec_early_open_bank( g_early[ FD_EXEC_EARLY_ON ], g_mini->runtime->accdb, bank, 0 );
+  return bank;
+}
+
+/* As turn, for a transaction that may not be committable */
+static int
+turn_any( fd_exec_early_tile_t * tile,
+          fd_bank_t *            bank,
+          fd_txn_p_t *           txn,
+          ulong                  i ) {
+  fd_txn_in_t in = { .txn = txn, .index_in_slot = i };
+  g_out.err.is_committable = 1;
+  int took = fd_exec_early_execute( tile, g_mini->runtime, bank, &in, &g_out );
+  if( g_out.err.is_committable ) fd_runtime_commit_txn( g_mini->runtime, bank, &in, &g_out );
+  else                           fd_runtime_cancel_txn( g_mini->runtime, bank, &in, &g_out );
+  fd_exec_early_committed( tile, g_mini->runtime );
+  return took;
+}
+
+/* A transaction with one instruction: prog( dst writable, src ) */
+static void
+edge_txn( fd_txn_p_t *        out,
+          fd_hash_t const *   blockhash,
+          ulong               payer,
+          fd_pubkey_t const * prog,
+          fd_pubkey_t const * dst,
+          fd_pubkey_t const * src ) {
+  fd_pubkey_t      p = key_of( payer );
+  fd_txn_builder_t b[ 1 ];
+  FD_TEST( fd_txn_builder_new( b, 1UL ) );
+  FD_TEST( fd_txn_builder_fee_payer_set( b, &p ) );
+  fd_txn_builder_blockhash_set( b, blockhash );
+  FD_TEST( fd_txn_builder_instr_open( b, prog, NULL, 0UL ) );
+  FD_TEST( fd_txn_builder_instr_account_push( b, dst, FD_TXN_ACCT_CAT_WRITABLE ) );
+  FD_TEST( fd_txn_builder_instr_account_push( b, src, 0U ) );
+  fd_txn_builder_instr_close( b );
+  memset( out, 0, sizeof(fd_txn_p_t) );
+  FD_TEST( fd_txn_build_p( b, out ) );
+  fd_txn_builder_delete( b );
+}
+
+static void
+test_cross_block_edges( void ) {
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_accdb_t *           accdb = g_mini->runtime->accdb;
+
+  /* The same guess, taken if nothing is wrong */
+  enum { GOOD, HASH_NOT_RECENT, TWICE, PROGRAM_WRITTEN, FEE_RATE, KIND_CNT };
+  for( int kind=0; kind<KIND_CNT; kind++ ) {
+    ulong     root = reset();
+    fd_hash_t hash = *root_hash( root );
+    if( kind==TWICE ) g_mini->runtime->status_cache = g_mini->txncache;
+    transfer( &g_txn[ 0 ], &hash, 0UL, 1UL, 1000000UL, 0 );
+    if( kind==TWICE ) g_txn[ 1 ] = g_txn[ 0 ]; /* the message of block 2 again in block 3 */
+    else              transfer( &g_txn[ 1 ], &hash, 4UL, 5UL, 1000000UL, 0 );
+    second_t s = second_guess( root, 1UL );
+    FD_TEST( ENT_ST( s.child->ent[ 0 ].state )==ENT_DONE );
+    if( kind==PROGRAM_WRITTEN ) FD_VOLATILE( block_query( early, s.parent->idx )->prog_written ) = 1U;
+
+    ulong wrong = fd_exec_early_guess_mispredicts( early );
+    ulong dup   = T->metrics.stale_dup;
+    ulong taken = T->metrics.cross_taken;
+    fd_bank_t * bank = second_begin( &s );
+    if( kind==FEE_RATE ) bank->f.fee_rate_governor.burn_percent ^= 1U;
+    fd_exec_early_open_bank( early, accdb, bank, 0 );
+    int thrown = kind==PROGRAM_WRITTEN || kind==FEE_RATE;
+    FD_TEST( fd_exec_early_guess_mispredicts( early )==wrong+(ulong)thrown );
+    FD_TEST( !!s.child->guess_verified_seq==!thrown );
+
+    fd_txn_p_t txn[ 1 ] = { g_txn[ 1 ] };
+    if( kind==HASH_NOT_RECENT ) {
+      fd_hash_t old; memset( old.uc, 0x5a, 32UL );
+      transfer( txn, &old, 4UL, 5UL, 1000000UL, 0 );
+    }
+    FD_TEST( turn_any( T, bank, txn, 0UL )==( kind==GOOD ) );
+    FD_TEST( T->metrics.cross_taken==taken+(ulong)( kind==GOOD ) );
+    FD_TEST( T->metrics.stale_dup==dup+(ulong)( kind==TWICE ) );
+    int err = kind==TWICE           ? FD_RUNTIME_TXN_ERR_ALREADY_PROCESSED  :
+              kind==HASH_NOT_RECENT ? FD_RUNTIME_TXN_ERR_BLOCKHASH_NOT_FOUND : 0;
+    FD_TEST( g_out.err.txn_err==err && g_out.err.is_committable==!err );
+    fd_exec_early_close( early, bank->idx );
+    g_mini->runtime->status_cache = NULL;
+  }
+
+  /* A durable nonce is the hash of the block before, which a guess does
+     not have.  The transaction does not name RecentBlockhashes, so it
+     fails, and only its nonce account and fee payer are written. */
+  {
+    ulong       root  = reset();
+    fd_bank_t * rbank = fd_svm_mini_bank( g_mini, root );
+    fd_pubkey_t payer = key_of( 4UL );
+    fd_pubkey_t nonce = key_of( 12UL );
+    fd_nonce_state_versions_t state = {
+      .version                = FD_NONCE_VERSION_CURRENT,
+      .kind                   = FD_NONCE_STATE_INITIALIZED,
+      .authority              = payer,
+      .lamports_per_signature = 5000UL,
+    };
+    memset( state.durable_nonce.uc, 0x77, 32UL );
+    uchar data[ FD_SYSTEM_PROGRAM_NONCE_DLEN+7UL ];
+    ulong data_sz = 0UL;
+    FD_TEST( !fd_nonce_state_versions_encode( &state, data, sizeof(data), &data_sz ) );
+    put_acct( accdb, fd_svm_mini_fork_id( g_mini, root ), rbank, &nonce, &fd_solana_system_program_id, 100000000UL, 0, data, data_sz );
+    transfer( &g_txn[ 0 ], root_hash( root ), 0UL, 1UL, 1000000UL, 0 );
+    uchar            advance[ 4 ] = { 4 };
+    fd_txn_builder_t b[ 1 ];
+    FD_TEST( fd_txn_builder_new( b, 1UL ) );
+    FD_TEST( fd_txn_builder_fee_payer_set( b, &payer ) );
+    fd_txn_builder_blockhash_set( b, &state.durable_nonce );
+    FD_TEST( fd_txn_builder_instr_open( b, &fd_solana_system_program_id, advance, sizeof(advance) ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &nonce, FD_TXN_ACCT_CAT_WRITABLE ) );
+    FD_TEST( fd_txn_builder_instr_account_push( b, &payer, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+    fd_txn_builder_instr_close( b );
+    memset( &g_txn[ 1 ], 0, sizeof(fd_txn_p_t) );
+    FD_TEST( fd_txn_build_p( b, &g_txn[ 1 ] ) );
+    fd_txn_builder_delete( b );
+
+    second_t s = second_guess( root, 1UL );
+    FD_TEST( ENT_ST( s.child->ent[ 0 ].state )!=ENT_DONE );
+    fd_bank_t * bank = second_open( &s );
+    FD_TEST( !turn_any( T, bank, &g_txn[ 1 ], 0UL ) );
+    FD_TEST( g_out.err.is_committable && g_out.err.txn_err && g_out.accounts.nonce_idx_in_txn!=ULONG_MAX );
+    fd_exec_early_close( early, bank->idx );
+  }
+
+  /* Accounts that a guess has a copy of: one that block 2 wrote, and the
+     predicted Clock.  A program copies the first 8 bytes of one to dst.
+     If they change after the guess, it does not hold, whether the
+     change is in the bytes or, of a sysvar, only in the balance. */
+  for( ulong kind=0UL; kind<4UL; kind++ ) {
+    int                clock   = !!( kind&2UL );
+    int                changed = !!( kind&1UL );
+    ulong              root    = reset();
+    fd_accdb_fork_id_t fork    = fd_svm_mini_fork_id( g_mini, root );
+    fd_bank_t *        rbank   = fd_svm_mini_bank( g_mini, root );
+    fd_pubkey_t set = key_of( 13UL ), shared = key_of( 14UL ), dst = key_of( 15UL ), copy = key_of( 16UL );
+    mini_sbpf_asm_t a_set[ 1 ], a_copy[ 1 ];
+    memset( a_set, 0, sizeof(a_set) );
+    masm_emit( a_set, FD_SBPF_OP_MOV64_IMM, 2, 0, 0,          0x11 );
+    masm_emit( a_set, FD_SBPF_OP_STXDW,     1, 2, (short)96L, 0    );
+    masm_emit( a_set, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,          0    );
+    masm_emit( a_set, FD_SBPF_OP_EXIT,      0, 0, 0,          0    );
+    memset( a_copy, 0, sizeof(a_copy) );
+    masm_emit( a_copy, FD_SBPF_OP_LDXDW,     2, 1, (short)( 96L+64L+10336L ), 0 ); /* data of the second account */
+    masm_emit( a_copy, FD_SBPF_OP_STXDW,     1, 2, (short)96L,                0 );
+    masm_emit( a_copy, FD_SBPF_OP_MOV64_IMM, 0, 0, 0,                         0 );
+    masm_emit( a_copy, FD_SBPF_OP_EXIT,      0, 0, 0,                         0 );
+    ulong   set_sz, copy_sz;
+    uchar * set_elf  = build_test_sbpf_elf( a_set,  &set_sz  );
+    uchar * copy_elf = build_test_sbpf_elf( a_copy, &copy_sz );
+    uchar zero [ 64 ] = {0};
+    uchar other[ 64 ] = { 0x22 };
+    put_acct( accdb, fork, rbank, &set,    &fd_solana_bpf_loader_program_id, 100000000UL, 1, set_elf,  set_sz  );
+    put_acct( accdb, fork, rbank, &copy,   &fd_solana_bpf_loader_program_id, 100000000UL, 1, copy_elf, copy_sz );
+    put_acct( accdb, fork, rbank, &shared, &set,                             100000000UL, 0, zero,     64UL    );
+    put_acct( accdb, fork, rbank, &dst,    &copy,                            100000000UL, 0, zero,     64UL    );
+    edge_txn( &g_txn[ 0 ], root_hash( root ), 0UL, &set,  &shared, &copy );
+    edge_txn( &g_txn[ 1 ], root_hash( root ), 2UL, &copy, &dst,    clock ? &fd_sysvar_clock_id : &shared );
+
+    second_t s = second_guess( root, 1UL );
+    FD_TEST( ENT_ST( s.child->ent[ 0 ].state )==ENT_DONE );
+    fd_bank_t * bank = second_begin( &s );
+    if( changed && !clock ) put_acct( accdb, bank->accdb_fork_id, bank, &shared, &set, 100000000UL, 0, other, 64UL );
+    fd_exec_early_open_bank( early, accdb, bank, 0 );
+    FD_TEST( s.child->guess_verified_seq );
+    if( changed && clock ) fd_svm_mini_add_lamports( g_mini, bank->accdb_fork_id, &fd_sysvar_clock_id, 1UL );
+    ulong stale = T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ];
+    FD_TEST( turn_any( T, bank, &g_txn[ 1 ], 0UL )==!changed );
+    FD_TEST( g_out.err.is_committable && !g_out.err.txn_err );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE ]==stale+(ulong)changed );
+    fd_acc_t ro = fd_accdb_read_one( accdb, bank->accdb_fork_id, dst.uc );
+    FD_TEST( ro.data_len==64UL && FD_LOAD( ulong, ro.data )==( clock ? 3UL : changed ? 0x22UL : 0x11UL ) );
+    fd_accdb_unread_one( accdb, &ro );
+    fd_exec_early_close( early, bank->idx );
+    free( set_elf );
+    free( copy_elf );
+  }
+}
 
 /* Planted-conflict correctness suite: proves that stale reads,
    write-races, overlay-chain mismatches, payer-balance violations,
@@ -4099,6 +4348,7 @@ main( int     argc,
   test_cross_block_guess( FD_EXEC_EARLY_VERIFY );
   test_cross_block_mispredict();
   test_guess_drain();
+  test_cross_block_edges();
   for( int mode=0; mode<3; mode++ ) test_random( rng, mode );
   test_data_rooms( FD_EXEC_EARLY_ON     );
   test_data_rooms( FD_EXEC_EARLY_VERIFY );
