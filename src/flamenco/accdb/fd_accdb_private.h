@@ -553,6 +553,29 @@ struct fd_accdb_prefetch_q {
 };
 typedef struct fd_accdb_prefetch_q fd_accdb_prefetch_q_t;
 
+/* A staging line and the bound line it matched.  Neither is held.
+   The two sequence numbers must be checked independently on use. */
+
+struct fd_accdb_resident {
+  uint  acc;    /* UINT_MAX if empty */
+  uint  cidx;
+  uint  staging;
+  uint  data_len;
+  ulong line_seq;
+  ulong staging_seq;
+};
+typedef struct fd_accdb_resident fd_accdb_resident_t;
+
+#define FD_ACCDB_RESIDENT_BUCKETS (256UL)
+#define FD_ACCDB_RESIDENT_WAYS    (4UL)
+
+struct __attribute__((aligned(64))) fd_accdb_resident_bucket {
+  fd_rwlock_t         lock;
+  uint                next;
+  fd_accdb_resident_t entry[ FD_ACCDB_RESIDENT_WAYS ];
+};
+typedef struct fd_accdb_resident_bucket fd_accdb_resident_bucket_t;
+
 struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
   fd_spinlock_t grow_lock      __attribute__((aligned(64)));
@@ -806,6 +829,8 @@ struct fd_accdb_shmem_private {
      join remembers about seqs is void across one. */
   ulong cache_reset_cnt;
 
+  fd_accdb_resident_bucket_t resident[ FD_ACCDB_RESIDENT_BUCKETS ];
+
   /* Byte offset from shmem base to uint[max_accounts]: commits that
      rewrote a version in place, indexed 1:1 by accmeta index.  See
      fd_accdb.c "Names". */
@@ -848,6 +873,12 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
       shmem->join_cred [ j ].val[ c ]    = 0UL;
     }
     shmem->cache_hazard[ j ].cnt = 0UL;
+  }
+  for( ulong i=0UL; i<FD_ACCDB_RESIDENT_BUCKETS; i++ ) {
+    fd_accdb_resident_bucket_t * b = &shmem->resident[ i ];
+    fd_rwlock_new( &b->lock );
+    b->next = 0U;
+    for( ulong k=0UL; k<FD_ACCDB_RESIDENT_WAYS; k++ ) b->entry[ k ].acc = UINT_MAX;
   }
   shmem->prefetch_q.p.prod = 0UL;
   shmem->prefetch_q.c.cons = 0UL;

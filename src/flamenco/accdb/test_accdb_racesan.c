@@ -3508,6 +3508,59 @@ test_retire_vs_evict( void ) {
   test_shmem_delete();
 }
 
+/* Park after consuming the shared hint but before grabbing the
+   staging line.  A third join either takes and frees that line, or
+   evicts the bound line.  Both must force a copy from the version
+   finally held, even if a line index happens to match. */
+
+static void
+test_resident_vs_reclaim( void ) {
+  for( int stage=0; stage<=1; stage++ ) {
+    test_shmem_new();
+    fd_accdb_t * a = join_new();
+    fd_accdb_t * b = join_new();
+    fd_accdb_t * c = join_new();
+    fd_accdb_fork_id_t f = fd_accdb_attach_child( a, SENTINEL );
+    uchar pk[ 32 ] = { 0xA1 };
+    uchar sm[ 32 ] = { 0xA2 };
+    ulong sz = 500UL<<10;
+    fd_acc_t acc = fd_accdb_write_one( a, f, pk );
+    acc.lamports = LAMP_A;
+    acc.data_len = sz;
+    memset( acc.data, 0x31, sz );
+    acc.commit = 1;
+    uint s = acc._staging;
+    fd_accdb_unwrite_one( a, &acc );
+
+    fd_racesan_async_t * w = fiber_io( &g_fiber[0], fiber_write_exec, b, f, pk, LAMP_B, TAG_B, sz, 0x32 );
+    FD_TEST( fd_racesan_async_step_until( w, "accdb_resident:pre_grab", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    if( stage ) {
+      ulong cls = FD_ACCDB_ACC_CIDX_CLASS( s );
+      g_shmem->cache_class_init[ cls ].val = g_shmem->cache_class_max[ cls ];
+      g_shmem->clock_hand[ cls ].val       = FD_ACCDB_ACC_CIDX_IDX( s );
+      acc = fd_accdb_write_one( c, f, sm );
+      FD_TEST( acc._staging==s );
+      memset( acc.data, 0xDD, sz );
+      fd_accdb_unwrite_one( c, &acc );
+    } else {
+      ulong cls, idx;
+      FD_TEST( line_find( c, pk, &cls, &idx ) && evict_line( c, cls, idx ) );
+      /* Reload at the same index.  Only the bound seq will differ. */
+      g_shmem->cache_class_init[ cls ].val = g_shmem->cache_class_max[ cls ];
+      g_shmem->clock_hand[ cls ].val       = idx;
+    }
+    FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    FD_TEST( !fd_accdb_metrics( b )->bytes_resident && fd_accdb_metrics( b )->bytes_copied==sz );
+    async_finish( w );
+    fiber_done( &g_fiber[0] );
+    nocache_check( a, f, pk, LAMP_B, TAG_B, sz, 0x32 );
+    join_delete( a );
+    join_delete( b );
+    join_delete( c );
+    test_shmem_delete();
+  }
+}
+
 /* test_retired_list: the list under two takers and CLOCK.
 
      1. A taker has read the head X and its link Y and parks.  Meanwhile
@@ -4690,6 +4743,7 @@ main( int     argc,
     TEST( test_orphan_evict_vs_recycle ),
     TEST( test_retire_vs_hold ),
     TEST( test_retire_vs_evict ),
+    TEST( test_resident_vs_reclaim ),
     TEST( test_retired_list ),
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),

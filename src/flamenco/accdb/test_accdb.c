@@ -4223,6 +4223,54 @@ test_tracked_copies( ulong sz ) {
   test_teardown( accdb, fd );
 }
 
+/* A different join writes the parent version on every step.  The
+   previous writer does small writes first, even with a one-line stash.
+   An aborted write must leave both copies ready for the retry. */
+
+static void
+test_resident_child( void ) {
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, 1024UL, 8UL, 1024UL, 64UL, 1UL<<30UL, resident_cache_fp( 2UL ), 2UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  uchar         key[ 32 ] = { 0x91 };
+  uchar const * pk        = key;
+  int           wr        = 1;
+  ulong const   sz        = 500UL<<10;
+  memset( big_data, 0x71, sz );
+  accdb_write( j[ 0 ], f, pk, 1UL, big_data, sz, owner2 );
+
+  for( ulong i=0UL; i<3UL; i++ ) {
+    fd_accdb_t * a = j[ i&1UL ];
+    fd_accdb_t * b = j[ 1UL-(i&1UL) ];
+    for( uchar k=0; k<12; k++ ) {
+      uchar small[ 32 ] = { k };
+      accdb_write( a, f, small, 1UL, big_data, k ? 9000UL : 165UL, owner3 );
+    }
+    fd_accdb_fork_id_t g = fd_accdb_attach_child( a, f );
+    for( int commit=0; commit<=1; commit++ ) {
+      fd_accdb_t * db = commit ? b : a;
+      fd_acc_t acc[ 1 ], none[ 1 ];
+      ulong kept = fd_accdb_metrics( db )->bytes_resident;
+      acquire_ab( db, g, 1UL, &pk, &wr, acc, f, 0UL, NULL, none );
+      FD_TEST( !acc->_overwrite && acc->data_len==sz && !memcmp( acc->data, big_data, sz ) );
+      FD_TEST( fd_accdb_metrics( db )->bytes_resident-kept==sz );
+      fd_accdb_acc_own_range( acc, sz-1UL, 1UL );
+      acc->data[ sz-1UL ]++;
+      acc->commit = commit;
+      fd_accdb_release_ab( db, 1UL, acc, 0UL, none );
+    }
+    fd_acc_t ro = fd_accdb_read_one( a, f, pk );
+    FD_TEST( ro.data_len==sz && !memcmp( ro.data, big_data, sz ) );
+    fd_accdb_unread_one( a, &ro );
+    big_data[ sz-1UL ]++;
+    f = g;
+  }
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+}
+
 /* Random use of fd_accdb_acc_own_range, on two joins, byte for byte
    against a model: writes of parts, over chunk ends and at the end of
    the account, mixed with fd_accdb_acc_own, accounts cut short, grown,
@@ -4503,6 +4551,8 @@ main( int     argc,
   test_tracked_copies(  516UL<<10 );
   test_tracked_copies( 1622064UL  );
   test_tracked_copies(   10UL<<20 );
+  FD_LOG_NOTICE(( "test_resident_child ..." ));
+  test_resident_child();
   FD_LOG_NOTICE(( "test_tracked_acquire ..." ));
   test_tracked_acquire();
   FD_LOG_NOTICE(( "test_free_lists_evict ..." ));
