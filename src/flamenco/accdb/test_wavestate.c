@@ -779,6 +779,40 @@ test_block_delta_dirty_list( void ) {
   FD_LOG_NOTICE(( "pass: test_block_delta_dirty_list" ));
 }
 
+/* A settled fork can die before the next block follows it.  Skip
+   straight to a sibling, or purge the dead fork first.  Both paths
+   must re-enable baselines before the first surviving write. */
+static void
+test_follow_after_settlement( int purge ) {
+  env_t e;
+  env_init( &e, 1UL );
+  fd_accdb_t * db = e.joins[0];
+  uchar key[32], owner[32], data[32];
+  make_key( key, 430UL );
+  make_key( owner, 431UL );
+  fill_pattern( data, 32UL, 37UL );
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  write_acct_ab( db, parent, key, 11UL, owner, data, 32UL, 0 );
+  fd_accdb_fork_id_t dead = fd_accdb_attach_child( db, parent );
+  fd_accdb_fork_id_t next = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, dead, parent );
+  fd_wavestate_settle( db, dead );
+  FD_TEST( e.ws->write_through );
+  write_acct_ab( db, dead, key, 22UL, owner, data, 32UL, 0 );
+  FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) );
+  if( purge ) {
+    fd_accdb_purge( db, dead );
+    FD_TEST( fd_wavestate_cur( e.ws ).fork==USHORT_MAX );
+  }
+  fd_wavestate_follow( db, next, parent );
+  FD_TEST( !e.ws->write_through );
+  write_acct_ab( db, next, key, 33UL, owner, data, 32UL, 0 );
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==1UL );
+  FD_TEST( fd_wavestate_dirty( e.ws )->base_lamports==11UL );
+  fd_wavestate_settle( db, next );
+  env_fini( &e );
+}
+
 static void
 test_linear_chain_and_fork_switch( void ) {
   env_t e;
@@ -2171,7 +2205,9 @@ test_names_wait_for_commit( void ) {
 
 static void
 test_dirty_chunks_unseen_commit( void ) {
-  for( int fill=0; fill<2; fill++ ) {
+  for( int mode=0; mode<3; mode++ ) {
+    int fill    = mode==1;
+    int settled = mode==2;
     env_t e;
     env_init( &e, 2UL );
     fd_accdb_t * db = e.joins[ 0 ];
@@ -2190,6 +2226,9 @@ test_dirty_chunks_unseen_commit( void ) {
     d[ 0 ] ^= 1U;
     write_acct_ab( db, f2, key.uc, 5UL, owner, d, 128UL, 0 );
     fd_wavestate_follow( db, f2, f1 );
+    /* Commit through accdb with no current record at acquire.  Even
+       this path cannot create a new baseline after settlement. */
+    if( settled ) fd_wavestate_settle( db, f2 );
     if( fill ) {
       FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( e.ws, key.uc, fd_wavestate_metrics( db ) ) )==1 );
       FD_TEST( fd_accdb_read_meta_tier( db, f2, key.uc, seen, &name, &lam, &exec, got, &len, &dirty )==1 );
@@ -2215,6 +2254,7 @@ test_dirty_chunks_unseen_commit( void ) {
       FD_TEST( fd_wavestate_work( e.joins[ 1 ] )==1 );
     }
     fd_accdb_release( db, 1UL, acc );
+    if( settled ) FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) && !e.ws->fine_cnt );
     FD_TEST( fd_wavestate_find( e.ws, key.uc )!=FD_WAVESTATE_REC_NULL );
     FD_TEST( fd_accdb_read_meta_tier( db, f2, key.uc, seen, &name, &lam, &exec, got, &len, &dirty )==1 );
     FD_TEST( name!=seen && dirty==~0UL );
@@ -2827,6 +2867,29 @@ test_dirty_store( void ) {
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) pins += FD_VOLATILE_CONST( e.ws->pin[ c ].val );
   for( ulong i=0UL; i<DS_CNT; i++ ) own += fd_wavestate_rec( e.ws, fd_wavestate_find( e.ws, keys[ i ].uc ) )->line!=FD_WAVESTATE_REC_NOLINE;
   FD_TEST( pins==own ); /* the records' own */
+
+  /* A footer changes both a transaction account and one first
+     touched here.  A second join sees the stores immediately.  The
+     next block must subtract the footer version, not the pre-footer
+     version or the previous block's baseline. */
+  fd_pubkey_t fresh;
+  make_key( fresh.uc, 7501UL );
+  write_acct_ab( db, f2, fresh.uc, 8UL, owner, d0, 700UL, 0 );
+  write_acct_ab( db, f2, fresh.uc, 9UL, owner, d1, 700UL, 0 );
+  write_acct_ab( db, f2, keys[2].uc, 10UL, owner, d0, 700UL, 0 );
+  FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) );
+  fold_expect( e.joins[1], f2, fresh.uc, 9UL, d1, 700UL );
+  fold_expect( e.joins[1], f2, keys[2].uc, 10UL, d0, 700UL );
+  fd_accdb_fork_id_t f3 = fd_accdb_attach_child( db, f2 );
+  fd_wavestate_follow( db, f3, f2 );
+  FD_TEST( !e.ws->write_through );
+  write_acct_ab( db, f3, fresh.uc, 11UL, owner, d0, 700UL, 0 );
+  FD_TEST( fd_wavestate_dirty_cnt( e.ws )==1UL );
+  fd_wavestate_dirty_t const * first = fd_wavestate_dirty( e.ws );
+  FD_TEST( first->base_lamports==9UL && first->base_data_len==700UL );
+  FD_TEST( first->base_line!=FD_WAVESTATE_REC_NOLINE );
+  FD_TEST( !memcmp( fd_wavestate_line_data( db, first->base_line ), d1, 700UL ) );
+  fd_wavestate_settle( db, f3 );
 # undef DS_LEN
 # undef DS_CNT
   env_fini( &e );
@@ -2943,6 +3006,10 @@ test_fine_marks( void ) {
       fd_wavestate_dirty_entry_release( db, fd_wavestate_dirty( e.ws )+k );
     }
     fd_wavestate_settle( db, f );
+    /* Also cover direct accdb writes above WaveState's store limit.
+       The next iteration checks the very version we leave here. */
+    fine_write( db, f, keys[1], lens[1], 0U, rng );
+    FD_TEST( !fd_wavestate_dirty_cnt( e.ws ) && !e.ws->fine_cnt );
     parent = f;
   }
   FD_TEST( marked>40UL && narrow>20UL && named>40UL );
@@ -2968,6 +3035,8 @@ main( int argc, char ** argv ) {
   test_pin_limit();
   test_block_delta_dirty_list();
   test_linear_chain_and_fork_switch();
+  test_follow_after_settlement( 0 );
+  test_follow_after_settlement( 1 );
   test_concurrent_stress();
   test_dirty_store();
   test_fine_marks();

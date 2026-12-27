@@ -4755,10 +4755,15 @@ ws_commit_prepare( fd_accdb_t *     accdb,
   fd_wavestate_t *     ws  = accdb->ws;
   fd_wavestate_rec_t * rec = fd_wavestate_rec( ws, r );
   fd_wavestate_cur_t   cur = accdb->ws_cur;
-  int first_write = ( rec->dirty_step!=cur.step );
-  if( FD_LIKELY( rec->era==cur.era ) ) ws_dirty_record( accdb, r, rec, cur );
-  else                                 ws_dirty_record_from_acc( accdb, r, rec, cur, a );
-  if( FD_LIKELY( rec->dirty_step==cur.step ) ) ws_fine_update( accdb, rec->dirty_idx, a, first_write );
+  /* Settlement consumed the transaction delta.  Footer writers hash
+     their own changes in band.  Do not repopulate the list or use
+     dirty_idx left over from the settled part of this same step. */
+  if( FD_LIKELY( !FD_VOLATILE_CONST( ws->write_through ) ) ) {
+    int first_write = ( rec->dirty_step!=cur.step );
+    if( FD_LIKELY( rec->era==cur.era ) ) ws_dirty_record( accdb, r, rec, cur );
+    else                                 ws_dirty_record_from_acc( accdb, r, rec, cur, a );
+    if( FD_LIKELY( rec->dirty_step==cur.step ) ) ws_fine_update( accdb, rec->dirty_idx, a, first_write );
+  }
 
   ws_commit_info_t info;
   info.dirty = ws_dirty_chunks_of( accdb, a, rec, 0 );
@@ -5029,10 +5034,15 @@ ws_write( fd_accdb_t * accdb,
 
   ulong v = ws_lock( rec );
   if( FD_UNLIKELY( rec->era!=cur.era || memcmp( rec->key, a->pubkey, 32UL ) ) ) FD_LOG_CRIT(( "wavestate record %u was taken from under a commit", r ));
-  ws_dirty_record( accdb, r, rec, cur );
-  if( FD_LIKELY( rec->dirty_step==cur.step ) ) {
-    ushort fi = fd_wavestate_fine_idx( ws )[ rec->dirty_idx ];
-    if( FD_UNLIKELY( fi!=FD_WAVESTATE_FINE_NONE ) ) fd_wavestate_fine( ws )[ fi ].dirty_shift = 0U;
+  /* As in ws_commit_prepare, a post-settlement write needs no
+     baseline.  Oversize writes before settlement still need one. */
+  int settled = FD_VOLATILE_CONST( ws->write_through );
+  if( FD_LIKELY( !settled ) ) {
+    ws_dirty_record( accdb, r, rec, cur );
+    if( FD_LIKELY( rec->dirty_step==cur.step ) ) {
+      ushort fi = fd_wavestate_fine_idx( ws )[ rec->dirty_idx ];
+      if( FD_UNLIKELY( fi!=FD_WAVESTATE_FINE_NONE ) ) fd_wavestate_fine( ws )[ fi ].dirty_shift = 0U;
+    }
   }
 
   int   was_dirty = !!( rec->flags & FD_WAVESTATE_REC_DIRTY );
@@ -5043,7 +5053,7 @@ ws_write( fd_accdb_t * accdb,
                   ? fd_wavestate_make( ws, a->data+4UL, accdb->ws_metrics )
                   : FD_WAVESTATE_REC_NULL;
 
-  int write_through = FD_VOLATILE_CONST( ws->write_through ) || a->data_len>FD_WAVESTATE_STORE_MAX;
+  int write_through = settled || a->data_len>FD_WAVESTATE_STORE_MAX;
   int same_bytes    = a->lamports && a->data_len &&
                       a->_lazy==FD_ACCDB_LAZY_UNOWN &&
                       a->data_len==a->prior_data_len &&
