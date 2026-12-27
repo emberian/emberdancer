@@ -267,6 +267,91 @@ test_leftovers( fd_exec_instr_ctx_t * instr_ctx ) {
   return runs;
 }
 
+/* 1c. The backend runs a known __multi3 without a call of its own, so
+   nothing on the native stack tells that it wrote the frame below its
+   caller's.  That has to be gone for the next program all the same. */
+static void
+test_leftovers_multi3( fd_exec_instr_ctx_t * instr_ctx ) {
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  fd_vm_t     _vm [1]; fd_vm_t     * vm  = fd_vm_join    ( fd_vm_new    ( _vm  ) );
+  FD_TEST( vm );
+
+  /* r0 = low ^ high of (r2,r3)*(r4,r5) */
+  static ulong const helper[] = { /* from a program built with platform tools */
+    0x00000000fff03a7bUL, 0x00000000fff81a7bUL, 0x00000000000021bfUL, 0x0000002000000167UL, 0x0000002000000177UL,
+    0x00000000000047bfUL, 0x0000002000000767UL, 0x0000002000000777UL, 0x00000000000026bfUL, 0x0000002000000677UL,
+    0x00000000000073bfUL, 0x000000000000132fUL, 0x000000000000672fUL, 0x00000000000040bfUL, 0x0000002000000077UL,
+    0x00000000000009bfUL, 0x000000000000192fUL, 0x00000000000091bfUL, 0x000000000000710fUL, 0x00000001000008b7UL,
+    0x00000000000191adUL, 0x00000000000008b7UL, 0x00000000000019bfUL, 0x0000002000000967UL, 0x00000000000037bfUL,
+    0x000000000000970fUL, 0x00000001000009b7UL, 0x00000000000137adUL, 0x00000000000009b7UL, 0x00000000fff8a379UL,
+    0x000000000000737bUL, 0x0000002000000177UL, 0x0000002000000867UL, 0x000000000000184fUL, 0x00000000fff0a179UL,
+    0x000000000000142fUL, 0x000000000000252fUL, 0x000000000000450fUL, 0x000000000000602fUL, 0x000000000000500fUL,
+    0x000000000000800fUL, 0x000000000000900fUL, 0x000000000008037bUL, 0x0000000000000095UL,
+  };
+  ulong text[ 7UL+sizeof(helper)/8UL ] = {
+    fd_vm_instr( FD_SBPF_OP_MOV64_REG,  1, 10,   0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_ADD64_IMM,  1, 0,    0, (uint)-64 ),
+    fd_vm_instr( FD_SBPF_OP_CALL_IMM,   0, 1,    0, fd_pchash( 7U ) ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,      0, 10, -64, 0U ),
+    fd_vm_instr( FD_SBPF_OP_LDXDW,      1, 10, -56, 0U ),
+    fd_vm_instr( FD_SBPF_OP_XOR64_REG,  0, 1,    0, 0U ),
+    fd_vm_instr( FD_SBPF_OP_EXIT,       0, 0,    0, 0U ) };
+  memcpy( text+7UL, helper, sizeof(helper) );
+  /* r0 = OR of [r1,r1+r3) */
+  static ulong reader[ 6 ];
+  reader[ 0 ] = fd_vm_instr( FD_SBPF_OP_LDXDW,     4, 1,  0, 0U );
+  reader[ 1 ] = fd_vm_instr( FD_SBPF_OP_OR64_REG,  0, 4,  0, 0U );
+  reader[ 2 ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 1, 0,  0, 8U );
+  reader[ 3 ] = fd_vm_instr( FD_SBPF_OP_ADD64_IMM, 3, 0,  0, (uint)-8 );
+  reader[ 4 ] = fd_vm_instr( FD_SBPF_OP_JNE_IMM,   3, 0, -5, 0U );
+  reader[ 5 ] = fd_vm_instr( FD_SBPF_OP_EXIT,      0, 0,  0, 0U );
+
+  ulong const text_cnt = sizeof(text)/8UL;
+  static uchar dests_mem[ 1024 ] __attribute__((aligned(64)));
+  FD_TEST( fd_sbpf_calldests_footprint( text_cnt )<=sizeof(dests_mem) );
+  fd_sbpf_calldests_t * dests = fd_sbpf_calldests_join( fd_sbpf_calldests_new( dests_mem, text_cnt ) );
+  fd_sbpf_calldests_insert( dests, 0UL );
+  fd_sbpf_calldests_insert( dests, 7UL );
+
+  fd_progcache_rec_t rec_t, rec_r;
+  make_rec( &rec_t, 0x1103UL, 0x1UL, 10UL );
+  make_rec( &rec_r, 0x1104UL, 0x1UL, 10UL );
+  fd_vm_trjitt_stats_t st0, st1;
+  fd_vm_trjitt_get_stats( &st0 );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 8U, 0UL ) );
+  for( ulong i=0UL; i<200UL; i++ ) {
+    ulong arg[ 4 ]; for( ulong j=0UL; j<4UL; j++ ) arg[ j ] = fd_rng_ulong( rng ) | 1UL;
+    ulong r0[ 2 ], cu[ 2 ];
+    for( ulong native=0UL; native<2UL; native++ ) {
+      ulong regs[ FD_VM_REG_CNT ] = {0};
+      memcpy( regs+2, arg, sizeof(arg) );
+      regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 10000UL, (uchar const *)text, sizeof(text), text, text_cnt, 0UL, sizeof(text),
+                           0UL, dests, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+      FD_TEST( ( native ? fd_vm_exec_cached( vm, &rec_t ) : fd_vm_exec_notrace_interp( vm ) )==FD_VM_SUCCESS );
+      r0[ native ] = vm->reg[ 0 ];
+      cu[ native ] = vm->cu;
+    }
+    uint128 want = ( ( (uint128)arg[ 1 ]<<64 ) | arg[ 0 ] )*( ( (uint128)arg[ 3 ]<<64 ) | arg[ 2 ] );
+    FD_TEST( r0[ 0 ]==( (ulong)want^(ulong)( want>>64 ) ) && r0[ 1 ]==r0[ 0 ] && cu[ 1 ]==cu[ 0 ] );
+
+    ulong regs[ FD_VM_REG_CNT ] = {0};
+    regs[ 1 ]  = FD_VM_MEM_MAP_STACK_REGION_START;
+    regs[ 3 ]  = 4UL*FD_VM_STACK_FRAME_SZ;
+    regs[ 10 ] = FD_VM_MEM_MAP_STACK_REGION_START+FD_VM_STACK_FRAME_SZ;
+    FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100000UL, (uchar const *)reader, sizeof(reader), reader, 6UL, 0UL, sizeof(reader),
+                         0UL, NULL, FD_SBPF_V0, NULL, sha, NULL, 0U, NULL, 0, 0, regs ) );
+    FD_TEST( fd_vm_exec_cached( vm, &rec_r )==FD_VM_SUCCESS );
+    if( FD_UNLIKELY( vm->reg[ 0 ] ) ) FD_LOG_ERR(( "run %lu: __multi3 left %016lx on the stack", i, vm->reg[ 0 ] ));
+  }
+  fd_vm_trjitt_get_stats( &st1 );
+  if( fd_vm_trjitt_mode()!=FD_VM_TRJITT_MODE_INTERP ) FD_TEST( st1.native_calls-st0.native_calls>200UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  fd_vm_delete( fd_vm_leave( vm ) );
+  fd_sha256_delete( fd_sha256_leave( sha ) );
+  FD_LOG_NOTICE(( "PASS: test_leftovers_multi3" ));
+}
+
 /* 1c. The same for a heap of the default size, used the way Rust's
        allocator does: a word at the start and the rest from the end
        down.  In between come stores to every other place, also across
@@ -4105,6 +4190,7 @@ main( int     argc,
       FD_TEST( ( st1.scratch_bytes-st0.scratch_bytes )/native<FD_VM_STACK_MAX ); /* the bound is in effect */
     }
   }
+  test_leftovers_multi3( instr_ctx );
   test_heap_ends( instr_ctx );
   test_cow_region0_and_syscall_account_growth( instr_ctx );
   test_data_moves_at_first_store( instr_ctx );

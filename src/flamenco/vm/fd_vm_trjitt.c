@@ -2615,6 +2615,13 @@ trjitt_exec_prog( TrjittNativeCtx * ctx ) {
   inv->prog_rc = g_trjitt.fn_exec( inv->prog, ctx );
 }
 
+/* The guest frames below the deepest one that the native stack tells of,
+   which native code may have written too.  A helper that it runs without
+   a native call (the certified __multi3) leaves its frame there.  It
+   writes no further: Trjitt.Backend.X64FundedMulti3Window.  A helper
+   that calls others has to mark how deep it went on the native stack. */
+#define TRJITT_FRAMES_UNSEEN (1UL)
+
 /* Bytes written below top, the upper end of a native stack (aligned to
    64 bytes).  Zeroes them again.  Looks no further down than the first
    gap bytes that are zero, a multiple of 256; with the whole window as
@@ -4179,7 +4186,7 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
       /* The library's own C frames can have larger holes */
       uchar * jtop = sc->jstack + sc->jstack_sz;
       ulong   used = trjitt_jstack_used( jtop, direct_fn ? FD_TRJITT_JSTACK_GAP : FD_TRJITT_JSTACK_WINDOW );
-      ulong frames = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
+      ulong frames = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + TRJITT_FRAMES_UNSEEN + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
       stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
       stack_dirty = fd_ulong_min( stack_dirty, stack_sz );
       heap_dirty  = fd_ulong_max( inv.ctx.heap_wlen, v->region_st_sz[ FD_VM_HEAP_REGION ] );
@@ -5940,7 +5947,7 @@ run_base: ;
   long  clean_t0    = fd_tickcount();
   uchar * jtop      = sc->jstack + sc->jstack_sz;
   ulong   used      = trjitt_jstack_used( jtop, FD_TRJITT_JSTACK_GAP );
-  ulong   frames    = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
+  ulong   frames    = used == ULONG_MAX ? FD_VM_MAX_CALL_DEPTH : 1UL + TRJITT_FRAMES_UNSEEN + fd_ulong_sat_sub( used, frame_base ) / frame_sz;
   ulong stack_dirty = fd_ulong_max( frames * FD_VM_STACK_FRAME_SZ, fd_ulong_max( inv.ctx.stack_wlen, v->region_st_sz[ FD_VM_STACK_REGION ] ) );
   stack_dirty       = fd_ulong_min( stack_dirty, stack_sz );
   ulong heap_dirty  = fd_ulong_max( inv.ctx.heap_wlen, v->region_st_sz[ FD_VM_HEAP_REGION ] );
