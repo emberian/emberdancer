@@ -408,11 +408,11 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
   return FD_VM_SUCCESS;
 }
 
-/* An account of a planned CPI, as the calling program has it */
+/* Indexed by the position of the first meta of an account in a planned
+   CPI.  Duplicates have no entry. */
 struct fd_vm_cpi_back {
-  ulong hdr; /* host address of its header in the input (abiv1_acc_t) */
+  ulong hdr; /* host address of its header (abiv1_acc_t), 0 for executables */
   ulong len; /* host address of the data length in its account info */
-  ulong pos; /* position in the instruction that is called */
 };
 typedef struct fd_vm_cpi_back fd_vm_cpi_back_t;
 
@@ -427,14 +427,14 @@ static inline int
 fd_vm_cpi_update_caller( fd_vm_t *                vm,
                          fd_instr_info_t const *  instr,
                          fd_vm_cpi_back_t const * accounts,
-                         ulong                    cnt ) {
+                         ulong                    writable ) {
   fd_exec_instr_ctx_t const * ctx     = vm->instr_ctx;
   fd_instr_info_t const *     caller  = ctx->instr;
   fd_pubkey_t const *         program = &ctx->txn_out->accounts.keys[ caller->program_id ];
-  for( ulong i=0UL; i<cnt; i++ ) {
+  for( ; writable; writable=fd_ulong_pop_lsb( writable ) ) {
+    ulong                            i = (ulong)fd_ulong_find_lsb( writable );
     fd_vm_cpi_back_t const *         b = &accounts[ i ];
-    fd_instruction_account_t const * a = &instr->accounts[ b->pos ];
-    if( !a->is_writable ) continue;
+    fd_instruction_account_t const * a = &instr->accounts[ i ];
     ulong            t   = (ulong)a->index_in_transaction;
     fd_acc_t const * acc = ctx->txn_out->accounts.account[ t ];
     if( FD_UNLIKELY( ctx->runtime->accounts.refcnt[ t ] || FD_LOAD( ulong, (void const *)b->len )!=acc->data_len ) ) return 0;
@@ -546,6 +546,8 @@ ulong vm_syscall_cpi_data_len_vaddr_c( ulong acct_info_vaddr, ulong data_len_had
    many accounts and account infos */
 #define FD_VM_CPI_PLAN_META_MAX (64UL)
 #define FD_VM_CPI_PLAN_INFO_MAX (64UL)
+FD_STATIC_ASSERT( FD_VM_CPI_PLAN_META_MAX<=8UL*sizeof(ulong),                 cpi_writable_mask_fits );
+FD_STATIC_ASSERT( FD_VM_CPI_PLAN_META_MAX+FD_VM_CPI_PLAN_INFO_MAX<=UCHAR_MAX, cpi_positions_fit );
 
 FD_TL fd_vm_cpi_plan_stat_t fd_vm_cpi_plan_stat;
 
@@ -708,16 +710,16 @@ fd_vm_cpi_plan_info_rust( fd_vm_t *                         vm,
 }
 
 /* What the steps of the syscall would have made of the accounts.
-   Returns how many, and stops at one whose data length cannot be stored,
-   which cannot be: the callee took no memory from its caller. */
+   Include read-only accounts too, in first mention order. */
 static ulong
 fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
                           fd_instr_info_t const *          instr,
                           fd_vm_cpi_back_t const *         back,
-                          ulong                            cnt,
                           fd_vm_cpi_translated_account_t * out ) {
-  for( ulong i=0UL; i<cnt; i++ ) {
-    fd_instruction_account_t const * a    = &instr->accounts[ back[ i ].pos ];
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<instr->acct_cnt; i++ ) {
+    if( instr->is_duplicate[ i ] || !back[ i ].hdr ) continue;
+    fd_instruction_account_t const * a    = &instr->accounts[ i ];
     fd_vm_acc_region_meta_t const *  meta = &vm->acc_region_metas[ a->index_in_caller ];
     abiv1_acc_t *                    hdr  = (abiv1_acc_t *)back[ i ].hdr;
 
@@ -727,7 +729,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
       ulong off = back[ i ].len-vm->region_haddr[ region ];
       if( off<(ulong)vm->region_ld_sz[ region ] ) FD_TEST( fd_vm_mem_haddr( vm, ( region<<FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS )+off, sizeof(ulong), vm->region_haddr, vm->region_st_sz, 1, 0UL ) );
     }
-    out[ i ] = (fd_vm_cpi_translated_account_t){
+    out[ cnt++ ] = (fd_vm_cpi_translated_account_t){
       .index_in_caller              = a->index_in_caller,
       .caller_account               = { .lamports = &hdr->lamports, .owner = &hdr->owner, .orig_data_len = meta->original_data_len,
                                         .vm_data_vaddr = meta->vm_data_addr, .ref_to_len_in_vm = (void *)back[ i ].len },
@@ -782,6 +784,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
 /* The same without errors, for a plan */
 #define VM_SYSCALL_CPI_PLAN_PROGRAM_ID( vm, instr, caller_idx )  fd_vm_cpi_plan_key( vm, instr->program_id_addr, &caller_idx )
 #define VM_SYSCALL_CPI_PLAN_META_KEY( vm, acc_meta, caller_idx ) fd_vm_cpi_plan_key( vm, acc_meta->pubkey_addr, &caller_idx )
+#define VM_SYSCALL_CPI_PLAN_SAME_KEY( meta, info )              ((meta)->pubkey_addr==(info)->pubkey_addr)
 #define VM_SYSCALL_CPI_PLAN_INFO                                 fd_vm_cpi_plan_info_c
 
 #include "fd_vm_syscall_cpi_common.c"
@@ -810,6 +813,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
 #undef VM_SYSCALL_CPI_PLAN_PROGRAM_ID
 #undef VM_SYSCALL_CPI_PLAN_META_KEY
+#undef VM_SYSCALL_CPI_PLAN_SAME_KEY
 #undef VM_SYSCALL_CPI_PLAN_INFO
 
 /**********************************************************************
@@ -889,6 +893,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
 /* The same without errors, for a plan */
 #define VM_SYSCALL_CPI_PLAN_PROGRAM_ID( vm, instr, caller_idx )  (ulong)instr->pubkey
 #define VM_SYSCALL_CPI_PLAN_META_KEY( vm, acc_meta, caller_idx ) (ulong)acc_meta->pubkey
+#define VM_SYSCALL_CPI_PLAN_SAME_KEY( meta, info )              (0) /* inline key */
 #define VM_SYSCALL_CPI_PLAN_INFO                                 fd_vm_cpi_plan_info_rust
 
 #include "fd_vm_syscall_cpi_common.c"
@@ -918,6 +923,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
 #undef VM_SYSCALL_CPI_ACC_INFO_METADATA
 #undef VM_SYSCALL_CPI_PLAN_PROGRAM_ID
 #undef VM_SYSCALL_CPI_PLAN_META_KEY
+#undef VM_SYSCALL_CPI_PLAN_SAME_KEY
 #undef VM_SYSCALL_CPI_PLAN_INFO
 #undef VM_SYSCALL_CPI_ACC_INFO_LAMPORTS_RC_REFCELL_VADDR
 #undef VM_SYSCALL_CPI_ACC_INFO_DATA_RC_REFCELL_VADDR

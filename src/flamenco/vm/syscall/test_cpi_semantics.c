@@ -2787,6 +2787,35 @@ known_twist( fd_vm_t * vm,
     *infos_va = far_va;
     break;
   }
+  case 9U: /* invalid key of a duplicate info */
+    if( rust_abi ) ((fd_vm_rust_account_info_t *)infos)[ at ].pubkey_addr = ULONG_MAX;
+    else           ((fd_vm_c_account_info_t    *)infos)[ at ].pubkey_addr = ULONG_MAX;
+    break;
+  case 10U: { /* infos in a different order than the metas */
+    ulong sz = rust_abi ? sizeof(fd_vm_rust_account_info_t) : sizeof(fd_vm_c_account_info_t);
+    uchar tmp[ sizeof(fd_vm_rust_account_info_t)+sizeof(fd_vm_c_account_info_t) ];
+    memcpy( tmp,      infos,    sz );
+    memcpy( infos,    infos+sz, sz );
+    memcpy( infos+sz, tmp,      sz );
+    break;
+  }
+  case 11U: { /* 63 mentions of one account, then another */
+    ulong sz = rust_abi ? sizeof(fd_vm_rust_account_meta_t) : sizeof(fd_vm_c_account_meta_t);
+    ulong va;
+    if( rust_abi ) {
+      fd_vm_rust_instruction_t * ix = (fd_vm_rust_instruction_t *)instr;
+      va = ix->accounts.addr;
+      ix->accounts = (fd_vm_rust_vec_t){ .addr=HEAP_VA( 1024UL ), .len=64UL, .cap=64UL };
+    } else {
+      fd_vm_c_instruction_t * ix = (fd_vm_c_instruction_t *)instr;
+      va = ix->accounts_addr;
+      ix->accounts_addr = HEAP_VA( 1024UL );
+      ix->accounts_len  = 64UL;
+    }
+    uchar const * m = heap+( va-HEAP_VA( 0UL ) );
+    for( ulong i=0UL; i<64UL; i++ ) memcpy( heap+1024UL+i*sz, i==63UL ? m+sz : m, sz );
+    break;
+  }
   default: { /* the box of the lamports or of the data in the input region, or not aligned */
     if( !rust_abi ) break;
     int     data = known_more.twist&1U;
@@ -2976,6 +3005,83 @@ build_change_text( ulong * buf,
   PUT( FD_SBPF_OP_EXIT,      0, 0, 0, 0 );
 # undef PUT
   return ic*8UL;
+}
+
+/* The keys differ only at the last byte.  The third meta grants write
+   access to the first account, but only the first info may supply its
+   pointers.  Compare both ways of using a plan with the watched call. */
+static void
+test_cpi_plan_lookup( fd_svm_mini_t * mini ) {
+  static known_result_t want[1], got[1];
+  fd_pubkey_t second = acct1_pubkey;
+  second.uc[ 31 ] ^= 1U;
+  for( int rust_abi=0; rust_abi<2; rust_abi++ ) for( uint test=0U; test<10U; test++ ) {
+    cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+    cfg->n_accts = 2UL;
+    cfg->n_outer = cfg->n_infos = 3UL;
+    cfg->accts[ 0 ].dlen   = 256UL;
+    cfg->accts[ 1 ]        = cfg->accts[ 0 ];
+    cfg->accts[ 1 ].pubkey = &second;
+    cfg->outer[ 1 ] = (outer_acct_spec_t){ .acct_idx=1, .is_writable=1 };
+    cfg->outer[ 2 ] = cfg->outer[ 0 ];
+    cfg->infos[ 1 ].acct_idx = 1;
+    cfg->cpi_meta_writable[ 0 ] = 0;
+    cfg->cpi_meta_writable[ 2 ] = 1;
+    cfg->text_sz = build_change_text( cfg->text_buf, 1, 0UL );
+    memset( &known_more, 0, sizeof(known_more) );
+    known_more.on = 1;
+    known_more.cu = FD_VM_COMPUTE_UNIT_LIMIT;
+    known_fault_t fault = {0};
+    int expected = FD_VM_SUCCESS;
+    switch( test ) {
+    case 0U: known_more.owner_at = 3UL; break; /* ignored */
+    case 1U: known_more.owner_at = 1UL; expected = FD_VM_SYSCALL_ERR_INVALID_POINTER; break;
+    case 2U: /* All key addresses are translated before checking any owner. */
+      known_more.owner_at = 1UL;
+      known_more.twist = 9U;
+      known_more.twist_at = 2UL;
+      expected = FD_VM_SYSCALL_ERR_SEGFAULT;
+      break;
+    case 3U: /* A serialized key changed to the other account's key. */
+      fault = (known_fault_t){ .what=8U, .at=0UL, .with=1UL };
+      expected = rust_abi ? FD_EXECUTOR_INSTR_ERR_MISSING_ACC : FD_VM_SYSCALL_ERR_INVALID_POINTER;
+      break;
+    case 4U: /* A serialized key changed to an unknown key. */
+      fault = (known_fault_t){ .what=9U, .at=0UL, .with=31UL };
+      expected = FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+      break;
+    case 5U: known_more.twist = 10U; break;
+    case 6U: known_more.borrowed = 2UL; expected = FD_EXECUTOR_INSTR_ERR_ACC_BORROW_FAILED; break;
+    case 7U: /* Just enough for the first account. */
+      known_more.cu = FD_VM_INVOKE_UNITS+1UL;
+      expected = FD_VM_SYSCALL_ERR_COMPUTE_BUDGET_EXCEEDED;
+      break;
+    case 8U: /* A resize needs the full translation after the call. */
+      cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 8UL );
+      break;
+    case 9U: /* A writable first mention in the last slot of a plan. */
+      known_more.twist = 11U;
+      cfg->cpi_meta_writable[ 0 ] = cfg->cpi_meta_writable[ 1 ] = 1;
+      cfg->text_sz = build_change_text( cfg->text_buf, 0, 8UL+ACCT_META_SZ+256UL+MAX_PERMITTED_DATA_INCREASE+8UL+62UL*8UL );
+      break;
+    }
+    known_run( mini, cfg, rust_abi, &fault, !!fault.what, 1, want );
+    if( FD_UNLIKELY( want->ret!=expected ) ) FD_LOG_ERR(( "lookup %u abi %i returned %i, expected %i", test, rust_abi, want->ret, expected ));
+    if( test==2U ) FD_TEST( want->segv[ 0 ]==ULONG_MAX && want->segv[ 1 ]==32UL );
+    if( test==7U ) FD_TEST( !want->cu );
+    if( test==8U ) FD_TEST( want->acct[ 0 ].data_len==8UL );
+    if( test==9U ) FD_TEST( FD_LOAD( ulong, want->hdr+KNOWN_HDR_SZ+72UL )==LAMPORTS+5UL );
+    for( int mode=FD_VM_CPI_PLAN_ON; mode<=FD_VM_CPI_PLAN_VERIFY; mode++ ) {
+      fd_vm_cpi_plan_set_mode( mode );
+      fd_vm_cpi_plan_stat_t before = fd_vm_cpi_plan_stat;
+      known_run( mini, cfg, rust_abi, &fault, !!fault.what, 0, got );
+      FD_TEST( !memcmp( want, got, sizeof(known_result_t) ) );
+      FD_TEST( fd_vm_cpi_plan_stat.planned -before.planned ==(ulong)( !expected ) );
+      FD_TEST( fd_vm_cpi_plan_stat.verified-before.verified==(ulong)( !expected && mode==FD_VM_CPI_PLAN_VERIFY ) );
+    }
+  }
+  known_more.on = 0;
+  fd_vm_cpi_plan_set_mode( FD_VM_CPI_PLAN_ON );
 }
 
 /* A CPI that is planned in one pass has to end like one that is not, for
@@ -3482,6 +3588,7 @@ main( int argc, char ** argv ) {
   test_cpi_plan_length( mini );
   test_call_borrowed( mini );
   test_call_instructions_sysvar( mini );
+  test_cpi_plan_lookup( mini );
 
   fd_vm_call_stat_log();
   FD_LOG_NOTICE(( "pass" ));
