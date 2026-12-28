@@ -602,7 +602,7 @@ VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *          vm,
   /* The accounts of the instruction, and what each may do: all that any
      mention of it asks for.  The caller has to be allowed to do the same,
      or sign for it: so it is if each mention is allowed by itself. */
-  uint  dups     = 0U;
+  ulong dups     = 0UL;
   ulong writable = 0UL;
   for( ulong i=0UL; i<meta_cnt; i++ ) {
     VM_SYSCALL_CPI_ACC_META_T const * meta = &metas[ i ];
@@ -646,7 +646,7 @@ VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *          vm,
       f->is_signer   = (uchar)( f->is_signer  |is_signer   );
       writable |= (ulong)is_writable << first;
       instr->is_duplicate[ i ] = 1;
-      dups = 1U;
+      dups |= 1UL << i;
       continue;
     }
     pos[ t ]                 = (uchar)i;
@@ -692,12 +692,13 @@ VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *          vm,
   }
   if( FD_UNLIKELY( cu>vm->cu ) ) return 0;
 
-  if( FD_UNLIKELY( dups ) ) {
-    for( ulong i=0UL; i<meta_cnt; i++ ) {
-      fd_instruction_account_t const * f = &instr->accounts[ pos[ instr->accounts[ i ].index_in_transaction ] ];
-      instr->accounts[ i ].is_writable = f->is_writable;
-      instr->accounts[ i ].is_signer   = f->is_signer;
-    }
+  /* First mentions already hold the union.  Propagate it only to the
+     later mentions, once the last of them has had its say. */
+  for( ; dups; dups=fd_ulong_pop_lsb( dups ) ) {
+    ulong                            i = (ulong)fd_ulong_find_lsb( dups );
+    fd_instruction_account_t const * f = &instr->accounts[ pos[ instr->accounts[ i ].index_in_transaction ] ];
+    instr->accounts[ i ].is_writable = f->is_writable;
+    instr->accounts[ i ].is_signer   = f->is_signer;
   }
 
   instr->program_id   = (uchar)prog_idx;
