@@ -31,6 +31,10 @@
 #define RES_MAX     (1024UL)
 #define RES_MEM_SZ  (32UL<<20)
 
+/* Results mostly are taken or given up soon.  While few are kept they
+   stay in the first part of the memory, which is in the cache then. */
+#define RES_WARM_SZ (512UL<<10)
+
 /* Accounts that a run copies, all together */
 #define COPY_SZ     (16UL<<20)
 
@@ -64,6 +68,8 @@ FD_STATIC_ASSERT( TRACK_SHIFT_MIN>=FD_EXEC_PAYER_VM_SHIFT_MIN, track );
 #define SPEC_COPY_ACCT_MAX_SZ (24576UL) /* match overlay cap so medium pools can stage on speculative runs */
 #define OVERLAY_SMALL_ALL_MAX (4096UL)  /* keep full post-state bytes for small modified accounts so overlays chain */
 #define OVERLAY_IN_MAX        (32UL)    /* max overlay-fed inputs per transaction */
+#define OV_IN_PAYER           (2U)      /* in early_ov_in.is_sysvar: see payer_after */
+#define PAYER_STEP_MAX        (256UL)   /* transactions that payer_fees looks at */
 #define LOOK_OV_SZ            (512UL<<10)
 
 /* Per-block uncommitted overlay directory (direct-mapped hash with 4
@@ -142,6 +148,8 @@ typedef struct early_ent early_ent_t;
 struct early_hint {
   uint prog;   /* of the first instruction's program that is not ComputeBudget: a hash, or 0 */
   uint cu;     /* compute units it asked for */
+  uint fee;    /* lamports it most likely pays, see payer_after */
+  uint payer;  /* the last transaction before it with a payer of the same row in payer_last, plus one, or 0 */
 };
 typedef struct early_hint early_hint_t;
 
@@ -221,6 +229,7 @@ struct __attribute__((aligned(128))) early_block {
   ulong          suspect[ TAG_WORD ] __attribute__((aligned(128))); /* a set as in tag: something they read was changed */
   early_ent_t    ent    [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
   early_hint_t   hint   [ FD_EXEC_EARLY_TXN_MAX ] __attribute__((aligned(128)));
+  uint           payer_last[ TAG_CNT ]; /* replay tile's: see early_hint.payer */
   uchar          tag_used[ TAG_CNT ] __attribute__((aligned(128)));
   uchar          wr_used [ TAG_CNT ];
   uchar          ov_used [ OV_DIR_CNT ];
@@ -261,7 +270,7 @@ typedef struct early_res early_res_t;
 struct early_ov_in {
   ushort idx;        /* account index in [0, acct_cnt) */
   uchar  executable;
-  uchar  is_sysvar;
+  uchar  is_sysvar;  /* 1: a predicted sysvar, 2: the fee payer with a predicted balance (payer_after) */
   uint   data_off;   /* offset from early_out_t to expected data bytes */
   uint   pred_idx;   /* producer index_in_slot, or UINT_MAX if none */
   uint   pred_tile;  /* producer tile_idx when pred_idx!=UINT_MAX */
@@ -774,6 +783,7 @@ block_new( fd_exec_early_t * early,
   b->prog_written       = 0U;
   b->guess_seq          = 0UL;
   b->guess_verified_seq = 0UL;
+  memset( b->payer_last, 0, sizeof(b->payer_last) );
   clear_guesses( b );
   clear_rows( b->wr_tag, sizeof(b->wr_tag[ 0 ]), b->wr_used, TAG_CNT );
   FD_VOLATILE( b->bank_idx ) = bank_idx;
@@ -794,6 +804,9 @@ hint_of( fd_txn_t const * desc,
   fd_pubkey_t const * accts = (fd_pubkey_t const *)( payload+desc->acct_addr_off );
   uint                prog  = 0U;
   ulong               cu    = 0UL; /* asked for, or by default */
+  ulong               limit = 0UL; /* the same as the runtime has it, for the fee */
+  ulong               price = 0UL;
+  ulong               sigs  = desc->signature_cnt;
   int                 asked = 0;
   for( ulong k=0UL; k<desc->instr_cnt; k++ ) {
     fd_txn_instr_t const * instr = &desc->instr[ k ];
@@ -801,13 +814,23 @@ hint_of( fd_txn_t const * desc,
     fd_pubkey_t const * pk = &accts[ instr->program_id ];
     if( fd_pubkey_eq( pk, &fd_solana_compute_budget_program_id ) ) {
       uchar const * data = payload+instr->data_off;
-      if( instr->data_sz>=5U && data[ 0 ]==FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_LIMIT ) { cu = FD_LOAD( uint, data+1UL ); asked = 1; }
+      if( instr->data_sz>=5U && data[ 0 ]==FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_LIMIT ) { cu = limit = FD_LOAD( uint, data+1UL ); asked = 1; }
+      if( instr->data_sz>=9U && data[ 0 ]==FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_PRICE ) price = FD_LOAD( ulong, data+1UL );
+      if( !asked ) limit += 3000UL;
       continue;
     }
-    if( !prog  ) prog = (uint)( pubkey_hash64( pk )>>32 ) | 1U;
-    if( !asked ) cu  += 200000UL;
+    if( !prog  ) prog   = (uint)( pubkey_hash64( pk )>>32 ) | 1U;
+    if( !asked ) cu    += 200000UL;
+    if( !asked ) limit += fd_pubkey_eq( pk, &fd_solana_system_program_id ) ? 3000UL : 200000UL;
+    if( FD_UNLIKELY( instr->data_sz && ( fd_pubkey_eq( pk, &fd_solana_ed25519_sig_verify_program_id ) ||
+                                         fd_pubkey_eq( pk, &fd_solana_keccak_secp_256k_program_id   ) ||
+                                         fd_pubkey_eq( pk, &fd_solana_secp256r1_program_id          ) ) ) ) sigs += payload[ instr->data_off ];
   }
-  return (early_hint_t){ .prog = prog, .cu = (uint)fd_ulong_min( cu, FD_MAX_COMPUTE_UNIT_LIMIT ) };
+  /* As fd_executor_calculate_fee, where it matters: this only predicts.
+     UINT_MAX is a fee that is not known. */
+  uint128 paid = ( (uint128)price*fd_ulong_min( limit, FD_MAX_COMPUTE_UNIT_LIMIT )+999999UL )/1000000UL + 5000UL*sigs;
+  if( FD_UNLIKELY( desc->transaction_version==FD_TXN_V1 || paid>UINT_MAX ) ) paid = UINT_MAX;
+  return (early_hint_t){ .prog = prog, .cu = (uint)fd_ulong_min( cu, FD_MAX_COMPUTE_UNIT_LIMIT ), .fee = (uint)paid };
 }
 
 void
@@ -860,7 +883,7 @@ fd_exec_early_publish_memo( fd_exec_early_t *  early,
      a program changed is seen at the commit. */
   fd_pubkey_t const * accts = (fd_pubkey_t const *)( txn->payload+desc->acct_addr_off );
   for( ushort a=0; a<desc->acct_addr_cnt; a++ ) {
-    if( a && fd_txn_is_writable( desc, a ) ) {
+    if( fd_txn_is_writable( desc, a ) ) { /* the fee payer too: see moves_before */
       ulong row = tag_idx_of( &accts[ a ] );
       b->wr_used[ row ] = 1;
       set_insert( b->wr_tag[ row ], index_in_slot );
@@ -899,6 +922,9 @@ fd_exec_early_publish_memo( fd_exec_early_t *  early,
   e->off   = b->mem_used;
   e->tries = 0U;
   b->hint[ index_in_slot ] = hint_of( desc, txn->payload );
+  uint * last = &b->payer_last[ tag_idx_of( &accts[ 0 ] ) ];
+  b->hint[ index_in_slot ].payer = *last;
+  *last = (uint)index_in_slot+1U;
   b->mem_used += (uint)sz;
   FD_COMPILER_MFENCE();  /* the transaction before its count */
   FD_VOLATILE( b->txn_cnt ) = (uint)index_in_slot+1U;
@@ -1390,8 +1416,9 @@ res_reserve( fd_exec_early_tile_t * tile,
   sz = fd_ulong_align_up( sz, 128UL );
   if( FD_UNLIKELY( sz>RES_MEM_SZ/4UL ) ) return NULL;
   /* In one piece */
-  ulong at = tile->mem_head%RES_MEM_SZ;
-  if( at+sz>RES_MEM_SZ ) { tile->mem_head += RES_MEM_SZ-at; at = 0UL; }
+  ulong at   = tile->mem_head%RES_MEM_SZ;
+  int   warm = at>=RES_WARM_SZ && tile->mem_head-tile->mem_tail+sz<=at/2UL; /* there is room before the oldest */
+  if( at+sz>RES_MEM_SZ || warm ) { tile->mem_head += RES_MEM_SZ-at; at = 0UL; }
   while( tile->res_head-tile->res_tail>=RES_MAX || tile->mem_head+sz-tile->mem_tail>RES_MEM_SZ ) {
     if( FD_UNLIKELY( tile->res_tail==tile->res_head ) ) { tile->mem_tail = tile->mem_head; break; }
     early_res_t * r    = &tile->shm->res[ tile->res_tail%RES_MAX ];
@@ -1622,6 +1649,10 @@ ov_find_latest( fd_exec_early_t *   early,
   uint  r_key_off   = FD_VOLATILE_CONST( r->key_off );
   uint  r_store_off = FD_VOLATILE_CONST( r->store_off );
   int   r_txn_err   = FD_VOLATILE_CONST( r->err.txn_err );
+  /* Its memory is used again soon after it was given up: no offset is to
+     be followed that was not the result's */
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) return 0;
   if( FD_UNLIKELY( r_idx!=best.idx || r_txn_err || best.store_k>=r_store_cnt ) ) return 0;
   if( is_guess ) {
     if( FD_UNLIKELY( !r_is_guess || r_guess_seq!=guess_seq ) ) return 0;
@@ -1630,6 +1661,8 @@ ov_find_latest( fd_exec_early_t *   early,
   }
   uchar const * base = (uchar const *)r;
   early_store_t st = *(early_store_t const *)( base+r_store_off+best.store_k*sizeof(early_store_t) );
+  FD_COMPILER_MFENCE();
+  if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) return 0;
   if( FD_UNLIKELY( st.idx>=r_acct_cnt || ( st.how!=STORE_DATA_ALL && st.how!=STORE_DATA_SAME_OV ) || st.data_len>OVERLAY_ACCT_MAX_SZ || st.data_len>data_max ) ) return 0;
   fd_pubkey_t const * keys = (fd_pubkey_t const *)( base+r_key_off );
   if( FD_UNLIKELY( !fd_pubkey_eq( &keys[ st.idx ], key ) ) ) return 0;
@@ -2158,6 +2191,102 @@ install_guess_sysvars( fd_exec_early_tile_t * tile,
   tile->metrics.cross_sysvar_copies++;
 }
 
+/* names_writable returns whether transaction idx itself names key as an
+   account it may write to, from its account number a on, and not through
+   a lookup table */
+static int
+names_writable( early_block_t const * b,
+                ulong                 idx,
+                fd_pubkey_t const *   key,
+                ushort                a ) {
+  early_txn_t const * p       = (early_txn_t const *)( b->mem+b->ent[ idx ].off );
+  ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p->payload_sz, alignof(fd_txn_t) );
+  fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p+desc_at );
+  fd_pubkey_t const * accts   = (fd_pubkey_t const *)( (uchar const *)( p+1 )+desc->acct_addr_off );
+  for( ; a<desc->acct_addr_cnt; a++ ) if( fd_pubkey_eq( &accts[ a ], key ) ) return fd_txn_is_writable( desc, a );
+  return 0;
+}
+
+/* moves_before returns whether a transaction before idx that has not
+   committed names key as an account it may write to */
+static int
+moves_before( early_block_t const * b,
+              ulong                 idx,
+              fd_pubkey_t const *   key ) {
+  ulong const * wr = b->wr_tag[ tag_idx_of( key ) ];
+  ulong         at = fd_ulong_max( FD_VOLATILE_CONST( b->commit_low ), idx>TAG_SPAN ? idx-TAG_SPAN : 0UL );
+  while( at<idx ) {
+    ulong bits = FD_VOLATILE_CONST( wr[ ( at%TAG_SPAN )/64UL ] )>>( at%64UL );
+    if( FD_LIKELY( !bits ) ) { at = ( at|63UL )+1UL; continue; }
+    at += (ulong)fd_ulong_find_lsb( bits );
+    if( at>=idx ) break;
+    if( ENT_ST( FD_VOLATILE_CONST( b->ent[ at ].state ) )!=ENT_COMMITTED && names_writable( b, at, key, 0 ) ) return 1;
+    at++;
+  }
+  return 0;
+}
+
+static inline fd_pubkey_t const *
+payer_of( early_block_t const * b,
+          ulong                 idx ) {
+  early_txn_t const * p       = (early_txn_t const *)( b->mem+b->ent[ idx ].off );
+  ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p->payload_sz, alignof(fd_txn_t) );
+  fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p+desc_at );
+  return (fd_pubkey_t const *)( (uchar const *)( p+1 )+desc->acct_addr_off );
+}
+
+/* payer_fees returns what the transactions in [from,idx) that have not
+   committed take from the fee payer of transaction idx, if all they do
+   to its balance is to pay their fee: nearly always so if they fail, and
+   often if not.  ULONG_MAX if there is no telling. */
+static ulong
+payer_fees( early_block_t const * b,
+            ulong                 idx,
+            ulong                 from ) {
+  uint at = b->hint[ idx ].payer;
+  if( FD_LIKELY( (ulong)at<=from ) ) return 0UL;
+  fd_pubkey_t const * payer = payer_of( b, idx );
+  ulong               sum   = 0UL;
+  for( ulong left=PAYER_STEP_MAX; (ulong)at>from; left-- ) {
+    if( FD_UNLIKELY( !left ) ) return ULONG_MAX;
+    ulong j = (ulong)at-1UL;
+    at = b->hint[ j ].payer;
+    if( FD_UNLIKELY( !fd_pubkey_eq( payer_of( b, j ), payer ) ) ) continue;
+    if( ENT_ST( FD_VOLATILE_CONST( b->ent[ j ].state ) )==ENT_COMMITTED ) break; /* and so have all before it with this payer */
+    if( FD_UNLIKELY( b->hint[ j ].fee==UINT_MAX ) ) return ULONG_MAX;
+    sum += b->hint[ j ].fee;
+  }
+  return sum;
+}
+
+/* payer_after gives the run the balance that its fee payer will have at
+   the turn, as far as that can be told now: what is staged, less the
+   fees of the transactions in [from,idx) that are not in it.  Whoever
+   sees the balance then sees the right one, if they do not do more than
+   to pay.  It is kept as an account that was read from another run is
+   (ov_in): the turn compares it with what is there, so a wrong guess
+   costs the run and nothing else.  noted is whether the staged payer is
+   the last of ov_in already. */
+static void
+payer_after( fd_exec_early_tile_t * tile,
+             early_block_t const *  b,
+             ulong                  idx,
+             ulong                  from,
+             int                    noted ) {
+  fd_acc_t * acc = &tile->staged[ FD_FEE_PAYER_TXN_IDX ];
+  if( FD_UNLIKELY( acc->data_len || !acc->lamports ) ) return; /* a nonce account */
+  ulong fees = payer_fees( b, idx, from );
+  if( FD_LIKELY( !fees || fees>=acc->lamports ) ) return;
+  ulong left = acc->lamports-fees;
+  if( !noted && FD_UNLIKELY( !ov_in_record( tile, FD_FEE_PAYER_TXN_IDX, NULL, left, acc->executable, acc->owner, 0UL, 0U, UINT_MAX, 0U, 0UL ) ) ) return;
+  early_ov_in_t * ov = &tile->ov_in[ tile->ov_in_cnt-1U ];
+  ov->is_sysvar = OV_IN_PAYER;
+  ov->lamports  = left;
+  ov->pred_idx  = UINT_MAX;
+  acc->lamports = acc->prior_lamports = left;
+  tile->bind.acct[ tile->bind.cnt-1U ].lamports_lo = left;
+}
+
 /* early_run_once executes the transaction on what is there now (with
    uncommitted predecessor overlays when b!=NULL, and predicted next-slot
    sysvars when guess!=NULL).  Returns the id of its result, or ULONG_MAX
@@ -2289,6 +2418,7 @@ early_run_once( fd_exec_early_tile_t * tile,
           acct_stage_bind( tile, i, was, ov_lam, ov_exe, ov_own, ov_dlen );
           tile->metrics.overlay_reads++;
           used += fd_ulong_align_up( ov_dlen, 64UL );
+          if( !i ) payer_after( tile, b, in->index_in_slot, (ulong)pred_idx+1UL, 1 );
           continue;
         }
       }
@@ -2298,6 +2428,7 @@ early_run_once( fd_exec_early_tile_t * tile,
        for read-only and untouched writable accounts). */
     if( FD_LIKELY( i<64UL && ( ( ws_mask>>i ) & 1UL ) ) ) {
       acct_bind( tile, i );
+      if( !i && b ) payer_after( tile, b, in->index_in_slot, 0UL, 0 );
       continue;
     }
 
@@ -2306,13 +2437,14 @@ early_run_once( fd_exec_early_tile_t * tile,
        NAME_OWN low bits will clear once child_bank opens (and parent may
        still overwrite in place before freezing), so record it as an
        exact-content overlay witness! */
-    if( !tile->is_own[ i ] ) continue;
+    if( !tile->is_own[ i ] && !( !i && b && payer_fees( b, in->index_in_slot, 0UL ) ) ) continue;
     ulong sz = acct_stage( tile, rt->accdb, fork_id, i, used, SPEC_COPY_ACCT_MAX_SZ );
     if( FD_UNLIKELY( sz==ULONG_MAX ) ) goto stage_fail;
     if( FD_UNLIKELY( is_guess ) ) {
       fd_acc_t const * acc = &tile->staged[ i ];
       if( FD_UNLIKELY( !ov_in_record( tile, i, tile->copy+used, acc->prior_lamports, acc->prior_executable, acc->prior_owner, acc->prior_data_len, 0U, UINT_MAX, 0U, 0UL ) ) ) goto stage_fail;
     }
+    if( !i && b ) payer_after( tile, b, in->index_in_slot, 0UL, is_guess );
     used += fd_ulong_align_up( sz, 64UL );
   }
   if( FD_UNLIKELY( FD_VOLATILE_CONST( tile->shm->stop ) ) ) { *why = FD_EXEC_EARLY_RUN_STOPPED; goto stage_fail; }
@@ -2329,6 +2461,15 @@ early_run_once( fd_exec_early_tile_t * tile,
   fd_exec_payer_begin_mask( &tile->payer, show_mask );
   tile->payer.ws_chunks_ok   = (uchar)( !is_guess && fd_wavestate_attached( rt->accdb )!=NULL );
   tile->payer.lazy_min_shift = 13U; /* arm VM LAZY_READ only on writable accounts >= 8 KiB */
+  if( FD_LIKELY( b && !is_guess ) ) {
+    /* Of the plain accounts, those that no transaction before may change */
+    for( uint s=0U; s<tile->bind.cnt; s++ ) {
+      fd_acc_t const * acc = tile->bind.acct[ s ].staged;
+      ulong            i   = (ulong)( acc-tile->staged );
+      if( i>=txn->acct_addr_cnt || acc->data_len ) continue; /* nobody notes who may write to one of a lookup table */
+      if( !moves_before( b, in->index_in_slot, &tile->key[ i ] ) ) tile->payer.still[ i/64UL ] |= 1UL<<( i%64UL );
+    }
+  }
   fd_runtime_prepare_and_execute_txn( rt, bank, &in2, out );
   fd_exec_payer_end();
   fd_exec_spec_tls_bind = NULL;
@@ -2404,6 +2545,7 @@ early_run( fd_exec_early_tile_t * tile,
     show_mask |= ( retry==1 || !fm ) ? ~0U : fm;
     id = early_run_once( tile, rt, bank, b, guess, in, out, show_mask, why );
   }
+  saw_fault |= tile->payer.fault_mask; /* also if the program went on */
   if( FD_LIKELY( prog && tile->early->mode!=FD_EXEC_EARLY_SELF && ( !pred_mask || saw_fault ) &&
                  *why!=FD_EXEC_EARLY_RUN_STOPPED && *why!=FD_EXEC_EARLY_RUN_COPY && *why!=FD_EXEC_EARLY_RUN_LOOKUP ) ) {
     pshow_record( tile->early, prog, pred_mask | saw_fault );
@@ -2458,7 +2600,8 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
   int           executable;
   uchar         owner[ 32UL ];
 
-  int got_ov = 0;
+  int  got_ov = 0;
+  uint pred   = 0U;
   if( !at_turn && b ) {
     /* Fast O(1) chain check: if our exact uncommitted producer is still
        ENT_DONE with the same (tile, res_id), its overlay post-state has
@@ -2473,10 +2616,16 @@ ov_witness_matches( fd_exec_early_tile_t * tile,
                              r->guess_seq, r->is_guess,
                              tile->ov_cmp_buf, ov->data_len,
                              &lamports, &executable, owner, &data_len,
-                             NULL, NULL, NULL );
+                             &pred, NULL, NULL );
   }
   if( !got_ov ) {
     if( FD_UNLIKELY( !fd_accdb_read_named( accdb, fork_id, key->uc, ov->data_len, out_name, &lamports, &executable, owner, tile->ov_cmp_buf, &data_len ) ) ) return 0;
+  }
+
+  if( ov->is_sysvar==OV_IN_PAYER && !at_turn && b ) {
+    /* Is it what would be predicted now? */
+    ulong fees = payer_fees( b, r->index_in_slot, got_ov ? (ulong)pred+1UL : 0UL );
+    if( FD_LIKELY( fees<lamports ) ) lamports -= fees;
   }
 
   int same_data = data_len==ov->data_len && ( !data_len || !memcmp( tile->ov_cmp_buf, expected_data, data_len ) );
@@ -2814,6 +2963,8 @@ find_suspect( fd_exec_early_tile_t * tile,
     FD_COMPILER_MFENCE();
     early_out_t const * from  = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
     ulong               sz    = FD_VOLATILE_CONST( from->nonce_off );
+    FD_COMPILER_MFENCE();  /* the size is the result's, not one of what is there now */
+    if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) continue;
     if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>LOOK_OV_SZ ) ) continue;
     /* Keep offsets relative to the original base, skipping err and details. */
     ulong const begin = offsetof( early_out_t, bank_seq );
@@ -2837,20 +2988,6 @@ find_suspect( fd_exec_early_tile_t * tile,
     return idx;
   }
   return ULONG_MAX;
-}
-
-/* names_writable returns whether transaction idx itself names key as an
-   account it may write to, not through a lookup table */
-static int
-names_writable( early_block_t const * b,
-                ulong                 idx,
-                fd_pubkey_t const *   key ) {
-  early_txn_t const * p       = (early_txn_t const *)( b->mem+b->ent[ idx ].off );
-  ulong               desc_at = fd_ulong_align_up( sizeof(early_txn_t)+p->payload_sz, alignof(fd_txn_t) );
-  fd_txn_t const *    desc    = (fd_txn_t const *)( (uchar const *)p+desc_at );
-  fd_pubkey_t const * accts   = (fd_pubkey_t const *)( (uchar const *)( p+1 )+desc->acct_addr_off );
-  for( ushort a=1; a<desc->acct_addr_cnt; a++ ) if( fd_pubkey_eq( &accts[ a ], key ) ) return fd_txn_is_writable( desc, a );
-  return 0;
 }
 
 /* Write-probability gating: returns 1 if an earlier uncommitted
@@ -2892,7 +3029,7 @@ should_wait_for_at( fd_exec_early_t const * early,
       }
       if( pst==ENT_DONE || pst==ENT_BAD || pst==ENT_SKIP ) continue; /* overlay ready or will never produce one */
       if( pst==ENT_NONE && pred<start ) continue; /* lead zone will never produce an overlay */
-      if( FD_UNLIKELY( !names_writable( b, pred, &accts[ a ] ) ) ) continue; /* the bit is of another transaction, or another account */
+      if( FD_UNLIKELY( !names_writable( b, pred, &accts[ a ], 1 ) ) ) continue; /* the bit is of another transaction, or another account */
       return 1;
     }
   }

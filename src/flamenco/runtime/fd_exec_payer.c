@@ -12,6 +12,33 @@ access_hook( ulong haddr,
              uchar is_write ) {
   fd_exec_payer_t * p = fd_exec_payer_tls;
   if( FD_LIKELY( !p || fd_vm_mvcc_tls_runtime_access ) ) return;
+
+  /* Mostly the program that runs asked, and the access is in the region
+     that its VM found last.  No two regions share memory, but for the
+     data of one account that several programs were given. */
+  fd_vm_t const * cur = p->vm_cnt ? p->vm[ p->vm_cnt-1UL ].vm : NULL;
+  if( FD_LIKELY( cur && sz && cur->input_cur_idx<cur->input_mem_regions_cnt ) ) {
+    fd_vm_input_region_t const * reg = &cur->input_mem_regions[ cur->input_cur_idx ];
+    ulong                        off = haddr-reg->haddr;
+    if( FD_LIKELY( off<(ulong)reg->region_sz && sz<=(ulong)reg->region_sz-off ) ) {
+      ulong                   m     = reg->acc_region_meta_idx;
+      fd_instr_info_t const * instr = cur->instr_ctx->instr;
+      if( m==ULONG_MAX ) {
+        ulong k = p->vm_cnt-1UL;
+        for( uint j=0U; j<p->vm[ k ].cnt; j++ ) {
+          ulong at = p->vm[ k ].haddr[ j ];
+          if( FD_UNLIKELY( haddr<at+8UL && at<haddr+sz ) ) fd_exec_payer_saw_slot( p, p->vm[ k ].slot[ j ], FD_EXEC_PAYER_SEEN_SYSCALL );
+        }
+        return;
+      }
+      if( FD_LIKELY( cur->acc_region_metas && m<instr->acct_cnt ) ) {
+        if( is_write ) return;
+        ulong ti = fd_exec_payer_track_idx_hint( p, cur->acc_region_metas[ m ].acc, instr->accounts[ m ].index_in_transaction );
+        if( FD_LIKELY( ti!=ULONG_MAX ) ) fd_exec_payer_track_range( p, ti, off, sz );
+        return;
+      }
+    }
+  }
   for( ulong i=0UL; i<p->vm_cnt; i++ ) {
     uint cnt = p->vm[ i ].cnt;
     for( uint j=0U; j<cnt; j++ ) {
@@ -65,6 +92,7 @@ fd_exec_payer_begin_mask( fd_exec_payer_t * payer,
   payer->track_alias = 0U;
   payer->data_room_cnt = 0UL;
   payer->vm_cnt     = 0UL;
+  memset( payer->still, 0, sizeof(payer->still) );
   fd_exec_payer_tls = payer;
 }
 

@@ -18,6 +18,7 @@ exec_txn( fd_runtime_t *      runtime,
 #undef fd_runtime_prepare_and_execute_txn
 #include "fd_exec_conveyor.h"
 #include "../vm/fd_vm_trjitt.h"
+#include "../vm/fd_vm_private.h"
 #include "test_exec_spec_util.h"
 #include "test_token_txns.h"
 #include "tests/fd_svm_mini.h"
@@ -63,6 +64,8 @@ typedef struct data_op data_op_t;
 static data_op_t g_op[ TXNS ][ OP_MAX ];
 static int       g_op_on;
 static int       g_retry_guess;
+static int       g_see;         /* every transaction looks at the balance of its fee payer */
+static ulong     g_saw[ TXNS ]; /* what it saw last */
 
 static fd_pubkey_t key_of( ulong i );
 
@@ -94,6 +97,11 @@ exec_txn( fd_runtime_t *      runtime,
     FD_TEST( fd_exec_payer_tls );
     fd_exec_payer_tls->fault = 1;
     g_retry_guess = 0;
+  }
+  if( FD_UNLIKELY( g_see && txn_out->err.is_committable ) ) {
+    fd_acc_t const * payer = txn_out->accounts.account[ FD_FEE_PAYER_TXN_IDX ];
+    fd_exec_payer_see( payer );
+    g_saw[ txn_in->index_in_slot ] = payer->prior_lamports;
   }
   if( FD_LIKELY( !g_op_on || !txn_out->err.is_committable || txn_out->err.txn_err ) ) return;
   for( ulong o=0UL; o<OP_MAX; o++ ) {
@@ -367,7 +375,7 @@ test_payer( int mode ) {
   /* tx 0 is skipped by early runs so tx 1..6 run on pre-tx-0 state (no
      overlay from tx 0) and directly exercise TAKEN_MOVED and STALE_PAYER. */
   transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,     0 );
-  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, FUNDS-5000UL,  0 ); /* just enough before tx 0, not after */
+  transfer( &g_txn[ 1 ], &bh, 0UL, 2UL, FUNDS-10000UL, 0 ); /* just enough if tx 0 only pays its fee, and it does more */
   transfer( &g_txn[ 2 ], &bh, 0UL, 3UL, 1000000UL,     0 ); /* holds with moved payer balance */
   transfer( &g_txn[ 3 ], &bh, 5UL, 0UL, FUNDS/2UL,     0 ); /* credits payer 0 */
   transfer( &g_txn[ 4 ], &bh, 0UL, 4UL, FUNDS+1UL,     0 ); /* chains onto tx 3's overlay of 0 */
@@ -387,6 +395,109 @@ test_payer( int mode ) {
   FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]>moved0 );
   FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ]>sp0 );
   fd_exec_early_close( early, bank->idx );
+}
+
+/* One payer, whose transactions all look at its balance.  Those that
+   fail only pay their fee, so each early run is given the balance that it
+   finds at its turn, and holds.  Transaction 6 sends something away as
+   well: the one behind it is wrong, and is made again once 6 is done, or
+   if there is no time for that, at its turn. */
+static void
+test_payer_ahead( int mode,
+                  int again ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<8UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, 0UL, 1UL+i%3UL, i==6UL ? 1000000UL : 100UL*FUNDS+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i==0UL || i==6UL ? -1 : 1 );
+  }
+  g_see = 1;
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  for( ulong i=1UL; i<8UL; i++ ) if( i!=6UL ) FD_TEST( g_saw[ i ]==FUNDS-5000UL*i );
+  ulong again0 = H->metrics.again;
+  for( ulong i=0UL; i<8UL; i++ ) {
+    fd_exec_early_metrics_t const m0 = T->metrics;
+    turn( T, bank, i );
+    int want = i==0UL || i==6UL ? FD_EXEC_EARLY_TURN_NONE : i==7UL && !again ? FD_EXEC_EARLY_TURN_STALE_PAYER : FD_EXEC_EARLY_TURN_TAKEN;
+    FD_TEST( T->metrics.turn[ want ]==m0.turn[ want ]+1UL );
+    turn( NULL, ref, i );
+    same_state( bank, ref );
+    if( again || i<5UL ) while( poll( H ) ) {}
+    FD_TEST( H->metrics.again==again0+(ulong)( again && i>=6UL ) ); /* a commit that was foreseen is no reason */
+  }
+  g_see = 0;
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* The same, with one that sends something away in the middle: it leaves
+   an overlay, and those behind it have to count from there. */
+static void
+test_payer_ahead_overlay( int mode ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<6UL; i++ ) {
+    transfer( &g_txn[ i ], &bh, 0UL, 1UL+i%3UL, i==2UL ? 1000000UL : 100UL*FUNDS+i, 0 );
+    fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  }
+  g_see = 1;
+  ulong read0 = H->metrics.overlay_reads;
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  while( poll( H ) ) {}
+  FD_TEST( H->metrics.overlay_reads>=read0+3UL );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( g_saw[ i ]==FUNDS-5000UL*i-( i>2UL ? 1000000UL : 0UL ) );
+  for( ulong i=0UL; i<6UL; i++ ) {
+    ulong taken = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ];
+    turn( T, bank, i );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]==taken+1UL );
+    turn( NULL, ref, i );
+    same_state( bank, ref );
+  }
+  g_see = 0;
+  fd_exec_early_close( early, bank->idx );
+}
+
+/* The fee that early runs count on is the one that is paid */
+static void
+test_fee_ahead( void ) {
+  ulong     root = reset();
+  fd_hash_t bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  for( ulong i=0UL; i<8UL; i++ ) {
+    fd_txn_builder_t builder[ 1 ];
+    fd_pubkey_t a = key_of( 0UL ), b = key_of( 1UL );
+    FD_TEST( fd_txn_builder_new( builder, 2UL ) );
+    FD_TEST( fd_txn_builder_fee_payer_set( builder, &a ) );
+    fd_txn_builder_blockhash_set( builder, &bh );
+    uchar price[ 9 ] = { FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_PRICE };
+    uchar limit[ 5 ] = { FD_COMPUTE_BUDGET_INSTR_DISC_SET_COMPUTE_UNIT_LIMIT };
+    FD_STORE( ulong, price+1, 1234567UL*i     );
+    FD_STORE( uint,  limit+1, 1001U+(uint)i*300000U );
+    if( i&1UL ) { FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_compute_budget_program_id, limit, 5UL ) ); fd_txn_builder_instr_close( builder ); }
+    if( i&6UL ) { FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_compute_budget_program_id, price, 9UL ) ); fd_txn_builder_instr_close( builder ); }
+    fd_system_program_instruction_t instr = { .discriminant = FD_SYSTEM_PROGRAM_INSTR_TRANSFER, .inner.transfer = 1000000UL };
+    uchar data[ 16 ]; ulong data_sz = 0UL;
+    FD_TEST( !fd_system_program_instruction_encode( &instr, data, sizeof(data), &data_sz ) );
+    FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_system_program_id, data, data_sz ) );
+    FD_TEST( fd_txn_builder_instr_account_push( builder, &a, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+    FD_TEST( fd_txn_builder_instr_account_push( builder, &b, FD_TXN_ACCT_CAT_WRITABLE ) );
+    fd_txn_builder_instr_close( builder );
+    memset( &g_txn[ i ], 0, sizeof(fd_txn_p_t) );
+    FD_TEST( fd_txn_build_p( builder, &g_txn[ i ] ) );
+    fd_txn_builder_delete( builder );
+    turn( NULL, bank, i );
+    FD_TEST( hint_of( TXN( &g_txn[ i ] ), g_txn[ i ].payload ).fee==g_out.details.execution_fee+g_out.details.priority_fee );
+  }
 }
 
 /* A message that comes twice in a block.  Its second transaction fails
@@ -425,7 +536,7 @@ test_twice( void ) {
   FD_TEST( ENT_ST( b->ent[ 1 ].state )==ENT_DONE );
   early_out_t const * r = (early_out_t const *)( H->shm->mem+H->shm->res[ ENT_ID( b->ent[ 1 ].state )%RES_MAX ].off%RES_MEM_SZ );
   early_now_t room_now[ 1 ];
-  FD_TEST( result_holds( T, g_mini->runtime->accdb, bank->accdb_fork_id, b, r, 1, room_now, NULL )==FD_EXEC_EARLY_TURN_TAKEN_MOVED );
+  FD_TEST( result_holds( T, g_mini->runtime->accdb, bank->accdb_fork_id, b, r, 1, room_now, NULL )==FD_EXEC_EARLY_TURN_TAKEN ); /* the first one only paid its fee, which was foreseen */
 
   ulong dup0 = T->metrics.stale_dup;
   fd_txn_in_t in = { .txn = &g_txn[ 1 ], .index_in_slot = 1UL };
@@ -4211,7 +4322,7 @@ test_planted_conflicts( int mode ) {
     fd_pubkey_t hot = key_of( 1UL );
     for( ulong k=0UL; k<6UL; k++ ) wprob_record( early, &hot, 1 );
     transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,    0 );
-    transfer( &g_txn[ 1 ], &bh, 0UL, 1UL, FUNDS-5000UL, 0 );
+    transfer( &g_txn[ 1 ], &bh, 0UL, 1UL, FUNDS-10000UL, 0 ); /* the fee of tx 0 is foreseen, the drain is not */
     fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
     fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ], 1 );
     fd_exec_early_open( early, bank->idx, bank->bank_seq );
@@ -4289,6 +4400,212 @@ test_planted_conflicts( int mode ) {
   free( env->ws_mem );
 }
 
+/* Every system call there is, from the table that programs call them by,
+   on memory that has the balance of the fee payer in the middle of the
+   serialized accounts.  A call that does not say that it saw the balance
+   (fd_exec_payer.c, access_hook) has to do the same with another one,
+   and one that does not say that it read or stored to a chunk of an
+   account's data the same with other data there.  (One that only says
+   that it stores may read as well: a result does not hold if others
+   changed a chunk that the run stored to.)  All that may take an address
+   have to be caught looking at least once: a new call that never is has
+   to be understood, and then given arguments here or a place in
+   SYS_BLIND.  Those in SYS_REFUSE take no address of an account. */
+
+#define SYS_HDR   (4096UL)
+#define SYS_LAM   (2048UL)
+#define SYS_DATA  (2048UL)
+#define SYS_STACK (4096UL)
+#define SYS_TRIES (6000UL)
+
+static char const * const SYS_BLIND[] = { "abort", "sol_log_64_", "sol_log_compute_units_", "sol_get_stack_height", "sol_alloc_free_", "sol_multi3" };
+static char const * const SYS_REFUSE[] = { "sol_get_clock_sysvar", "sol_get_epoch_schedule_sysvar", "sol_get_rent_sysvar", "sol_get_last_restart_slot", "sol_get_epoch_rewards_sysvar" };
+
+struct sys_world {
+  uchar                   hdr [ 2 ][ SYS_HDR  ] __attribute__((aligned(64)));
+  uchar                   data[ 2 ][ SYS_DATA ] __attribute__((aligned(64)));
+  uchar                   stack[ SYS_STACK ]    __attribute__((aligned(64)));
+  uchar                   touched[ 2 ];
+  fd_acc_t                acc    [ 2 ];
+  fd_vm_acc_region_meta_t metas  [ 2 ];
+  fd_vm_input_region_t    regions[ 4 ];
+  int                     err;
+  ulong                   r0;
+  ulong                   cu;
+  fd_txn_return_data_t    ret;
+};
+typedef struct sys_world sys_world_t;
+
+/* Where the regions are in the input: header and data of two accounts */
+static ulong const sys_at[ 4 ] = { 0UL, SYS_HDR, 65536UL, 65536UL+SYS_HDR };
+
+static void
+sys_run( fd_exec_instr_ctx_t *   ctx,
+         fd_vm_syscall_t const * call,
+         ulong const             r[ 5 ],
+         sys_world_t const *     was,
+         sys_world_t *           w,
+         fd_exec_payer_t *       p ) {
+  static fd_vm_t _vm[ 1 ];
+  static ulong   prog[ 1 ];
+  fd_vm_t *      vm = fd_vm_join( fd_vm_new( _vm ) );
+  ulong          regs[ FD_VM_REG_CNT ] = {0};
+  fd_sha256_t    sha[ 1 ];
+  fd_acc_t *     accs[ 2 ];
+  prog[ 0 ] = fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U );
+  for( ulong a=0UL; a<2UL; a++ ) {
+    w->touched[ a ] = 1;
+    w->acc    [ a ] = (fd_acc_t){ .lamports = FD_LOAD( ulong, w->hdr[ a ]+SYS_LAM ), .data = w->data[ a ], .prior_data = (uchar *)was->data[ a ], .data_len = SYS_DATA, .prior_data_len = SYS_DATA, .prior_lamports = 1UL };
+    track_begin( &w->acc[ a ] );
+    w->metas  [ a ] = (fd_vm_acc_region_meta_t){ .region_idx = (uint)( 2UL*a ), .acc = &w->acc[ a ], .touched = &w->touched[ a ],
+                                                 .vm_key_addr      = FD_VM_MEM_MAP_INPUT_REGION_START+sys_at[ 2UL*a ]+8UL,
+                                                 .vm_lamports_addr = FD_VM_MEM_MAP_INPUT_REGION_START+sys_at[ 2UL*a ]+SYS_LAM };
+    w->regions[ 2UL*a     ] = (fd_vm_input_region_t){ .vaddr_offset = sys_at[ 2UL*a     ], .haddr = (ulong)w->hdr [ a ], .region_sz = (uint)SYS_HDR,  .address_space_reserved = SYS_HDR,  .is_writable = 1U, .acc_region_meta_idx = ULONG_MAX };
+    w->regions[ 2UL*a+1UL ] = (fd_vm_input_region_t){ .vaddr_offset = sys_at[ 2UL*a+1UL ], .haddr = (ulong)w->data[ a ], .region_sz = (uint)SYS_DATA, .address_space_reserved = SYS_DATA, .is_writable = 1U, .acc_region_meta_idx = a };
+    accs[ a ] = &w->acc[ a ];
+  }
+  fd_txn_out_t * out = ctx->txn_out;
+  memset( &out->err, 0, sizeof(out->err) );
+  out->accounts.cnt = 0UL;
+  out->details.accounts_resize_delta = 0L;
+  memset( &out->details.return_data, 0, sizeof(out->details.return_data) );
+  out->details.return_data.len = 64UL;
+  for( ulong i=0UL; i<64UL; i++ ) out->details.return_data.data[ i ] = (uchar)i;
+  FD_TEST( fd_vm_init( vm, ctx, FD_VM_HEAP_DEFAULT, FD_VM_COMPUTE_UNIT_LIMIT, (uchar const *)prog, 8UL, prog, 1UL, 0UL, 8UL,
+                       0UL, NULL, FD_SBPF_V3, NULL, fd_sha256_join( fd_sha256_new( sha ) ), w->regions, 4U, w->metas, 0, 0, regs ) );
+  fd_vm_mem_init_full( vm );
+  memcpy( vm->stack, w->stack, SYS_STACK );
+  if( p ) {
+    fd_exec_payer_begin( p, 0 );
+    fd_exec_payer_track_init( p, 2UL, accs );
+    fd_exec_payer_watch( &w->acc[ 0 ] );
+    fd_exec_payer_vm_enter( p, vm );
+  }
+  w->err = call->func( vm, r[ 0 ], r[ 1 ], r[ 2 ], r[ 3 ], r[ 4 ] );
+  if( p ) {
+    fd_exec_payer_vm_leave( p );
+    fd_exec_payer_end();
+  }
+  w->r0 = vm->reg[ 0 ];
+  w->cu = vm->cu;
+  memcpy( w->stack, vm->stack, SYS_STACK );
+  w->ret = out->details.return_data;
+}
+
+/* The same outcome, but for the balance itself and data that was other */
+static int
+sys_same( sys_world_t const * was,   /* before a */
+          sys_world_t const * a,
+          sys_world_t const * other, /* before b */
+          sys_world_t const * b ) {
+  if( a->err!=b->err || a->r0!=b->r0 || a->cu!=b->cu || memcmp( a->stack, b->stack, SYS_STACK ) || memcmp( &a->ret, &b->ret, sizeof(a->ret) ) ) return 0;
+  for( ulong i=0UL; i<sizeof(a->hdr)+sizeof(a->data); i++ ) { /* both are at the start of the struct */
+    uchar x0 = ((uchar const *)was)[ i ], x = ((uchar const *)a)[ i ], y0 = ((uchar const *)other)[ i ], y = ((uchar const *)b)[ i ];
+    if( FD_LIKELY( x==y ) ) continue;
+    if( FD_UNLIKELY( x0==y0 || x!=x0 || y!=y0 ) ) return 0;
+  }
+  return 1;
+}
+FD_STATIC_ASSERT( offsetof(sys_world_t, data)==2UL*SYS_HDR, sys_world );
+
+static void
+test_syscalls_see( void ) {
+  fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2U, 0UL ) ); /* the tests after this one draw what they did */
+  ulong       root = reset();
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL, 0 );
+  turn( NULL, bank, 0UL );
+  fd_runtime_t * rt = g_mini->runtime;
+  fd_runtime_sysvar_cache_refresh( rt, bank );
+  static fd_exec_instr_ctx_t ctx  [ 1 ];
+  static fd_instr_info_t     instr[ 1 ];
+  static fd_exec_payer_t     p    [ 1 ];
+  static sys_world_t         w[ 4 ], was[ 1 ];
+  memset( ctx,   0, sizeof(ctx)   );
+  memset( instr, 0, sizeof(instr) );
+  instr->acct_cnt = 2;
+  instr->accounts[ 1 ].index_in_transaction = 1;
+  ctx->instr = instr; ctx->txn_out = &g_out; ctx->runtime = rt; ctx->bank = bank; ctx->sysvar_cache = rt->sysvar_cache;
+  rt->instr.stack_sz          = 1;
+  rt->instr.trace_length      = 2UL;
+  memset( rt->instr.trace, 0, 2UL*sizeof(rt->instr.trace[ 0 ]) );
+  rt->instr.trace[ 0 ].stack_height = rt->instr.trace[ 1 ].stack_height = 1;
+
+  ulong const in  = FD_VM_MEM_MAP_INPUT_REGION_START;
+  ulong const st  = FD_VM_MEM_MAP_STACK_REGION_START;
+  static ulong const num[ 24 ] = { 0UL, 0UL, 1UL, 1UL, 2UL, 3UL, 4UL, 5UL, 6UL, 7UL, 8UL, 16UL, 32UL, 48UL, 64UL, 96UL, 128UL, 129UL, 130UL, 131UL, 132UL, 133UL, 134UL, 192UL };
+  ulong calls = 0UL, sees = 0UL;
+  for( ulong slot=0UL; slot<FD_SBPF_SYSCALL_SLOT_CNT; slot++ ) {
+    fd_vm_syscall_t const * call = &fd_vm_syscall_tbl[ slot ];
+    if( !call->gate ) continue;
+    calls++;
+    int blind = 0, refuse = 0;
+    for( ulong i=0UL; i<sizeof(SYS_REFUSE)/sizeof(SYS_REFUSE[ 0 ]); i++ ) refuse |= !strcmp( SYS_REFUSE[ i ], call->name );
+    for( ulong i=0UL; i<sizeof(SYS_BLIND)/sizeof(SYS_BLIND[ 0 ]); i++ ) blind |= !strcmp( SYS_BLIND[ i ], call->name );
+    ulong saw = 0UL, read = 0UL, done = 0UL;
+    for( ulong t=0UL; t<SYS_TRIES; t++ ) {
+      memset( was, 0, sizeof(was) );
+      for( ulong i=0UL; i<sizeof(was->hdr)+sizeof(was->data); i+=8UL ) FD_STORE( ulong, (uchar *)was+i, t&1UL ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, 4UL ) );
+      for( ulong i=0UL; i<SYS_STACK;                          i+=8UL ) FD_STORE( ulong, was->stack+i,    t&1UL ? fd_rng_ulong( rng ) : fd_rng_ulong_roll( rng, 4UL ) );
+      FD_STORE( ulong, was->hdr[ 0 ]+SYS_LAM, FUNDS );
+      FD_STORE( ulong, was->hdr[ 1 ]+SYS_LAM, 77UL  );
+      /* An address: around the balance, or not far from it, in the data, or on the stack */
+#     define ADDR() (__extension__({                                                                                     \
+        ulong _k = fd_rng_ulong_roll( rng, 8UL ), _o = 8UL*fd_rng_ulong_roll( rng, 24UL );                                \
+        if( fd_rng_uint_roll( rng, 8U )==0U ) _o += fd_rng_ulong_roll( rng, 8UL );                                        \
+        _k<4UL ? in+SYS_LAM-_o : _k==4UL ? in+SYS_LAM+8UL+_o : _k==5UL ? in+sys_at[ 1 ]+8UL*fd_rng_ulong_roll( rng, 128UL ) : \
+        _k==6UL ? in+sys_at[ 3 ]+8UL*fd_rng_ulong_roll( rng, 128UL ) : st+1024UL+_o; }))
+      /* Pairs of address and length at the start of the stack */
+      for( ulong i=0UL; i<8UL; i++ ) {
+        FD_STORE( ulong, was->stack+16UL*i,     ADDR()                               );
+        FD_STORE( ulong, was->stack+16UL*i+8UL, num[ fd_rng_ulong_roll( rng, 24UL ) ] );
+      }
+      ulong r[ 5 ];
+      for( ulong i=0UL; i<5UL; i++ ) {
+        ulong k = fd_rng_ulong_roll( rng, 8UL );
+        r[ i ] = k<3UL ? ADDR() : k<6UL ? num[ fd_rng_ulong_roll( rng, 24UL ) ] : k==6UL ? st : st+2048UL;
+      }
+#     undef ADDR
+      if( !( t&3UL ) ) { /* kind, kind, list, count, where to: poseidon */
+        r[ 0 ] = fd_rng_ulong_roll( rng, 2UL ); r[ 1 ] = fd_rng_ulong_roll( rng, 2UL ); r[ 2 ] = st; r[ 3 ] = 1UL+fd_rng_ulong_roll( rng, 3UL ); r[ 4 ] = st+2048UL;
+        for( ulong i=0UL; i<8UL; i++ ) FD_STORE( ulong, was->stack+16UL*i+8UL, 32UL );
+      }
+      memcpy( &w[ 0 ], was, sizeof(was) );
+      sys_run( ctx, call, r, was, &w[ 0 ], p );
+      if( refuse ) FD_TEST( r[ 0 ]<in || w[ 0 ].err );
+      done += (ulong)!w[ 0 ].err;
+      if( p->seen ) { FD_TEST( p->least==FUNDS && p->most==FUNDS ); saw++; }
+      else {
+        FD_TEST( FD_LOAD( ulong, w[ 0 ].hdr[ 0 ]+SYS_LAM )==FUNDS ); /* nor did it write there */
+        memcpy( &w[ 1 ], was, sizeof(was) );
+        FD_STORE( ulong, w[ 1 ].hdr[ 0 ]+SYS_LAM, fd_rng_ulong( rng ) );
+        w[ 2 ] = w[ 1 ];
+        sys_run( ctx, call, r, &w[ 2 ], &w[ 1 ], NULL );
+        if( FD_UNLIKELY( !sys_same( was, &w[ 0 ], &w[ 2 ], &w[ 1 ] ) ) ) FD_LOG_ERR(( "%s( %lx, %lx, %lx, %lx, %lx ) saw the balance and nobody noted it", call->name, r[ 0 ], r[ 1 ], r[ 2 ], r[ 3 ], r[ 4 ] ));
+      }
+      /* The same balance, and other data where it says that it read none */
+      memcpy( &w[ 1 ], was, sizeof(was) );
+      uint shift = fd_wavestate_chunk_shift( SYS_DATA );
+      for( ulong a=0UL; a<2UL; a++ ) {
+        ulong noted = p->track[ a ].read_chunks | written_chunks_of( &w[ 0 ].acc[ a ] );
+        read += (ulong)!!noted;
+        for( ulong j=0UL; j<SYS_DATA; j++ ) if( !( noted & fd_wavestate_chunk_range_mask( j, 1UL, shift ) ) ) w[ 1 ].data[ a ][ j ] ^= 0x5a;
+      }
+      w[ 2 ] = w[ 1 ];
+      sys_run( ctx, call, r, &w[ 2 ], &w[ 1 ], NULL );
+      if( FD_UNLIKELY( !sys_same( was, &w[ 0 ], &w[ 2 ], &w[ 1 ] ) ) ) FD_LOG_ERR(( "%s( %lx, %lx, %lx, %lx, %lx ) read account data and nobody noted it", call->name, r[ 0 ], r[ 1 ], r[ 2 ], r[ 3 ], r[ 4 ] ));
+    }
+    FD_LOG_NOTICE(( "%-40s saw the balance %4lu, read data %4lu, went well %4lu of %lu", call->name, saw, read, done, SYS_TRIES ));
+    if( FD_UNLIKELY( blind|refuse ? !!( saw|read ) : !saw ) ) FD_LOG_WARNING(( "%s: %s", call->name, blind|refuse ? "is said not to look at accounts" : "never saw the balance: give it arguments with which it does" ));
+    else sees++;
+  }
+  FD_TEST( calls>=40UL );
+  FD_TEST( sees==calls );
+  rt->instr.stack_sz     = 0;
+  rt->instr.trace_length = 0UL;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -4328,8 +4645,16 @@ main( int     argc,
   }
 
   test_turns();
+  test_syscalls_see();
   test_payer( FD_EXEC_EARLY_ON     );
   test_payer( FD_EXEC_EARLY_VERIFY );
+  for( int again=0; again<2; again++ ) {
+    test_payer_ahead( FD_EXEC_EARLY_ON,     again );
+    test_payer_ahead( FD_EXEC_EARLY_VERIFY, again );
+  }
+  test_payer_ahead_overlay( FD_EXEC_EARLY_ON     );
+  test_payer_ahead_overlay( FD_EXEC_EARLY_VERIFY );
+  test_fee_ahead();
   test_twice();
   test_again();
   test_late();

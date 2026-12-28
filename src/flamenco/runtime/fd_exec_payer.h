@@ -27,10 +27,13 @@
 
    A program finds the balance in its input.  Native code that touches
    these 8 bytes cannot be told from other code, so they are left out of
-   its region table (fd_vm_trjitt.c).  If it does touch them it ends with
-   an access violation, and fault is set: nothing of the run is to be
-   used, and the transaction has to be run again with show set, where the
-   balance counts as seen from the start.  System calls see it through
+   its region table (fd_vm_trjitt.c).  If it does touch them the balance
+   counts as seen from then on, it is put into the table, and the program
+   goes on (fault_mask tells).  With a compiler library that cannot take
+   up a load again the program ends with an access violation instead, and
+   fault is set: nothing of the run is to be used, and the transaction has
+   to be run again with show set, where the balance counts as seen from
+   the start.  System calls see it through
    fd_vm_mvcc_tls_access_hook, but for the lamports that a call to another
    program copies from and to the account.  A program that is interpreted
    counts as one that sees it.
@@ -132,7 +135,7 @@ struct fd_exec_payer {
   int              fault; /* out: run it again with show_mask updated */
   int              seen;  /* out: FD_EXEC_PAYER_SEEN_*, for counting (slot 0) */
   uint             show_mask;  /* bit 0 = payer, bit (1+e) = extra[e] */
-  uint             fault_mask; /* out: bitmask of slots that faulted in native code */
+  uint             fault_mask; /* out: bitmask of slots that native code touched while they were hidden */
   uchar            ws_chunks_ok; /* 1 iff WaveState exact chunk tracking backs this run */
   uchar            track_alias;  /* duplicate pointers use the first matching track */
   uchar            lazy_min_shift; /* 0 = all (default), k in [1..63] = writable >= (1<<k), >=64 = none */
@@ -140,6 +143,11 @@ struct fd_exec_payer {
   ulong            start; /* out: the balance before the fee */
   ulong            least; /* out: the result stands for balances from least to most */
   ulong            most;
+
+  /* Accounts, by index in the transaction, whose balance nobody will change
+     before the turn, as far as is known.  There is nothing to gain from
+     watching what is asked about them.  To be set after begin. */
+  ulong                still[ (MAX_TX_ACCOUNT_LOCKS+63UL)/64UL ];
 
   ulong                extra_cnt;
   fd_exec_payer_room_t extra[ FD_EXEC_PAYER_EXTRA_MAX ];
@@ -275,6 +283,7 @@ fd_exec_payer_watch( fd_acc_t const * acc ) {
   p->least = 0UL;
   p->most  = ULONG_MAX;
   if( p->show_mask & 1U ) fd_exec_payer_saw( p, FD_EXEC_PAYER_SEEN_PROGRAM );
+  if( p->still[ 0 ] & 1UL ) p->least = p->most = p->start;
 }
 
 /* fd_exec_payer_watch_extra registers an additional plain zero-data
@@ -285,6 +294,7 @@ fd_exec_payer_watch_extra( fd_acc_t const * acc,
                            ushort           txn_idx ) {
   fd_exec_payer_t * p = fd_exec_payer_tls;
   if( FD_LIKELY( !p || !acc || acc==p->acc || p->extra_cnt>=FD_EXEC_PAYER_EXTRA_MAX ) ) return;
+  if( ( p->still[ txn_idx/64UL ]>>( txn_idx%64UL ) ) & 1UL ) return; /* its balance is compared as it is */
   for( ulong e=0UL; e<p->extra_cnt; e++ ) if( FD_UNLIKELY( p->extra[ e ].acc==acc ) ) return;
   ulong e = p->extra_cnt++;
   p->extra[ e ].acc     = acc;

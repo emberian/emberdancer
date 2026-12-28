@@ -1583,13 +1583,17 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
 
     pay_world_init( &w[ 1 ], payer, lam );
     struct mem_result got = pay_run( instr_ctx, &w[ 1 ], prog, cnt, id, payer, 1, 0, p );
-    FD_TEST( p->fault==touch[ 0 ] && p->start==lam );
-    if( touch[ 0 ] ) {
+    FD_TEST( ( p->fault_mask==(uint)touch[ 0 ] || ( p->fault_mask==1U && touch[ 1 ] ) ) && p->start==lam ); /* native code may answer a syscall */
+    if( touch[ 0 ] && p->fault ) { /* a library that cannot take up a load again */
       FD_TEST( got.err==FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      fault++;
+    } else if( touch[ 0 ] ) {
+      FD_TEST( pay_same( &want, &w[ 0 ], &got, &w[ 1 ], payer, 0 ) );
+      FD_TEST( p->least==lam && p->most==lam && ( p->seen & FD_EXEC_PAYER_SEEN_PROGRAM ) );
       fault++;
     } else {
       FD_TEST( pay_same( &want, &w[ 0 ], &got, &w[ 1 ], payer, 0 ) );
-      FD_TEST( p->seen==( touch[ 1 ] ? FD_EXEC_PAYER_SEEN_SYSCALL : 0 ) );
+      FD_TEST( !!p->seen==touch[ 1 ] );
       if( touch[ 1 ] ) {
         FD_TEST( p->least==lam && p->most==lam );
         syscall++;
@@ -1614,6 +1618,57 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
   fd_rng_delete( fd_rng_leave( rng ) );
   instr_ctx->instr = was;
   FD_LOG_NOTICE(( "PASS: test_payer: %lu programs that do not see the balance, %lu that touch it, %lu whose syscalls do", unseen, fault, syscall ));
+}
+
+/* What a system call other than those above reads or writes, at every
+   place: the balance is seen if and only if the access touches it, and
+   of an account's data the chunks that were read are noted. */
+static void
+test_payer_access( fd_exec_instr_ctx_t * instr_ctx ) {
+  static pay_world_t     w[ 1 ];
+  static fd_instr_info_t instr[ 1 ];
+  static fd_exec_payer_t p[ 1 ];
+  static ulong const     sizes[ 4 ] = { 1UL, 8UL, 32UL, 77UL };
+  __typeof__(instr_ctx->instr) was = instr_ctx->instr;
+  instr->acct_cnt = 2;
+  instr->accounts[ 1 ].index_in_transaction = 1;
+  instr_ctx->instr = instr;
+  ulong prog[ 1 ] = { fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U ) };
+  fd_sha256_t _sha[1]; fd_sha256_t * sha = fd_sha256_join( fd_sha256_new( _sha ) );
+  ulong hits = 0UL;
+  for( ulong payer=0UL; payer<2UL; payer++ ) for( ulong r=0UL; r<4UL; r++ ) for( ulong k=0UL; k<4UL; k++ ) for( int write=0; write<2; write++ ) {
+    ulong sz  = sizes[ k ];
+    ulong len = r&1UL ? PAY_DATA : PAY_HDR;
+    for( ulong off=0UL; off+sz<=len; off++ ) {
+      pay_world_init( w, payer, 123456789UL );
+      fd_vm_t _vm[1]; fd_vm_t * vm = fd_vm_join( fd_vm_new( _vm ) );
+      ulong regs[ FD_VM_REG_CNT ] = {0};
+      FD_TEST( fd_vm_init( vm, instr_ctx, FD_VM_HEAP_DEFAULT, 100000UL, (uchar const *)prog, 8UL, prog, 1UL, 0UL, 8UL,
+                           0UL, NULL, FD_SBPF_V3, NULL, sha, w->regions, 4U, w->metas, 0, 0, regs ) );
+      fd_acc_t * accs[ 2 ] = { &w->acc[ 0 ], &w->acc[ 1 ] };
+      for( ulong a=0UL; a<2UL; a++ ) { w->acc[ a ].prior_data = w->data[ a ]; w->acc[ a ].prior_data_len = PAY_DATA; }
+      fd_exec_payer_begin( p, 0 );
+      fd_exec_payer_track_init( p, 2UL, accs );
+      fd_exec_payer_watch( &w->acc[ payer ] );
+      fd_exec_payer_vm_enter( p, vm );
+      ulong haddr = fd_vm_mem_haddr( vm, FD_VM_MEM_MAP_INPUT_REGION_START+pay_at[ r ]+off, sz, vm->region_haddr, write ? vm->region_st_sz : vm->region_ld_sz, (uchar)write, 0UL );
+      FD_TEST( haddr==w->regions[ r ].haddr+off );
+      int hit = r==2UL*payer && off<PAY_LAM+8UL && PAY_LAM<off+sz;
+      FD_TEST( p->seen==( hit ? FD_EXEC_PAYER_SEEN_SYSCALL : 0 ) );
+      FD_TEST( ( p->least==p->most )==hit );
+      for( ulong a=0UL; a<2UL; a++ ) {
+        ulong want = r==2UL*a+1UL && !write ? fd_wavestate_chunk_range_mask( off, sz, fd_wavestate_chunk_shift( PAY_DATA ) ) : 0UL;
+        FD_TEST( p->track[ a ].read_chunks==want );
+      }
+      fd_exec_payer_vm_leave( p );
+      fd_exec_payer_end();
+      hits += (ulong)hit;
+    }
+  }
+  FD_TEST( hits );
+  instr->accounts[ 1 ].index_in_transaction = 0;
+  instr_ctx->instr = was;
+  FD_LOG_NOTICE(( "PASS: test_payer_access (%lu accesses touch the balance)", hits ));
 }
 
 /* 6b. Progressive LAZY_READ prefix opening on read-only account.data
@@ -4197,6 +4252,7 @@ main( int     argc,
   test_memory_syscalls( instr_ctx );
   test_tracked_chunks( instr_ctx );
   test_payer( instr_ctx );
+  test_payer_access( instr_ctx );
   test_lazy_read_progressive_prefix( instr_ctx );
   test_open_chunks( instr_ctx );
   test_mega_elf_lazy_autotier_multithread();
