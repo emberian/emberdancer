@@ -2,6 +2,7 @@
 #include "../runtime/fd_emberdancer_cfg.h"
 #include "../runtime/fd_exec_payer.h"
 #include "fd_vm_trjitt.h"
+#include "fd_vm_call.h"
 #include "fd_vm_jitcode.h"
 #include "fd_vm_private.h"
 #include "syscall/fd_vm_syscall.h"
@@ -3277,27 +3278,15 @@ trjitt_refresh_holes( fd_vm_trjitt_inv_t * inv ) {
   return 1;
 }
 
-static void
-trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
+/* What is left to do once inv->regions has an entry for each region.
+   plain is what trjitt_refresh_plain returned, or 0, and holes the same
+   of trjitt_refresh_holes. */
+static inline void
+trjitt_finish_regions( fd_vm_trjitt_inv_t * inv,
+                       int                  plain,
+                       int                  holes ) {
   TrjittNativeCtx * c = &inv->ctx;
-  fd_vm_t const *   v = inv->vm;
-  uint              n = v->input_mem_regions_cnt;
-  inv->cow_cnt        = 0U;
-  inv->region0_in_ext = 0U;
-  inv->has_split      = 0U;
-
-  int plain = 0;
-  int holes = inv->bounded && !inv->lazy_read && inv->hole_cnt && trjitt_refresh_holes( inv );
-  if( FD_LIKELY( holes ) ) {
-  } else if( FD_LIKELY( inv->bounded && !inv->lazy_read && !inv->hole_cnt && n < 65536U - FD_TRJITT_REGION_LEAD ) ) {
-    plain = trjitt_refresh_plain( inv );
-  } else for( uint j = 0U; j < n; j++ ) {
-    inv->regions[ j ] = trjitt_make_ext_region(
-        v, &v->input_mem_regions[ j ], j, inv->lazy_read, &inv->cow_cnt, &inv->la48_ok );
-    if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
-  }
-
-  if( FD_UNLIKELY( inv->hole_cnt ) ) inv->has_split = 1U;
+  uint              n = inv->vm->input_mem_regions_cnt;
 
   c->input_ptr  = NULL;
   c->input_wptr = NULL;
@@ -3342,6 +3331,85 @@ trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
     }
   }
   trjitt_publish_regions( inv );
+}
+
+static void
+trjitt_refresh_all_regions( fd_vm_trjitt_inv_t * inv ) {
+  fd_vm_t const *   v = inv->vm;
+  uint              n = v->input_mem_regions_cnt;
+  inv->cow_cnt        = 0U;
+  inv->region0_in_ext = 0U;
+  inv->has_split      = 0U;
+
+  int plain = 0;
+  int holes = inv->bounded && !inv->lazy_read && inv->hole_cnt && trjitt_refresh_holes( inv );
+  if( FD_LIKELY( holes ) ) {
+  } else if( FD_LIKELY( inv->bounded && !inv->lazy_read && !inv->hole_cnt && n < 65536U - FD_TRJITT_REGION_LEAD ) ) {
+    plain = trjitt_refresh_plain( inv );
+  } else for( uint j = 0U; j < n; j++ ) {
+    inv->regions[ j ] = trjitt_make_ext_region(
+        v, &v->input_mem_regions[ j ], j, inv->lazy_read, &inv->cow_cnt, &inv->la48_ok );
+    if( FD_UNLIKELY( trjitt_in_pieces( inv, j ) ) ) inv->has_split = 1U;
+  }
+
+  if( FD_UNLIKELY( inv->hole_cnt ) ) inv->has_split = 1U;
+  trjitt_finish_regions( inv, plain, holes );
+}
+
+/* The table as fd_vm_call writes it while it makes the regions: what
+   trjitt_refresh_plain would make of them.  The notes are a list, as the
+   place for them is in the context, which is not there yet. */
+#define TRJITT_ROWS_MAX (2U*(uint)FD_TXN_INSTR_ACCT_MAX+1U)
+struct trjitt_rows {
+  uint            cow_cnt;
+  uint            has_split;
+  int             plain;
+  int             check;   /* make the table the other way too, and abort if it is another one */
+  ulong           high;
+  uint            note_cnt;
+  struct { uint page; uint guess; } note[ 3UL*FD_TXN_INSTR_ACCT_MAX+2UL ];
+  TrjittExtRegion row[ FD_TRJITT_REGION_LEAD + TRJITT_ROWS_MAX ];
+};
+typedef struct trjitt_rows trjitt_rows_t;
+
+/* Aborts unless trjitt_refresh_plain makes the same table as rows */
+static __attribute__((noinline,cold)) void
+trjitt_check_rows( fd_vm_trjitt_inv_t *  inv,
+                   trjitt_rows_t const * rows ) {
+  uint const n = inv->vm->input_mem_regions_cnt;
+  memset( inv->ctx.region_guess, 0xff, sizeof(inv->ctx.region_guess) );
+  int  const plain = trjitt_refresh_plain( inv );
+  for( uint j = 0U; j < n; j++ ) {
+    TrjittExtRegion const * x = &rows->row[ FD_TRJITT_REGION_LEAD + j ];
+    TrjittExtRegion const * y = &inv->regions[ j ];
+    if( FD_UNLIKELY( x->vm_addr != y->vm_addr || x->len != y->len || x->host_ptr != y->host_ptr || x->flags != y->flags || x->region_index != y->region_index ) ) {
+      FD_LOG_CRIT(( "row %u of %u differs: %lx %lx %x, not %lx %lx %x", j, n, (ulong)x->vm_addr, (ulong)x->len, x->flags, (ulong)y->vm_addr, (ulong)y->len, y->flags ));
+    }
+  }
+  if( FD_UNLIKELY( rows->cow_cnt != inv->cow_cnt || !rows->has_split != !inv->has_split || ( rows->plain && !plain ) ) ) FD_LOG_CRIT(( "table differs: %u %u %i, not %u %u %i", rows->cow_cnt, rows->has_split, rows->plain, inv->cow_cnt, inv->has_split, plain ));
+  if( plain && rows->plain ) {
+    uint found = 0U;
+    for( uint p = 0U; p < 512U; p++ ) found += inv->ctx.region_guess[ p ] != UINT_MAX;
+    for( uint k = 0U; k < rows->note_cnt; k++ ) {
+      if( FD_UNLIKELY( rows->note[ k ].guess != inv->ctx.region_guess[ rows->note[ k ].page ] ) ) FD_LOG_CRIT(( "note for page %u differs: %x, not %x", rows->note[ k ].page, rows->note[ k ].guess, inv->ctx.region_guess[ rows->note[ k ].page ] ));
+    }
+    if( FD_UNLIKELY( found != rows->note_cnt ) ) FD_LOG_CRIT(( "%u notes, not %u", rows->note_cnt, found ));
+  }
+  fd_vm_call_stat.tables++;
+}
+
+/* Has inv use rows, instead of trjitt_refresh_all_regions */
+static inline void
+trjitt_take_rows( fd_vm_trjitt_inv_t * inv,
+                  trjitt_rows_t *      rows ) {
+  if( FD_UNLIKELY( rows->check ) ) trjitt_check_rows( inv, rows );
+  for( uint k = 0U; k < rows->note_cnt; k++ ) inv->ctx.region_guess[ rows->note[ k ].page ] = rows->note[ k ].guess;
+  inv->regions        = rows->row + FD_TRJITT_REGION_LEAD;
+  inv->cow_cnt        = rows->cow_cnt;
+  inv->has_split      = rows->has_split;
+  inv->region0_in_ext = 0U;
+  if( FD_UNLIKELY( rows->high >> 47 ) ) inv->la48_ok = 0U;
+  trjitt_finish_regions( inv, rows->plain, 0 );
 }
 
 /* Update the canonical descriptor and flat mirror.  Publish the split
@@ -3912,6 +3980,7 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       }
     }
     trjitt_refresh_one_region( inv, v->input_cur_idx );
+    v->region_changed_cnt = 0U;
     c->fault_vaddr = 0UL;
     c->fault_len   = 0U;
     c->fault_kind  = 0U;
@@ -3972,9 +4041,14 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
   /* 3. Zero-allocation region refresh skip:
         Only CPIs, or a non-CPI syscall that actually resized an account or
         could have touched a pending COW input account, can alter region metadata. */
-  if( is_cpi ) {
+  long const resize_after = (v->instr_ctx && v->instr_ctx->txn_out)
+                              ? v->instr_ctx->txn_out->details.accounts_resize_delta
+                              : 0L;
+  int const moved = fd_accdb_own_cnt != own_before && resize_after == resize_before && v->region_changed_cnt;
+  if( is_cpi || moved ) {
     /* A CPI changes only regions of accounts it was given, and reports
-       which.  An account it wrote for the first time in the transaction
+       which.  So does a system call that has the data of an account moved
+       to where it can be written.  An account it wrote for the first time in the transaction
        may still be marked copy-on-write here: harmless, the next store
        to it takes the callback once. */
     uint const changed = v->region_changed_cnt;
@@ -4002,9 +4076,7 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
     return 0;
   }
 
-  long const resize_after = (v->instr_ctx && v->instr_ctx->txn_out)
-                              ? v->instr_ctx->txn_out->details.accounts_resize_delta
-                              : 0L;
+  v->region_changed_cnt = 0U;
   if( FD_UNLIKELY( resize_after != resize_before ) && t_trjitt_tls ) {
     t_trjitt_tls->saw_nonquiet = 1U;
   }
@@ -4346,7 +4418,10 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.fault_len          = 0U;
   inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
 
-  trjitt_refresh_all_regions( &inv );
+  trjitt_rows_t * const rows = (trjitt_rows_t *)v->region_rows;
+  v->region_rows = NULL;
+  if( FD_LIKELY( rows && bounded && !lazy_read && !inv.hole_cnt ) ) trjitt_take_rows( &inv, rows );
+  else                                                              trjitt_refresh_all_regions( &inv );
   if( FD_UNLIKELY( g_trjitt.layout_log ) ) trjitt_log_layout( &inv );
 
   /* Direct unchecked native entry dispatch when all buffers lie inside LA48 (< 2^47),
@@ -6281,6 +6356,7 @@ trjitt_try_jitspec( fd_vm_t *                 v,
                     trjitt_fn_t               base_fn,
                     fd_vm_trjitt_tls_t *      tls,
                     int *                     out_err ) {
+  v->region_rows = NULL; /* the prefix changes what the rows are made from */
   if( FD_LIKELY( !__atomic_load_n( &g_trjitt.spec_verify, __ATOMIC_RELAXED ) ||
                  fd_exec_payer_tls != NULL || !tls || tls->in_spec_verify ) ) {
     return trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, out_err );
@@ -8067,3 +8143,5 @@ fd_vm_trjitt_wait_idle( ulong timeout_ms ) {
   pthread_mutex_unlock( &g_trjitt.q_lock );
   return idle;
 }
+
+#include "fd_vm_call.c"

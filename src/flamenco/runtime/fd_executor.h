@@ -219,6 +219,13 @@ fd_execute_instr_end( fd_exec_instr_ctx_t *   instr_ctx,
                       fd_instr_info_t const * instr,
                       int                     instr_exec_result );
 
+/* fd_execute_instr_failed logs that ctx's program failed with err, and
+   leaves err in txn_out. */
+void
+fd_execute_instr_failed( fd_exec_instr_ctx_t * ctx,
+                         int                   err,
+                         int                   is_precompile );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_fd_executor_h */

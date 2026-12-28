@@ -6,6 +6,8 @@
 #include "../../runtime/fd_emberdancer_cfg.h"
 #include "../../runtime/fd_exec_conveyor.h"
 #include "../../runtime/fd_exec_payer.h"
+#include "../fd_vm_call.h"
+#include "../../runtime/program/fd_bpf_loader_serialization.h"
 
 static inline int
 fd_vm_syscall_cpi_is_signer( fd_pubkey_t const * account,
@@ -272,13 +274,25 @@ fd_vm_cpi_header_haddr( fd_vm_t const *                 vm,
   return region->haddr + off;
 }
 
-/* fd_vm_cpi_key_dir_fill prepares fd_vm_cpi_key_haddr */
+/* fd_vm_cpi_key_dir_fill prepares fd_vm_cpi_key_haddr, and txn_dir */
+static __attribute__((noinline)) void
+fd_vm_cpi_key_dir_make( fd_vm_t * vm ) {
+  fd_instr_info_t const * instr = vm->instr_ctx->instr;
+  FD_STATIC_ASSERT( FD_TXN_INSTR_ACCT_MAX<=UCHAR_MAX, position_fits );
+  memset( vm->txn_dir, 0xff, sizeof(vm->txn_dir) );
+  for( ulong k=0UL; k<instr->acct_cnt; k++ ) {
+    ulong t = instr->accounts[ k ].index_in_transaction;
+    if( FD_LIKELY( t<FD_TXN_ACCT_ADDR_MAX ) && !instr->is_duplicate[ k ] ) vm->txn_dir[ t ] = (uchar)k;
+    vm->key_dir[ ( vm->acc_region_metas[ k ].vm_key_addr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ] = (uchar)k;
+  }
+  vm->last_callee = 0;
+  vm->key_dir_cnt = instr->acct_cnt;
+}
+
 static inline void
 fd_vm_cpi_key_dir_fill( fd_vm_t * vm ) {
-  ulong cnt = vm->instr_ctx->instr->acct_cnt;
-  if( FD_LIKELY( vm->key_dir_cnt==cnt ) || FD_UNLIKELY( !vm->acc_region_metas ) ) return;
-  for( ulong k=0UL; k<cnt; k++ ) vm->key_dir[ ( vm->acc_region_metas[ k ].vm_key_addr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ] = (uchar)k;
-  vm->key_dir_cnt = (uint)cnt;
+  if( FD_LIKELY( vm->key_dir_cnt==vm->instr_ctx->instr->acct_cnt ) || FD_UNLIKELY( !vm->acc_region_metas ) ) return;
+  fd_vm_cpi_key_dir_make( vm );
 }
 
 /* fd_vm_cpi_key_haddr returns the host address of the public key at
@@ -394,39 +408,51 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
   return FD_VM_SUCCESS;
 }
 
-/* fd_vm_cpi_update_caller brings the accounts of a CPI that succeeded
-   back to the caller in one pass: lamports and owner, and whether the
-   caller may still write the data.  Returns 0 if an account is borrowed
-   or has another length than before.  The two passes that Agave makes
-   have to be made then, which write what was written here again. */
+/* An account of a planned CPI, as the calling program has it */
+struct fd_vm_cpi_back {
+  ulong hdr; /* host address of its header in the input (abiv1_acc_t) */
+  ulong len; /* host address of the data length in its account info */
+  ulong pos; /* position in the instruction that is called */
+};
+typedef struct fd_vm_cpi_back fd_vm_cpi_back_t;
+
+/* fd_vm_cpi_update_caller brings the accounts of a planned CPI that
+   succeeded back to the caller in one pass: lamports and owner, where the
+   data is now, and whether the caller may still write it.  Only accounts
+   that the call could write can have changed or moved.  Returns 0 if an
+   account is borrowed or has another length than before.  The two passes
+   that Agave makes have to be made then, which write what was written
+   here again. */
 static inline int
-fd_vm_cpi_update_caller( fd_vm_t *                              vm,
-                         fd_vm_cpi_translated_account_t const * accounts,
-                         ulong                                  cnt ) {
-  if( FD_UNLIKELY( vm->is_deprecated ) ) return 0;
+fd_vm_cpi_update_caller( fd_vm_t *                vm,
+                         fd_instr_info_t const *  instr,
+                         fd_vm_cpi_back_t const * accounts,
+                         ulong                    cnt ) {
   fd_exec_instr_ctx_t const * ctx     = vm->instr_ctx;
   fd_instr_info_t const *     caller  = ctx->instr;
   fd_pubkey_t const *         program = &ctx->txn_out->accounts.keys[ caller->program_id ];
   for( ulong i=0UL; i<cnt; i++ ) {
-    fd_vm_cpi_translated_account_t const * a = &accounts[ i ];
-    if( !a->update_caller_account_region ) continue;
-    fd_instruction_account_t const * c   = &caller->accounts[ a->index_in_caller ];
-    ulong                            t   = (ulong)c->index_in_transaction;
-    fd_acc_t const *                 acc = ctx->txn_out->accounts.account[ t ];
-    if( FD_UNLIKELY( ctx->runtime->accounts.refcnt[ t ] || FD_LOAD( ulong, a->caller_account.ref_to_len_in_vm )!=acc->data_len ) ) return 0;
+    fd_vm_cpi_back_t const *         b = &accounts[ i ];
+    fd_instruction_account_t const * a = &instr->accounts[ b->pos ];
+    if( !a->is_writable ) continue;
+    ulong            t   = (ulong)a->index_in_transaction;
+    fd_acc_t const * acc = ctx->txn_out->accounts.account[ t ];
+    if( FD_UNLIKELY( ctx->runtime->accounts.refcnt[ t ] || FD_LOAD( ulong, (void const *)b->len )!=acc->data_len ) ) return 0;
 
-    if( FD_LIKELY( a->update_caller_account_info ) ) {
-      FD_STORE( ulong, a->caller_account.lamports, acc->lamports );
-      memcpy( a->caller_account.owner, acc->owner, sizeof(fd_pubkey_t) );
-    }
+    abiv1_acc_t * hdr = (abiv1_acc_t *)b->hdr;
+    FD_STORE( ulong, &hdr->lamports, acc->lamports );
+    memcpy( &hdr->owner, acc->owner, sizeof(fd_pubkey_t) );
 
-    fd_vm_input_region_t * region      = &vm->input_mem_regions[ vm->acc_region_metas[ a->index_in_caller ].region_idx+1UL ];
+    /* The caller has the account as writable, or the call would not */
+    uint                   j           = vm->acc_region_metas[ a->index_in_caller ].region_idx+1U;
+    fd_vm_input_region_t * region      = &vm->input_mem_regions[ j ];
     uint                   region_sz   = (uint)acc->data_len;
-    uchar                  is_writable = (uchar)( c->is_writable && fd_pubkey_eq( fd_type_pun_const( acc->owner ), program ) );
-    if( FD_UNLIKELY( region->region_sz!=region_sz || (uchar)region->is_writable!=is_writable ) ) {
+    uchar                  is_writable = (uchar)!!fd_pubkey_eq( fd_type_pun_const( acc->owner ), program );
+    if( FD_UNLIKELY( ( region->region_sz!=region_sz ) | ( region->is_writable!=is_writable ) | ( region->haddr!=(ulong)acc->data ) ) ) {
+      region->haddr       = (ulong)acc->data;
       region->region_sz   = region_sz;
       region->is_writable = is_writable;
-      if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = (uint)( region-vm->input_mem_regions );
+      if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = j;
       vm->region_changed_cnt++;
     }
   }
@@ -481,6 +507,18 @@ fd_vm_syscall_cpi_check_authorized_program( fd_pubkey_t const * program_id,
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_SET_AUTHORITY_CHECKED ) ||
                ( instruction_data_len != 0 && instruction_data[0] == FD_BPF_INSTR_CLOSE ))) ||
            fd_vm_syscall_cpi_is_precompile( program_id ) );
+}
+
+/* fd_vm_cpi_plan_may_call returns 1 only if
+   fd_vm_syscall_cpi_check_authorized_program does, whatever the data.
+   It compares the first word of the address with those of the programs
+   that it knows, so it can say 0 of another program too. */
+static inline int
+fd_vm_cpi_plan_may_call( ulong w0 ) {
+  return ( w0!=fd_solana_native_loader_id                  .ul[ 0 ] ) & ( w0!=fd_solana_bpf_loader_program_id             .ul[ 0 ] ) &
+         ( w0!=fd_solana_bpf_loader_deprecated_program_id  .ul[ 0 ] ) & ( w0!=fd_solana_bpf_loader_upgradeable_program_id .ul[ 0 ] ) &
+         ( w0!=fd_solana_keccak_secp_256k_program_id       .ul[ 0 ] ) & ( w0!=fd_solana_ed25519_sig_verify_program_id     .ul[ 0 ] ) &
+         ( w0!=fd_solana_secp256r1_program_id              .ul[ 0 ] );
 }
 
 /* The data and lamports fields are in an Rc<Refcell<T>> in the Rust ABI AccountInfo.
@@ -608,39 +646,95 @@ fd_vm_cpi_plan_key( fd_vm_t * vm,
   return fd_vm_mem_haddr( vm, vaddr, sizeof(fd_pubkey_t), vm->region_haddr, vm->region_ld_sz, 0, 0UL );
 }
 
-/* Where the program says that an account's lamports, data and data
-   length are.  info_va is the address of info.  Returns 0 if that cannot
-   be read. */
-static inline int
+/* Host address of the header of the caller's account that has its
+   serialized key at vaddr, and *caller_idx is that account.  0 if no
+   account has it exactly there or the header is not what the serializer
+   for abiv1 makes. */
+static inline ulong
+fd_vm_cpi_plan_header( fd_vm_t const * vm,
+                       ulong           vaddr,
+                       ulong *         caller_idx ) {
+  ulong k = (ulong)vm->key_dir[ ( vaddr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ];
+  if( FD_UNLIKELY( k>=(ulong)vm->key_dir_cnt ) ) return 0UL;
+  fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ k ];
+  if( FD_UNLIKELY( ( meta->vm_key_addr!=vaddr ) | ( meta->region_idx>=vm->input_mem_regions_cnt ) ) ) return 0UL;
+  fd_vm_input_region_t const * region = &vm->input_mem_regions[ meta->region_idx ];
+  ulong off = vaddr-offsetof(abiv1_acc_t, key)-FD_VM_MEM_MAP_INPUT_REGION_START-region->vaddr_offset; /* huge if it is below */
+  if( FD_UNLIKELY( ( region->acc_region_meta_idx!=ULONG_MAX ) | !region->is_writable | ( off>=(ulong)region->region_sz ) | ( off+sizeof(abiv1_acc_t)>(ulong)region->region_sz ) ) ) return 0UL;
+  *caller_idx = k;
+  return region->haddr+off;
+}
+
+/* Host address of the sz bytes at vaddr if they are on the stack or the
+   heap, where a program that got this far can also store them, else 0 */
+static inline ulong
+fd_vm_cpi_plan_own( fd_vm_t * vm,
+                    ulong     vaddr,
+                    ulong     sz ) {
+  ulong region = vaddr>>FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS;
+  if( FD_UNLIKELY( region!=FD_VM_HEAP_REGION && region!=FD_VM_STACK_REGION ) ) return 0UL;
+  return fd_vm_mem_haddr( vm, vaddr, sz, vm->region_haddr, vm->region_ld_sz, 0, 0UL );
+}
+
+/* Where the program says that an account's lamports and data are, and
+   the host address of the data length, NULL if it is not on the stack or
+   the heap.  info_va is the address of info. */
+static inline ulong const *
 fd_vm_cpi_plan_info_c( fd_vm_t *                      vm FD_PARAM_UNUSED,
                        fd_vm_c_account_info_t const * info,
                        ulong                          info_va,
                        ulong *                        lamports_va,
-                       ulong *                        data_va,
-                       ulong *                        len_va ) {
+                       ulong *                        data_va ) {
+  ulong region = info_va>>FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS;
   *lamports_va = info->lamports_addr;
   *data_va     = info->data_addr;
-  *len_va      = info_va+offsetof(fd_vm_c_account_info_t, data_sz);
-  return 1;
+  return region==FD_VM_HEAP_REGION || region==FD_VM_STACK_REGION ? fd_type_pun_const( &info->data_sz ) : NULL;
 }
 
-static inline int
+static inline ulong const *
 fd_vm_cpi_plan_info_rust( fd_vm_t *                         vm,
                           fd_vm_rust_account_info_t const * info,
                           ulong                             info_va FD_PARAM_UNUSED,
                           ulong *                           lamports_va,
-                          ulong *                           data_va,
-                          ulong *                           len_va ) {
+                          ulong *                           data_va ) {
   ulong lamports_box = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( info->lamports_box_addr );
   ulong data_box     = vm_syscall_cpi_acc_info_rc_refcell_as_ptr( info->data_box_addr     );
-  if( FD_UNLIKELY( ( lamports_box>=FD_VM_MEM_MAP_INPUT_REGION_START ) | ( data_box>=FD_VM_MEM_MAP_INPUT_REGION_START ) ) ) return 0;
-  ulong l = fd_vm_mem_haddr( vm, lamports_box, sizeof(ulong),       vm->region_haddr, vm->region_ld_sz, 0, 0UL );
-  ulong d = fd_vm_mem_haddr( vm, data_box,     sizeof(fd_vm_vec_t), vm->region_haddr, vm->region_ld_sz, 0, 0UL );
-  if( FD_UNLIKELY( !l || !d || !fd_ulong_is_aligned( l|d, FD_VM_RC_REFCELL_ALIGN ) ) ) return 0;
+  ulong l = fd_vm_cpi_plan_own( vm, lamports_box, sizeof(ulong)       );
+  ulong d = fd_vm_cpi_plan_own( vm, data_box,     sizeof(fd_vm_vec_t) );
+  if( FD_UNLIKELY( !l || !d || !fd_ulong_is_aligned( l|d, FD_VM_RC_REFCELL_ALIGN ) ) ) return NULL;
   *lamports_va = FD_LOAD( ulong, (void const *)l );
   *data_va     = ((fd_vm_vec_t const *)d)->addr;
-  *len_va      = data_box+sizeof(ulong);
-  return 1;
+  return (ulong const *)( d+sizeof(ulong) );
+}
+
+/* What the steps of the syscall would have made of the accounts.
+   Returns how many, and stops at one whose data length cannot be stored,
+   which cannot be: the callee took no memory from its caller. */
+static ulong
+fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
+                          fd_instr_info_t const *          instr,
+                          fd_vm_cpi_back_t const *         back,
+                          ulong                            cnt,
+                          fd_vm_cpi_translated_account_t * out ) {
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_instruction_account_t const * a    = &instr->accounts[ back[ i ].pos ];
+    fd_vm_acc_region_meta_t const *  meta = &vm->acc_region_metas[ a->index_in_caller ];
+    abiv1_acc_t *                    hdr  = (abiv1_acc_t *)back[ i ].hdr;
+
+    /* Have it open for stores: native code learns from that how much of
+       stack and heap is not zero any more */
+    for( ulong region=FD_VM_STACK_REGION; region<=FD_VM_HEAP_REGION; region++ ) {
+      ulong off = back[ i ].len-vm->region_haddr[ region ];
+      if( off<(ulong)vm->region_ld_sz[ region ] ) FD_TEST( fd_vm_mem_haddr( vm, ( region<<FD_VM_MEM_MAP_REGION_VIRT_ADDR_BITS )+off, sizeof(ulong), vm->region_haddr, vm->region_st_sz, 1, 0UL ) );
+    }
+    out[ i ] = (fd_vm_cpi_translated_account_t){
+      .index_in_caller              = a->index_in_caller,
+      .caller_account               = { .lamports = &hdr->lamports, .owner = &hdr->owner, .orig_data_len = meta->original_data_len,
+                                        .vm_data_vaddr = meta->vm_data_addr, .ref_to_len_in_vm = (void *)back[ i ].len },
+      .update_caller_account_region = a->is_writable,
+      .update_caller_account_info   = a->is_writable };
+  }
+  return cnt;
 }
 
 /**********************************************************************

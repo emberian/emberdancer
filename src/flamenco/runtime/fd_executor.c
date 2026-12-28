@@ -1,3 +1,4 @@
+#include "../vm/fd_vm_call.h"
 #include "fd_exec_payer.h"
 #include "../accdb/fd_wavestate.h"
 #include "fd_executor.h"
@@ -1257,6 +1258,33 @@ fd_execute_instr_end( fd_exec_instr_ctx_t *   instr_ctx,
   return instr_exec_result;
 }
 
+/* fd_execute_instr_failed logs that ctx's program failed with err, and
+   leaves err in txn_out. */
+void
+fd_execute_instr_failed( fd_exec_instr_ctx_t * ctx,
+                         int                   err,
+                         int                   is_precompile ) {
+  fd_txn_out_t * txn_out = ctx->txn_out;
+  /* Log failure cases.
+     We assume that the correct type of error is stored in ctx.
+     Syscalls are expected to log when the error is generated, while
+     native programs will be logged here.
+     (This is because syscall errors often carry data with them.)
+
+     TODO: This hackily handles cases where the exec_err and exec_err_kind
+     is not set yet. We should change our native programs to set
+     this in their respective processors. */
+  if( !txn_out->err.exec_err ) {
+    FD_TXN_PREPARE_ERR_OVERWRITE( txn_out );
+    FD_TXN_ERR_FOR_LOG_INSTR( txn_out, err, txn_out->err.exec_err_idx );
+    if( FD_LIKELY( !is_precompile ) ) fd_log_collector_program_failure( ctx );
+  } else {
+    if( FD_LIKELY( !is_precompile ) ) fd_log_collector_program_failure( ctx );
+    FD_TXN_PREPARE_ERR_OVERWRITE( txn_out );
+    FD_TXN_ERR_FOR_LOG_INSTR( txn_out, err, txn_out->err.exec_err_idx );
+  }
+}
+
 static int
 execute_instr( fd_runtime_t *      runtime,
                fd_bank_t *         bank,
@@ -1337,24 +1365,7 @@ execute_instr( fd_runtime_t *      runtime,
     /* Log success */
     if( FD_LIKELY( !is_precompile ) ) fd_log_collector_program_success( ctx );
   } else {
-    /* Log failure cases.
-       We assume that the correct type of error is stored in ctx.
-       Syscalls are expected to log when the error is generated, while
-       native programs will be logged here.
-       (This is because syscall errors often carry data with them.)
-
-       TODO: This hackily handles cases where the exec_err and exec_err_kind
-       is not set yet. We should change our native programs to set
-       this in their respective processors. */
-    if( !txn_out->err.exec_err ) {
-      FD_TXN_PREPARE_ERR_OVERWRITE( txn_out );
-      FD_TXN_ERR_FOR_LOG_INSTR( txn_out, instr_exec_result, txn_out->err.exec_err_idx );
-      if( FD_LIKELY( !is_precompile ) ) fd_log_collector_program_failure( ctx );
-    } else {
-      if( FD_LIKELY( !is_precompile ) ) fd_log_collector_program_failure( ctx );
-      FD_TXN_PREPARE_ERR_OVERWRITE( txn_out );
-      FD_TXN_ERR_FOR_LOG_INSTR( txn_out, instr_exec_result, txn_out->err.exec_err_idx );
-    }
+    fd_execute_instr_failed( ctx, instr_exec_result, is_precompile );
   }
 
   return fd_execute_instr_end( ctx, instr, instr_exec_result );
@@ -1366,6 +1377,9 @@ fd_execute_instr( fd_runtime_t *      runtime,
                   fd_txn_in_t const * txn_in,
                   fd_txn_out_t *      txn_out,
                   fd_instr_info_t *   instr ) {
+  int call_err;
+  if( FD_LIKELY( fd_vm_call( runtime, bank, txn_in, txn_out, instr, NULL, &call_err ) ) ) return call_err;
+
   fd_exec_workload_t * census = fd_exec_workload_tls;
   if( FD_LIKELY( !census ) ) return execute_instr( runtime, bank, txn_in, txn_out, instr );
 
@@ -1538,7 +1552,8 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   fd_pubkey_t * tx_accs = (fd_pubkey_t *)((uchar *)txn_in->txn->payload + TXN( txn_in->txn )->acct_addr_off);
   for( ulong i=0UL; i<TXN( txn_in->txn )->acct_addr_cnt; i++ ) txn_out->accounts.keys[ i ] = tx_accs[ i ];
 
-  txn_out->accounts.executable_cnt = 0UL;
+  txn_out->accounts.executable_cnt   = 0UL;
+  txn_out->accounts.executable_apart = 0;
 
   int err = fd_executor_setup_txn_alut_account_keys( runtime, bank, txn_in, txn_out );
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) return err;
@@ -1774,6 +1789,7 @@ fd_executor_setup_accounts_for_txn( fd_runtime_t *      runtime,
   txn_out->accounts.is_setup         = 1;
   txn_out->accounts.nonce_idx_in_txn = ULONG_MAX;
   txn_out->accounts.executable_cnt   = pd_cnt;
+  txn_out->accounts.executable_apart = 1;
   return FD_RUNTIME_EXECUTE_SUCCESS;
 }
 

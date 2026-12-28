@@ -258,6 +258,28 @@ fd_progcache_peek_held( fd_progcache_t const * cache,
   return NULL;
 }
 
+/* fd_progcache_use_held is fd_progcache_use for a program that this
+   client holds already, on this fork, for the features of slot and from
+   this deployment.  Returns NULL, with nothing done, if it does not. */
+
+static inline fd_progcache_rec_t *
+fd_progcache_use_held( fd_progcache_t *       cache,
+                       fd_progcache_fork_id_t fork_id,
+                       ulong                  slot,
+                       fd_pubkey_t const *    prog_addr,
+                       ulong                  deploy_slot ) {
+  fd_progcache_held_t * h = &cache->held[ fd_ulong_hash( FD_LOAD( ulong, prog_addr->uc ) ) & (FD_PROGCACHE_HELD_CNT-1UL) ];
+  fd_progcache_rec_t *  r = h->rec;
+  if( FD_UNLIKELY( !r || cache->env_slot!=slot || cache->held_fork!=fork_id || h->fork_id!=fork_id ) ) return NULL;
+  if( FD_UNLIKELY( !r->data_gaddr || r->feature_slot!=cache->env_feature_slot || r->deploy_slot!=deploy_slot || !fd_pubkey_eq( &r->pair.prog, prog_addr ) ) ) return NULL;
+  h->use++;
+  cache->metrics->lookup_cnt++;
+  cache->metrics->hit_cnt++;
+  cache->metrics->held_cnt++;
+  if( FD_LIKELY( r->size_class<FD_PROGCACHE_CACHE_CLASS_CNT ) ) cache->metrics->hit_per_class[ r->size_class ]++;
+  return r;
+}
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_progcache_fd_progcache_user_h */

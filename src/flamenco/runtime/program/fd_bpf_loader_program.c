@@ -396,6 +396,132 @@ common_close_account( fd_pubkey_t *         authority_address,
 }
 
 
+/* fd_bpf_exec_error turns the end of a program that failed, exec_err or
+   a status in r0, into the error of the instruction, which it returns
+   and leaves in txn_out. */
+int
+fd_bpf_exec_error( fd_exec_instr_ctx_t * instr_ctx,
+                   fd_vm_t *             vm,
+                   int                   exec_err ) {
+  int err = FD_EXECUTOR_INSTR_SUCCESS;
+
+  /* We have a big error-matching arm here
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L390-L485 */
+
+  /* Handle non-zero return status with successful VM execution. This is
+     the Ok(status) case, hence exec_err must be 0 for this case to be hit.
+     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L391-L394 */
+  if( FD_LIKELY( !exec_err ) ) {
+    err = program_error_to_instr_error( vm->reg[0], &instr_ctx->txn_out->err.custom_err );
+    FD_VM_PREPARE_ERR_OVERWRITE( vm );
+    FD_VM_ERR_FOR_LOG_INSTR( vm, err );
+    return err;
+  } else {
+    /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L399-L415 */
+    if( exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
+      fd_compute_budget_details_t * budget = &instr_ctx->txn_out->details.compute_budget;
+      budget->depleted_units += budget->compute_meter;
+      budget->compute_meter   = 0UL;
+    }
+
+    /* Remap load and store access violations to more specific account
+       errors.
+       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L417-L477 */
+    if( FD_UNLIKELY( ( exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || instr_ctx->txn_out->err.exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
+                     vm->segv_vaddr!=ULONG_MAX ) ) {
+
+      /* If the vaddr of the access violation falls within the bounds of a
+         serialized account vaddr range, then try to retrieve a more specific
+         vm error based on the account's access permissions. */
+      for( ushort i=0UL; i<instr_ctx->instr->acct_cnt; i++ ) {
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L430-L434 */
+
+        /* Find the input memory region that corresponds to the access
+           https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L427-L475 */
+        ulong idx = vm->acc_region_metas[i].region_idx;
+        fd_vm_input_region_t const * input_mem_region = &vm->input_mem_regions[idx];
+        fd_vm_acc_region_meta_t const * acc_region_meta = &vm->acc_region_metas[i];
+
+        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L238-L246 */
+        ulong region_data_vaddr_start = FD_VM_MEM_MAP_INPUT_REGION_START + input_mem_region->vaddr_offset + input_mem_region->region_sz;
+        ulong region_data_vaddr_end   = fd_ulong_sat_add( region_data_vaddr_start, acc_region_meta->original_data_len );
+        if( FD_LIKELY( !vm->is_deprecated ) ) {
+          region_data_vaddr_end       = fd_ulong_sat_add( region_data_vaddr_end, MAX_PERMITTED_DATA_INCREASE );
+        }
+
+        if( vm->segv_vaddr >= region_data_vaddr_start && vm->segv_vaddr <= region_data_vaddr_end ) {
+
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L436-L474 */
+          fd_guarded_borrowed_account_t instr_acc = {0};
+          FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, i, &instr_acc );
+
+          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L442-L474 */
+          if( fd_ulong_sat_add( vm->segv_vaddr, vm->segv_access_len ) <= region_data_vaddr_end ) {
+            /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L451-L460 */
+            if( vm->segv_access_type==FD_VM_ACCESS_TYPE_ST ) {
+              int borrow_err = FD_EXECUTOR_INSTR_SUCCESS;
+              if( !fd_borrowed_account_can_data_be_changed( &instr_acc, &borrow_err ) || borrow_err != FD_EXECUTOR_INSTR_SUCCESS ) {
+                err = borrow_err;
+              } else {
+                err = FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC;
+              }
+            } else if( vm->segv_access_type==FD_VM_ACCESS_TYPE_LD ) {
+              int borrow_err = FD_EXECUTOR_INSTR_SUCCESS;
+              if( !fd_borrowed_account_can_data_be_changed( &instr_acc, &borrow_err ) || borrow_err != FD_EXECUTOR_INSTR_SUCCESS ) {
+                err = FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL;
+              } else {
+                err = FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC;
+              }
+            } else {
+              FD_LOG_CRIT(( "invariant violation: unsupported access type: %i", vm->segv_access_type ));
+            }
+
+            FD_VM_PREPARE_ERR_OVERWRITE( vm );
+            FD_VM_ERR_FOR_LOG_INSTR( vm, err );
+            return err;
+          }
+        }
+      }
+    }
+
+    /* The error kind should have been set in the VM. Match it and set
+       the error code accordingly. There are no direct permalinks here -
+       this is all a result of Agave's complex nested error-code handling
+       and our design decisions for making our error codes match. */
+
+    /* Instr error case. Set the error kind and return the instruction error */
+    if( instr_ctx->txn_out->err.exec_err_kind==FD_EXECUTOR_ERR_KIND_INSTR ) {
+      err = instr_ctx->txn_out->err.exec_err;
+      FD_VM_PREPARE_ERR_OVERWRITE( vm );
+      FD_VM_ERR_FOR_LOG_INSTR( vm, err );
+      return err;
+    }
+
+    /* Syscall error case. The VM would have also set the syscall error
+       code in the txn_ctx exec_err. */
+    if( instr_ctx->txn_out->err.exec_err_kind==FD_EXECUTOR_ERR_KIND_SYSCALL ) {
+      err = instr_ctx->txn_out->err.exec_err;
+      FD_VM_PREPARE_ERR_OVERWRITE( vm );
+      FD_VM_ERR_FOR_LOG_SYSCALL( vm, err );
+      return FD_EXECUTOR_INSTR_ERR_PROGRAM_FAILED_TO_COMPLETE;
+    }
+
+    /* An access violation that takes place inside a syscall will
+       cause `exec_res` to be set to EbpfError::SyscallError,
+      'but the `txn_ctx->err.exec_err_kind` will be set to EBPF and
+       `txn_ctx->err.exec_err` will be set to the EBPF error. In this
+       specific case, there is nothing to do since the error and error
+       kind area already set correctly. Otherwise, we need to log the
+       EBPF error. */
+    if( exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
+      FD_VM_PREPARE_ERR_OVERWRITE( vm );
+      FD_VM_ERR_FOR_LOG_EBPF( vm, exec_err );
+    }
+
+    return FD_EXECUTOR_INSTR_ERR_PROGRAM_FAILED_TO_COMPLETE;
+  }
+}
+
 /* Every loader-owned BPF program goes through this function, which goes into the VM.
 
    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L185-L526 */
@@ -542,124 +668,7 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
     fd_log_collector_program_return( instr_ctx );
   }
 
-  /* We have a big error-matching arm here
-     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L390-L485 */
-
-  /* Handle non-zero return status with successful VM execution. This is
-     the Ok(status) case, hence exec_err must be 0 for this case to be hit.
-     https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L391-L394 */
-  if( FD_LIKELY( !exec_err ) ) {
-    ulong status = vm->reg[0];
-    if( FD_UNLIKELY( status ) ) {
-      err = program_error_to_instr_error( status, &instr_ctx->txn_out->err.custom_err );
-      FD_VM_PREPARE_ERR_OVERWRITE( vm );
-      FD_VM_ERR_FOR_LOG_INSTR( vm, err );
-      return err;
-    }
-  } else {
-    /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L399-L415 */
-    if( exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
-      fd_compute_budget_details_t * budget = &instr_ctx->txn_out->details.compute_budget;
-      budget->depleted_units += budget->compute_meter;
-      budget->compute_meter   = 0UL;
-    }
-
-    /* Remap load and store access violations to more specific account
-       errors.
-       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L417-L477 */
-    if( FD_UNLIKELY( ( exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION || instr_ctx->txn_out->err.exec_err==FD_VM_ERR_EBPF_ACCESS_VIOLATION ) &&
-                     vm->segv_vaddr!=ULONG_MAX ) ) {
-
-      /* If the vaddr of the access violation falls within the bounds of a
-         serialized account vaddr range, then try to retrieve a more specific
-         vm error based on the account's access permissions. */
-      for( ushort i=0UL; i<instr_ctx->instr->acct_cnt; i++ ) {
-        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L430-L434 */
-
-        /* Find the input memory region that corresponds to the access
-           https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L427-L475 */
-        ulong idx = acc_region_metas[i].region_idx;
-        fd_vm_input_region_t const * input_mem_region = &input_mem_regions[idx];
-        fd_vm_acc_region_meta_t const * acc_region_meta = &acc_region_metas[i];
-
-        /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L238-L246 */
-        ulong region_data_vaddr_start = FD_VM_MEM_MAP_INPUT_REGION_START + input_mem_region->vaddr_offset + input_mem_region->region_sz;
-        ulong region_data_vaddr_end   = fd_ulong_sat_add( region_data_vaddr_start, acc_region_meta->original_data_len );
-        if( FD_LIKELY( !is_deprecated ) ) {
-          region_data_vaddr_end       = fd_ulong_sat_add( region_data_vaddr_end, MAX_PERMITTED_DATA_INCREASE );
-        }
-
-        if( vm->segv_vaddr >= region_data_vaddr_start && vm->segv_vaddr <= region_data_vaddr_end ) {
-
-          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L436-L474 */
-          fd_guarded_borrowed_account_t instr_acc = {0};
-          FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( instr_ctx, i, &instr_acc );
-
-          /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L442-L474 */
-          if( fd_ulong_sat_add( vm->segv_vaddr, vm->segv_access_len ) <= region_data_vaddr_end ) {
-            /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L451-L460 */
-            if( vm->segv_access_type==FD_VM_ACCESS_TYPE_ST ) {
-              int borrow_err = FD_EXECUTOR_INSTR_SUCCESS;
-              if( !fd_borrowed_account_can_data_be_changed( &instr_acc, &borrow_err ) || borrow_err != FD_EXECUTOR_INSTR_SUCCESS ) {
-                err = borrow_err;
-              } else {
-                err = FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC;
-              }
-            } else if( vm->segv_access_type==FD_VM_ACCESS_TYPE_LD ) {
-              int borrow_err = FD_EXECUTOR_INSTR_SUCCESS;
-              if( !fd_borrowed_account_can_data_be_changed( &instr_acc, &borrow_err ) || borrow_err != FD_EXECUTOR_INSTR_SUCCESS ) {
-                err = FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL;
-              } else {
-                err = FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC;
-              }
-            } else {
-              FD_LOG_CRIT(( "invariant violation: unsupported access type: %i", vm->segv_access_type ));
-            }
-
-            FD_VM_PREPARE_ERR_OVERWRITE( vm );
-            FD_VM_ERR_FOR_LOG_INSTR( vm, err );
-            return err;
-          }
-        }
-      }
-    }
-
-    /* The error kind should have been set in the VM. Match it and set
-       the error code accordingly. There are no direct permalinks here -
-       this is all a result of Agave's complex nested error-code handling
-       and our design decisions for making our error codes match. */
-
-    /* Instr error case. Set the error kind and return the instruction error */
-    if( instr_ctx->txn_out->err.exec_err_kind==FD_EXECUTOR_ERR_KIND_INSTR ) {
-      err = instr_ctx->txn_out->err.exec_err;
-      FD_VM_PREPARE_ERR_OVERWRITE( vm );
-      FD_VM_ERR_FOR_LOG_INSTR( vm, err );
-      return err;
-    }
-
-    /* Syscall error case. The VM would have also set the syscall error
-       code in the txn_ctx exec_err. */
-    if( instr_ctx->txn_out->err.exec_err_kind==FD_EXECUTOR_ERR_KIND_SYSCALL ) {
-      err = instr_ctx->txn_out->err.exec_err;
-      FD_VM_PREPARE_ERR_OVERWRITE( vm );
-      FD_VM_ERR_FOR_LOG_SYSCALL( vm, err );
-      return FD_EXECUTOR_INSTR_ERR_PROGRAM_FAILED_TO_COMPLETE;
-    }
-
-    /* An access violation that takes place inside a syscall will
-       cause `exec_res` to be set to EbpfError::SyscallError,
-      'but the `txn_ctx->err.exec_err_kind` will be set to EBPF and
-       `txn_ctx->err.exec_err` will be set to the EBPF error. In this
-       specific case, there is nothing to do since the error and error
-       kind area already set correctly. Otherwise, we need to log the
-       EBPF error. */
-    if( exec_err!=FD_VM_ERR_EBPF_SYSCALL_ERROR ) {
-      FD_VM_PREPARE_ERR_OVERWRITE( vm );
-      FD_VM_ERR_FOR_LOG_EBPF( vm, exec_err );
-    }
-
-    return FD_EXECUTOR_INSTR_ERR_PROGRAM_FAILED_TO_COMPLETE;
-  }
+  if( FD_UNLIKELY( exec_err || vm->reg[0] ) ) return fd_bpf_exec_error( instr_ctx, vm, exec_err );
 
   err = fd_bpf_loader_input_deserialize_parameters(
     instr_ctx, pre_lens, input, input_sz, is_deprecated );

@@ -40,6 +40,7 @@ fd_solfuzz_pb_cost_run( fd_solfuzz_runner_t * runner,
   txn_out->accounts.is_bundle      = 0;
   txn_out->accounts.cnt            = 0UL;
   txn_out->accounts.executable_cnt = 0UL;
+  txn_out->accounts.executable_apart = 0;
   fd_compute_budget_details_new( &txn_out->details.compute_budget );
   txn_out->details.loaded_accounts_data_size = txn_out->details.compute_budget.loaded_accounts_data_size_limit;
 

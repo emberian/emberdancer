@@ -1429,6 +1429,7 @@ fd_runtime_new_txn_out( fd_txn_in_t const * txn_in,
      transaction, so preserve it here.  For a non-bundle transaction the
      executable list is built in fd_executor_setup_accounts_for_txn(),
      so reset it here. */
+  txn_out->accounts.executable_apart            = 0;
   if( FD_LIKELY( !txn_in->bundle.is_bundle ) ) {
     txn_out->accounts.executable_cnt         = 0UL;
     txn_out->accounts.executable_skipped_cnt = 0;

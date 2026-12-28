@@ -475,6 +475,11 @@ fd_exec_conveyor_try_execute_block( fd_exec_wave_pool_t *        pool,
                                     ulong *                      out_vm_cpu_ticks,
                                     int *                        out_all_committable );
 
+/* fd_exec_conveyor_is_token returns 1 for the two token programs, whose
+   instructions may have an answer without the VM. */
+int
+fd_exec_conveyor_is_token( fd_pubkey_t const * program_id );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_fd_exec_conveyor_h */

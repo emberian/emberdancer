@@ -6,6 +6,27 @@
 
 #define FD_NON_DUP_MARKER           (0xFF   )
 
+/* What the program sees of an account before its data.  After the data
+   and the space it can grow into come padding, up to a multiple of
+   FD_BPF_ALIGN_OF_U128, and the rent epoch. */
+struct abiv1_acc {
+  uchar       dup_marker;
+  uchar       is_signer;
+  uchar       is_writable;
+  uchar       executable;
+  uint        original_data_len; /* intentionally 0 */
+  fd_pubkey_t key;
+  fd_pubkey_t owner;
+  ulong       lamports;
+  ulong       data_len;
+};
+typedef struct abiv1_acc abiv1_acc_t;
+
+FD_STATIC_ASSERT( sizeof(abiv1_acc_t)==88UL, abiv1_acc );
+
+/* The buffer has this much of an account that is not a duplicate */
+#define ABIV1_ACC_SZ (sizeof(abiv1_acc_t)+FD_BPF_ALIGN_OF_U128+sizeof(ulong))
+
 FD_PROTOTYPES_BEGIN
 
 int
@@ -30,6 +51,15 @@ fd_bpf_loader_input_deserialize_parameters( fd_exec_instr_ctx_t * ctx,
                                             ulong                 input_sz,
                                             uchar                 is_deprecated );
 
+
+/* fd_bpf_loader_abiv1_changed takes over what the program changed in in,
+   the header of instruction account idx, which had pre_len bytes of data
+   when the program began. */
+int
+fd_bpf_loader_abiv1_changed( fd_exec_instr_ctx_t * ctx,
+                             ushort                idx,
+                             abiv1_acc_t const *   in,
+                             ulong                 pre_len );
 
 FD_PROTOTYPES_END
 

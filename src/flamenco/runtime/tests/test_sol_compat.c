@@ -13,6 +13,7 @@
 #include <unistd.h> /* close */
 #include "../../../ballet/pb/fd_pb_gen.h"
 #include "../../../tango/fd_tango.h"
+#include "../../vm/fd_vm_call.h"
 
 #define MCACHE_DEPTH     (256UL)
 #define MCACHE_FOOTPRINT FD_MCACHE_FOOTPRINT( MCACHE_DEPTH, 0UL )
@@ -574,6 +575,7 @@ exit:
   else if( !page_cnt ) fd_wksp_demand_paged_delete( wksp );
   else                 fd_wksp_delete_anonymous( wksp );
 
+  fd_vm_call_stat_log();
   fd_halt();
   return exit_code;
 }

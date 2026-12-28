@@ -4,6 +4,9 @@
 #include "fd_vm_syscall_cpi_private.h"
 #include "../test_vm_util.h"
 #include "../fd_vm_trjitt.h"
+#include "../fd_vm_call.h"
+#include "../../runtime/fd_executor.h"
+#include "../../runtime/program/fd_bpf_loader_program.h"
 #include "../../runtime/fd_system_ids.h"
 #include "../../runtime/fd_pubkey_utils.h"
 #include "../../runtime/fd_borrowed_account.h"
@@ -2247,6 +2250,38 @@ test_stack_depth_limit( fd_svm_mini_t * mini ) {
   }
 }
 
+/* A program may be called by itself, but not if another one is between */
+static void
+test_reentrancy( fd_svm_mini_t * mini ) {
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  for( uint other=0U; other<4U; other++ ) { /* the callee is at level 0, and at level 1 and 2 without a bit here */
+    for( int abi=0; abi<2; abi++ ) {
+      env_build( mini, cfg );
+      fd_vm_t *      vm      = mini->vm;
+      fd_runtime_t * rt      = mini->runtime;
+      fd_txn_out_t * txn_out = vm->instr_ctx->txn_out;
+      ulong instr_va, infos_va, n_infos;
+      if( abi==0 ) rust_cpi_build( vm, cfg, &instr_va, &infos_va, &n_infos );
+      else         c_cpi_build   ( vm, cfg, &instr_va, &infos_va, &n_infos );
+
+      FD_TEST( !rt->instr.stack[ 0 ].instr->program_id && fd_pubkey_eq( &txn_out->accounts.keys[ 0 ], &callee_program_pubkey ) );
+      for( ulong lvl=1UL; lvl<3UL; lvl++ ) {
+        fd_instr_info_t * fi = &rt->instr.trace[ lvl ];
+        memset( fi, 0, sizeof(*fi) );
+        fi->program_id = (uchar)( ( other>>( lvl-1UL ) )&1U );
+        rt->instr.stack[ lvl ] = (fd_exec_instr_ctx_t){ .instr = fi, .runtime = rt, .txn_out = txn_out, .bank = vm->instr_ctx->bank };
+      }
+      rt->instr.trace_length = 3UL;
+      rt->instr.stack_sz     = 3;
+
+      cpi_syscall_fn_t fn = (abi==0) ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c;
+      int got  = fn( vm, instr_va, infos_va, n_infos, 0UL, 0UL );
+      int want = ( other&2U ) ? FD_EXECUTOR_INSTR_ERR_REENTRANCY_NOT_ALLOWED : FD_VM_SUCCESS;
+      if( FD_UNLIKELY( got!=want ) ) FD_LOG_ERR(( "test_reentrancy: others %u abi=%s got=%d want=%d", other, abi==0?"rust":"c", got, want ));
+    }
+  }
+}
+
 /* run_trace_cpi does one CPI from top-level instruction 0 of a
    transaction with instr_cnt top-level instructions, after cpi_cnt
    earlier CPIs.  early selects the instruction trace limit rule.
@@ -3036,6 +3071,297 @@ test_cpi_plan( fd_svm_mini_t * mini ) {
   fd_rng_delete( fd_rng_leave( rng ) );
 }
 
+/* Outermost instructions of random accounts, in many positions, are
+   executed by fd_vm_call in verify mode, which aborts at any difference
+   from the steps, in what the program gets to see too.  Then once more
+   by the steps alone, and what they leave has to be the same. */
+static void
+test_call_outermost( fd_svm_mini_t * mini ) {
+  static fd_pubkey_t const * const keys[ MAX_CFG_ACCTS-1UL ] = { &acct1_pubkey, &acct2_pubkey, &acct3_pubkey, &acct4_pubkey, &acct5_pubkey, &acct6_pubkey, &acct7_pubkey };
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2028U, 0UL ) );
+  static fd_txn_in_t txn_in[1];
+  ulong ok_cnt = 0UL, err_cnt = 0UL, repeat_cnt = 0UL, unbalanced_cnt = 0UL, poor_cnt = 0UL;
+  fd_vm_call_stat_t const start = fd_vm_call_stat;
+
+  for( ulong iter=0UL; iter<1000UL*g_scale; iter++ ) {
+    cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
+    cfg->n_accts = 1UL+fd_rng_ulong_roll( rng, MAX_CFG_ACCTS-1UL );
+    for( ulong i=0UL; i<cfg->n_accts; i++ ) {
+      cfg->accts[ i ] = (acct_spec_t){ .pubkey = keys[ i ], .owner = !i || fd_rng_uint_roll( rng, 4U ) ? &callee_program_pubkey : keys[ i ], .lamports = LAMPORTS,
+                                       .dlen = fd_rng_uint_roll( rng, 2U ) ? fd_rng_ulong_roll( rng, 9000UL ) : fd_rng_ulong_roll( rng, 20UL ), .data_fill = (uchar)( i+1UL ),
+                                       .executable = (uint)( i && !fd_rng_uint_roll( rng, 8U ) )&1U };
+    }
+    cfg->n_outer = 1UL;
+    cfg->outer[ 0 ] = (outer_acct_spec_t){ .acct_idx = 0, .is_writable = (uchar)!!fd_rng_uint_roll( rng, 8U )&1U };
+    ulong second = 8UL+88UL+cfg->accts[ 0 ].dlen+MAX_PERMITTED_DATA_INCREASE+( fd_ulong_align_up( cfg->accts[ 0 ].dlen, 8UL )-cfg->accts[ 0 ].dlen )+8UL;
+    int   what   = (int)fd_rng_uint_roll( rng, 5U );
+    switch( what ) {
+    case 0:  cfg->text_sz = build_change_text( cfg->text_buf, 0, second ); break; /* to what comes second */
+    case 1:  cfg->text_sz = build_change_text( cfg->text_buf, 0, 0UL    ); break; /* lamports lost */
+    case 2:  cfg->text_sz = build_change_text( cfg->text_buf, 1, 0UL    ); break;
+    case 3:  cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, fd_rng_ulong_roll( rng, 20000UL ) ); break;
+    default: cfg->text_sz = build_noop_text( cfg->text_buf ); break;
+    }
+    ulong const cnt     = 1UL+fd_rng_ulong_roll( rng, fd_rng_uint_roll( rng, 4U ) ? 12UL : 250UL );
+    ulong const data_sz = fd_rng_ulong_roll( rng, fd_rng_uint_roll( rng, 4U ) ? 40UL : 9000UL );
+    ulong const cu      = fd_rng_uint_roll( rng, 8U ) ? 200000UL : fd_rng_ulong_roll( rng, 8UL );
+    ulong const heap_sz = fd_rng_uint_roll( rng, 4U ) ? 32768UL : 32768UL*( 1UL+fd_rng_ulong_roll( rng, 8UL ) );
+    uchar pick[ 255 ], signs[ 255 ];
+    for( ulong k=0UL; k<cnt; k++ ) { pick[ k ] = (uchar)( k ? fd_rng_ulong_roll( rng, 1UL+cfg->n_accts ) : 1UL ); signs[ k ] = (uchar)( fd_rng_uint( rng )&3U ); }
+    if( cnt>1UL && cfg->n_accts>1UL ) pick[ 1 ] = 2;
+    uint const bits = fd_rng_uint( rng );
+
+    int   res [ 2 ]; int   exec_err[ 2 ]; ulong left[ 2 ]; ulong log_hash[ 2 ]; ulong call_hash[ 2 ]; ulong acct_hash[ 2 ];
+    for( int way=0; way<2; way++ ) {
+      env_build( mini, cfg );
+      fd_runtime_t *    runtime = mini->runtime;
+      fd_txn_out_t *    txn_out = mini->vm->instr_ctx->txn_out;
+      fd_bank_t *       bank    = mini->vm->instr_ctx->bank;
+      fd_instr_info_t * instr   = &runtime->instr.trace[ 0 ];
+      memset( instr, 0, sizeof(fd_instr_info_t) );
+      uchar seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+      uchar can [ FD_TXN_ACCT_ADDR_MAX ][ 2 ] = {{0}};
+      for( ulong k=0UL; k<cnt; k++ ) {
+        ulong t = pick[ k ];
+        can[ t ][ 0 ] = (uchar)( t && ( t==1UL ? cfg->outer[ 0 ].is_writable : ( bits>>t )&1U ) );
+        can[ t ][ 1 ] = (uchar)( signs[ t ]&1U );
+        fd_instr_info_setup_instr_account( instr, seen, (ushort)t, (ushort)t, (ushort)k, can[ t ][ 0 ], can[ t ][ 1 ] );
+      }
+      instr->acct_cnt     = (ushort)cnt;
+      instr->data_sz      = (ushort)data_sz;
+      instr->stack_height = 1;
+      for( ulong k=0UL; k<data_sz; k++ ) instr->data[ k ] = (uchar)( k*7UL+iter );
+      runtime->instr.stack_sz            = 0;
+      runtime->instr.instructions_sysvar = 0UL;
+      txn_out->details.compute_budget.compute_meter = cu;
+      txn_out->details.compute_budget.heap_size     = heap_sz;
+      txn_out->details.return_data.len              = 3UL; /* left by an earlier instruction */
+      txn_out->details.return_data.program_id       = acct1_pubkey;
+
+      fd_vm_call_set_mode( way ? FD_VM_CALL_OFF : FD_VM_CALL_VERIFY );
+      res[ way ] = fd_execute_instr( runtime, bank, txn_in, txn_out, instr );
+      fd_vm_call_set_mode( FD_VM_CALL_ON );
+
+      FD_TEST( !runtime->instr.stack_sz && !txn_out->details.return_data.len && fd_pubkey_check_zero( &txn_out->details.return_data.program_id ) );
+      exec_err[ way ] = txn_out->err.exec_err;
+      left    [ way ] = txn_out->details.compute_budget.compute_meter;
+      witness_hash( runtime, &log_hash[ way ], &call_hash[ way ] );
+      ulong h = 1UL;
+      for( ulong i=0UL; i<cfg->n_accts; i++ ) {
+        fd_acc_t const * a = g_acct_entries[ i ];
+        h = fd_ulong_hash( h^a->lamports );
+        h = fd_ulong_hash( h^a->data_len^(ulong)txn_out->accounts.touched[ 1UL+i ]<<40 );
+        h = fd_hash( h, a->owner, 32UL );
+        h = fd_hash( h, a->data, a->data_len );
+      }
+      acct_hash[ way ] = h;
+    }
+    FD_TEST( res[ 0 ]==res[ 1 ] && exec_err[ 0 ]==exec_err[ 1 ] && left[ 0 ]==left[ 1 ] );
+    FD_TEST( log_hash[ 0 ]==log_hash[ 1 ] && call_hash[ 0 ]==call_hash[ 1 ] && acct_hash[ 0 ]==acct_hash[ 1 ] );
+    if( res[ 0 ] ) err_cnt++; else ok_cnt++;
+    repeat_cnt     += cnt>1UL+cfg->n_accts;
+    unbalanced_cnt += res[ 0 ]==FD_EXECUTOR_INSTR_ERR_UNBALANCED_INSTR;
+    poor_cnt       += cu<8UL;
+  }
+  ulong took = fd_vm_call_stat.outer-start.outer;
+  FD_LOG_NOTICE(( "outermost: %lu succeeded, %lu failed (%lu unbalanced), %lu with repeated accounts; %lu taken, %lu verified, %lu inputs, %lu tables, %lu left for want of units", ok_cnt, err_cnt, unbalanced_cnt,
+                  repeat_cnt, took, fd_vm_call_stat.verified-start.verified, fd_vm_call_stat.inputs-start.inputs, fd_vm_call_stat.tables-start.tables,
+                  fd_vm_call_stat.left[ FD_VM_CALL_LEFT_HEAP ]-start.left[ FD_VM_CALL_LEFT_HEAP ] ));
+  FD_TEST( ok_cnt>=200UL && err_cnt>=100UL && unbalanced_cnt>=20UL && repeat_cnt>=200UL && poor_cnt );
+  FD_TEST( took>=800UL && took==fd_vm_call_stat.verified-start.verified && took==fd_vm_call_stat.inputs-start.inputs );
+  FD_TEST( fd_vm_call_stat.left[ FD_VM_CALL_LEFT_HEAP ]>start.left[ FD_VM_CALL_LEFT_HEAP ] );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+/* A program of the upgradeable loader runs only if it is deployed, and not
+   in this slot.  fd_vm_call has these checks once more. */
+static void
+test_call_deployed( fd_svm_mini_t * mini ) {
+  static struct { ulong back; int parent; int written; uint kind; int listed; int in_txn; int ok; } const cases[] = {
+    { .back=1UL,                        .kind=FD_BPF_STATE_PROGRAM_DATA,  .listed=1,            .ok=1 },
+    { .back=0UL,                        .kind=FD_BPF_STATE_PROGRAM_DATA,  .listed=1             }, /* deployed in this slot */
+    { .back=1UL,                        .kind=FD_BPF_STATE_UNINITIALIZED, .listed=1             }, /* closed */
+    { .back=1UL,                        .kind=FD_BPF_STATE_PROGRAM_DATA                         }, /* no such account */
+    { .back=1UL, .parent=1,             .kind=FD_BPF_STATE_PROGRAM_DATA,  .listed=1,            .ok=1 },
+    { .back=1UL, .parent=1, .written=1, .kind=FD_BPF_STATE_PROGRAM_DATA,  .listed=1             }, /* a copy, and it changed in this slot */
+    { .back=1UL,                        .kind=FD_BPF_STATE_PROGRAM_DATA,  .listed=1, .in_txn=1  }, /* the transaction's own account of that name counts, which is no program data */
+  };
+  static fd_txn_in_t txn_in[1];
+  static uchar       pd_buf[ 45UL+sizeof(prog_data_buf) ] __attribute__((aligned(8)));
+  static fd_acc_t    pd[1];
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->text_sz = build_noop_text( cfg->text_buf );
+  for( ulong c=0UL; c<sizeof(cases)/sizeof(cases[ 0 ]); c++ ) {
+    ulong log_hash[ 2 ], call_hash[ 2 ], left[ 2 ];
+    for( int way=0; way<2; way++ ) {
+      env_build( mini, cfg );
+      fd_runtime_t * runtime = mini->runtime;
+      fd_txn_out_t * txn_out = mini->vm->instr_ctx->txn_out;
+      fd_bank_t *    bank    = mini->vm->instr_ctx->bank;
+      fd_acc_t *     prog    = txn_out->accounts.account[ 0 ];
+
+      /* The same program, of the other loader */
+      ulong elf_sz = prog->data_len;
+      memset( pd_buf, 0, 45UL );
+      FD_STORE( uint,  pd_buf,     cases[ c ].kind              );
+      FD_STORE( ulong, pd_buf+4UL, bank->f.slot-cases[ c ].back );
+      memcpy( pd_buf+45UL, prog_data_buf, elf_sz );
+      memset( pd, 0, sizeof(pd) );
+      memcpy( pd->pubkey, cases[ c ].in_txn ? &acct1_pubkey : &acct7_pubkey, 32UL );
+      memcpy( pd->owner,  &fd_solana_bpf_loader_upgradeable_program_id, 32UL );
+      pd->lamports = 1UL;
+      pd->data     = pd_buf;
+      pd->data_len = 45UL+elf_sz;
+      txn_out->accounts.executable[ 0 ]             = pd;
+      txn_out->accounts.executable_cnt              = (ulong)cases[ c ].listed;
+      txn_out->accounts.executable_from_parent[ 0 ] = cases[ c ].parent;
+      txn_out->accounts.executable_pd_write[ 0 ]    = cases[ c ].written;
+      memcpy( prog->owner, &fd_solana_bpf_loader_upgradeable_program_id, 32UL );
+      FD_STORE( uint, prog_data_buf, FD_BPF_STATE_PROGRAM );
+      memcpy( prog_data_buf+4UL, pd->pubkey, 32UL );
+      prog->data_len = SIZE_OF_PROGRAM;
+
+      fd_instr_info_t * instr = &runtime->instr.trace[ 0 ];
+      memset( instr, 0, sizeof(fd_instr_info_t) );
+      instr->stack_height     = 1;
+      runtime->instr.stack_sz = 0;
+      txn_out->details.compute_budget.compute_meter = 200000UL;
+      txn_out->details.compute_budget.heap_size     = 32768UL;
+
+      fd_vm_call_set_mode( way ? FD_VM_CALL_OFF : FD_VM_CALL_ON );
+      if( cases[ c ].kind==FD_BPF_STATE_UNINITIALIZED ) {
+        /* It ran before it was closed, so the program cache has it */
+        FD_STORE( uint, pd_buf, FD_BPF_STATE_PROGRAM_DATA );
+        FD_TEST( !fd_execute_instr( runtime, bank, txn_in, txn_out, instr ) );
+        FD_STORE( uint, pd_buf, FD_BPF_STATE_UNINITIALIZED );
+      }
+      ulong outer = fd_vm_call_stat.outer;
+      int res = fd_execute_instr( runtime, bank, txn_in, txn_out, instr );
+      fd_vm_call_set_mode( FD_VM_CALL_ON );
+      if( FD_UNLIKELY( res!=( cases[ c ].ok ? FD_EXECUTOR_INSTR_SUCCESS : FD_EXECUTOR_INSTR_ERR_UNSUPPORTED_PROGRAM_ID ) ) ) FD_LOG_ERR(( "test_call_deployed: case %lu way %i: %i", c, way, res ));
+      FD_TEST( fd_vm_call_stat.outer-outer==(ulong)( !way && cases[ c ].ok ) );
+      left[ way ] = txn_out->details.compute_budget.compute_meter;
+      witness_hash( runtime, &log_hash[ way ], &call_hash[ way ] );
+    }
+    FD_TEST( left[ 0 ]==left[ 1 ] && log_hash[ 0 ]==log_hash[ 1 ] && call_hash[ 0 ]==call_hash[ 1 ] );
+  }
+}
+
+/* A program that made one of its accounts longer or shorter, and then
+   calls: the account has to have the new length before the call. */
+static void
+test_cpi_plan_length( fd_svm_mini_t * mini ) {
+  static known_result_t want[1], got[1];
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 2029U, 0UL ) );
+  ulong ok_cnt = 0UL;
+  known_more.on       = 1;
+  known_more.cu       = FD_VM_COMPUTE_UNIT_LIMIT;
+  known_more.borrowed = 0UL;
+  known_more.program  = NULL;
+  known_more.owner_at = 0UL;
+  known_more.twist    = 0U;
+  for( ulong iter=0UL; iter<200UL; iter++ ) {
+    cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
+    cfg->n_accts = cfg->n_outer = cfg->n_infos = 2UL;
+    ulong was = 8UL*fd_rng_ulong_roll( rng, 6UL );
+    ulong is  = 8UL*fd_rng_ulong_roll( rng, 6UL );
+    for( ulong i=0UL; i<2UL; i++ ) {
+      cfg->accts            [ i ] = (acct_spec_t){ .pubkey = i ? &acct2_pubkey : &acct1_pubkey, .owner = &callee_program_pubkey, .lamports = LAMPORTS, .dlen = was, .data_fill = (uchar)( 1UL+i ) };
+      cfg->outer            [ i ] = (outer_acct_spec_t){ .acct_idx = (uchar)( i&1UL ), .is_writable = 1U };
+      cfg->infos            [ i ] = (info_spec_t){ .acct_idx = (uchar)( i&1UL ) };
+      cfg->cpi_meta_writable[ i ] = 1;
+    }
+    ulong at = fd_rng_ulong_roll( rng, 2UL );
+    cfg->infos[ at ].dlen_override_set         = 1;
+    cfg->infos[ at ].claimed_data_len_override = is;
+    cfg->text_sz = iter&2UL ? build_change_text( cfg->text_buf, 1, 0UL ) : build_noop_text( cfg->text_buf );
+    int rust_abi = (int)( iter&1UL );
+    known_run( mini, cfg, rust_abi, NULL, 0UL, 1, want );
+    if( !want->ret ) FD_TEST( want->acct[ at ].data_len==is );
+    for( int mode=FD_VM_CPI_PLAN_ON; mode<=FD_VM_CPI_PLAN_VERIFY; mode++ ) {
+      fd_vm_cpi_plan_set_mode( mode );
+      ulong planned = fd_vm_cpi_plan_stat.planned;
+      known_run( mini, cfg, rust_abi, NULL, 0UL, 0, got );
+      if( FD_UNLIKELY( memcmp( want, got, sizeof(known_result_t) ) ) ) FD_LOG_ERR(( "test_cpi_plan_length: iteration %lu mode %i, %lu bytes to %lu: returned %i and %i", iter, mode, was, is, want->ret, got->ret ));
+      if( was!=is ) FD_TEST( fd_vm_cpi_plan_stat.planned==planned );
+    }
+    ok_cnt += (ulong)( !want->ret && was!=is );
+  }
+  fd_vm_cpi_plan_set_mode( FD_VM_CPI_PLAN_ON );
+  known_more.on = 0;
+  FD_TEST( ok_cnt>=40UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
+/* An instruction with an account that somebody has borrowed is left to
+   the steps, and fails */
+static void
+test_call_borrowed( fd_svm_mini_t * mini ) {
+  static fd_txn_in_t txn_in[1];
+  cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+  cfg->text_sz = build_noop_text( cfg->text_buf );
+  for( int borrowed=0; borrowed<2; borrowed++ ) {
+    int res[ 2 ];
+    for( int way=0; way<2; way++ ) {
+      env_build( mini, cfg );
+      fd_runtime_t *    runtime = mini->runtime;
+      fd_txn_out_t *    txn_out = mini->vm->instr_ctx->txn_out;
+      fd_instr_info_t * instr   = &runtime->instr.trace[ 0 ];
+      uchar seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+      memset( instr, 0, sizeof(fd_instr_info_t) );
+      fd_instr_info_setup_instr_account( instr, seen, 1, 1, 0, 1, 0 );
+      instr->acct_cnt         = 1;
+      instr->stack_height     = 1;
+      runtime->instr.stack_sz = 0;
+      txn_out->details.compute_budget.compute_meter = 200000UL;
+      txn_out->details.compute_budget.heap_size     = 32768UL;
+      runtime->accounts.refcnt[ 1 ] = (ulong)borrowed;
+      ulong outer = fd_vm_call_stat.outer;
+      fd_vm_call_set_mode( way ? FD_VM_CALL_OFF : FD_VM_CALL_ON );
+      res[ way ] = fd_execute_instr( runtime, mini->vm->instr_ctx->bank, txn_in, txn_out, instr );
+      fd_vm_call_set_mode( FD_VM_CALL_ON );
+      FD_TEST( fd_vm_call_stat.outer-outer==(ulong)( !way && !borrowed ) );
+      runtime->accounts.refcnt[ 1 ] = 0UL;
+    }
+    FD_TEST( res[ 0 ]==res[ 1 ] && !!res[ 0 ]==borrowed );
+  }
+}
+
+/* The instructions sysvar tells which instruction runs */
+static void
+test_call_instructions_sysvar( fd_svm_mini_t * mini ) {
+  static fd_txn_in_t txn_in[1];
+  cpi_test_cfg_t cfg[1]; memset( cfg, 0, sizeof(cfg) );
+  cfg->n_accts      = cfg->n_outer = 2UL;
+  cfg->accts[ 0 ]   = (acct_spec_t){ .pubkey = &acct1_pubkey, .owner = &callee_program_pubkey, .lamports = LAMPORTS, .dlen = 8UL };
+  cfg->accts[ 1 ]   = (acct_spec_t){ .pubkey = &fd_sysvar_instructions_id, .owner = &acct2_pubkey, .lamports = LAMPORTS, .dlen = 42UL, .data_fill = 0x77 };
+  cfg->outer[ 0 ]   = (outer_acct_spec_t){ .acct_idx = 0 };
+  cfg->outer[ 1 ]   = (outer_acct_spec_t){ .acct_idx = 1 };
+  cfg->text_sz      = build_noop_text( cfg->text_buf );
+  for( int way=0; way<2; way++ ) {
+    env_build( mini, cfg );
+    fd_runtime_t * runtime = mini->runtime;
+    fd_txn_out_t * txn_out = mini->vm->instr_ctx->txn_out;
+    runtime->instr.instructions_sysvar = 0UL;
+    fd_vm_call_set_mode( way ? FD_VM_CALL_OFF : FD_VM_CALL_ON );
+    for( ushort idx=0; idx<3; idx++ ) {
+      fd_instr_info_t * instr = &runtime->instr.trace[ idx ];
+      memset( instr, 0, sizeof(fd_instr_info_t) );
+      instr->stack_height        = 1;
+      runtime->instr.stack_sz    = 0;
+      runtime->instr.current_idx = idx;
+      txn_out->details.compute_budget.compute_meter = 200000UL;
+      txn_out->details.compute_budget.heap_size     = 32768UL;
+      ulong outer = fd_vm_call_stat.outer;
+      FD_TEST( !fd_execute_instr( runtime, mini->vm->instr_ctx->bank, txn_in, txn_out, instr ) );
+      FD_TEST( fd_vm_call_stat.outer-outer==(ulong)!way );
+      FD_TEST( FD_LOAD( ushort, g_acct_entries[ 1 ]->data+40UL )==idx );
+    }
+    fd_vm_call_set_mode( FD_VM_CALL_ON );
+    runtime->instr.current_idx = 0;
+  }
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -3150,7 +3476,14 @@ main( int argc, char ** argv ) {
   /* ===== Addresses known from serialization ===== */
   test_cpi_known_addresses( mini );
   test_cpi_plan( mini );
+  test_call_outermost( mini );
+  test_reentrancy( mini );
+  test_call_deployed( mini );
+  test_cpi_plan_length( mini );
+  test_call_borrowed( mini );
+  test_call_instructions_sysvar( mini );
 
+  fd_vm_call_stat_log();
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );
   return 0;

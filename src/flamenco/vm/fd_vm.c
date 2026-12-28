@@ -641,6 +641,7 @@ fd_vm_init(
   vm->input_mem_regions                      = mem_regions;
   vm->input_mem_regions_cnt                  = mem_regions_cnt;
   vm->acc_region_metas                       = acc_region_metas;
+  vm->region_rows                            = NULL;
   vm->is_deprecated                          = is_deprecated;
   vm->key_dir_cnt                            = 0U;
   /* https://github.com/anza-xyz/sbpf/blob/v0.27.0/src/interpreter.rs#L176-L188 */

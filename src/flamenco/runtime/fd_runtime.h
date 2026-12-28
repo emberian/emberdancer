@@ -316,6 +316,7 @@ struct fd_txn_out {
     fd_pubkey_t starting_owner[ MAX_TX_ACCOUNT_LOCKS ];
 
     ulong      executable_cnt;                          /* Number of BPF upgradeable loader accounts for the active txn. */
+    int        executable_apart;                        /* 1 => none of them is an account of the transaction too; 0 => not known */
     fd_acc_t * executable[ MAX_TX_ACCOUNT_LOCKS ];      /* Active txn's BPF upgradeable loader program data accounts. */
     int        executable_from_parent[ MAX_TX_ACCOUNT_LOCKS ]; /* 1 => read-only copy from the parent fork (loader gates on pd_write); 0 => current-fork copy (loader keeps the slot check) */
     int        executable_pd_write[ MAX_TX_ACCOUNT_LOCKS ];    /* probe result: deploy-status-changing write committed on the current fork this slot */

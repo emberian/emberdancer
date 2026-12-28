@@ -45,6 +45,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
     txn_out->accounts.executable[ j ] = &runtime->accounts.executable[ j ];
   }
   txn_out->accounts.executable_cnt = 0UL;
+  txn_out->accounts.executable_apart = 0;
   fd_memset( txn_out->accounts.executable_from_parent, 0, sizeof(txn_out->accounts.executable_from_parent) );
   fd_memset( txn_out->accounts.executable_pd_write,    0, sizeof(txn_out->accounts.executable_pd_write) );
   txn_out->accounts.executable_skipped_cnt = 0;
@@ -96,6 +97,7 @@ fd_solfuzz_pb_instr_ctx_create( fd_solfuzz_runner_t *                runner,
   runtime->instr.stack_sz            = 0;
   txn_out->accounts.cnt     = 0UL;
   txn_out->accounts.executable_cnt   = 0UL;
+  txn_out->accounts.executable_apart  = 0;
 
   txn_out->details.loaded_accounts_data_size = 0UL;
   txn_out->details.accounts_resize_delta     = 0L;

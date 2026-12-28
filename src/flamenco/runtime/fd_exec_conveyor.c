@@ -1399,6 +1399,13 @@ struct fd_fastpath_verify_acc_snap {
 typedef struct fd_fastpath_verify_acc_snap fd_fastpath_verify_acc_snap_t;
 
 int
+fd_exec_conveyor_is_token( fd_pubkey_t const * program_id ) {
+  conveyor_ensure_init();
+  ulong w0 = FD_LOAD( ulong, program_id->uc );
+  return ( w0==g_spl_token_w0 && fd_pubkey_eq( program_id, &g_spl_token_id ) ) || ( w0==g_token_2022_w0 && fd_pubkey_eq( program_id, &g_token_2022_id ) );
+}
+
+int
 fd_exec_conveyor_try_token_fastpath_loader( fd_exec_instr_ctx_t *   instr_ctx,
                                             fd_pubkey_t const *     program_id,
                                             fd_borrowed_account_t * program_account,

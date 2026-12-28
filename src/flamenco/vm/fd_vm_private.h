@@ -330,7 +330,8 @@ fd_vm_get_input_mem_region_idx( fd_vm_t const * vm, ulong offset ) {
 
 /* fd_vm_input_region_own makes the data of acc, which region maps,
    writable (see fd_accdb_acc_own) and maps it anew if it moved.
-   fd_vm_input_region_own_range is for a write of sz bytes at off. */
+   fd_vm_input_region_own_range is for a write of sz bytes at off, and
+   returns 1 if the data moved. */
 static inline void
 fd_vm_input_region_own( fd_vm_input_region_t * region,
                         fd_acc_t *             acc ) {
@@ -339,7 +340,7 @@ fd_vm_input_region_own( fd_vm_input_region_t * region,
   if( FD_UNLIKELY( moves ) ) region->haddr = (ulong)acc->data;
 }
 
-static inline void
+static inline int
 fd_vm_input_region_own_range( fd_vm_input_region_t * region,
                               fd_acc_t *             acc,
                               ulong                  off,
@@ -347,6 +348,7 @@ fd_vm_input_region_own_range( fd_vm_input_region_t * region,
   int moves = acc->_lazy==FD_ACCDB_LAZY_UNOWN;
   fd_accdb_acc_own_range( acc, off, sz );
   if( FD_UNLIKELY( moves ) ) region->haddr = (ulong)acc->data;
+  return moves;
 }
 
 /* fd_vm_acc_store_traps returns 1 if stores to the account have to go
@@ -482,7 +484,10 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
     if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) {
       fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ region->acc_region_meta_idx ];
       if( FD_LIKELY( meta->touched ) ) *meta->touched = 1;
-      if( FD_LIKELY( meta->acc     ) ) fd_vm_input_region_own_range( region, meta->acc, rel_off, sz );
+      if( FD_LIKELY( meta->acc     ) && FD_UNLIKELY( fd_vm_input_region_own_range( region, meta->acc, rel_off, sz ) ) ) {
+        if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = (uint)region_idx;
+        vm->region_changed_cnt++;
+      }
     }
   }
 

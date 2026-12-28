@@ -90,27 +90,6 @@ write_account( fd_borrowed_account_t *   account,
   *serialized_params_start = *serialized_params;
 }
 
-/* What the program sees of an account before its data.  After the data
-   and the space it can grow into come padding, up to a multiple of
-   FD_BPF_ALIGN_OF_U128, and the rent epoch. */
-struct abiv1_acc {
-  uchar       dup_marker;
-  uchar       is_signer;
-  uchar       is_writable;
-  uchar       executable;
-  uint        original_data_len; /* intentionally 0 */
-  fd_pubkey_t key;
-  fd_pubkey_t owner;
-  ulong       lamports;
-  ulong       data_len;
-};
-typedef struct abiv1_acc abiv1_acc_t;
-
-FD_STATIC_ASSERT( sizeof(abiv1_acc_t)==88UL, abiv1_acc );
-
-/* The buffer has this much of an account that is not a duplicate */
-#define ABIV1_ACC_SZ (sizeof(abiv1_acc_t)+FD_BPF_ALIGN_OF_U128+sizeof(ulong))
-
 /* Bytes of an account's data to fetch before the program runs */
 #define ABIV1_PREFETCH_SZ (192UL)
 
@@ -300,13 +279,11 @@ fd_bpf_loader_input_serialize_for_abiv1( fd_exec_instr_ctx_t *     ctx,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* Takes over what the program changed in in, the header of instruction
-   account idx */
-static __attribute__((noinline)) int
-deserialize_changed( fd_exec_instr_ctx_t * ctx,
-                     ushort                idx,
-                     abiv1_acc_t const *   in,
-                     ulong                 pre_len ) {
+int
+fd_bpf_loader_abiv1_changed( fd_exec_instr_ctx_t * ctx,
+                             ushort                idx,
+                             abiv1_acc_t const *   in,
+                             ulong                 pre_len ) {
   fd_guarded_borrowed_account_t view_acc = {0};
   FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( ctx, idx, &view_acc );
 
@@ -367,7 +344,7 @@ fd_bpf_loader_input_deserialize_for_abiv1( fd_exec_instr_ctx_t * ctx,
                    in->data_len<=MAX_PERMITTED_DATA_LENGTH                       &&
                    fd_pubkey_eq( &in->owner, fd_type_pun_const( acc->owner ) ) ) ) continue;
 
-    int err = deserialize_changed( ctx, (ushort)i, in, pre_lens[ i ] );
+    int err = fd_bpf_loader_abiv1_changed( ctx, (ushort)i, in, pre_lens[ i ] );
     if( FD_UNLIKELY( err ) ) return err;
   }
 

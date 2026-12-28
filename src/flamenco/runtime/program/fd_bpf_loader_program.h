@@ -534,6 +534,13 @@ fd_bpf_loader_program_prewarm( fd_runtime_t *      runtime,
                                fd_bank_t *         bank,
                                fd_pubkey_t const * program_id );
 
+/* fd_bpf_exec_error: see fd_bpf_loader_program.c */
+struct fd_vm;
+int
+fd_bpf_exec_error( fd_exec_instr_ctx_t * instr_ctx,
+                   struct fd_vm *        vm,
+                   int                   exec_err );
+
 FD_PROTOTYPES_END
 
 #endif /* HEADER_fd_src_flamenco_runtime_program_fd_bpf_loader_program_h */
