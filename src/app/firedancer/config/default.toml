@@ -2559,6 +2559,13 @@ telemetry = true
         # tile.
         early_runs = "off"
 
+        # A transaction that an earlier one will still get in the way of
+        # is not run early before that one is done, and none is run early
+        # again before then.  What an earlier one changes is known from
+        # its own early run, or else guessed from others like it.  This
+        # only decides what is run early, and when.
+        early_runs_park = false
+
         # Idle execution tiles hash the accounts that a block has
         # changed while it still executes, instead of all at its end.
         # They also store it in the accounts database then.  The bank

@@ -1457,6 +1457,7 @@ config_build( char const * work_dir,
               char const * jit_store,
               int          paths,
               int          early,
+              int          early_park,
               int          lt_early,
               ulong        rec_cnt,
               ulong const  lim[ static 7 ] ) {
@@ -1481,13 +1482,13 @@ config_build( char const * work_dir,
     , user, work_dir, work_dir, execrp_cnt, lim[ 0 ], lim[ 1 ], lim[ 2 ], lim[ 3 ], lim[ 4 ], lim[ 5 ] ) );
 #if IS_UPSTREAM
   FD_TEST( !strcmp( vm_mode, "interp" ) && !token_fastpath && !paths );
-  (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early; (void)lt_early; (void)rec_cnt;
+  (void)jit_lib; (void)jit_cnt; (void)jit_store; (void)early; (void)early_park; (void)lt_early; (void)rec_cnt;
 #else
   ulong sect_len;
   FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len,
-    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = %lu\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n        early_runs = \"%s\"\n        early_account_hashes = %s\n",
+    "    [development.emberdancer]\n        vm_mode = \"%s\"\n        trjitt_lib = \"%s\"\n        jit_tile_count = %lu\n        jit_code_size_mib = %lu\n        token_cpi_fastpath = %s\n        token_cpi_fastpath_unproved = %s\n        jit_store_path = \"%s\"\n        kept_paths = %s\n        kept_paths_verify = %s\n        early_runs = \"%s\"\n        early_runs_park = %s\n        early_account_hashes = %s\n",
     vm_mode, jit_lib, jit_cnt, lim[ 6 ], token_fastpath ? "true" : "false", token_fastpath==1 ? "true" : "false", jit_store, paths ? "true" : "false", paths>1 ? "true" : "false",
-    early==3 ? "in_turn" : early==2 ? "verify" : early ? "on" : "off", lt_early ? "true" : "false" ) );
+    early==3 ? "in_turn" : early==2 ? "verify" : early ? "on" : "off", early_park ? "true" : "false", lt_early ? "true" : "false" ) );
   len += sect_len;
   if( rec_cnt ) {
     FD_TEST( fd_cstr_printf_check( toml+len, sizeof(toml)-len, &sect_len, "        wavestate_record_cnt = %lu\n", rec_cnt ) );
@@ -1787,17 +1788,24 @@ early_report( void ) {
   if( early_obj_id!=ULONG_MAX ) {
     fd_exec_early_metrics_t es[ 1 ];
     fd_exec_early_stats_sum( fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) ), es );
+    ulong runs = 0UL; /* those that executed something: kept, late, stopped, not to be committed */
+    runs += es->run[ FD_EXEC_EARLY_RUN_KEPT ]+es->run[ FD_EXEC_EARLY_RUN_LATE ]+es->run[ FD_EXEC_EARLY_RUN_STOPPED ]+es->run[ FD_EXEC_EARLY_RUN_UNCOMMITTABLE ];
     FD_LOG_NOTICE(( "early runs: taken %lu moved %lu stale %lu stale_payer %lu running %lu refused %lu none %lu (again %lu looked %lu late %lu stopped %lu) copied_mib %lu; "
-                    "wavefront: ov_reads %lu ov_taken %lu gated_waits %lu tier1 %lu tier3 %lu data_moved %lu; cross_block: runs %lu taken %lu mispredict %lu; blocks without %lu",
+                    "runs %lu asked %lu woken %lu; wavefront: ov_reads %lu ov_taken %lu gated_waits %lu tier1 %lu tier3 %lu data_moved %lu; cross_block: runs %lu taken %lu mispredict %lu; blocks without %lu",
                     es->turn[ FD_EXEC_EARLY_TURN_TAKEN ], es->turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ],
                     es->turn[ FD_EXEC_EARLY_TURN_STALE ], es->turn[ FD_EXEC_EARLY_TURN_STALE_PAYER ],
                     es->turn[ FD_EXEC_EARLY_TURN_RUNNING ], es->turn[ FD_EXEC_EARLY_TURN_REFUSED ],
                     es->turn[ FD_EXEC_EARLY_TURN_NONE ], es->again, es->looked,
                     es->run[ FD_EXEC_EARLY_RUN_LATE ], es->run[ FD_EXEC_EARLY_RUN_STOPPED ],
-                    es->copied_bytes>>20,
+                    es->copied_bytes>>20, runs, es->asked, es->woken,
                     es->overlay_reads, es->overlay_taken, es->gated_waits,
                     es->tier1_taken, es->tier3_taken, es->data_moved_taken,
                     es->cross_runs, es->cross_taken, es->cross_mispredict, es->braked ));
+    double ms = 1.0/fd_tempo_tick_per_ns( NULL )/1e6;
+#   define SPENT( x ) (double)es->spent[ FD_EXEC_EARLY_SPENT_##x ]*ms
+    FD_LOG_NOTICE(( "time of early runs, ms: used %.1f made again %.1f stale at the turn %.1f stopped %.1f late %.1f no result %.1f",
+                    SPENT( USED ), SPENT( AGAIN ), SPENT( STALE ), SPENT( STOPPED ), SPENT( LATE ), SPENT( OTHER ) ));
+#   undef SPENT
   }
 }
 #endif
@@ -2646,6 +2654,7 @@ main( int     argc,
   int          paths      = fd_env_strip_cmdline_int  ( &argc, &argv, "--paths",          NULL, 0        ); /* 1: chains on kept paths, 2: and executed by the runtime as well */
   int          lt_memo    = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-memo",    NULL, 1        ); /* 0: hash every account version again */
   int          lt_trees   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-trees",   NULL, 1        ); /* 0: hash large accounts as a whole */
+  int          early_park = fd_env_strip_cmdline_int  ( &argc, &argv, "--early-park",     NULL, 0        ); /* 1: early runs wait for what still changes their accounts */
   int          lt_early   = fd_env_strip_cmdline_int  ( &argc, &argv, "--lthash-early",   NULL, 1        ); /* 1: idle tiles hash and store accounts before the end of their block */
   int          special    = fd_env_strip_cmdline_int  ( &argc, &argv, "--specialize",     NULL, 0        ); /* 1: jit tiles make code for one shape of call (online_specialize) */
   int          signers    = fd_env_strip_cmdline_int  ( &argc, &argv, "--signer-cache",   NULL, 1        ); /* 0: no tables of keys that sign often */
@@ -2753,7 +2762,7 @@ main( int     argc,
   FD_TEST( !digest_out && !digest_show );
 #endif
 
-  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, lt_early, rec_cnt, lim );
+  config_build( work_dir, exec_cnt, vm_mode, jit_lib, jit_cnt, token, jit_store, paths, early, early_park, lt_early, rec_cnt, lim );
   fd_topo_t * topo = &config->topo;
 #if !IS_UPSTREAM
   if( special     ) FD_TEST( fd_pod_insert_int( topo->props, "emberdancer.online_specialize", 1 ) );

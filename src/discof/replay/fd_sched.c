@@ -739,6 +739,7 @@ struct fd_sched {
   fd_sched_parsed_fn_t      parsed;
   void *                    parsed_ctx;
   ulong const *             avoid;
+  long const *              since;
   ulong *                   idle;
   txn_bitset_t          exec_done_set[ txn_bitset_word_cnt ];      /* Indexed by txn_idx. */
   txn_bitset_t          sigverify_done_set[ txn_bitset_word_cnt ]; /* Indexed by txn_idx. */
@@ -1248,6 +1249,7 @@ static inline int
 pick_tile( fd_sched_t const * sched,
            ulong              ready ) {
   ulong good = sched->avoid ? ready & ~FD_VOLATILE_CONST( *sched->avoid ) : ready;
+  if( FD_UNLIKELY( !good && sched->since ) ) return fd_sched_latest( ready, sched->since );
   return fd_ulong_find_lsb( good ? good : ready );
 }
 
@@ -1255,6 +1257,7 @@ static inline int
 pick_tile_msb( fd_sched_t const * sched,
                ulong              ready ) {
   ulong good = sched->avoid ? ready & ~FD_VOLATILE_CONST( *sched->avoid ) : ready;
+  if( FD_UNLIKELY( !good && sched->since ) ) return fd_sched_latest( ready, sched->since );
   return fd_ulong_find_msb( good ? good : ready );
 }
 
@@ -2462,6 +2465,7 @@ fd_sched_new_ext( void *           mem,
   sched->txn_memo               = NULL;
   sched->txn_memo_seq           = 0UL;
   sched->avoid                  = NULL;
+  sched->since                  = NULL;
   sched->idle                   = NULL;
   sched->sigverify_group        = FD_ED25519_VERIFIER_GROUP;
   memset( sched->signer, 0, sizeof(sched->signer) );
@@ -4320,6 +4324,13 @@ fd_sched_set_avoid( fd_sched_t *  sched,
                     ulong const * avoid ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
   sched->avoid = avoid;
+}
+
+void
+fd_sched_set_since( fd_sched_t * sched,
+                    long const * since ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->since = since;
 }
 
 void

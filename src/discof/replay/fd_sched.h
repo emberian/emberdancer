@@ -839,6 +839,29 @@ void
 fd_sched_set_avoid( fd_sched_t *  sched,
                     ulong const * avoid );
 
+/* fd_sched_set_since names where the caller keeps the time when each of
+   these tiles began with what it is at.  If all idle ones are slow, the
+   one that began last gets the task: it has the least to give up.  NULL,
+   the default: any of them. */
+void
+fd_sched_set_since( fd_sched_t * sched,
+                    long const * since );
+
+/* fd_sched_latest returns the tile of the set, which is not empty, that
+   began last */
+static inline int
+fd_sched_latest( ulong        set,
+                 long const * since ) {
+  int  best = fd_ulong_find_lsb( set );
+  long at   = FD_VOLATILE_CONST( since[ best ] );
+  for( set=fd_ulong_pop_lsb( set ); set; set=fd_ulong_pop_lsb( set ) ) {
+    int  t = fd_ulong_find_lsb( set );
+    long s = FD_VOLATILE_CONST( since[ t ] );
+    if( s>at ) { best = t; at = s; }
+  }
+  return best;
+}
+
 /* fd_sched_set_idle names a word updated by the scheduler with the
    bitset of completely idle exec tiles (bit i: tile i has no in-flight
    task of any kind).  NULL, the default, for none. */

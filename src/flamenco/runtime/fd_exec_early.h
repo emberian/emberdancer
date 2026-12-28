@@ -104,6 +104,12 @@
 #define FD_EXEC_EARLY_VERIFY (1)
 #define FD_EXEC_EARLY_SELF   (2)
 
+/* Added to a mode: a transaction whose accounts will still be changed by
+   one before it is not run early until that one has left a result or is
+   committed, and one with a stale result not again.  Those that have the
+   longest chain behind them are run first. */
+#define FD_EXEC_EARLY_PARK   (4)
+
 /* What became of early runs */
 #define FD_EXEC_EARLY_RUN_KEPT          (0) /* there is a result */
 #define FD_EXEC_EARLY_RUN_LATE          (1) /* the turn came first */
@@ -134,7 +140,17 @@
 #define FD_EXEC_EARLY_PAYER_PROGRAM (4) /* native code */
 #define FD_EXEC_EARLY_PAYER_CNT     (5)
 
+/* What became of the time that early runs took */
+#define FD_EXEC_EARLY_SPENT_USED    (0) /* the turn took the result */
+#define FD_EXEC_EARLY_SPENT_AGAIN   (1) /* the result went stale before the turn, and was made again */
+#define FD_EXEC_EARLY_SPENT_STALE   (2) /* it was found stale at the turn */
+#define FD_EXEC_EARLY_SPENT_STOPPED (3) /* given up, as the tile was given a task or the turn had come */
+#define FD_EXEC_EARLY_SPENT_LATE    (4) /* the turn came before the result */
+#define FD_EXEC_EARLY_SPENT_OTHER   (5) /* there was no result to keep */
+#define FD_EXEC_EARLY_SPENT_CNT     (6)
+
 struct fd_exec_early_metrics {
+  ulong spent[ FD_EXEC_EARLY_SPENT_CNT ]; /* ticks */
   ulong run [ FD_EXEC_EARLY_RUN_CNT  ];
   ulong turn[ FD_EXEC_EARLY_TURN_CNT ];
   ulong payer[ FD_EXEC_EARLY_PAYER_CNT ];
@@ -157,6 +173,8 @@ struct fd_exec_early_metrics {
   ulong tier3_taken;      /* results validated via Tier-3 disjoint 64-bit read_chunks */
   ulong data_moved_taken; /* results validated via Tier-2 rooms of u64 words inside account.data */
   ulong merged_taken;     /* results of which only the chunks they stored to were put into an account that others had written */
+  ulong asked;            /* how often it was asked whether a transaction has to wait (FD_EXEC_EARLY_PARK) */
+  ulong woken;            /* transactions that waited, and what they waited for is over */
   ulong pull_ahead;       /* runs begun before those of transactions with an earlier turn */
   ulong dropped;          /* transactions there was no room for, see FD_EXEC_EARLY_TXN_MAX */
   ulong braked;           /* blocks without early runs, because too few results of those before were taken */
@@ -196,8 +214,9 @@ fd_exec_early_publish( fd_exec_early_t *  early,
                        fd_txn_p_t const * txn,
                        int                able );
 
-/* fd_exec_early_publish_memo is the same for a transaction that has a
-   memo (fd_txn_memo.h): use memo_seq of the one at index memo_idx, if
+/* fd_exec_early_publish_memo is the same for a transaction whose lookup
+   tables resolved to the alt_cnt addresses alt, writable ones first, and
+   that has a memo (fd_txn_memo.h): use memo_seq of the one at index memo_idx, if
    memo_seq is not 0.  Early runs take from it what is there and leave
    the message hash, so that the turn has it even if the result does not
    hold. */
@@ -208,6 +227,8 @@ fd_exec_early_publish_memo( fd_exec_early_t *  early,
                             ulong              index_in_slot,
                             fd_txn_p_t const * txn,
                             int                able,
+                            ulong const        alt[][ 4 ],
+                            ulong              alt_cnt,
                             ulong              memo_idx,
                             ulong              memo_seq );
 
@@ -311,6 +332,12 @@ fd_exec_early_close( fd_exec_early_t * early,
 ulong const *
 fd_exec_early_running( fd_exec_early_t const * early );
 
+/* fd_exec_early_since returns where it is kept when each of these tiles
+   began with its run, in ticks.  NULL without FD_EXEC_EARLY_PARK. */
+
+long const *
+fd_exec_early_since( fd_exec_early_t const * early );
+
 /* fd_exec_early_idle returns where the set of completely idle tiles is
    kept by the scheduler (bit i: tile i), so early runs always leave at
    least one idle tile poised for ready critical-path tasks. */
@@ -374,6 +401,15 @@ fd_exec_early_execute( fd_exec_early_tile_t * tile,
 void
 fd_exec_early_committed( fd_exec_early_tile_t * tile,
                          fd_runtime_t const *   runtime );
+
+/* fd_exec_early_passed notes that transaction index_in_slot of the
+   bank's block is committed, but did not go through
+   fd_exec_early_execute */
+
+void
+fd_exec_early_passed( fd_exec_early_tile_t * tile,
+                      fd_bank_t const *      bank,
+                      ulong                  index_in_slot );
 
 fd_exec_early_metrics_t const *
 fd_exec_early_metrics( fd_exec_early_tile_t const * tile );

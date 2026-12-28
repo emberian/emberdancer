@@ -236,6 +236,18 @@ bank_new( ulong       root_idx,
   return bank;
 }
 
+/* forget has early runs know nothing of who changes what: then nobody
+   waits for another, and a planted conflict happens */
+static void
+forget( fd_exec_early_t * early ) {
+  memset( early->wprob,  0, sizeof(early->wprob)  );
+  memset( early->pwrote, 0, sizeof(early->pwrote) );
+  for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
+    if( early->block[ i ].bank_idx==ULONG_MAX ) continue;
+    for( ulong j=0UL; j<early->block[ i ].txn_cnt; j++ ) early->block[ i ].know[ j ].has = 0UL;
+  }
+}
+
 static ulong
 reset( void ) {
   fd_svm_mini_params_t params[ 1 ];
@@ -244,6 +256,7 @@ reset( void ) {
   for( ulong i=0UL; i<ACCTS; i++ ) { fd_pubkey_t k = key_of( i ); fd_svm_mini_add_lamports_rooted( g_mini, &k, FUNDS ); }
   g_mini->runtime->status_cache = NULL;
   for( ulong i=0UL; i<3UL; i++ ) if( g_early[ i ] ) {
+    forget( g_early[ i ] );
     g_early[ i ]->brake = 0UL; /* one test does not hold back the next one */
     for( ulong t=0UL; t<2UL; t++ ) tile_shm( g_early[ i ], t )->took = tile_shm( g_early[ i ], t )->lost = 0UL;
     g_early[ i ]->took0 = g_early[ i ]->lost0 = g_early[ i ]->was_bad = 0UL;
@@ -588,7 +601,7 @@ test_again( void ) {
   /* Now skip tx 0 (credits funded account 6, not yet hot in wprob):
      tx 1..3 run on pre-tx-0 state, and hold via Tier-2 generalized
      recipient balance rooms without needing any re-run! */
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   root = reset();
   bank = bank_new( root, 3UL, &bh );
   ref  = bank_new( root, 3UL, &bh );
@@ -616,7 +629,7 @@ test_again( void ) {
   /* Now skip tx 0 creating a fresh 0-lamport account ACCTS (0 -> non-zero
      changes loaded_accounts_data_size, leaving room [0, 0]): tx 1..3
      become genuinely stale and are re-run via find_suspect. */
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   root = reset();
   bank = bank_new( root, 4UL, &bh );
   ref  = bank_new( root, 4UL, &bh );
@@ -889,7 +902,7 @@ data_block( int                    mode,
   fd_bank_t * ref  = bank_new( root, 2UL, &bh );
   ulong const more[ 2 ] = { MINT, POOL };
   FD_TEST( cnt<=ACCTS );
-  memset( early->wprob, 0, sizeof(early->wprob) ); /* or they wait for transaction 0 */
+  forget( early ); /* or they wait for transaction 0 */
   for( ulong i=0UL; i<cnt; i++ ) {
     memcpy( g_op[ i ], ops[ i ], sizeof(g_op[ i ]) );
     transfer_more( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0, more, 2UL );
@@ -992,7 +1005,7 @@ test_data_random( fd_rng_t * rng,
     fd_hash_t   bh;
     fd_bank_t * bank = bank_new( root, 2UL, &bh );
     fd_bank_t * ref  = bank_new( root, 2UL, &bh );
-    memset( early->wprob, 0, sizeof(early->wprob) );
+    forget( early );
     static ulong const at[ 3 ][ 2 ] = { { MINT, SUPPLY }, { POOL, COUNTER_A }, { POOL, COUNTER_B } };
     for( ulong i=0UL; i<TXNS; i++ ) {
       for( ulong o=0UL; o<OP_MAX; o++ ) {
@@ -1016,6 +1029,7 @@ test_data_random( fd_rng_t * rng,
         fd_exec_early_publish( early, bank->idx, published, &g_txn[ published ], fd_rng_uint_roll( rng, 4U ) ? 1 : -1 );
         published++;
       }
+      if( rep&1UL ) forget( early );
       for( ulong k=fd_rng_ulong_roll( rng, 6UL ); k; k-- ) poll( H );
       turn( T,    bank, i );
       turn( NULL, ref,  i );
@@ -1079,7 +1093,7 @@ test_token22( int          mode,
   fd_hash_t   bh;
   fd_bank_t * bank = bank_new( root, 2UL, &bh );
   fd_bank_t * ref  = bank_new( root, 2UL, &bh );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_ALL );
   fd_exec_conveyor_set_verify_token_fastpath( 1 );
   fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
@@ -1127,7 +1141,7 @@ test_token22( int          mode,
      Burn+MintTo txns take early results under verify mode! */
   bank = bank_new( root, 2UL, &bh );
   ref  = bank_new( root, 2UL, &bh );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   fd_exec_conveyor_get_stats( st0 );
   for( ulong i=0UL; i<3UL; i++ ) {
     ulong const w = i ? 1UL : 0UL;
@@ -1162,7 +1176,7 @@ test_token22( int          mode,
      and could store anything there, so early results MUST go stale. */
   bank = bank_new( root, 2UL, &bh );
   ref  = bank_new( root, 2UL, &bh );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   for( ulong i=0UL; i<3UL; i++ ) {
     ulong const w = i ? 1UL : 0UL;
     uchar burn[ 9 ] = { 8U }, make[ 9 ] = { 7U };
@@ -1239,7 +1253,7 @@ test_wavestate_data_rooms( int mode ) {
     { { .acct=MINT, .off=SUPPLY+8UL, .put=1, .byte=0x77 } }, /* unrelated byte mutation -> invalidates cleanly */
   };
   ulong const more[ 2 ] = { MINT, POOL };
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   for( ulong i=0UL; i<4UL; i++ ) {
     memcpy( g_op[ i ], ops[ i ], sizeof(g_op[ i ]) );
     transfer_more( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0, more, 2UL );
@@ -1300,7 +1314,7 @@ test_wavestate_data_rooms( int mode ) {
   fd_wavestate_follow( accdb, bank->accdb_fork_id, fd_svm_mini_fork_id( g_mini, root ) );
   fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_mint.uc, fd_wavestate_metrics( accdb ) ) );
   fd_wavestate_fill( accdb, fd_wavestate_make( ws, k_pool.uc, fd_wavestate_metrics( accdb ) ) );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   ulong const idx_map[ 3 ] = { 4UL, 1UL, 2UL };
   for( ulong i=0UL; i<3UL; i++ ) {
     memcpy( g_op[ i ], ops[ idx_map[ i ] ], sizeof(g_op[ i ]) );
@@ -1418,6 +1432,7 @@ chunk_begin( chunk_env_t *   env,
              int             mode,
              data_op_t const ops[][ OP_MAX ],
              ulong           cnt ) {
+  forget( g_early[ mode ] );
   static ulong seed = 1UL;
   fd_exec_early_t * early = g_early[ mode ];
   static uchar slab[ SLAB_SZ ];
@@ -1437,7 +1452,7 @@ chunk_begin( chunk_env_t *   env,
     fd_pubkey_t key = key_of( more[ k ] );
     fd_wavestate_fill( accdb, fd_wavestate_make( ws, key.uc, fd_wavestate_metrics( accdb ) ) );
   }
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   for( ulong i=0UL; i<cnt; i++ ) {
     memcpy( g_op[ i ], ops[ i ], sizeof(g_op[ i ]) );
     transfer_more( &g_txn[ i ], &bh, i%ACCTS, ACCTS+i%ACCTS, 1000000UL+i, 0, more, 3UL );
@@ -1804,6 +1819,7 @@ test_lamports_random( fd_rng_t * rng,
         fd_exec_early_publish( g_early[ mode ], env->bank->idx, published, &g_txn[ published ], fd_rng_uint_roll( rng, 3U ) ? 1 : -1 );
         published++;
       }
+      if( rep&1UL ) forget( g_early[ mode ] );
       for( ulong k=fd_rng_ulong_roll( rng, 5UL ); k; k-- ) poll( H );
       turn( T, env->bank, i );
       n++;
@@ -1948,6 +1964,7 @@ test_chunk_random( fd_rng_t * rng,
         fd_exec_early_publish( g_early[ mode ], env->bank->idx, published, &g_txn[ published ], fd_rng_uint_roll( rng, 3U ) ? 1 : -1 );
         published++;
       }
+      if( rep&1UL ) forget( g_early[ mode ] );
       for( ulong k=fd_rng_ulong_roll( rng, 5UL ); k; k-- ) poll( H );
       turn( T, env->bank, i );
       n++;
@@ -2085,7 +2102,7 @@ book_block( int               mode,
   fd_wavestate_attach( accdb, ws );
   fd_wavestate_follow( accdb, bank->accdb_fork_id, root_fk );
   fd_wavestate_fill( accdb, fd_wavestate_make( ws, key.uc, fd_wavestate_metrics( accdb ) ) );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   for( ulong i=0UL; i<cnt; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
   fd_exec_early_open( early, bank->idx, bank->bank_seq );
   fd_vm_trjitt_get_stats( st0 );
@@ -2335,7 +2352,7 @@ test_book( fd_rng_t * rng,
       fd_exec_early_t *      early = g_early[ mode ];
       fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
       fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
-      memset( early->wprob, 0, sizeof(early->wprob) );
+      forget( early );
       fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
       fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
       fd_exec_early_open( early, bank->idx, bank->bank_seq );
@@ -2502,7 +2519,7 @@ test_book( fd_rng_t * rng,
       fd_exec_early_t *      early = g_early[ mode ];
       fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
       fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
-      memset( early->wprob, 0, sizeof(early->wprob) );
+      forget( early );
       fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
       fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
       fd_exec_early_open( early, bank->idx, bank->bank_seq );
@@ -2596,7 +2613,7 @@ test_book( fd_rng_t * rng,
       fd_exec_early_t *      early = g_early[ mode ];
       fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
       fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
-      memset( early->wprob, 0, sizeof(early->wprob) );
+      forget( early );
       fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
       fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
       fd_exec_early_open( early, bank->idx, bank->bank_seq );
@@ -2635,7 +2652,7 @@ test_far( void ) {
   fd_hash_t   bh;
   fd_bank_t * bank = bank_new( root, 2UL, &bh );
   fd_bank_t * ref  = bank_new( root, 2UL, &bh );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
 
   ulong const a = FD_EXEC_EARLY_TXN_MAX-TAG_SPAN-10UL, c = a+TAG_SPAN, d = c+1UL;
   FD_TEST( a>4096UL && d<FD_EXEC_EARLY_TXN_MAX );
@@ -2686,7 +2703,7 @@ test_far( void ) {
   b->ent[ 8 ].state = ENT_COMMITTED;
   FD_TEST( !should_wait_for_at( early, b, 10UL, 0UL , 0UL ) );
   FD_TEST( b->wr_tag[ tag_idx_of( &hot ) ][ 0 ]>>8 & 1UL ); /* that of 8+TAG_SPAN */
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   fd_exec_early_close( early, bank->idx );
 }
 
@@ -2814,7 +2831,7 @@ test_spl_token( int          mode,
     fd_wavestate_fill( accdb, fd_wavestate_make( ws, who[ i ].pub.uc, fd_wavestate_metrics( accdb ) ) );
   }
 
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   fd_exec_conveyor_set_token_fastpath( FD_EXEC_TOKEN_FASTPATH_ALL );
   fd_exec_conveyor_set_verify_token_fastpath( 1 );
   fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
@@ -3039,7 +3056,7 @@ test_spl_lifecycle( int          mode,
     FD_TEST( fd_txn_build_p( b, &g_txn[ 1 ] ) );
     fd_txn_builder_delete( b );
 
-    memset( early->wprob, 0, sizeof(early->wprob) );
+    forget( early );
     fd_exec_conveyor_stats_t st0[ 1 ], st1[ 1 ];
     fd_exec_conveyor_get_stats( st0 );
     fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], -1 );
@@ -3232,7 +3249,7 @@ test_token_blocks( int          mode,
     }
 
     ulong n = 4UL+fd_rng_ulong_roll( rng, 21UL );
-    memset( early->wprob, 0, sizeof(early->wprob) );
+    forget( early );
     if( blk ) {
       for( ulong i=0UL; i<n; i++ ) {
         uchar payer = fd_rng_uint_roll( rng, 4U ) ? K_PAYER : K_B;
@@ -3650,7 +3667,7 @@ test_wprob_gating( void ) {
   fd_hash_t   bh;
   fd_bank_t * bank = bank_new( root, 2UL, &bh );
 
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   fd_pubkey_t hot   = key_of( 1UL );
   fd_pubkey_t false_wr = key_of( 2UL );
   for( ulong i=0UL; i<4UL; i++ ) {
@@ -3720,6 +3737,365 @@ test_wprob_gating( void ) {
   FD_TEST( H->metrics.gated_waits-gw0==FD_EXEC_EARLY_WINDOW-1UL && H->metrics.pull_ahead==ahead );
 
   fd_exec_early_close( early, bank->idx );
+}
+
+/* Transactions that wait for others (FD_EXEC_EARLY_PARK) */
+
+static ulong
+name_at( early_block_t const * b,
+         ulong                 idx,
+         ulong                 acct ) {
+  fd_pubkey_t   key = key_of( acct );
+  ulong         cnt;
+  early_name_t const * has = names_get( b, idx, &cnt );
+  for( ulong a=0UL; a<cnt; a++ ) if( ( has[ a ].name&~1UL )==name_of( &key ) ) return a;
+  FD_LOG_ERR(( "transaction %lu does not name account %lu", idx, acct ));
+}
+
+/* As if transaction idx had left a result that changed acct, or not */
+static void
+known( early_block_t * b,
+       ulong           idx,
+       ulong           acct,
+       int             changed,
+       int             shown ) {
+  ulong a = name_at( b, idx, acct );
+  memset( &b->know[ idx ], 0, sizeof(early_know_t) );
+  memset( b->know[ idx ].need, 0xff, sizeof(b->know[ idx ].need) );
+  if( changed ) b->know[ idx ].changed[ a/64UL ] = 1UL<<( a%64UL );
+  if( shown   ) b->know[ idx ].shown  [ a/64UL ] = 1UL<<( a%64UL );
+  b->know[ idx ].has = 1UL;
+}
+
+/* anew forgets the ways that transaction idx found past others */
+static void
+anew( early_block_t * b,
+      ulong           idx ) {
+  ulong cnt;
+  early_name_t const * name = names_get( b, idx, &cnt );
+  for( ulong a=0UL; a<cnt; a++ ) ( (uint *)( name+cnt ) )[ a ] = name[ a ].before;
+}
+
+static ulong
+waits( fd_exec_early_t * early,
+       early_block_t *   b,
+       ulong             idx ) {
+  int done;
+  return waits_for( early, b, idx, &done );
+}
+
+/* From now on transfers are thought to change account acct, or not to */
+static void
+learn( fd_exec_early_t *     early,
+       early_block_t const * b,
+       ulong                 acct,
+       int                   changed ) {
+  fd_pubkey_t key = key_of( acct );
+  for( ulong k=0UL; k<8UL; k++ ) pwrote_record( early, name_of( &key ), b->hint[ 0 ].prog, changed );
+}
+
+static void
+test_parked( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile[ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ FD_EXEC_EARLY_ON ][ 1 ];
+  int const              park_ = early->park;
+  early->park = 1;
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+
+  /* 0, 1, 3 and 4 name account 1, and all but 4 change it as far as
+     anybody knows; 2 and 5 are for themselves */
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 100000UL, 0 );
+  transfer( &g_txn[ 1 ], &bh, 3UL, 1UL, 100000UL, 0 );
+  transfer( &g_txn[ 2 ], &bh, 4UL, 2UL, 100000UL, 0 );
+  transfer( &g_txn[ 3 ], &bh, 5UL, 1UL, 100000UL, 0 );
+  transfer( &g_txn[ 4 ], &bh, 6UL, 1UL, 100000UL, 0 );
+  transfer( &g_txn[ 5 ], &bh, 7UL, 9UL, 100000UL, 0 );
+  for( ulong i=0UL; i<6UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+  early_block_t * b = block_query( early, bank->idx );
+  FD_TEST( b->hint[ 0 ].prog );
+  FD_TEST( !waits( early, b, 1UL ) ); /* nobody knows anything */
+  learn( early, b, 1UL, 1 );
+  learn( early, b, 2UL, 0 );
+  fd_pubkey_t other = key_of( 9UL );
+  for( ulong k=0UL; k<8UL; k++ ) pwrote_record( early, name_of( &other ), b->hint[ 0 ].prog+2U, 1 );
+
+  /* The one with the longest chain behind it first.  1 waits for 0, 3 for
+     1 and 4 for 3: each for the last one. */
+  ulong asked = H->metrics.asked, held = H->metrics.gated_waits, ahead = H->metrics.pull_ahead;
+  FD_TEST( find_parked( T, early, b, 0UL, 0 )==0UL );
+  FD_TEST( b->weight[ 0 ]>b->weight[ 1 ] && b->weight[ 1 ]>b->weight[ 3 ] && b->weight[ 3 ]>b->weight[ 4 ] && b->weight[ 4 ]==b->weight[ 2 ] );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==2UL );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==5UL );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==ULONG_MAX );
+  FD_TEST( H->metrics.asked-asked==5UL && H->metrics.gated_waits-held==3UL && H->metrics.pull_ahead==ahead );
+  FD_TEST( b->wait_head[ 0 ]==2U && b->wait_head[ 1 ]==4U && b->wait_head[ 3 ]==5U );
+  FD_TEST( bit_test( b->parked, 1UL ) && bit_test( b->parked, 3UL ) && bit_test( b->parked, 4UL ) && !b->cand[ 0 ] );
+
+  /* Nobody asks again, whatever else is committed */
+  b->turns++; b->ov_gen++; b->ent[ 2 ].state = ENT_COMMITTED;
+  wake( T, b, 2UL );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==ULONG_MAX && H->metrics.asked-asked==5UL );
+
+  /* 0 leaves a result that shows the change: 1 reads that, 3 and 4 wait on */
+  known( b, 0UL, 1UL, 1, 1 );
+  b->ent[ 0 ].state = ENT_DONE_AT( 0UL, 0UL );
+  ulong woken = T->metrics.woken;
+  wake( T, b, 0UL );
+  FD_TEST( T->metrics.woken-woken==1UL && !bit_test( b->parked, 1UL ) && bit_test( b->cand, 1UL ) && !b->wait_head[ 0 ] );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==1UL && find_parked( H, early, b, 0UL, 0 )==ULONG_MAX && H->metrics.asked-asked==6UL );
+
+  /* What a result showed counts, and not what others did */
+  known( b, 1UL, 1UL, 0, 0 ); /* 1 did not change it */
+  {
+    ulong a = name_at( b, 3UL, 1UL ), cnt;
+    early_name_t const * name = names_get( b, 3UL, &cnt );
+    uint const * way = (uint const *)( name+cnt )+a;
+    FD_TEST( before_idx( *way )==1UL && *way==name[ a ].before );
+    FD_TEST( !waits( early, b, 3UL ) );
+    FD_TEST( before_idx( *way )==0UL && *way ); /* the next time it goes right to 0 */
+  }
+  bit_set( b->stale, 0UL );   /* so 3 is about what 0 left, which is going to be made again */
+  FD_TEST( waits( early, b, 3UL )==1UL );
+  bit_clear( b->stale, 0UL );
+  known( b, 1UL, 1UL, 1, 1 );
+  anew( b, 3UL );
+  FD_TEST( waits( early, b, 3UL )==2UL ); /* still under way */
+  b->ent[ 1 ].state = ENT_DONE_AT( 0UL, 1UL );
+  FD_TEST( !waits( early, b, 3UL ) );
+  learn( early, b, 1UL, 0 ); learn( early, b, 1UL, 0 );
+  b->ent[ 1 ].state = ENT_TURN;
+  FD_TEST( waits( early, b, 3UL )==2UL );
+  known( b, 3UL, 1UL, 0, 0 );
+  memset( b->know[ 3 ].need, 0, sizeof(b->know[ 3 ].need) );
+  FD_TEST( !waits( early, b, 3UL ) ); /* it does not depend on the account */
+
+  /* A large account cannot be read from a result: wait for the commit,
+     unless it is about other parts of it */
+  known( b, 1UL, 1UL, 1, 0 );
+  b->ent[ 1 ].state = ENT_DONE_AT( 0UL, 1UL );
+  known( b, 3UL, 1UL, 0, 0 );
+  b->know[ 1 ].part_cnt = 1UL;
+  b->know[ 1 ].part[ 0 ].idx = name_at( b, 1UL, 1UL ); b->know[ 1 ].part[ 0 ].written = 6UL;
+  FD_TEST( waits( early, b, 3UL )==2UL );
+  b->know[ 3 ].part_cnt = 1UL;
+  b->know[ 3 ].part[ 0 ].idx = name_at( b, 3UL, 1UL );
+  b->know[ 3 ].part[ 0 ].read = 9UL; b->know[ 3 ].part[ 0 ].written = 16UL;
+  FD_TEST( !waits( early, b, 3UL ) );
+  b->know[ 3 ].part[ 0 ].read = 2UL;
+  FD_TEST( waits( early, b, 3UL )==2UL );
+  b->know[ 3 ].part[ 0 ].read = 0UL; b->know[ 3 ].part[ 0 ].written = 4UL;
+  FD_TEST( waits( early, b, 3UL )==2UL );
+  b->know[ 3 ].has = 0UL; /* never ran: as others fared */
+  FD_TEST( !waits( early, b, 3UL ) );
+  learn( early, b, 1UL, 1 ); learn( early, b, 1UL, 1 ); learn( early, b, 1UL, 1 );
+  int done;
+  FD_TEST( waits_for( early, b, 3UL, &done )==2UL && done );
+
+  /* It has a result already: only the commit helps, and does */
+  wake( H, b, 1UL );
+  FD_TEST( bit_clear( b->cand, 3UL ) );
+  park( H, b, 3UL, 1UL, 1 );
+  FD_TEST( b->wait_head[ 1 ]==4U && bit_test( b->parked, 3UL ) );
+  park( H, b, 3UL, 0UL, 1 ); /* in one list at a time */
+  FD_TEST( !b->wait_head[ 0 ] );
+  b->ent[ 1 ].state = ENT_COMMITTED;
+  wake( T, b, 1UL );
+  FD_TEST( bit_test( b->cand, 3UL ) && !bit_test( b->parked, 3UL ) );
+
+  /* What is over before the list is written wakes whoever wrote it */
+  FD_TEST( bit_clear( b->cand, 3UL ) );
+  park( H, b, 3UL, 1UL, 1 );
+  FD_TEST( bit_test( b->cand, 3UL ) && !bit_test( b->parked, 3UL ) && !b->wait_head[ 1 ] );
+  FD_TEST( bit_clear( b->cand, 3UL ) );
+  park( H, b, 3UL, 0UL, 0 ); /* has left a result meanwhile */
+  FD_TEST( bit_test( b->cand, 3UL ) && !bit_test( b->parked, 3UL ) );
+  fd_exec_early_close( early, bank->idx );
+
+  /* One that never is run early changes accounts too */
+  bank = bank_new( root, 3UL, &bh );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ],  0 );
+  fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+  b = block_query( early, bank->idx );
+  FD_TEST( ENT_ST( b->ent[ 0 ].state )==ENT_BAD );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==ULONG_MAX && b->wait_head[ 0 ]==2U && !b->commit_low );
+  /* A guess that was wrong: all begin anew */
+  block_reset_guesses( b );
+  FD_TEST( !b->wait_head[ 0 ] && !b->parked[ 0 ] && b->cand[ 0 ]==3UL );
+  fd_exec_early_close( early, bank->idx );
+
+  /* Accounts from lookup tables: the first is writable, the second not */
+  bank = bank_new( root, 4UL, &bh );
+  fd_pubkey_t alt[ 2 ] = { key_of( 1UL ), key_of( 2UL ) };
+  g_txn[ 6 ] = g_txn[ 5 ];
+  TXN( &g_txn[ 6 ] )->addr_table_adtl_cnt          = 2;
+  TXN( &g_txn[ 6 ] )->addr_table_adtl_writable_cnt = 1;
+  fd_exec_early_publish_memo( early, bank->idx, 0UL, &g_txn[ 6 ], -1, fd_type_pun_const( alt ), 2UL, 0UL, 0UL );
+  fd_exec_early_publish     ( early, bank->idx, 1UL, &g_txn[ 1 ],  1 );
+  fd_exec_early_publish     ( early, bank->idx, 2UL, &g_txn[ 2 ],  1 );
+  fd_exec_early_publish_memo( early, bank->idx, 3UL, &g_txn[ 6 ],  1, fd_type_pun_const( alt ), 2UL, 0UL, 0UL );
+  b = block_query( early, bank->idx );
+  learn( early, b, 1UL, 1 );
+  for( ulong k=0UL; k<4UL; k++ ) learn( early, b, 2UL, 1 );
+  FD_TEST( waits( early, b, 1UL )==1UL && !waits( early, b, 2UL ) );
+  b->ent[ 1 ].state = ENT_COMMITTED; b->ent[ 0 ].state = ENT_COMMITTED;
+  FD_TEST( waits( early, b, 3UL )==3UL ); /* 2 writes to what it reads */
+
+  /* What transactions of another program do to account 9 says nothing */
+  fd_exec_early_publish( early, bank->idx, 4UL, &g_txn[ 5 ], 1 );
+  FD_TEST( name_at( b, 3UL, 9UL ) && !waits( early, b, 4UL ) );
+  learn( early, b, 9UL, 1 );
+  FD_TEST( waits( early, b, 4UL )==4UL );
+  fd_exec_early_close( early, bank->idx );
+
+  /* The last of all that it has to wait for, whichever account that is about */
+  bank = bank_new( root, 5UL, &bh );
+  ulong const both[ 2 ][ 2 ] = { { 1UL, 2UL }, { 2UL, 1UL } };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ i ? 2UL : 0UL ], 1 );
+    fd_exec_early_publish( early, bank->idx, 1UL, &g_txn[ i ? 0UL : 2UL ], 1 );
+    transfer_more( &g_txn[ 7 ], &bh, 7UL, 9UL, 1UL, 0, both[ i ], 2UL );
+    fd_exec_early_publish( early, bank->idx, 2UL, &g_txn[ 7 ], 1 );
+    b = block_query( early, bank->idx );
+    learn( early, b, 1UL, 1 ); learn( early, b, 2UL, 1 );
+    FD_TEST( waits( early, b, 2UL )==2UL );
+    fd_exec_early_close( early, bank->idx );
+  }
+
+  /* Two accounts of the same row, both in the same transaction: each is
+     found behind the other */
+  ulong twin = 1000UL;
+  fd_pubkey_t hot = key_of( 300UL ), near = key_of( twin );
+  while( tag_idx_of( &near )!=tag_idx_of( &hot ) ) near = key_of( ++twin );
+  ulong const pair[ 2 ] = { 300UL, twin };
+  transfer_more( &g_txn[ 8 ], &bh, 0UL, 9UL, 1UL, 0, pair, 2UL );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 8 ], 1 );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    transfer_more( &g_txn[ 9+i ], &bh, 1UL+i, 10UL+i, 1UL, 0, pair+i, 1UL );
+    fd_exec_early_publish( early, bank->idx, 1UL+i, &g_txn[ 9+i ], 1 );
+  }
+  b = block_query( early, bank->idx );
+  learn( early, b, 300UL, 1 ); learn( early, b, twin, 1 );
+  FD_TEST( waits( early, b, 1UL )==1UL && waits( early, b, 2UL )==1UL );
+  fd_exec_early_close( early, bank->idx );
+
+  /* One that others only read behind is ahead of one with nobody behind */
+  fd_exec_early_publish     ( early, bank->idx, 0UL, &g_txn[ 1 ], 1 );
+  fd_exec_early_publish     ( early, bank->idx, 1UL, &g_txn[ 2 ], 1 );
+  TXN( &g_txn[ 6 ] )->addr_table_adtl_writable_cnt = 0;
+  fd_exec_early_publish_memo( early, bank->idx, 2UL, &g_txn[ 6 ], 1, fd_type_pun_const( alt+1UL ), 1UL, 0UL, 0UL );
+  b = block_query( early, bank->idx );
+  ahead = H->metrics.pull_ahead;
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==1UL && b->weight[ 1 ]>b->weight[ 0 ] && H->metrics.pull_ahead==ahead+1UL );
+  fd_exec_early_close( early, bank->idx );
+  early->park = park_;
+}
+
+/* The same with transactions that run: one waits for a commit, and one
+   whose result went stale is made again once, not after each commit */
+static void
+test_parked_turns( int mode ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ mode ];
+  fd_exec_early_tile_t * T     = g_tile[ mode ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile[ mode ][ 1 ];
+  int const              park_ = early->park;
+  early->park = 1;
+  fd_hash_t bh;
+  for( int blind=0; blind<2; blind++ ) {
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    /* 12 is made by 0, and 1 and 2 pay into it; 3 pays from it */
+    ulong const N = 5UL;
+    transfer( &g_txn[ 0 ], &bh, 0UL, 12UL, 3000000000UL, 0 );
+    transfer( &g_txn[ 1 ], &bh, 1UL, 12UL, 1000000UL,    0 );
+    transfer( &g_txn[ 2 ], &bh, 2UL, 12UL, 1000000UL,    0 );
+    ulong const more = 12UL;
+    transfer_more( &g_txn[ 3 ], &bh, 3UL, 4UL, 1000000UL, 0, &more, 1UL );
+    transfer( &g_txn[ 4 ], &bh, 5UL, 6UL,  1000000UL,    0 );
+    forget( early );
+    for( ulong i=0UL; i<N; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i<3UL ? -1 : 1 );
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    early_block_t * b = block_query( early, bank->idx );
+    if( !blind ) learn( early, b, 12UL, 1 );
+    ulong runs = H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ], again = H->metrics.again;
+    while( poll( H ) ) {}
+    FD_TEST( H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ]-runs==( blind ? 2UL : 1UL ) );
+    FD_TEST( ENT_ST( b->ent[ 3 ].state )==( blind ? ENT_DONE : ENT_NONE ) );
+    learn( early, b, 12UL, 1 );
+    for( ulong i=0UL; i<3UL; i++ ) {
+      turn( T, bank, i ); turn( NULL, ref, i );
+      learn( early, b, 12UL, 1 );
+      while( poll( H ) ) {}
+      if( i<2UL ) {
+        FD_TEST( H->metrics.again==again && bit_test( b->parked, 3UL ) && b->wait_head[ 2 ]==4U );
+        FD_TEST( bit_test( b->stale, 3UL )==blind );
+      }
+    }
+    FD_TEST( H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ]-runs==( blind ? 3UL : 2UL ) && H->metrics.again-again==(ulong)blind );
+    FD_TEST( !bit_test( b->stale, 3UL ) && !bit_test( b->parked, 3UL ) );
+    int const takes = mode!=FD_EXEC_EARLY_VERIFY;
+    ulong const good = T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]+T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ];
+    FD_TEST( turn( T, bank, 3UL )==takes && turn( T, bank, 4UL )==takes );
+    FD_TEST( T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN ]+T->metrics.turn[ FD_EXEC_EARLY_TURN_TAKEN_MOVED ]-good==2UL );
+    turn( NULL, ref, 3UL ); turn( NULL, ref, 4UL );
+    same_state( bank, ref );
+    FD_TEST( balance( bank, 12UL )==balance( ref, 12UL ) );
+    fd_exec_early_close( early, bank->idx );
+  }
+
+  /* A result wakes who waits for it, and they read it from there */
+  {
+    fd_bank_t * bank = bank_new( root, 2UL, &bh );
+    fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+    transfer( &g_txn[ 0 ], &bh, 0UL, 12UL, 3000000000UL, 0 ); /* makes the account */
+    transfer( &g_txn[ 1 ], &bh, 1UL, 12UL, 1000000UL,    0 );
+    for( ulong i=0UL; i<2UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
+    fd_exec_early_open( early, bank->idx, bank->bank_seq );
+    early_block_t * b = block_query( early, bank->idx );
+    learn( early, b, 12UL, 1 );
+    FD_TEST( find_parked( T, early, b, 0UL, 0 )==0UL );
+    while( poll( H ) ) {}
+    FD_TEST( b->wait_head[ 0 ]==2U );
+    b->ent[ 0 ].state = ENT_NONE;
+    run_over( T, b, 0UL, ENT_NONE );
+    ulong runs = H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ], shown = H->metrics.overlay_reads;
+    while( poll( H ) ) {}
+    FD_TEST( H->metrics.run[ FD_EXEC_EARLY_RUN_KEPT ]-runs==2UL && H->metrics.overlay_reads>shown );
+    /* The first one made the account, the second moves lamports to it */
+    for( ulong i=0UL; i<2UL; i++ ) {
+      ulong at = name_at( b, i, 12UL );
+      FD_TEST( b->know[ i ].has && ( b->know[ i ].changed[ at/64UL ]>>( at%64UL )&1UL )==!i );
+    }
+    int const takes = mode!=FD_EXEC_EARLY_VERIFY;
+    for( ulong i=0UL; i<2UL; i++ ) { FD_TEST( turn( T, bank, i )==takes ); turn( NULL, ref, i ); }
+    same_state( bank, ref );
+    FD_TEST( balance( bank, 12UL )==balance( ref, 12UL ) );
+    fd_exec_early_close( early, bank->idx );
+  }
+
+  /* A run that is given up is a candidate again, and one on a kept path
+     wakes as a commit does */
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 12UL, 3000000000UL, 0 );
+  transfer( &g_txn[ 1 ], &bh, 1UL, 12UL, 1000000UL,    0 );
+  for( ulong i=0UL; i<2UL; i++ ) fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], i ? 1 : -1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  early_block_t * b = block_query( early, bank->idx );
+  learn( early, b, 12UL, 1 );
+  while( poll( H ) ) {}
+  FD_TEST( b->wait_head[ 0 ]==2U );
+  uint turns = b->turns;
+  fd_exec_early_passed( T, bank, 0UL );
+  FD_TEST( ENT_ST( b->ent[ 0 ].state )==ENT_COMMITTED && b->turns==turns+1U && bit_test( b->cand, 1UL ) );
+  FD_TEST( find_parked( H, early, b, 0UL, 0 )==1UL && !bit_test( b->cand, 1UL ) );
+  b->ent[ 1 ].state = ENT_NONE;
+  run_over( H, b, 1UL, ENT_NONE );
+  FD_TEST( bit_test( b->cand, 1UL ) );
+  fd_exec_early_close( early, bank->idx );
+  early->park = park_;
 }
 
 /* Cross-block next-slot speculative execution (stream_guess) in ON and
@@ -4006,7 +4382,7 @@ test_guess_drain( void ) {
   /* Transactions whose turn comes too soon are left alone */
   root = reset();
   bank = bank_new( root, 2UL, &bh );
-  memset( early->wprob, 0, sizeof(early->wprob) );
+  forget( early );
   for( ulong i=0UL; i<6UL; i++ ) {
     transfer( &g_txn[ i ], &bh, i, ACCTS+i, 1000000UL, 0 );
     fd_exec_early_publish( early, bank->idx, i, &g_txn[ i ], 1 );
@@ -4391,7 +4767,7 @@ test_planted_conflicts( int mode ) {
     fd_hash_t   bh;
     fd_bank_t * bank = bank_new( root, 2UL, &bh );
     fd_bank_t * ref  = bank_new( root, 2UL, &bh );
-    memset( early->wprob, 0, sizeof(early->wprob) );
+    forget( early );
     fd_pubkey_t hot = key_of( 1UL );
     for( ulong k=0UL; k<6UL; k++ ) wprob_record( early, &hot, 1 );
     transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 1000000UL,    0 );
@@ -4688,6 +5064,7 @@ main( int     argc,
   limits->max_txn_per_slot = 2UL*TXNS;
   char const * token22 = fd_env_strip_cmdline_cstr( &argc, &argv, "--token22", NULL, NULL );
   char const * spl_elf = fd_env_strip_cmdline_cstr( &argc, &argv, "--spl",     NULL, NULL );
+  int park             = fd_env_strip_cmdline_int  ( &argc, &argv, "--park",    NULL, 1    ); /* all tests with FD_EXEC_EARLY_PARK */
   ulong token_blocks   = fd_env_strip_cmdline_ulong( &argc, &argv, "--token-blocks", NULL, 300UL );
   g_mini = fd_svm_test_boot( &argc, &argv, limits );
   fd_rng_t _rng[ 1 ]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 1U, 0UL ) );
@@ -4703,8 +5080,13 @@ main( int     argc,
       memset( b->tag,     0xa5, sizeof(b->tag)     );
       memset( b->wr_tag,  0xa5, sizeof(b->wr_tag)  );
       memset( b->ov,      0xa5, sizeof(b->ov)      );
+      memset( b->cand,    0xa5, sizeof(b->cand)    );
+      memset( b->parked,  0xa5, sizeof(b->parked)  );
+      memset( b->stale,   0xa5, sizeof(b->stale)   );
+      memset( b->wait_head, 0xa5, sizeof(b->wait_head) );
+      memset( b->know,    0xa5, sizeof(b->know)    );
     }
-    FD_TEST( (g_early[ mode ] = fd_exec_early_join( fd_exec_early_new( mem, 2UL, mode ) )) );
+    FD_TEST( (g_early[ mode ] = fd_exec_early_join( fd_exec_early_new( mem, 2UL, mode | ( park ? FD_EXEC_EARLY_PARK : 0 ) ) )) );
     for( ulong t=0UL; t<2UL; t++ ) FD_TEST( (g_tile[ mode ][ t ] = fd_exec_early_tile_new( g_early[ mode ], t )) );
     FD_TEST( !fd_exec_early_tile_new( g_early[ mode ], 2UL ) );
     for( ulong i=0UL; i<FD_EXEC_EARLY_BLOCK_MAX; i++ ) {
@@ -4740,6 +5122,9 @@ main( int     argc,
   test_overlay_chain( FD_EXEC_EARLY_ON     );
   test_overlay_chain( FD_EXEC_EARLY_VERIFY );
   test_wprob_gating();
+  test_parked();
+  test_parked_turns( FD_EXEC_EARLY_ON     );
+  test_parked_turns( FD_EXEC_EARLY_VERIFY );
   test_planted_conflicts( FD_EXEC_EARLY_ON     );
   test_planted_conflicts( FD_EXEC_EARLY_VERIFY );
   test_brake();

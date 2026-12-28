@@ -228,6 +228,7 @@ setup_topo_exec_early( fd_topo_t *         topo,
              !strcmp( early, "verify"  ) ? FD_EXEC_EARLY_VERIFY :
              !strcmp( early, "in_turn" ) ? FD_EXEC_EARLY_SELF   : -1;
   if( FD_UNLIKELY( mode<0 ) ) FD_LOG_ERR(( "[development.emberdancer.early_runs] must be \"off\", \"on\", \"verify\" or \"in_turn\", not \"%s\"", early ));
+  if( config->development.emberdancer.early_runs_park ) mode |= FD_EXEC_EARLY_PARK;
   ulong execrp_cnt = fd_topo_tile_name_cnt( topo, "execrp" );
   if( FD_UNLIKELY( !fd_exec_early_footprint( execrp_cnt ) ) ) return NULL; /* more tiles than that have nothing to gain */
   fd_topob_wksp( topo, "exec_early" );

@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24472904UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24472912UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -183,6 +183,7 @@ static char const * const jw_reported_keys[] = {
   "development.backtest.affinity",
   "development.emberdancer.vm_mode",
   "development.emberdancer.early_runs",
+  "development.emberdancer.early_runs_park",
   "capture.dump_instr_program_id_filter",
 };
 
@@ -571,6 +572,7 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "kept_paths",         config->development.emberdancer.kept_paths );
       jw_bool ( &w, "kept_paths_verify",  config->development.emberdancer.kept_paths_verify );
       jw_str  ( &w, "early_runs",         config->development.emberdancer.early_runs );
+      jw_bool ( &w, "early_runs_park",    config->development.emberdancer.early_runs_park );
       jw_bool ( &w, "early_account_hashes", config->development.emberdancer.early_account_hashes );
       jw_bool ( &w, "online_specialize",  config->development.emberdancer.online_specialize );
       jw_ulong( &w, "wavestate_record_cnt", config->development.emberdancer.wavestate_record_cnt );

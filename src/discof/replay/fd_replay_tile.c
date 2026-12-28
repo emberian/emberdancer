@@ -809,7 +809,9 @@ early_parsed( void *             _ctx,
               fd_txn_p_t const * txn,
               int                resolved ) {
   fd_replay_tile_t * ctx = _ctx;
-  fd_exec_early_publish_memo( ctx->early, bank_idx, index_in_slot, txn, resolved, txn_idx, txn_memo_seq( ctx, txn_idx ) );
+  /* This tile has just written the memo */
+  fd_txn_memo_t const * memo = resolved && ctx->txn_memo ? &ctx->txn_memo[ txn_idx ] : NULL;
+  fd_exec_early_publish_memo( ctx->early, bank_idx, index_in_slot, txn, resolved, memo ? memo->alt : NULL, memo ? memo->alt_cnt : 0UL, txn_idx, txn_memo_seq( ctx, txn_idx ) );
 }
 
 /* Ends early runs of the bank's block: it changes or goes away now */
@@ -5804,6 +5806,7 @@ unprivileged_init( fd_topo_t const *      topo,
     FD_TEST( (ctx->early = fd_exec_early_join( fd_topo_obj_laddr( topo, early_obj_id ) )) );
     fd_sched_set_parsed( ctx->sched, early_parsed, ctx );
     fd_sched_set_avoid ( ctx->sched, fd_exec_early_running( ctx->early ) );
+    fd_sched_set_since ( ctx->sched, fd_exec_early_since  ( ctx->early ) );
     fd_sched_set_idle  ( ctx->sched, fd_exec_early_idle   ( ctx->early ) );
   }
   ulong fission_obj_id = fd_pod_query_ulong( topo->props, "fission", ULONG_MAX );

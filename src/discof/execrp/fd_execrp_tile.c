@@ -454,6 +454,7 @@ execute_chain( fd_execrp_tile_t *  ctx,
       for( ; i<next; i++ ) {
         ctx->metrics.txn_result[ fd_execle_err_from_runtime_err( ctx->chain_result[ i ].txn_err ) ]++;
         ctx->metrics.txn_version[ fd_execle_version_from_txn( TXN( &chain->txn[ i ] ) ) ]++;
+        if( FD_LIKELY( ctx->early ) ) fd_exec_early_passed( ctx->early, ctx->bank, chain->ele[ i ].index_in_slot );
         publish_chained_msg( ctx, stem, &chain->txn[ i ], chain->ele[ i ].txn_idx, &ctx->chain_result[ i ] );
       }
       if( FD_LIKELY( next==end ) ) continue;

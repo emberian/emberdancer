@@ -377,6 +377,7 @@ struct fd_config {
       int   kept_paths;
       int   kept_paths_verify;
       char  early_runs[ 16 ];
+      int   early_runs_park;
       int   early_account_hashes;
       int   online_specialize;
       ulong wavestate_record_cnt;

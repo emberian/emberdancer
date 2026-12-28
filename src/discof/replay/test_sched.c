@@ -6639,6 +6639,15 @@ main( int     argc,
   FD_STORE( ulong, table+4UL, 4991UL );
   FD_TEST( fd_alut_slot_max( table, ULONG_MAX )==4991UL+FD_ALUT_SLOT_WINDOW );
 
+  {
+    long since[ 64 ];
+    for( ulong i=0UL; i<64UL; i++ ) since[ i ] = 100L-(long)i;
+    since[ 5 ] = 1000L; since[ 9 ] = 500L; since[ 63 ] = 700L;
+    FD_TEST( fd_sched_latest( 1UL<<9 | 1UL<<5 | 1UL,   since )==5 );
+    FD_TEST( fd_sched_latest( 1UL<<9 | 1UL<<63 | 2UL,  since )==63 );
+    FD_TEST( fd_sched_latest( 1UL<<3 | 1UL<<2,         since )==2 );
+    FD_TEST( fd_sched_latest( 1UL<<63,                 since )==63 );
+  }
   test_sched_footprint();
   test_alut_cache();
   test_idle_reuse();
