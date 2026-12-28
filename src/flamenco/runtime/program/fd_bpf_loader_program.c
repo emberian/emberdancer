@@ -5,6 +5,7 @@
 
 #include "../../progcache/fd_progcache_user.h"
 #include "../../vm/fd_vm_gpu.h"
+#include "../../vm/fd_vm_call.h"
 #include "../../vm/fd_vm_trjitt.h"
 #include "../fd_exec_conveyor.h"
 #include "../fd_exec_call.h"
@@ -671,6 +672,8 @@ bpf_execute( fd_exec_instr_ctx_t *      instr_ctx,
 
   err = fd_bpf_loader_input_deserialize_parameters(
     instr_ctx, pre_lens, input, input_sz, is_deprecated );
+
+  if( FD_UNLIKELY( fd_vm_call_snapshot && instr_ctx->runtime->instr.stack_sz==1UL && !err ) ) fd_vm_call_save_input( input, input_sz );
 
   long const regime3 = fd_tickcount();
   if( instr_ctx->instr->stack_height==1 ) {

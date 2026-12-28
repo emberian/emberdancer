@@ -345,13 +345,26 @@ call_take_output( fd_exec_instr_ctx_t * ctx,
   return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
-/* Where the input of the last outermost program was, for the comparison */
-struct call_seen {
-  uchar const * buf;
-  ulong         sz;
+/* Snapshot each successful outermost VM before its frame is released.
+   A shared frame immediately becomes a free-list link and the reference
+   can get a different frame.  No snapshot is needed for token answers. */
+struct fd_vm_call_snapshot {
+  uchar * bytes;
+  ulong   sz;
 };
-typedef struct call_seen call_seen_t;
-static FD_TL call_seen_t call_outer_input;
+
+FD_TL struct fd_vm_call_snapshot * fd_vm_call_snapshot;
+
+__attribute__((noinline,cold)) void
+fd_vm_call_save_input( uchar const * buf,
+                       ulong         sz ) {
+  struct fd_vm_call_snapshot * dst = fd_vm_call_snapshot;
+  FD_TEST( !dst->bytes && sz );
+  dst->bytes = malloc( sz );
+  FD_TEST( dst->bytes );
+  dst->sz = sz;
+  memcpy( dst->bytes, buf, sz );
+}
 
 /* With EMBERDANCER_CALL=verify: aborts unless call_write_input made what
    the reference makes.  Keep the compact records for execution. */
@@ -436,8 +449,6 @@ call_run_vm( fd_exec_instr_ctx_t *      ctx,
     call_verify_input( ctx, buf, pointers, f, in );
   }
 
-  if( FD_UNLIKELY( runtime->instr.stack_sz==1 ) ) call_outer_input = (call_seen_t){ .buf = buf, .sz = in->sz };
-
   fd_sha256_t _sha[1];
   ulong const pre_cu    = txn_out->details.compute_budget.compute_meter;
   ulong const heap_size = txn_out->details.compute_budget.heap_size;
@@ -491,6 +502,7 @@ call_run_vm( fd_exec_instr_ctx_t *      ctx,
       runtime->metrics.vm_commit_cum_ticks += (ulong)( fd_tickcount()-t2 );
     }
   }
+  if( FD_UNLIKELY( fd_vm_call_snapshot && runtime->instr.stack_sz==1UL && !err ) ) fd_vm_call_save_input( buf, in->sz );
   fd_bpf_frames_release( runtime->bpf_frames, buf );
   return err;
 }
@@ -748,26 +760,29 @@ call_verify( fd_runtime_t *      runtime,
   FD_TEST( pre );
   call_state_get( st+0, pre, runtime, txn_out, instr );
 
-  call_outer_input = (call_seen_t){0};
+  struct fd_vm_call_snapshot input[ 2 ] = {0};
+  fd_vm_call_snapshot = input;
   int err;
   if( !call_once( runtime, bank, txn_in, txn_out, instr, NULL, &err ) ) {
+    fd_vm_call_snapshot = NULL;
     free( pre ); free( st );
     return 0;
   }
-  call_seen_t       input   = call_outer_input;
+  fd_vm_call_snapshot = NULL;
   ulong             got_sz  = call_state_get( st+1, NULL, runtime, txn_out, instr );
   ulong             called  = runtime->instr.trace_length-st[ 0 ].trace_length;
-  uchar *           got     = malloc( got_sz+input.sz+1UL );
+  uchar *           got     = malloc( got_sz+1UL );
   fd_instr_info_t * trace   = malloc( ( called+1UL )*sizeof(fd_instr_info_t) );
   FD_TEST( got && trace );
   call_state_get( st+1, got, runtime, txn_out, instr );
-  if( input.sz ) memcpy( got+got_sz, input.buf, input.sz );
   memcpy( trace, runtime->instr.trace+st[ 0 ].trace_length, called*sizeof(fd_instr_info_t) );
   call_state_put( st+0, pre, runtime, txn_out, instr );
 
+  fd_vm_call_snapshot = input+1;
   call_verifying = 1;
   int want_err = fd_execute_instr( runtime, bank, txn_in, txn_out, instr );
   call_verifying = 0;
+  fd_vm_call_snapshot = NULL;
 
   uchar *         want = malloc( got_sz+1UL );
   FD_TEST( want );
@@ -802,8 +817,12 @@ call_verify( fd_runtime_t *      runtime,
   SAME( !memcmp( got, want, got_sz ) );
   /* What the program saw last: its input as it left it, with what the
      programs that it called changed */
-  if( input.sz && !err ) SAME( !memcmp( got+got_sz, input.buf, input.sz ) );
+  if( !err ) {
+    SAME( input[ 0 ].sz==input[ 1 ].sz );
+    if( input[ 0 ].sz ) SAME( !memcmp( input[ 0 ].bytes, input[ 1 ].bytes, input[ 0 ].sz ) );
+  }
 # undef SAME
+  free( input[ 1 ].bytes ); free( input[ 0 ].bytes );
   free( want ); free( trace ); free( got ); free( pre ); free( st );
   if( FD_UNLIKELY( fd_ulong_is_pow2( ++fd_vm_call_stat.verified ) ) ) FD_LOG_NOTICE(( "%lu instructions verified (this one with %lu calls)", fd_vm_call_stat.verified, called ));
   *out_err = want_err;

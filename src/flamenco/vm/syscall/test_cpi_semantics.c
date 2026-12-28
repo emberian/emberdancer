@@ -6,6 +6,7 @@
 #include "../fd_vm_trjitt.h"
 #include "../fd_vm_call.h"
 #include "../../runtime/fd_executor.h"
+#include "../../runtime/fd_bpf_frames.h"
 #include "../../runtime/program/fd_bpf_loader_program.h"
 #include "../../runtime/program/fd_bpf_loader_serialization.h"
 #include "../../runtime/fd_system_ids.h"
@@ -3598,6 +3599,61 @@ test_call_record_cpi( fd_svm_mini_t * mini ) {
   fd_vm_cpi_plan_set_mode( FD_VM_CPI_PLAN_ON );
 }
 
+/* A shared frame has a pool link in its first word as soon as it is
+   returned.  Exercise both VM paths with no local frame, including
+   the failure before entry when r4 has no account pointer table. */
+static void
+test_call_input_modes( fd_svm_mini_t * mini ) {
+  static fd_txn_in_t txn_in[1];
+  ulong const cnt = FD_BPF_FRAMES_HELD_CNT( 0UL );
+  void * pool = aligned_alloc( fd_bpf_frames_shmem_align(), fd_bpf_frames_shmem_footprint( cnt, 1UL, 0UL ) );
+  void * mem  = aligned_alloc( fd_bpf_frames_align(), fd_bpf_frames_footprint() );
+  FD_TEST( pool && mem && fd_bpf_frames_shmem_new( pool, cnt, 1UL, 0UL ) );
+  fd_bpf_frames_t * shared = fd_bpf_frames_join( mem, pool );
+  FD_TEST( shared );
+  for( uint flags=0U; flags<4U; flags++ ) {
+    int const bad = flags==2U;
+    ulong log = 0UL, called = 0UL, left = 0UL;
+    for( int mode=FD_VM_CALL_OFF; mode<=FD_VM_CALL_VERIFY; mode++ ) {
+      cpi_test_cfg_t cfg[1]; simple_writable_cfg( cfg );
+      env_build( mini, cfg );
+      fd_runtime_t *    rt    = mini->runtime;
+      fd_txn_out_t *    tx    = mini->vm->instr_ctx->txn_out;
+      fd_bank_t *       bank  = mini->vm->instr_ctx->bank;
+      fd_instr_info_t * instr = &rt->instr.trace[ 0 ];
+      uchar seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+      memset( instr, 0, sizeof(*instr) );
+      fd_instr_info_setup_instr_account( instr, seen, 1, 1, 0, 1, 0 );
+      fd_instr_info_setup_instr_account( instr, seen, 1, 1, 1, 1, 0 );
+      instr->acct_cnt     = 2;
+      instr->stack_height = 1;
+      rt->instr.stack_sz = 0;
+      rt->instr.instructions_sysvar = 0UL;
+      tx->details.compute_budget.heap_size     = 2UL*FD_VM_HEAP_DEFAULT;
+      tx->details.compute_budget.compute_meter = 1000UL;
+      if( flags&1U ) bank->f.features.direct_account_pointers_in_program_input = 0UL;
+      if( flags&2U ) bank->f.features.pass_input_metadata_in_vm_r3_r5          = 0UL;
+      fd_bpf_frames_t * saved = rt->bpf_frames;
+      rt->bpf_frames = shared;
+      fd_vm_call_set_mode( mode );
+      fd_vm_call_stat_t before = fd_vm_call_stat;
+      int err = fd_execute_instr( rt, bank, txn_in, tx, instr );
+      fd_vm_call_set_mode( FD_VM_CALL_ON );
+      rt->bpf_frames = saved;
+      FD_TEST( fd_vm_call_stat.outer-before.outer==(ulong)( mode!=FD_VM_CALL_OFF ) );
+      FD_TEST( fd_vm_call_stat.verified-before.verified==(ulong)( mode==FD_VM_CALL_VERIFY ) );
+      FD_TEST( !rt->instr.stack_sz && err==( bad ? FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE : FD_EXECUTOR_INSTR_SUCCESS ) );
+      if( bad ) FD_TEST( tx->details.compute_budget.compute_meter==1000UL-FD_VM_HEAP_COST );
+      ulong h, c;
+      witness_hash( rt, &h, &c );
+      if( mode==FD_VM_CALL_OFF ) { log = h; called = c; left = tx->details.compute_budget.compute_meter; }
+      FD_TEST( h==log && c==called && left==tx->details.compute_budget.compute_meter );
+    }
+  }
+  free( mem );
+  free( pool );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -3721,6 +3777,7 @@ main( int argc, char ** argv ) {
   test_cpi_plan_lookup( mini );
   test_call_record_fault( mini );
   test_call_record_cpi( mini );
+  test_call_input_modes( mini );
 
   fd_vm_call_stat_log();
   FD_LOG_NOTICE(( "pass" ));

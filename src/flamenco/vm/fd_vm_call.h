@@ -78,6 +78,15 @@ fd_vm_acc_meta( fd_vm_t const * vm,
     .vm_data_addr      = va+sizeof(abiv1_acc_t) };
 }
 
+/* Only set while verifying an outermost instruction.  Both VM paths
+   save their final input while they still own its serialization frame. */
+struct fd_vm_call_snapshot;
+extern FD_TL struct fd_vm_call_snapshot * fd_vm_call_snapshot;
+
+void
+fd_vm_call_save_input( uchar const * buf,
+                       ulong         sz );
+
 /* fd_vm_call returns 1 if it executed instr, with the result in
    *out_err: everything is then what fd_execute_instr would have made.
    Returns 0 if instr is not for it, and has changed nothing.
