@@ -2671,7 +2671,7 @@ trjitt_region_track_idx( fd_vm_t const * v,
                          ulong           m ) {
   fd_instr_info_t const * instr = v->instr_ctx ? v->instr_ctx->instr : NULL;
   ulong ti = FD_LIKELY( instr && m<instr->acct_cnt ) ? instr->accounts[ m ].index_in_transaction : ULONG_MAX;
-  return fd_exec_payer_track_idx_hint( fd_exec_payer_tls, v->acc_region_metas[ m ].acc, ti );
+  return fd_exec_payer_track_idx_hint( fd_exec_payer_tls, fd_vm_account( v, m ), ti );
 }
 
 static inline void
@@ -2696,8 +2696,8 @@ trjitt_region_flags( fd_vm_t const *              v,
                      fd_vm_input_region_t const * r,
                      uint *                       inout_cow_cnt ) {
   if( !r->is_writable ) return 0U;
-  if( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX &&
-      fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
+  if( fd_vm_has_accounts( v ) && r->acc_region_meta_idx != ULONG_MAX &&
+      fd_vm_acc_store_traps( v, r->acc_region_meta_idx ) ) {
     (*inout_cow_cnt)++;
     return TRJITT_EXT_REGION_COW;
   }
@@ -2720,7 +2720,7 @@ trjitt_make_ext_region( fd_vm_t const *              v,
      with TRJITT_FAULT_LOAD_AV; if the region is writable, keep COW
      armed so a store before full open also traps cleanly. */
   uint64_t reg_len = (uint64_t)r->region_sz;
-  if( FD_UNLIKELY( lazy_read && r->region_sz > 0U && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) ) {
+  if( FD_UNLIKELY( lazy_read && r->region_sz > 0U && fd_vm_has_accounts( v ) && r->acc_region_meta_idx != ULONG_MAX ) ) {
     ulong ti   = trjitt_region_track_idx( v, r->acc_region_meta_idx );
     uint  llen = fd_exec_payer_data_lazy_len_idx( fd_exec_payer_tls, ti, r->region_sz );
     if( llen < r->region_sz ) {
@@ -2750,10 +2750,11 @@ static inline fd_acc_t *
 trjitt_tracked_acc( fd_vm_t const * v,
                     uint            j ) {
   fd_vm_input_region_t const * r = &v->input_mem_regions[ j ];
-  if( !r->is_writable || !v->acc_region_metas || r->acc_region_meta_idx == ULONG_MAX ) return NULL;
-  fd_vm_acc_region_meta_t const * meta = &v->acc_region_metas[ r->acc_region_meta_idx ];
-  if( FD_LIKELY( !meta->acc || !meta->acc->_dirty_shift ) ) return NULL;
-  return meta->touched && *meta->touched && meta->acc->_lazy != FD_ACCDB_LAZY_UNOWN ? meta->acc : NULL;
+  if( !r->is_writable || !fd_vm_has_accounts( v ) || r->acc_region_meta_idx == ULONG_MAX ) return NULL;
+  fd_acc_t * acc = fd_vm_account( v, r->acc_region_meta_idx );
+  if( FD_LIKELY( !acc || !acc->_dirty_shift ) ) return NULL;
+  uchar const * touched = fd_vm_acc_touched( v, r->acc_region_meta_idx );
+  return touched && *touched && acc->_lazy != FD_ACCDB_LAZY_UNOWN ? acc : NULL;
 }
 
 /* A load or store native code makes at once has at most 8 bytes */
@@ -3592,7 +3593,7 @@ trjitt_mem_at( fd_vm_trjitt_inv_t * inv,
     if( !store && FD_UNLIKELY( r->flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
       fd_vm_t const * v = inv->vm;
       ulong           m = v->input_mem_regions[ r->region_index ].acc_region_meta_idx;
-      if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+      if( FD_LIKELY( fd_vm_has_accounts( v ) && m != ULONG_MAX ) ) {
         trjitt_region_read( v, m, rel, sz );
       }
     }
@@ -3882,7 +3883,7 @@ trjitt_open_load_at( fd_vm_trjitt_inv_t * inv,
                      ulong                sz ) {
   fd_vm_t const * v = inv->vm;
   ulong           m = v->input_mem_regions[ j ].acc_region_meta_idx;
-  if( FD_UNLIKELY( !v->acc_region_metas || m == ULONG_MAX ) ) return;
+  if( FD_UNLIKELY( !fd_vm_has_accounts( v ) || m == ULONG_MAX ) ) return;
   if( FD_TRJITT_SPLIT ) fd_exec_payer_data_lazy_load_idx( fd_exec_payer_tls, trjitt_region_track_idx( v, m ), off, sz );
   else                  trjitt_region_read_all( v, m );
 }
@@ -3918,7 +3919,7 @@ trjitt_open_store_at( fd_vm_trjitt_inv_t * inv,
         fd_accdb_acc_own_range( acc, off, end - off );
         return;
       }
-    } else if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+    } else if( FD_LIKELY( fd_vm_has_accounts( v ) && m != ULONG_MAX ) ) {
       trjitt_region_read_all( v, m );
     }
   }
@@ -4131,8 +4132,8 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
     uint cur = v->input_cur_idx;
     if( cur < v->input_mem_regions_cnt && (inv->regions[ cur ].flags & TRJITT_EXT_REGION_COW) ) {
       fd_vm_input_region_t const * r = &v->input_mem_regions[ cur ];
-      if( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-        if( !fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
+      if( fd_vm_has_accounts( v ) && r->acc_region_meta_idx != ULONG_MAX ) {
+        if( !fd_vm_acc_store_traps( v, r->acc_region_meta_idx ) ) {
           trjitt_refresh_one_region( inv, cur );
           if( cur == 0U && !inv->region0_in_ext ) return 0;
         }
@@ -4286,7 +4287,7 @@ trjitt_prepare_lazy_read( fd_vm_t *               v,
                           uint                    has_lazy_read ) {
   if( FD_LIKELY( !payer_tls ) ) return 0U;
   uint lazy_read = ( has_lazy_read && payer_tls->lazy_min_shift < 64U ) ? 1U : 0U;
-  if( FD_LIKELY( v->acc_region_metas ) ) {
+  if( FD_LIKELY( fd_vm_has_accounts( v ) ) ) {
     if( !lazy_read ) {
       for( uint j = 0U; j < v->input_mem_regions_cnt; j++ ) {
         ulong m = v->input_mem_regions[ j ].acc_region_meta_idx;
@@ -4455,8 +4456,8 @@ trjitt_exec_native_prog( fd_vm_t *                 v,
   inv.ctx.fault_len          = 0U;
   inv.ctx.fault_kind         = TRJITT_FAULT_NONE;
 
-  trjitt_rows_t * const rows = (trjitt_rows_t *)v->region_rows;
-  v->region_rows = NULL;
+  trjitt_rows_t * const rows = v->call_input ? v->call_input->region_rows : NULL;
+  if( v->call_input ) v->call_input->region_rows = NULL;
   if( FD_LIKELY( rows && bounded && !lazy_read && !inv.hole_cnt ) ) trjitt_take_rows( &inv, rows );
   else                                                              trjitt_refresh_all_regions( &inv );
   if( FD_UNLIKELY( g_trjitt.layout_log ) ) trjitt_log_layout( &inv );
@@ -4670,7 +4671,7 @@ trjitt_compute_shape_key( fd_vm_t const * v ) {
   fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
   fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
   if( instr != NULL ) {
-    if( FD_UNLIKELY( !ictx->txn_out || !v->acc_region_metas || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0UL;
+    if( FD_UNLIKELY( !ictx->txn_out || !fd_vm_has_accounts( v ) || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0UL;
     uint const acnt = instr->acct_cnt;
     uint const dsz  = instr->data_sz;
     ulong      disc = 0UL;
@@ -4690,7 +4691,7 @@ trjitt_compute_shape_key( fd_vm_t const * v ) {
         h = trjitt_mix64( h ^ (0xDUL << 56) ^ ((ulong)i << 8) ^ (ulong)(first[ idx ] - 1U) );
       } else {
         first[ idx ] = (uchar)(i + 1U);
-        fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+        fd_acc_t const * acc = fd_vm_account( v, i );
         if( FD_UNLIKELY( !acc ) ) return 0UL;
         ulong flags = ((ulong)!!instr->accounts[ i ].is_signer) |
                       ((ulong)!!instr->accounts[ i ].is_writable << 1) |
@@ -4776,7 +4777,7 @@ trjitt_capture_jitspec_sample( fd_vm_t const *          v,
   fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
   fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
   if( instr != NULL ) {
-    if( FD_UNLIKELY( !ictx->txn_out || !v->acc_region_metas || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0;
+    if( FD_UNLIKELY( !ictx->txn_out || !fd_vm_has_accounts( v ) || instr->acct_cnt > FD_VM_JITSPEC_ACCT_MAX ) ) return 0;
     out->acct_cnt       = instr->acct_cnt;
     out->instr_data_sz  = instr->data_sz;
     out->reg0_instr_off = UINT_MAX;
@@ -4803,7 +4804,7 @@ trjitt_capture_jitspec_sample( fd_vm_t const *          v,
         a->data_region_idx = UINT_MAX;
       } else {
         first[ idx ] = (uchar)(i + 1U);
-        fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+        fd_acc_t const * acc = fd_vm_account( v, i );
         if( FD_UNLIKELY( !acc || cur_reg + 2U >= rcnt ) ) return 0;
         uint data_reg = cur_reg + 1U;
         if( FD_UNLIKELY( out->reg[ data_reg ].region_sz != acc->data_len ) ) return 0;
@@ -5619,7 +5620,7 @@ trjitt_jitspec_guard_matches( fd_vm_t const *         v,
   if( spec->acct_cnt > 0U ) {
     fd_exec_instr_ctx_t const * ictx  = v->instr_ctx;
     fd_instr_info_t const *     instr = ictx ? ictx->instr : NULL;
-    if( FD_UNLIKELY( !instr || !ictx->txn_out || !v->acc_region_metas ||
+    if( FD_UNLIKELY( !instr || !ictx->txn_out || !fd_vm_has_accounts( v ) ||
                      instr->acct_cnt != spec->acct_cnt ||
                      instr->data_sz  != spec->instr_data_sz ) ) {
       return 0;
@@ -5647,7 +5648,7 @@ trjitt_jitspec_guard_matches( fd_vm_t const *         v,
       }
       if( FD_UNLIKELY( sa->is_dup ) ) return 0;
       first[ idx ] = (uchar)(i + 1U);
-      fd_acc_t const * acc = v->acc_region_metas[ i ].acc;
+      fd_acc_t const * acc = fd_vm_account( v, i );
       if( FD_UNLIKELY( !acc ||
                        (uchar)!!instr->accounts[ i ].is_signer   != sa->is_signer   ||
                        (uchar)!!instr->accounts[ i ].is_writable != sa->is_writable ||
@@ -5696,7 +5697,7 @@ trjitt_jitspec_src_ptr( fd_vm_trjitt_inv_t const * inv,
   if( FD_UNLIKELY( src_off > (ulong)r->region_sz || len > (ulong)r->region_sz - src_off ) ) return NULL;
   if( FD_UNLIKELY( inv->regions[ idx ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
     ulong m = r->acc_region_meta_idx;
-    if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+    if( FD_LIKELY( fd_vm_has_accounts( v ) && m != ULONG_MAX ) ) {
       trjitt_region_read( v, m, src_off, len );
     }
   }
@@ -5730,7 +5731,7 @@ trjitt_jitspec_kind_facts_hold( fd_vm_jitspec_t const *    spec,
         ulong off = rel_in - reg->vaddr_offset;
         if( FD_UNLIKELY( inv->regions[ r ].flags & TRJITT_EXT_REGION_LAZY_READ ) ) {
           ulong m = reg->acc_region_meta_idx;
-          if( FD_LIKELY( v->acc_region_metas && m != ULONG_MAX ) ) {
+          if( FD_LIKELY( fd_vm_has_accounts( v ) && m != ULONG_MAX ) ) {
             trjitt_region_read( v, m, off, f_len );
           }
         }
@@ -6393,7 +6394,7 @@ trjitt_try_jitspec( fd_vm_t *                 v,
                     trjitt_fn_t               base_fn,
                     fd_vm_trjitt_tls_t *      tls,
                     int *                     out_err ) {
-  v->region_rows = NULL; /* the prefix changes what the rows are made from */
+  if( v->call_input ) v->call_input->region_rows = NULL; /* the prefix changes what the rows are made from */
   if( FD_LIKELY( !__atomic_load_n( &g_trjitt.spec_verify, __ATOMIC_RELAXED ) ||
                  fd_exec_payer_tls != NULL || !tls || tls->in_spec_verify ) ) {
     return trjitt_exec_jitspec_once( v, spec, base_prog, base_fn, tls, out_err );
@@ -6479,8 +6480,10 @@ trjitt_try_jitspec( fd_vm_t *                 v,
         FD_LOG_CRIT(( "online venue specialization wrote to the shared version of region %u (shape=%016lx)", j, spec->shape_key ));
       }
       if( memcmp( (uchar const *)r->haddr, pre_w + w_off, r->region_sz ) != 0 ) {
-        if( FD_UNLIKELY( v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX &&
-                         !fd_vm_acc_stores_noted( &v->acc_region_metas[ r->acc_region_meta_idx ], r, pre_w + w_off ) ) ) {
+        if( FD_UNLIKELY( fd_vm_has_accounts( v ) && r->acc_region_meta_idx != ULONG_MAX &&
+                         !fd_vm_acc_stores_noted( &(fd_vm_acc_region_meta_t){
+                           .acc     = fd_vm_account( v, r->acc_region_meta_idx ),
+                           .touched = fd_vm_acc_touched( v, r->acc_region_meta_idx ) }, r, pre_w + w_off ) ) ) {
           FD_LOG_CRIT(( "online venue specialization mutated unowned CoW region %u (shape=%016lx)", j, spec->shape_key ));
         }
         memcpy( (uchar *)r->haddr, pre_w + w_off, r->region_sz );

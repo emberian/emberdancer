@@ -285,15 +285,15 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
        */
       ////// BEGIN from_account_info
 
-      fd_vm_acc_region_meta_t * acc_region_meta = &vm->acc_region_metas[index_in_caller];
+      fd_vm_acc_region_meta_t const acc_region_meta = fd_vm_acc_meta( vm, index_in_caller );
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L377-L388 */
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L377-L382 */
-      ulong expected_pubkey_vaddr = acc_region_meta->vm_key_addr;
+      ulong expected_pubkey_vaddr = acc_region_meta.vm_key_addr;
       /* Max msg_sz: 40 + 18 + 18 = 76 < 127 */
       VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54(vm, account_infos[j].pubkey_addr, expected_pubkey_vaddr, "key");
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L383-L388 */
-      ulong expected_owner_vaddr = acc_region_meta->vm_owner_addr;
+      ulong expected_owner_vaddr = acc_region_meta.vm_owner_addr;
       /* Max msg_sz: 42 + 18 + 18 = 78 < 127 */
       VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54(vm, account_infos[j].owner_addr, expected_owner_vaddr, "owner");
 
@@ -313,7 +313,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
       #endif
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L400-L405 */
-      ulong expected_lamports_vaddr = acc_region_meta->vm_lamports_addr;
+      ulong expected_lamports_vaddr = acc_region_meta.vm_lamports_addr;
       /* Max msg_sz: 45 + 18 + 18 = 81 < 127 */
       VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54(vm, lamports_vaddr, expected_lamports_vaddr, "lamports");
 
@@ -323,7 +323,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
          up to date before the call and writes it back after; the
          program sees neither value through this translation, so an
          access tracker is told it is the runtime's. */
-      void * lamports_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta, lamports_vaddr, sizeof(ulong) );
+      void * lamports_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta.region_idx, lamports_vaddr, sizeof(ulong) );
       if( FD_UNLIKELY( !lamports_haddr || !fd_ulong_is_aligned( (ulong)lamports_haddr, alignof(ulong) ) ) ) {
         fd_vm_mvcc_tls_runtime_access = 1;
         int lamports_err = VM_SYSCALL_CPI_TRANSLATE_LAMPORTS_FUNC( vm, account_infos + j, &lamports_haddr );
@@ -334,7 +334,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L410-L414
        */
-      void * owner_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta, (account_infos + j)->owner_addr, sizeof(fd_pubkey_t) );
+      void * owner_haddr = (void *)fd_vm_cpi_header_haddr( vm, acc_region_meta.region_idx, (account_infos + j)->owner_addr, sizeof(fd_pubkey_t) );
       if( FD_UNLIKELY( !owner_haddr ) ) owner_haddr = FD_VM_MEM_HADDR_ST( vm, (account_infos + j)->owner_addr, alignof(uchar), sizeof(fd_pubkey_t) );
       caller_account->owner = owner_haddr;
 
@@ -344,7 +344,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
 
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L429-L434 */
       VM_SYSCALL_CPI_CHECK_ACCOUNT_INFO_POINTER_FIELD_MAX_54(
-        vm, data_vaddr, acc_region_meta->vm_data_addr, "data");
+        vm, data_vaddr, acc_region_meta.vm_data_addr, "data");
 
       #ifdef VM_SYSCALL_CPI_ACC_INFO_DATA_LEN_VADDR
       /* Rust ABI
@@ -386,9 +386,9 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L319-L327 */
       ulong address_space_reserved_for_account;
       if( vm->is_deprecated ) {
-        address_space_reserved_for_account = acc_region_meta->original_data_len;
+        address_space_reserved_for_account = acc_region_meta.original_data_len;
       } else {
-        address_space_reserved_for_account = fd_ulong_sat_add( acc_region_meta->original_data_len, MAX_PERMITTED_DATA_INCREASE );
+        address_space_reserved_for_account = fd_ulong_sat_add( acc_region_meta.original_data_len, MAX_PERMITTED_DATA_INCREASE );
       }
       if( FD_UNLIKELY( FD_LOAD( ulong, data_len ) > address_space_reserved_for_account ) ) {
         FD_VM_ERR_FOR_LOG_INSTR( vm, FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC );
@@ -397,7 +397,7 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
 
       /* Rust ABI: https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L464
          C ABI:    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L559 */
-      caller_account->orig_data_len = acc_region_meta->original_data_len;
+      caller_account->orig_data_len = acc_region_meta.original_data_len;
 
       ////// END from_account_info
 
@@ -664,7 +664,7 @@ VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *          vm,
     ulong const                       j        = first-FD_VM_CPI_PLAN_META_MAX;
     VM_SYSCALL_CPI_ACC_INFO_T const * info     = &infos[ j ];
     ulong const                       key_va   = info->pubkey_addr;
-    fd_vm_acc_region_meta_t const *   m        = &vm->acc_region_metas[ c ];
+    fd_vm_acc_region_meta_t const     m        = fd_vm_acc_meta( vm, c );
     abiv1_acc_t const *               hdr      = (abiv1_acc_t const *)info_hdr[ j ];
     ulong                             lamports_va, data_va;
     ulong const *                     len      = VM_SYSCALL_CPI_PLAN_INFO( vm, info, acct_infos_va+j*VM_SYSCALL_CPI_ACC_INFO_SIZE, &lamports_va, &data_va );
@@ -672,18 +672,18 @@ VM_SYSCALL_CPI_PLAN_FUNC( fd_vm_t *          vm,
 
     /* The pointers have to be those that the serializer handed out, for
        the header's fields and what is behind it */
-    if( FD_UNLIKELY( ( key_va          !=m->vm_key_addr                                                          ) |
+    if( FD_UNLIKELY( ( key_va          !=m.vm_key_addr                                                           ) |
                      ( info->owner_addr!=key_va+offsetof(abiv1_acc_t, owner   )-offsetof(abiv1_acc_t, key)       ) |
                      ( lamports_va     !=key_va+offsetof(abiv1_acc_t, lamports)-offsetof(abiv1_acc_t, key)       ) |
                      ( data_va         !=key_va+sizeof(abiv1_acc_t)            -offsetof(abiv1_acc_t, key)       ) |
-                     ( info->owner_addr!=m->vm_owner_addr ) | ( lamports_va!=m->vm_lamports_addr ) | ( data_va!=m->vm_data_addr ) ) ) return 0;
+                     ( info->owner_addr!=m.vm_owner_addr ) | ( lamports_va!=m.vm_lamports_addr ) | ( data_va!=m.vm_data_addr ) ) ) return 0;
 
     /* The account as the caller left it is the account as it is: there
        is nothing to take over before the call */
     ulong const data_len = *len;
     if( FD_UNLIKELY( ( hdr->lamports!=acc->lamports ) |
                      ( data_len     !=acc->data_len ) |
-                     ( data_len>m->original_data_len+MAX_PERMITTED_DATA_INCREASE ) |
+                     ( data_len>m.original_data_len+MAX_PERMITTED_DATA_INCREASE ) |
                      !fd_ulong_is_aligned( (ulong)hdr, 8UL ) ) ) return 0;
     if( FD_UNLIKELY( !fd_pubkey_eq( &hdr->owner, fd_type_pun_const( acc->owner ) ) ) ) return 0;
     cu += data_len/FD_VM_CPI_BYTES_PER_UNIT;

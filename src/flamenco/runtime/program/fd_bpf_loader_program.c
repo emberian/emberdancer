@@ -438,13 +438,12 @@ fd_bpf_exec_error( fd_exec_instr_ctx_t * instr_ctx,
 
         /* Find the input memory region that corresponds to the access
            https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L427-L475 */
-        ulong idx = vm->acc_region_metas[i].region_idx;
+        ulong idx = fd_vm_acc_region_idx( vm, i );
         fd_vm_input_region_t const * input_mem_region = &vm->input_mem_regions[idx];
-        fd_vm_acc_region_meta_t const * acc_region_meta = &vm->acc_region_metas[i];
 
         /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/vm.rs#L238-L246 */
         ulong region_data_vaddr_start = FD_VM_MEM_MAP_INPUT_REGION_START + input_mem_region->vaddr_offset + input_mem_region->region_sz;
-        ulong region_data_vaddr_end   = fd_ulong_sat_add( region_data_vaddr_start, acc_region_meta->original_data_len );
+        ulong region_data_vaddr_end   = fd_ulong_sat_add( region_data_vaddr_start, fd_vm_acc_original_len( vm, i ) );
         if( FD_LIKELY( !vm->is_deprecated ) ) {
           region_data_vaddr_end       = fd_ulong_sat_add( region_data_vaddr_end, MAX_PERMITTED_DATA_INCREASE );
         }

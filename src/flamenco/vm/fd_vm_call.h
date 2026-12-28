@@ -9,6 +9,7 @@
 
 #include "../fd_flamenco_base.h"
 #include "../runtime/fd_runtime.h"
+#include "../runtime/program/fd_bpf_loader_serialization.h"
 
 #define FD_VM_CALL_OFF    (0)
 #define FD_VM_CALL_ON     (1)
@@ -41,6 +42,41 @@ typedef struct fd_vm_call_stat fd_vm_call_stat_t;
 extern FD_TL fd_vm_call_stat_t fd_vm_call_stat;
 
 FD_PROTOTYPES_BEGIN
+
+/* All expected addresses in an ordinary call come from the data
+   region.  The guest may have changed any byte of the header. */
+static inline ulong
+fd_vm_call_header_addr( fd_vm_input_region_t const * regions,
+                        fd_vm_call_account_t const * a ) {
+  return FD_VM_MEM_MAP_INPUT_REGION_START + regions[ a->region_idx+1U ].vaddr_offset - sizeof(abiv1_acc_t);
+}
+
+static inline ulong
+fd_vm_acc_key_addr( fd_vm_t const * vm,
+                    ulong           i ) {
+  if( !vm->call_input ) return vm->acc_region_metas[ i ].vm_key_addr;
+  return fd_vm_call_header_addr( vm->input_mem_regions, &vm->call_input->account[ i ] ) + offsetof(abiv1_acc_t, key);
+}
+
+/* The caller view used by CPI and checked by call_verify_input.  Return
+   by value so individual fields can be used without making an array. */
+static inline __attribute__((always_inline)) fd_vm_acc_region_meta_t
+fd_vm_acc_meta( fd_vm_t const * vm,
+                ulong           i ) {
+  if( !vm->call_input ) return vm->acc_region_metas[ i ];
+  fd_vm_call_account_t const * a  = &vm->call_input->account[ i ];
+  ulong const                  va = fd_vm_call_header_addr( vm->input_mem_regions, a );
+  return (fd_vm_acc_region_meta_t){
+    .region_idx        = a->region_idx,
+    .original_data_len = fd_vm_acc_original_len( vm, i ),
+    .acc               = a->acc,
+    .touched           = fd_vm_acc_touched( vm, i ),
+    .vm_addr           = va,
+    .vm_key_addr       = va+offsetof(abiv1_acc_t, key),
+    .vm_lamports_addr  = va+offsetof(abiv1_acc_t, lamports),
+    .vm_owner_addr     = va+offsetof(abiv1_acc_t, owner),
+    .vm_data_addr      = va+sizeof(abiv1_acc_t) };
+}
 
 /* fd_vm_call returns 1 if it executed instr, with the result in
    *out_err: everything is then what fd_execute_instr would have made.

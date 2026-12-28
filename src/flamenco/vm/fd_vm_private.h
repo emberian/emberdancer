@@ -356,9 +356,11 @@ fd_vm_input_region_own_range( fd_vm_input_region_t * region,
    touched or to make its data writable, or, if the chunks written are
    tracked, all of them. */
 static inline int
-fd_vm_acc_store_traps( fd_vm_acc_region_meta_t const * meta ) {
-  fd_acc_t const * acc = meta->acc;
-  return meta->touched && ( !*meta->touched || ( acc && ( acc->_dirty_shift || acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) );
+fd_vm_acc_store_traps( fd_vm_t const * vm,
+                       ulong           i ) {
+  fd_acc_t const * acc     = fd_vm_account( vm, i );
+  uchar const *    touched = fd_vm_acc_touched( vm, i );
+  return touched && ( !*touched || ( acc && ( acc->_dirty_shift || acc->_lazy==FD_ACCDB_LAZY_UNOWN ) ) );
 }
 
 /* fd_vm_acc_stores_noted returns 1 if the host was told of the stores
@@ -443,13 +445,13 @@ fd_vm_handle_input_mem_region_oob( fd_vm_t const * vm,
       vm->instr_ctx->txn_out->details.accounts_resize_delta = fd_long_sat_add(
         vm->instr_ctx->txn_out->details.accounts_resize_delta, growth );
 
-      fd_acc_t * acc = vm->acc_region_metas[ region->acc_region_meta_idx ].acc;
+      fd_acc_t * acc = fd_vm_account( vm, region->acc_region_meta_idx );
       fd_vm_input_region_own( region, acc );
       ulong memset_sz = fd_ulong_sat_sub( new_region_sz, acc->data_len );
       fd_memset( acc->data+acc->data_len, 0, memset_sz );
       acc->data_len = new_region_sz;
       /* https://github.com/anza-xyz/agave/blob/v4.5.0/transaction-context/src/transaction.rs#L741-L744 */
-      *vm->acc_region_metas[ region->acc_region_meta_idx ].touched = 1;
+      *fd_vm_acc_touched( vm, region->acc_region_meta_idx ) = 1;
       region->region_sz = (uint)new_region_sz;
     }
   }
@@ -481,10 +483,11 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
 
   if( write ) {
     if( FD_UNLIKELY( !region->is_writable ) ) return sentinel;
-    if( FD_LIKELY( vm->acc_region_metas!=NULL ) && region->acc_region_meta_idx!=ULONG_MAX ) {
-      fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ region->acc_region_meta_idx ];
-      if( FD_LIKELY( meta->touched ) ) *meta->touched = 1;
-      if( FD_LIKELY( meta->acc     ) && FD_UNLIKELY( fd_vm_input_region_own_range( region, meta->acc, rel_off, sz ) ) ) {
+    if( FD_LIKELY( fd_vm_has_accounts( vm ) ) && region->acc_region_meta_idx!=ULONG_MAX ) {
+      uchar *    touched = fd_vm_acc_touched( vm, region->acc_region_meta_idx );
+      fd_acc_t * acc     = fd_vm_account( vm, region->acc_region_meta_idx );
+      if( FD_LIKELY( touched ) ) *touched = 1;
+      if( FD_LIKELY( acc ) && FD_UNLIKELY( fd_vm_input_region_own_range( region, acc, rel_off, sz ) ) ) {
         if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = (uint)region_idx;
         vm->region_changed_cnt++;
       }
@@ -501,8 +504,8 @@ fd_vm_find_input_mem_region( fd_vm_t * vm,
     vm->region_haddr[FD_VM_INPUT_REGION] = region->haddr - region->vaddr_offset;
     vm->region_ld_sz[FD_VM_INPUT_REGION] = region->region_sz;
     int fast_st = region->is_writable &&
-      ( vm->acc_region_metas==NULL || region->acc_region_meta_idx==ULONG_MAX ||
-        !fd_vm_acc_store_traps( &vm->acc_region_metas[ region->acc_region_meta_idx ] ) );
+      ( !fd_vm_has_accounts( vm ) || region->acc_region_meta_idx==ULONG_MAX ||
+        !fd_vm_acc_store_traps( vm, region->acc_region_meta_idx ) );
     vm->region_st_sz[FD_VM_INPUT_REGION] = fast_st ? region->region_sz : 0U;
   }
 

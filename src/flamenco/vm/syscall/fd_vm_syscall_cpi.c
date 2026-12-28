@@ -256,18 +256,18 @@ fd_vm_syscall_cpi_check_instruction( ulong           acct_cnt,
 }
 
 /* fd_vm_cpi_header_haddr returns the host address of the sz>0 bytes at
-   vaddr if they lie in the region that holds the serialized key, owner
-   and lamports of meta's account, else 0.  Such a region has no account
+   vaddr if they lie in region j, which holds the serialized key,
+   owner and lamports, else 0.  Such a region has no account
    data, so there is nothing to note about a load or a store.  0 does not
    mean that the address is bad: only fd_vm_mem_haddr can tell, and it
    also does the reporting if accesses are tracked. */
 static inline ulong
-fd_vm_cpi_header_haddr( fd_vm_t const *                 vm,
-                        fd_vm_acc_region_meta_t const * meta,
-                        ulong                           vaddr,
-                        ulong                           sz ) {
-  if( FD_UNLIKELY( meta->region_idx>=vm->input_mem_regions_cnt || fd_vm_mvcc_tls_access_hook ) ) return 0UL;
-  fd_vm_input_region_t const * region = &vm->input_mem_regions[ meta->region_idx ];
+fd_vm_cpi_header_haddr( fd_vm_t const * vm,
+                        uint            j,
+                        ulong           vaddr,
+                        ulong           sz ) {
+  if( FD_UNLIKELY( j>=vm->input_mem_regions_cnt || fd_vm_mvcc_tls_access_hook ) ) return 0UL;
+  fd_vm_input_region_t const * region = &vm->input_mem_regions[ j ];
   ulong off = vaddr - FD_VM_MEM_MAP_INPUT_REGION_START - region->vaddr_offset; /* huge if vaddr is below */
   ulong len = (ulong)region->region_sz;
   if( FD_UNLIKELY( region->acc_region_meta_idx!=ULONG_MAX || !region->is_writable || sz>len || off>len-sz ) ) return 0UL;
@@ -283,7 +283,7 @@ fd_vm_cpi_key_dir_make( fd_vm_t * vm ) {
   for( ulong k=0UL; k<instr->acct_cnt; k++ ) {
     ulong t = instr->accounts[ k ].index_in_transaction;
     if( FD_LIKELY( t<FD_TXN_ACCT_ADDR_MAX ) && !instr->is_duplicate[ k ] ) vm->txn_dir[ t ] = (uchar)k;
-    vm->key_dir[ ( vm->acc_region_metas[ k ].vm_key_addr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ] = (uchar)k;
+    vm->key_dir[ ( fd_vm_acc_key_addr( vm, k )>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ] = (uchar)k;
   }
   vm->last_callee = 0;
   vm->key_dir_cnt = instr->acct_cnt;
@@ -291,7 +291,7 @@ fd_vm_cpi_key_dir_make( fd_vm_t * vm ) {
 
 static inline void
 fd_vm_cpi_key_dir_fill( fd_vm_t * vm ) {
-  if( FD_LIKELY( vm->key_dir_cnt==vm->instr_ctx->instr->acct_cnt ) || FD_UNLIKELY( !vm->acc_region_metas ) ) return;
+  if( FD_LIKELY( vm->key_dir_cnt==vm->instr_ctx->instr->acct_cnt ) || FD_UNLIKELY( !fd_vm_has_accounts( vm ) ) ) return;
   fd_vm_cpi_key_dir_make( vm );
 }
 
@@ -306,7 +306,7 @@ fd_vm_cpi_key_haddr( fd_vm_t const * vm,
                      ushort *        caller_idx ) {
   ulong k = (ulong)vm->key_dir[ ( vaddr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ];
   if( FD_UNLIKELY( k>=(ulong)vm->key_dir_cnt ) ) return 0UL;
-  ulong haddr = fd_vm_cpi_header_haddr( vm, &vm->acc_region_metas[ k ], vaddr, sizeof(fd_pubkey_t) );
+  ulong haddr = fd_vm_cpi_header_haddr( vm, fd_vm_acc_region_idx( vm, k ), vaddr, sizeof(fd_pubkey_t) );
   if( FD_LIKELY( haddr ) ) *caller_idx = (ushort)k;
   return haddr;
 }
@@ -350,7 +350,7 @@ fd_vm_cpi_remap_moved_accounts( fd_vm_t * vm ) {
   for( uint i=0U; i<vm->input_mem_regions_cnt; i++ ) {
     fd_vm_input_region_t * region = &vm->input_mem_regions[ i ];
     if( region->acc_region_meta_idx==ULONG_MAX ) continue;
-    fd_acc_t const * acc = vm->acc_region_metas[ region->acc_region_meta_idx ].acc;
+    fd_acc_t const * acc = fd_vm_account( vm, region->acc_region_meta_idx );
     if( FD_LIKELY( acc->_lazy!=FD_ACCDB_LAZY_OWN || region->haddr==(ulong)acc->data ) ) continue;
     region->haddr = (ulong)acc->data;
     if( FD_LIKELY( vm->region_changed_cnt<FD_VM_REGION_CHANGED_MAX ) ) vm->region_changed[ vm->region_changed_cnt ] = i;
@@ -378,8 +378,8 @@ fd_vm_cpi_update_caller_account_region( fd_vm_t *                              v
   /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1356-L1379 */
   if( address_space_reserved_for_account > 0UL ) {
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1359-L1361 */
-    fd_vm_acc_region_meta_t * acc_region_meta = &vm->acc_region_metas[ translated_account->index_in_caller ];
-    fd_vm_input_region_t *    region          = &vm->input_mem_regions[ acc_region_meta->region_idx + 1UL ];
+    ulong                  idx    = fd_vm_acc_region_idx( vm, translated_account->index_in_caller );
+    fd_vm_input_region_t * region = &vm->input_mem_regions[ idx+1UL ];
 
     /* Serialization already created a data region for every account,
        so Agave's modify_memory_region_of_account and
@@ -444,7 +444,7 @@ fd_vm_cpi_update_caller( fd_vm_t *                vm,
     memcpy( &hdr->owner, acc->owner, sizeof(fd_pubkey_t) );
 
     /* The caller has the account as writable, or the call would not */
-    uint                   j           = vm->acc_region_metas[ a->index_in_caller ].region_idx+1U;
+    uint                   j           = fd_vm_acc_region_idx( vm, a->index_in_caller )+1U;
     fd_vm_input_region_t * region      = &vm->input_mem_regions[ j ];
     uint                   region_sz   = (uint)acc->data_len;
     uchar                  is_writable = (uchar)!!fd_pubkey_eq( fd_type_pun_const( acc->owner ), program );
@@ -583,7 +583,7 @@ static inline int
 fd_vm_cpi_plan_mode( fd_vm_t const * vm ) {
   int mode = __atomic_load_n( &fd_vm_cpi_plan_cfg, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( mode==FD_VM_CPI_PLAN_VERIFY && fd_vm_cpi_plan_kept.pending ) ) FD_LOG_CRIT(( "a CPI failed that had a plan" ));
-  if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook || fd_exec_payer_tls || fd_exec_spec_tls_bind || vm->is_deprecated || !vm->acc_region_metas ||
+  if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook || fd_exec_payer_tls || fd_exec_spec_tls_bind || vm->is_deprecated || !fd_vm_has_accounts( vm ) ||
                    vm->instr_ctx->runtime->instr.trace_length>=FD_MAX_INSTRUCTION_TRACE_LENGTH ) ) return FD_VM_CPI_PLAN_OFF;
   return mode;
 }
@@ -658,9 +658,9 @@ fd_vm_cpi_plan_header( fd_vm_t const * vm,
                        ulong *         caller_idx ) {
   ulong k = (ulong)vm->key_dir[ ( vaddr>>13 ) & ( FD_VM_KEY_DIR_CNT-1UL ) ];
   if( FD_UNLIKELY( k>=(ulong)vm->key_dir_cnt ) ) return 0UL;
-  fd_vm_acc_region_meta_t const * meta = &vm->acc_region_metas[ k ];
-  if( FD_UNLIKELY( ( meta->vm_key_addr!=vaddr ) | ( meta->region_idx>=vm->input_mem_regions_cnt ) ) ) return 0UL;
-  fd_vm_input_region_t const * region = &vm->input_mem_regions[ meta->region_idx ];
+  uint j = fd_vm_acc_region_idx( vm, k );
+  if( FD_UNLIKELY( ( fd_vm_acc_key_addr( vm, k )!=vaddr ) | ( j>=vm->input_mem_regions_cnt ) ) ) return 0UL;
+  fd_vm_input_region_t const * region = &vm->input_mem_regions[ j ];
   ulong off = vaddr-offsetof(abiv1_acc_t, key)-FD_VM_MEM_MAP_INPUT_REGION_START-region->vaddr_offset; /* huge if it is below */
   if( FD_UNLIKELY( ( region->acc_region_meta_idx!=ULONG_MAX ) | !region->is_writable | ( off>=(ulong)region->region_sz ) | ( off+sizeof(abiv1_acc_t)>(ulong)region->region_sz ) ) ) return 0UL;
   *caller_idx = k;
@@ -720,7 +720,7 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
   for( ulong i=0UL; i<instr->acct_cnt; i++ ) {
     if( instr->is_duplicate[ i ] || !back[ i ].hdr ) continue;
     fd_instruction_account_t const * a    = &instr->accounts[ i ];
-    fd_vm_acc_region_meta_t const *  meta = &vm->acc_region_metas[ a->index_in_caller ];
+    fd_vm_acc_region_meta_t const    meta = fd_vm_acc_meta( vm, a->index_in_caller );
     abiv1_acc_t *                    hdr  = (abiv1_acc_t *)back[ i ].hdr;
 
     /* Have it open for stores: native code learns from that how much of
@@ -731,8 +731,8 @@ fd_vm_cpi_plan_translate( fd_vm_t *                        vm,
     }
     out[ cnt++ ] = (fd_vm_cpi_translated_account_t){
       .index_in_caller              = a->index_in_caller,
-      .caller_account               = { .lamports = &hdr->lamports, .owner = &hdr->owner, .orig_data_len = meta->original_data_len,
-                                        .vm_data_vaddr = meta->vm_data_addr, .ref_to_len_in_vm = (void *)back[ i ].len },
+      .caller_account               = { .lamports = &hdr->lamports, .owner = &hdr->owner, .orig_data_len = meta.original_data_len,
+                                        .vm_data_vaddr = meta.vm_data_addr, .ref_to_len_in_vm = (void *)back[ i ].len },
       .update_caller_account_region = a->is_writable,
       .update_caller_account_info   = a->is_writable };
   }

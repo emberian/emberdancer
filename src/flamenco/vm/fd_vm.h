@@ -2,6 +2,7 @@
 #define HEADER_fd_src_flamenco_vm_fd_vm_h
 
 #include "fd_vm_base.h"
+#include "../runtime/fd_runtime_const.h"
 #include "../../ballet/sha256/fd_sha256.h"
 
 /* A fd_vm_t is an opaque handle of a virtual machine that can execute
@@ -26,8 +27,8 @@ struct __attribute__((aligned(8UL))) fd_vm_input_region {
    ulong vaddr_offset;           /* Represents offset from the start of the input region. */
    ulong haddr;                  /* Host address corresponding to the start of the mem region. */
    uint  region_sz;              /* Size of the memory region. */
-   ulong address_space_reserved; /* The amount of address space reserved for the region. */
    uchar is_writable;            /* If the region can be written to or is read-only */
+   ulong address_space_reserved; /* The amount of address space reserved for the region. */
    ulong acc_region_meta_idx;    /* Index of the acc_region_meta_t struct for the account corresponding to this region. */
 };
 typedef struct fd_vm_input_region fd_vm_input_region_t;
@@ -61,6 +62,26 @@ struct __attribute((aligned(8UL))) fd_vm_acc_region_meta {
    ulong      vm_data_addr;
 };
 typedef struct fd_vm_acc_region_meta fd_vm_acc_region_meta_t;
+
+/* fd_vm_call makes a pair of regions for every distinct account,
+   even one without data.  A repeat has the same record as its first
+   mention.  The data row already holds the end of the header and
+   the original reservation.  Both survive changes of length, address
+   in host memory and permissions. */
+struct fd_vm_call_account {
+  fd_acc_t * acc;
+  uint       region_idx; /* header, followed by data */
+  uint       txn_idx;
+};
+typedef struct fd_vm_call_account fd_vm_call_account_t;
+FD_STATIC_ASSERT( sizeof(fd_vm_call_account_t)==16UL, call_account_size );
+
+struct fd_vm_call_input {
+  void *               region_rows; /* native rows, consumed on first entry */
+  uchar *              touched;     /* indexed by transaction account */
+  fd_vm_call_account_t account[ FD_TXN_INSTR_ACCT_MAX ];
+};
+typedef struct fd_vm_call_input fd_vm_call_input_t;
 
 /* In Agave, all the regions are 16-byte aligned in host address space. There is then an alignment check
    which is done inside each syscall memory translation, checking if the data is aligned in host address
@@ -215,14 +236,12 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
   uint                      region_voff[5];                  /* Start offset of each cached mapping; zero for regions 0..3 */
   uint                      input_cur_idx;                   /* Cached input sub-region index */
   uint                      input_prev_idx;                  /* Previous input sub-region index */
-  fd_vm_acc_region_meta_t * acc_region_metas;                /* Represents a mapping from the instruction account indices
-                                                                from the instruction context to the input memory region index
-                                                                of the account's metadata region in the input space. */
 
-  /* Native code's table of the input regions, if whoever made the
-     regions wrote it too (fd_vm_call.c), else NULL.  Good until
-     somebody changes a region: the first native entry uses it up. */
-  void *                    region_rows;
+  /* At most one is set.  The loader (including the deprecated ABI)
+     and fixtures supply explicit metadata.  fd_vm_call supplies the
+     compact representation for the lifetime of the frame. */
+  fd_vm_acc_region_meta_t * acc_region_metas;
+  fd_vm_call_input_t *      call_input;
 
   fd_sha256_t * sha; /* Pre-joined SHA instance. This should be re-initialised before every use. */
 
@@ -249,7 +268,7 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 
   /* Which account of the instruction has its serialized public key at an
      address, for the CPI syscalls.  key_dir[ (vm_key_addr>>13)&255 ] is
-     an index into acc_region_metas.  Accounts that can grow are more
+     an instruction account index.  Accounts that can grow are more
      than 8 KiB apart, so within 2 MiB of input no two share an entry.
      Only a guess: check that the address belongs to the account.
      Filled in by the first CPI. */
@@ -282,6 +301,38 @@ struct __attribute__((aligned(FD_VM_HOST_REGION_ALIGN))) fd_vm {
 /**********************************************************************/
 
 FD_PROTOTYPES_BEGIN
+
+static inline int
+fd_vm_has_accounts( fd_vm_t const * vm ) {
+  return vm->call_input || vm->acc_region_metas;
+}
+
+static inline fd_acc_t *
+fd_vm_account( fd_vm_t const * vm,
+               ulong           i ) {
+  return vm->call_input ? vm->call_input->account[ i ].acc : vm->acc_region_metas[ i ].acc;
+}
+
+static inline uchar *
+fd_vm_acc_touched( fd_vm_t const * vm,
+                   ulong           i ) {
+  fd_vm_call_input_t const * in = vm->call_input;
+  return in ? &in->touched[ in->account[ i ].txn_idx ] : vm->acc_region_metas[ i ].touched;
+}
+
+static inline uint
+fd_vm_acc_region_idx( fd_vm_t const * vm,
+                      ulong           i ) {
+  return vm->call_input ? vm->call_input->account[ i ].region_idx : vm->acc_region_metas[ i ].region_idx;
+}
+
+static inline ulong
+fd_vm_acc_original_len( fd_vm_t const * vm,
+                        ulong           i ) {
+  if( !vm->call_input ) return vm->acc_region_metas[ i ].original_data_len;
+  uint j = vm->call_input->account[ i ].region_idx;
+  return vm->input_mem_regions[ j+1U ].address_space_reserved - MAX_PERMITTED_DATA_INCREASE;
+}
 
 /* FIXME: FD_VM_T NEEDS PROPER CONSTRUCTORS */
 

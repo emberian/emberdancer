@@ -101,7 +101,7 @@ call_program( fd_runtime_t *       runtime,
 struct call_frame {
   fd_vm_t                 vm     [ 1 ];
   fd_vm_input_region_t    region [ TRJITT_ROWS_MAX ];
-  fd_vm_acc_region_meta_t meta   [ FD_TXN_INSTR_ACCT_MAX ];
+  fd_vm_call_input_t      input  [ 1 ];
   trjitt_rows_t           rows   [ 1 ];
 };
 typedef struct call_frame call_frame_t;
@@ -143,10 +143,6 @@ call_write_input( fd_instr_info_t * instr,
                   int               pointers,
                   call_frame_t *    f,
                   call_input_t *    in ) {
-  typedef ulong v4 __attribute__((vector_size(32),aligned(8)));
-  FD_STATIC_ASSERT( offsetof(fd_vm_acc_region_meta_t, vm_key_addr)+32UL==sizeof(fd_vm_acc_region_meta_t), meta_addresses );
-  static v4 const addr_off = { offsetof(abiv1_acc_t, key), offsetof(abiv1_acc_t, lamports), offsetof(abiv1_acc_t, owner), sizeof(abiv1_acc_t) };
-
   ulong const               acct_cnt = instr->acct_cnt;
   fd_pubkey_t const * const program  = &txn_out->accounts.keys[ instr->program_id ];
   uchar *                   p        = buf;
@@ -160,10 +156,11 @@ call_write_input( fd_instr_info_t * instr,
   uint128                   sum      = (uint128)0;
   trjitt_rows_t *           rows     = f->rows;
   uchar                     first[ FD_TXN_ACCT_ADDR_MAX ]; /* position by index in the transaction, set for those that came */
-  fd_vm_acc_region_meta_t * meta     = f->meta;
+  fd_vm_call_account_t *    meta     = f->input->account;
   fd_vm_input_region_t *    r        = f->region;
   TrjittExtRegion *         w        = rows->row+FD_TRJITT_REGION_LEAD;
 
+  f->input->touched = txn_out->accounts.touched;
   FD_STORE( ulong, p, acct_cnt );
   p += sizeof(ulong);
 
@@ -175,7 +172,7 @@ call_write_input( fd_instr_info_t * instr,
       ulong pos = first[ t ];
       FD_STORE( ulong, p, pos );
       p += sizeof(ulong);
-      *meta = f->meta[ pos ];
+      *meta = f->input->account[ pos ];
       continue;
     }
     first[ t ] = (uchar)i;
@@ -203,14 +200,8 @@ call_write_input( fd_instr_info_t * instr,
     ulong const off    = (ulong)start+d;                          /* offset of the region with the header, */
     ulong const hdr_sz = (ulong)( p-start )+sizeof(abiv1_acc_t);
     ulong const doff   = off+hdr_sz;                              /* and of the data */
-    ulong const acc_va = FD_VM_MEM_MAP_INPUT_REGION_START+(ulong)p+d;
 
-    meta->region_idx        = j;
-    meta->original_data_len = dlen;
-    meta->acc               = acc;
-    meta->touched           = touched;
-    meta->vm_addr           = acc_va;
-    *(v4 *)&meta->vm_key_addr = (v4){ acc_va, acc_va, acc_va, acc_va }+addr_off;
+    *meta = (fd_vm_call_account_t){ .acc = acc, .region_idx = j, .txn_idx = (uint)t };
 
     /* See trjitt_region_flags and trjitt_in_pieces */
     uint flags = writable ? ( TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_GROWABLE ) : 0U;
@@ -290,7 +281,7 @@ call_write_input( fd_instr_info_t * instr,
     p += pad;
     in->pointers_va = at+pad;
     for( ulong i=0UL; i<acct_cnt; i++ ) {
-      FD_STORE( ulong, p, f->meta[ i ].vm_addr );
+      FD_STORE( ulong, p, fd_vm_call_header_addr( f->region, &f->input->account[ i ] ) );
       p += sizeof(ulong);
     }
   }
@@ -334,17 +325,18 @@ call_take_output( fd_exec_instr_ctx_t * ctx,
       p += sizeof(ulong);
       continue;
     }
-    abiv1_acc_t const * in      = fd_type_pun_const( p );
-    fd_acc_t const *    acc     = f->meta[ i ].acc;
-    ulong const         pre_len = f->meta[ i ].original_data_len;
+    abiv1_acc_t const *          in       = fd_type_pun_const( p );
+    fd_vm_call_account_t const * a        = &f->input->account[ i ];
+    fd_acc_t const *             acc      = a->acc;
+    ulong const                  reserved = f->region[ a->region_idx+1U ].address_space_reserved;
     p += sizeof(abiv1_acc_t)+FD_BPF_ALIGN_OF_U128+sizeof(ulong);
 
     /* An account is as long as it was, or has grown within the limits
        in a program that this one called */
     if( FD_UNLIKELY( ( in->lamports!=acc->lamports ) | ( in->data_len!=acc->data_len ) |
-                     ( in->data_len>pre_len+MAX_PERMITTED_DATA_INCREASE ) | ( in->data_len>MAX_PERMITTED_DATA_LENGTH ) |
+                     ( in->data_len>reserved ) | ( in->data_len>MAX_PERMITTED_DATA_LENGTH ) |
                      !fd_pubkey_eq( &in->owner, fd_type_pun_const( acc->owner ) ) ) ) {
-      int err = fd_bpf_loader_abiv1_changed( ctx, (ushort)i, in, pre_len );
+      int err = fd_bpf_loader_abiv1_changed( ctx, (ushort)i, in, reserved-MAX_PERMITTED_DATA_INCREASE );
       if( FD_UNLIKELY( err ) ) return err;
     }
     sum += acc->lamports;
@@ -362,21 +354,21 @@ typedef struct call_seen call_seen_t;
 static FD_TL call_seen_t call_outer_input;
 
 /* With EMBERDANCER_CALL=verify: aborts unless call_write_input made what
-   the reference makes.  Leaves the reference's, which is the same. */
+   the reference makes.  Keep the compact records for execution. */
 static __attribute__((noinline,cold)) void
 call_verify_input( fd_exec_instr_ctx_t * ctx,
                    uchar *               buf,
                    int                   pointers,
                    call_frame_t *        f,
                    call_input_t const *  in ) {
-  ulong const cnt  = ctx->instr->acct_cnt;
-  uchar *     got  = malloc( in->sz+sizeof(f->region)+sizeof(f->meta) );
-  FD_TEST( got );
-  uchar *     got_region = got+in->sz;
-  uchar *     got_meta   = got_region+sizeof(f->region);
-  memcpy( got,        buf,       in->sz           );
-  memcpy( got_region, f->region, sizeof(f->region) );
-  memcpy( got_meta,   f->meta,   sizeof(f->meta)   );
+  ulong const cnt = ctx->instr->acct_cnt;
+  struct reference {
+    fd_vm_input_region_t    region[ TRJITT_ROWS_MAX ];
+    fd_vm_acc_region_meta_t meta  [ FD_TXN_INSTR_ACCT_MAX ];
+    uchar                   bytes[];
+  } * ref = malloc( sizeof(*ref)+in->sz );
+  FD_TEST( ref );
+  memcpy( ref->bytes, buf, in->sz );
   memset( buf, 0xa5, in->sz ); /* what the reference does not write is a difference */
 
   ulong pre_lens[ 256 ];
@@ -384,28 +376,29 @@ call_verify_input( fd_exec_instr_ctx_t * ctx,
   ulong data_va     = 0UL;
   ulong pointers_va = 0UL;
   ulong sz          = 0UL;
-  FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, f->region, &region_cnt, f->meta, pointers, 0, &data_va, &pointers_va, &sz ) );
+  FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre_lens, ref->region, &region_cnt, ref->meta, pointers, 0, &data_va, &pointers_va, &sz ) );
   if( FD_UNLIKELY( region_cnt!=in->region_cnt || data_va!=in->data_va || sz!=in->sz || ( pointers && pointers_va!=in->pointers_va ) ) ) {
     FD_LOG_CRIT(( "input differs: %u regions, %lu bytes, data at %lx; the reference has %u, %lu, %lx", in->region_cnt, in->sz, in->data_va, region_cnt, sz, data_va ));
   }
   for( ulong i=0UL; i<sz; i++ ) {
-    if( FD_UNLIKELY( got[ i ]!=buf[ i ] ) ) FD_LOG_CRIT(( "input differs: byte %lu of %lu is %02x, not %02x", i, sz, (uint)got[ i ], (uint)buf[ i ] ));
+    if( FD_UNLIKELY( ref->bytes[ i ]!=buf[ i ] ) ) FD_LOG_CRIT(( "input differs: byte %lu of %lu is %02x, not %02x", i, sz, (uint)ref->bytes[ i ], (uint)buf[ i ] ));
   }
   for( ulong j=0UL; j<region_cnt; j++ ) {
-    fd_vm_input_region_t const * x = (fd_vm_input_region_t const *)got_region+j;
-    fd_vm_input_region_t const * y = &f->region[ j ];
+    fd_vm_input_region_t const * x = &f->region[ j ];
+    fd_vm_input_region_t const * y = &ref->region[ j ];
     if( FD_UNLIKELY( x->vaddr_offset!=y->vaddr_offset || x->haddr!=y->haddr || x->region_sz!=y->region_sz || x->address_space_reserved!=y->address_space_reserved ||
                      x->is_writable!=y->is_writable || x->acc_region_meta_idx!=y->acc_region_meta_idx ) ) FD_LOG_CRIT(( "input region %lu of %u differs", j, region_cnt ));
   }
   for( ulong i=0UL; i<cnt; i++ ) {
-    fd_vm_acc_region_meta_t const * x = (fd_vm_acc_region_meta_t const *)got_meta+i;
-    fd_vm_acc_region_meta_t const * y = &f->meta[ i ];
+    fd_vm_acc_region_meta_t const   m = fd_vm_acc_meta( f->vm, i );
+    fd_vm_acc_region_meta_t const * x = &m;
+    fd_vm_acc_region_meta_t const * y = &ref->meta[ i ];
     if( FD_UNLIKELY( x->region_idx!=y->region_idx || x->original_data_len!=y->original_data_len || x->acc!=y->acc || x->touched!=y->touched || x->vm_addr!=y->vm_addr ||
                      x->vm_key_addr!=y->vm_key_addr || x->vm_lamports_addr!=y->vm_lamports_addr || x->vm_owner_addr!=y->vm_owner_addr || x->vm_data_addr!=y->vm_data_addr ) ) {
       FD_LOG_CRIT(( "what is known of account %lu of %lu differs", i, cnt ));
     }
   }
-  free( got );
+  free( ref );
   f->rows->check = 1;
   fd_vm_call_stat.inputs++;
 }
@@ -437,7 +430,11 @@ call_run_vm( fd_exec_instr_ctx_t *      ctx,
 
   call_write_input( instr, txn_out, buf, pointers, f, in );
   f->rows->check = 0;
-  if( FD_UNLIKELY( __atomic_load_n( &fd_vm_call_cfg, __ATOMIC_RELAXED )==FD_VM_CALL_VERIFY ) ) call_verify_input( ctx, buf, pointers, f, in );
+  if( FD_UNLIKELY( __atomic_load_n( &fd_vm_call_cfg, __ATOMIC_RELAXED )==FD_VM_CALL_VERIFY ) ) {
+    f->vm->input_mem_regions = f->region;
+    f->vm->call_input        = f->input;
+    call_verify_input( ctx, buf, pointers, f, in );
+  }
 
   if( FD_UNLIKELY( runtime->instr.stack_sz==1 ) ) call_outer_input = (call_seen_t){ .buf = buf, .sz = in->sz };
 
@@ -460,12 +457,13 @@ call_run_vm( fd_exec_instr_ctx_t *      ctx,
   fd_vm_t *    vm     = fd_vm_join( fd_vm_new( f->vm ) );
   vm = fd_vm_init( vm, ctx, heap_size, pre_cu-heap_cost, rodata, rec->rodata_sz, (ulong *)( (ulong)rodata+rec->text_off ),
                    rec->text_cnt, rec->text_off, rec->text_sz, rec->entry_pc, fd_progcache_rec_calldests( rec, wksp ), rec->sbpf_version,
-                   NULL, fd_sha256_join( fd_sha256_new( _sha ) ), f->region, in->region_cnt, f->meta, 0, 0, reg );
+                   NULL, fd_sha256_join( fd_sha256_new( _sha ) ), f->region, in->region_cnt, NULL, 0, 0, reg );
   int err;
   if( FD_UNLIKELY( !vm ) ) {
     err = FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
   } else {
-    vm->region_rows = f->rows;
+    f->input->region_rows = f->rows;
+    vm->call_input        = f->input;
 
     long const t1       = fd_tickcount();
     int const  exec_err = fd_vm_exec_cached( vm, rec );

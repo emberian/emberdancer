@@ -7,6 +7,7 @@
 #include "../fd_vm_call.h"
 #include "../../runtime/fd_executor.h"
 #include "../../runtime/program/fd_bpf_loader_program.h"
+#include "../../runtime/program/fd_bpf_loader_serialization.h"
 #include "../../runtime/fd_system_ids.h"
 #include "../../runtime/fd_pubkey_utils.h"
 #include "../../runtime/fd_borrowed_account.h"
@@ -3244,6 +3245,7 @@ test_call_outermost( fd_svm_mini_t * mini ) {
       txn_out->details.return_data.len              = 3UL; /* left by an earlier instruction */
       txn_out->details.return_data.program_id       = acct1_pubkey;
 
+      if( iter&1UL ) bank->f.features.direct_account_pointers_in_program_input = 0UL;
       fd_vm_call_set_mode( way ? FD_VM_CALL_OFF : FD_VM_CALL_VERIFY );
       res[ way ] = fd_execute_instr( runtime, bank, txn_in, txn_out, instr );
       fd_vm_call_set_mode( FD_VM_CALL_ON );
@@ -3468,6 +3470,134 @@ test_call_instructions_sysvar( fd_svm_mini_t * mini ) {
   }
 }
 
+/* Use the loader's actual regions.  The second transaction account
+   comes first and repeats, with a read-only account in between. */
+static void
+record_cfg( cpi_test_cfg_t * cfg ) {
+  simple_writable_cfg( cfg );
+  cfg->n_accts = 2UL;
+  cfg->accts[ 1 ]        = cfg->accts[ 0 ];
+  cfg->accts[ 1 ].pubkey = &acct2_pubkey;
+  cfg->accts[ 1 ].dlen   = 13UL;
+  cfg->n_outer = cfg->n_infos = 3UL;
+  cfg->outer[ 0 ] = (outer_acct_spec_t){ .acct_idx=1, .is_writable=1 };
+  cfg->outer[ 2 ] = cfg->outer[ 0 ];
+  cfg->infos[ 0 ].acct_idx = 1;
+  cfg->infos[ 2 ].acct_idx = 1;
+  cfg->cpi_meta_writable[ 2 ] = 1;
+}
+
+static void
+record_compact( fd_vm_t * vm ) {
+  static fd_vm_call_input_t in[1];
+  in->touched = vm->instr_ctx->txn_out->accounts.touched;
+  for( uint i=0U; i<4U; i++ ) {
+    fd_vm_acc_region_meta_t const * m = &vm->acc_region_metas[ i ];
+    in->account[ i ] = (fd_vm_call_account_t){
+      .region_idx = m->region_idx, .txn_idx = vm->instr_ctx->instr->accounts[ i ].index_in_transaction, .acc = m->acc };
+  }
+  vm->acc_region_metas = NULL;
+  vm->call_input       = in;
+}
+
+static fd_vm_acc_region_meta_t const *
+record_input( fd_vm_t * vm,
+              int       compact ) {
+  static fd_vm_input_region_t    region[ 9 ];
+  static fd_vm_acc_region_meta_t meta  [ 4 ];
+  fd_exec_instr_ctx_t * ctx = vm->instr_ctx;
+  FD_TEST( ctx->instr->acct_cnt==4U && ctx->runtime->instr.stack_sz==1UL );
+  ulong pre[ 4 ], data, ptr, sz;
+  uint cnt = 0U;
+  uchar * saved = ctx->runtime->bpf_loader_serialization.frame[ 0 ];
+  ctx->runtime->bpf_loader_serialization.frame[ 0 ] = input_buf;
+  FD_TEST( !fd_bpf_loader_input_serialize_parameters( ctx, pre, region, &cnt, meta, 1, vm->is_deprecated, &data, &ptr, &sz ) );
+  ctx->runtime->bpf_loader_serialization.frame[ 0 ] = saved;
+  FD_TEST( cnt==7U && sz<=sizeof(input_buf) && meta[ 3 ].region_idx==meta[ 1 ].region_idx );
+  vm->input_mem_regions     = region;
+  vm->input_mem_regions_cnt = cnt;
+  vm->input_cur_idx         = 0U;
+  vm->input_prev_idx        = 0U;
+  vm->region_ld_sz[ FD_VM_INPUT_REGION ] = 0U;
+  vm->region_st_sz[ FD_VM_INPUT_REGION ] = 0U;
+  vm->acc_region_metas = meta;
+  if( compact ) record_compact( vm );
+  return meta;
+}
+
+/* The last reserved byte is still in the account even after it
+   shrinks.  A two-byte access there crosses the boundary. */
+static void
+test_call_record_fault( fd_svm_mini_t * mini ) {
+  for( int way=0; way<3; way++ ) for( uint k=0U; k<5U; k++ ) {
+    cpi_test_cfg_t cfg[1]; record_cfg( cfg );
+    cfg->is_deprecated = way==0;
+    if( k==3U ) cfg->accts[ 1 ].owner = &acct1_pubkey;
+    env_build( mini, cfg );
+    fd_vm_t * vm = mini->vm;
+    fd_vm_acc_region_meta_t const * meta = record_input( vm, way==2 );
+    fd_vm_acc_region_meta_t const * m    = &meta[ k==1U || k==2U ? 2U : 3U ];
+    m->acc->data_len = 1UL;
+    vm->input_mem_regions[ m->region_idx+1U ].region_sz = 1U;
+    vm->segv_vaddr       = m->vm_data_addr + m->original_data_len + ( way ? MAX_PERMITTED_DATA_INCREASE : 0UL ) - 1UL;
+    vm->segv_access_len  = k==4U ? 2U : 1U;
+    vm->segv_access_type = k==2U ? FD_VM_ACCESS_TYPE_LD : FD_VM_ACCESS_TYPE_ST;
+    fd_txn_out_t * tx = vm->instr_ctx->txn_out;
+    tx->details.compute_budget.compute_meter = 123UL;
+    int err = fd_bpf_exec_error( vm->instr_ctx, vm, FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+    int const want[] = { FD_EXECUTOR_INSTR_ERR_INVALID_REALLOC, FD_EXECUTOR_INSTR_ERR_READONLY_DATA_MODIFIED,
+                         FD_EXECUTOR_INSTR_ERR_ACC_DATA_TOO_SMALL, FD_EXECUTOR_INSTR_ERR_EXTERNAL_DATA_MODIFIED,
+                         FD_EXECUTOR_INSTR_ERR_PROGRAM_FAILED_TO_COMPLETE };
+    FD_TEST( err==want[ k ] );
+    FD_TEST( tx->err.exec_err==( k==4U ? FD_VM_ERR_EBPF_ACCESS_VIOLATION : err ) );
+    FD_TEST( tx->err.exec_err_kind==( k==4U ? FD_EXECUTOR_ERR_KIND_EBPF : FD_EXECUTOR_ERR_KIND_INSTR ) );
+    FD_TEST( !tx->details.compute_budget.compute_meter && tx->details.compute_budget.depleted_units==123UL );
+    witness_print( vm, cfg->n_accts, err, vm->segv_vaddr );
+  }
+}
+
+/* Rebase both ABI builders onto the same serialized input.  Only the
+   first matching info supplies pointers.  A successful resize forces
+   the planned return through the full caller view. */
+static void
+test_call_record_cpi( fd_svm_mini_t * mini ) {
+  for( int rust=0; rust<=1; rust++ ) for( uint k=0U; k<4U; k++ ) {
+    ulong expected_cu = 0UL, expected_log = 0UL, expected_call = 0UL;
+    for( int way=0; way<3; way++ ) {
+      cpi_test_cfg_t cfg[1]; record_cfg( cfg );
+      if( k==0U ) cfg->infos[ 2 ].bad_owner = 1;
+      if( k==1U ) cfg->infos[ 0 ].bad_owner = 1;
+      if( k==2U ) cfg->text_sz = build_set_data_len_text( cfg->text_buf, 0UL, 8UL );
+      if( k==3U ) cfg->text_sz = build_write_data_text( cfg->text_buf, 0UL, 0xB7, 1UL );
+      env_build( mini, cfg );
+      fd_vm_t * vm = mini->vm;
+      ulong instr, infos, cnt;
+      if( rust ) rust_cpi_build( vm, cfg, &instr, &infos, &cnt );
+      else       c_cpi_build   ( vm, cfg, &instr, &infos, &cnt );
+      fd_vm_acc_region_meta_t const * meta = record_input( vm, !!way );
+      for( ulong off=0UL; off<4096UL; off+=8UL ) {
+        ulong * addr = (ulong *)( vm->heap+off );
+        ulong   rel  = *addr-FD_VM_MEM_MAP_INPUT_REGION_START;
+        if( rel<3UL*ACCT_SERIALIZED_SZ ) *addr = meta[ 1UL+rel/ACCT_SERIALIZED_SZ ].vm_addr + rel%ACCT_SERIALIZED_SZ;
+      }
+      fd_vm_cpi_plan_set_mode( !way ? FD_VM_CPI_PLAN_OFF : way==1 ? FD_VM_CPI_PLAN_ON : FD_VM_CPI_PLAN_VERIFY );
+      ulong planned = fd_vm_cpi_plan_stat.planned;
+      int err = ( rust ? fd_vm_syscall_cpi_rust : fd_vm_syscall_cpi_c )( vm, instr, infos, cnt, 0UL, 0UL );
+      FD_TEST( err==( k==1U ? FD_VM_SYSCALL_ERR_INVALID_POINTER : FD_VM_SUCCESS ) );
+      FD_TEST( fd_vm_cpi_plan_stat.planned-planned==(ulong)( way && k!=1U ) );
+      FD_TEST( g_acct_entries[ 1 ]->data_len==( k==2U ? 8UL : 13UL ) );
+      if( k==2U ) FD_TEST( vm->input_mem_regions[ meta[ 3 ].region_idx+1U ].region_sz==8U );
+      if( k==3U ) FD_TEST( g_acct_entries[ 1 ]->data[ 0 ]==0xB7 && vm->instr_ctx->txn_out->accounts.touched[ 2 ] );
+      ulong log_hash, call_hash;
+      witness_hash( vm->instr_ctx->runtime, &log_hash, &call_hash );
+      if( !way ) { expected_cu = vm->cu; expected_log = log_hash; expected_call = call_hash; }
+      FD_TEST( vm->cu==expected_cu && log_hash==expected_log && call_hash==expected_call );
+      witness_print( vm, cfg->n_accts, err, fd_hash( 1UL, input_buf, sizeof(input_buf) ) );
+    }
+  }
+  fd_vm_cpi_plan_set_mode( FD_VM_CPI_PLAN_ON );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_svm_mini_limits_t limits[1];
@@ -3589,6 +3719,8 @@ main( int argc, char ** argv ) {
   test_call_borrowed( mini );
   test_call_instructions_sysvar( mini );
   test_cpi_plan_lookup( mini );
+  test_call_record_fault( mini );
+  test_call_record_cpi( mini );
 
   fd_vm_call_stat_log();
   FD_LOG_NOTICE(( "pass" ));

@@ -1147,8 +1147,8 @@ memfd_make_ext_region( fd_vm_t const *              v,
   if( flags && r->address_space_reserved > (ulong)r->region_sz ) {
     flags |= MEMFD_TRJITT_EXT_GROWABLE;
   }
-  if( flags && v->acc_region_metas && r->acc_region_meta_idx != ULONG_MAX ) {
-    if( fd_vm_acc_store_traps( &v->acc_region_metas[ r->acc_region_meta_idx ] ) ) {
+  if( flags && fd_vm_has_accounts( v ) && r->acc_region_meta_idx != ULONG_MAX ) {
+    if( fd_vm_acc_store_traps( v, r->acc_region_meta_idx ) ) {
       flags = MEMFD_TRJITT_EXT_COW;
       (*inout_cow_cnt)++;
     }
@@ -1228,8 +1228,8 @@ memfd_syscall_trampoline( memfd_native_ctx_t * c ) {
     }
     /* Everything after this store is not seen here */
     fd_vm_input_region_t * r = &v->input_mem_regions[ v->input_cur_idx ];
-    if( v->acc_region_metas && r->acc_region_meta_idx!=ULONG_MAX && r->is_writable && v->acc_region_metas[ r->acc_region_meta_idx ].acc ) {
-      fd_vm_input_region_own( r, v->acc_region_metas[ r->acc_region_meta_idx ].acc );
+    if( fd_vm_has_accounts( v ) && r->acc_region_meta_idx!=ULONG_MAX && r->is_writable && fd_vm_account( v, r->acc_region_meta_idx ) ) {
+      fd_vm_input_region_own( r, fd_vm_account( v, r->acc_region_meta_idx ) );
     }
     memfd_refresh_regions( inv );
     c->fault_vaddr = 0UL;
