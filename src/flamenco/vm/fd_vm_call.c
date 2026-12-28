@@ -447,6 +447,12 @@ call_run_vm( fd_exec_instr_ctx_t *      ctx,
   reg[ 1 ] = FD_VM_MEM_MAP_INPUT_REGION_START;
   reg[ 2 ] = in->data_va;
   if( FD_UNLIKELY( in_regs ) ) {
+    /* Match bpf_execute after the heap charge, before VM entry. */
+    if( FD_UNLIKELY( !pointers ) ) {
+      fd_log_collector_msg_literal( ctx, "Failed to create SBF VM: cannot determine account pointers offset" );
+      fd_bpf_frames_release( runtime->bpf_frames, buf );
+      return FD_EXECUTOR_INSTR_ERR_PROGRAM_ENVIRONMENT_SETUP_FAILURE;
+    }
     reg[ 3 ] = instr->data_sz;
     reg[ 4 ] = in->pointers_va;
     reg[ 5 ] = instr->acct_cnt;
