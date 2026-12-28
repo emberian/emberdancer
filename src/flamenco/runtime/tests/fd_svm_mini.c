@@ -629,7 +629,8 @@ fd_svm_mini_reset( fd_svm_mini_t *        mini,
 
     /* Blockhash queue -- must be initialized before recent_hashes sysvar */
     fd_hash_t genesis_hash = {0};
-    fd_memset( genesis_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
+    if( params->genesis_hash ) genesis_hash = *params->genesis_hash;
+    else                       fd_memset( genesis_hash.uc, 0xAB, FD_HASH_FOOTPRINT );
     fd_blockhash_queues_insert( fd_bank_blockhash_queues( bank ), bank->blockhash_queues_fork_id, &genesis_hash, 0UL );
     bank->f.poh = genesis_hash;
 

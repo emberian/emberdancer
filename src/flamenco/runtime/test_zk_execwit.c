@@ -6,6 +6,7 @@
 #include "test_exec_spec_util.h"
 #include "../accdb/fd_wavestate.h"
 #include "../../ballet/base58/fd_base58.h"
+#include "../../ballet/hex/fd_hex.h"
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -21,6 +22,83 @@ static uchar counter_image[1UL<<20];
 static ulong counter_sz;
 static uchar token_image[1UL<<20];
 static ulong token_sz;
+
+/* --pair LIFETIME --counter crossing_counter.so runs init and
+   add in one transaction.  Observe the direct-mapped account at both
+   VM boundaries.  EXECWIT1 itself only contains transaction images. */
+static ulong pair_calls;
+static ulong pair_cu;
+static uchar pair_data[2][2][40];
+
+static int
+observe_pair( fd_vm_t * vm, struct fd_progcache_rec const * rec ) {
+  fd_exec_instr_ctx_t const * ctx = vm->instr_ctx;
+  fd_instr_info_t const * ix = ctx->instr;
+  ulong i = pair_calls++;
+  FD_TEST( rec && vm->sbpf_version==FD_SBPF_V3 && i<2UL && ctx->runtime->instr.current_idx==(int)i );
+  FD_TEST( ix->stack_height==1U && ix->program_id==2U && ix->acct_cnt==2UL+i );
+  FD_TEST( ix->data_sz==1U && ix->data[0]==(i ? 7U : 0U) );
+  FD_TEST( ix->accounts[0].index_in_transaction==1U && ix->accounts[0].is_writable );
+  FD_TEST( ix->accounts[1].index_in_transaction==0U && ix->accounts[1].is_signer );
+  if( i ) FD_TEST( ix->is_duplicate[2] && ix->accounts[2].index_in_transaction==1U && ix->accounts[2].is_writable );
+  fd_acc_t const * payer   = ctx->txn_out->accounts.account[0];
+  fd_acc_t const * counter = ctx->txn_out->accounts.account[1];
+  FD_TEST( payer->lamports==4995000UL && !payer->data_len && !payer->executable );
+  FD_TEST( !memcmp( payer->owner, fd_solana_system_program_id.uc, 32UL ) );
+  FD_TEST( counter->lamports==5000000UL && counter->data_len==40UL && !counter->executable );
+  FD_TEST( !memcmp( counter->owner, ctx->txn_out->accounts.keys[2].uc, 32UL ) );
+  memcpy( pair_data[i][0], counter->data, 40UL );
+
+  /* Count the actual dispatched instructions separately from CU. */
+  ulong const cap = 1UL<<20;
+  void * mem = aligned_alloc( fd_vm_trace_align(), fd_vm_trace_footprint( cap ) );
+  FD_TEST( mem && !vm->trace );
+  vm->trace = fd_vm_trace_join( fd_vm_trace_new( mem, cap ) );
+  FD_TEST( vm->trace );
+  int err = fd_vm_exec_trace( vm );
+  FD_TEST( !err && !vm->reg[0] && vm->cu<vm->entry_cu );
+  memcpy( pair_data[i][1], counter->data, 40UL );
+  uchar const * events = fd_vm_trace_event( vm->trace );
+  ulong sz = fd_vm_trace_event_sz( vm->trace );
+  ulong steps = 0UL;
+  printf( "pc[%lu]=", i );
+  for( ulong off=0UL; off<sz; ) {
+    fd_vm_trace_event_exe_t const * e = (fd_vm_trace_event_exe_t const *)(events+off);
+    FD_TEST( e->ic==steps );
+    printf( "%s%lu", steps ? "," : "", e->pc );
+    off += sizeof(*e) - (e->multiword ? 0UL : 8UL);
+    steps++;
+  }
+  putchar( '\n' );
+  FD_TEST( steps && steps==vm->ic );
+  free( fd_vm_trace_delete( fd_vm_trace_leave( vm->trace ) ) );
+  vm->trace = NULL;
+  ulong used = vm->entry_cu-vm->cu;
+  pair_cu += used;
+  char before[81], after[81];
+  *fd_hex_encode( before, pair_data[i][0], 40UL ) = '\0';
+  *fd_hex_encode( after,  pair_data[i][1], 40UL ) = '\0';
+  printf( "ix=%lu height=%u tag=%u cu_before=%lu cu_after=%lu units=%lu steps=%lu ic=%lu r0=%lu payer=%lu counter=%lu before=%s after=%s\n",
+          i, (uint)ix->stack_height, (uint)ix->data[0], vm->entry_cu, vm->cu, used, steps, vm->ic, vm->reg[0],
+          payer->lamports, counter->lamports, before, after );
+  return err;
+}
+
+static void
+build_pair( fd_txn_p_t * packet, test_kp_t const * payer, fd_pubkey_t const * keys,
+            fd_hash_t const * bh, fd_sha512_t * sha ) {
+  test_ix_t ix[2] = {
+    { .prog_idx=2, .acct_cnt=2, .acct_idxs={1,0},   .data=(uchar[]){0}, .data_sz=1 },
+    { .prog_idx=2, .acct_cnt=3, .acct_idxs={1,0,1}, .data=(uchar[]){7}, .data_sz=1 }
+  };
+  build_signed_legacy_txn_multi( packet, payer, 1U, 3U, keys, bh, ix, 2U, sha );
+  uchar * msg = packet->payload + TXN(packet)->message_off;
+  ulong sz = packet->payload_sz - (ulong)TXN(packet)->message_off;
+  FD_TEST( sz==146UL && packet->payload_sz==211U );
+  FD_TEST( TXN(packet)->transaction_version==FD_TXN_VLEGACY );
+  FD_TEST( TXN(packet)->signature_cnt==1U && TXN(packet)->instr_cnt==2U );
+  FD_TEST( fd_ed25519_verify( msg, sz, packet->payload+1, payer->pub.uc, sha )==FD_ED25519_SUCCESS );
+}
 
 static ulong
 read_elf( char const * path, uchar * image, ulong cap, uint version ) {
@@ -174,7 +252,17 @@ check_slot( char const * dir, ulong slot, fd_txn_p_t const * input, ulong count,
       if( i<2UL ) {
         FD_TEST( r[1].rec_id!=UINT_MAX && r[1].ver_before && r[1].ver_after>r[1].ver_before );
         FD_TEST( ((state_t *)(f+r[1].before))->data_len==40U && ((state_t *)(f+r[1].after))->data_len==40U );
-        FD_TEST( !memcmp( r[0].key, f+r[1].before+sizeof(state_t), 32UL ) );
+        if( count==1UL ) {
+          FD_TEST( h->flags==1UL && !tx->cpi_cnt && tx->features==7U && tx->resolved==3U );
+          FD_TEST( tx->fee_lamports==5000UL && tx->cu_consumed==pair_cu );
+          FD_TEST( ((state_t *)(f+r[0].before))->lamports==5000000UL && ((state_t *)(f+r[0].after))->lamports==4995000UL );
+          FD_TEST( !memcmp( pair_data[0][0], (uchar[40]){0}, 40UL ) );
+          FD_TEST( !memcmp( pair_data[0][1], r[0].key, 32UL ) && !FD_LOAD( ulong, pair_data[0][1]+32 ) );
+          FD_TEST( !memcmp( pair_data[0][1], pair_data[1][0], 40UL ) );
+          FD_TEST( !memcmp( pair_data[1][1], r[0].key, 32UL ) );
+          FD_TEST( !memcmp( pair_data[0][0], f+r[1].before+sizeof(state_t), 40UL ) );
+          FD_TEST( !memcmp( pair_data[1][1], f+r[1].after +sizeof(state_t), 40UL ) );
+        } else FD_TEST( !memcmp( r[0].key, f+r[1].before+sizeof(state_t), 32UL ) );
         ulong before = counter_sz ? (i ? 7UL : 0UL) : i;
         ulong after  = before+(counter_sz ? 7UL+i : 1UL);
         FD_TEST( FD_LOAD( ulong, f+r[1].before+sizeof(state_t)+32UL )==before );
@@ -219,12 +307,18 @@ check_slot( char const * dir, ulong slot, fd_txn_p_t const * input, ulong count,
 }
 
 static void
-test_block( fd_svm_mini_t * mini, char const * dir, char const * spl ) {
+test_block( fd_svm_mini_t * mini, char const * dir, char const * spl, char const * pair ) {
   fd_svm_mini_params_t params[1];
   fd_svm_mini_params_default( params );
   params->root_slot = 100UL;
   params->mock_validator_cnt = 2UL;
   params->slots_per_epoch = 4096UL;
+  fd_hash_t lifetime;
+  if( pair ) {
+    FD_TEST( strlen( pair )==64UL && fd_hex_decode( lifetime.uc, pair, 32UL )==32UL );
+    params->genesis_hash = &lifetime;
+    FD_TEST( !setenv( "EMBERDANCER_ZK_EXECWIT_CPI", "1", 1 ) );
+  }
   ulong root = fd_svm_mini_reset( mini, params );
   fd_bank_t * parent = fd_svm_mini_bank( mini, root );
   fd_accdb_t * db = mini->runtime->accdb;
@@ -234,8 +328,11 @@ test_block( fd_svm_mini_t * mini, char const * dir, char const * spl ) {
   fd_sha512_t ctx[1];
   fd_sha512_t * sha = fd_sha512_join( fd_sha512_new( ctx ) );
   test_kp_t payer;
-  make_kp( &payer, "execwit", 0U, sha );
-  put_acct( db, fk, parent, &payer.pub, &fd_solana_system_program_id, 10000000000UL, 0, NULL, 0UL );
+  if( pair ) {
+    memset( payer.priv, 0x61, 32UL ); /* signed_pair_and_atomic_failure */
+    fd_ed25519_public_from_private( payer.pub.uc, payer.priv, sha );
+  } else make_kp( &payer, "execwit", 0U, sha );
+  put_acct( db, fk, parent, &payer.pub, &fd_solana_system_program_id, pair ? 5000000UL : 10000000000UL, 0, NULL, 0UL );
   fd_pubkey_t prog, counter;
   memset( prog.uc, 0xc0, 32UL );
   memset( counter.uc, 0xc1, 32UL );
@@ -256,12 +353,14 @@ test_block( fd_svm_mini_t * mini, char const * dir, char const * spl ) {
   memcpy( elf, &eh, 64UL ); memcpy( elf+64, &ph, 56UL ); memcpy( elf+120, code.insns, 40UL );
   deploy_v3_prog( db, fk, parent, &prog, counter_sz ? counter_image : elf, counter_sz ? counter_sz : sizeof(elf), 99UL );
   uchar data[40] = {0};
-  memcpy( data, payer.pub.uc, 32UL );
-  put_acct( db, fk, parent, &counter, &prog, 100000000UL, 0, data, 40UL );
+  if( !pair ) memcpy( data, payer.pub.uc, 32UL );
+  put_acct( db, fk, parent, &counter, &prog, pair ? 5000000UL : 100000000UL, 0, data, 40UL );
   fd_txn_p_t packet[3];
   fd_hash_t bh = parent->f.poh;
   fd_pubkey_t keys[3] = { payer.pub, counter, prog };
-  for( uint i=0U; i<2U; i++ ) {
+  if( pair ) {
+    build_pair( packet, &payer, keys, &bh, sha );
+  } else for( uint i=0U; i<2U; i++ ) {
     uchar tag = (uchar)(7U+i);
     build_signed_legacy_txn( packet+i, &payer, 1U, 3U, keys, &bh, 2U, counter_sz ? 2U : 1U,
                              (uchar[]){1,0}, &tag, 1U, sha );
@@ -307,8 +406,16 @@ test_block( fd_svm_mini_t * mini, char const * dir, char const * spl ) {
   FD_TEST( fd_wavestate_export_pin( db, bank->accdb_fork_id, counter.uc, &id, &saved )==1 );
   FD_TEST( id==fd_wavestate_find( ws, counter.uc ) && saved.ver && saved.line!=FD_WAVESTATE_REC_NOLINE );
   fd_exec_wave_tx_summary_t sums[3];
-  ulong cnt = spl ? 3UL : 2UL;
-  run_sequential( mini->runtime, bank, packet, cnt, sums, 0 );
+  ulong cnt = pair ? 1UL : (spl ? 3UL : 2UL);
+  if( pair ) {
+    FD_TEST( !fd_vm_gpu_tls_exec_hook );
+    fd_vm_gpu_tls_exec_hook = observe_pair;
+  }
+  run_sequential( mini->runtime, bank, packet, cnt, sums, !!pair );
+  if( pair ) {
+    fd_vm_gpu_tls_exec_hook = NULL;
+    FD_TEST( pair_calls==2UL && mini->runtime->instr.trace_length==2UL && pair_cu==sums[0].cu_used );
+  }
   for( ulong i=0UL; i<cnt; i++ )
     if( !sums[i].committable || sums[i].res ) FD_LOG_ERR(( "txn %lu failed %d exec %d", i, sums[i].res, sums[i].exec_err ));
   fd_wavestate_settle( db, bank->accdb_fork_id );
@@ -328,6 +435,8 @@ main( int argc, char ** argv ) {
   char const * spl = fd_env_strip_cmdline_cstr( &argc, &argv, "--spl", NULL, NULL );
   int consume = fd_env_strip_cmdline_contains( &argc, &argv, "--consume" );
   char const * counter = fd_env_strip_cmdline_cstr( &argc, &argv, "--counter", NULL, NULL );
+  char const * pair = fd_env_strip_cmdline_cstr( &argc, &argv, "--pair", NULL, NULL );
+  if( pair ) FD_TEST( counter && !spl && !replay );
   if( replay ) {
     fd_boot( &argc, &argv );
     /* --consume is for a fresh, throwaway replay directory. The
@@ -382,8 +491,8 @@ main( int argc, char ** argv ) {
   FD_TEST( mkdtemp( dir ) );
   if( counter ) counter_sz = read_elf( counter, counter_image, sizeof(counter_image), 3U );
   FD_LOG_NOTICE(( "fixture directory %s", dir ));
-  test_block( mini, dir, spl );
-  FD_LOG_NOTICE(( "pass: v3 counter%s", spl ? " and SPL TransferChecked" : "" ));
+  test_block( mini, dir, spl, pair );
+  FD_LOG_NOTICE(( "pass: v3 counter%s", pair ? " init and add in one transaction" : (spl ? " and SPL TransferChecked" : "") ));
   fd_svm_test_halt( mini );
   return 0;
 }

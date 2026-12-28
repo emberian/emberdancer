@@ -125,6 +125,7 @@ struct fd_svm_mini_params {
   fd_sol_sysvar_clock_t const * clock;
   fd_epoch_schedule_t const *   epoch_schedule;
   fd_rent_t const *             rent;
+  fd_hash_t const *             genesis_hash; /* PoH, recent hashes and status cache */
 };
 
 typedef struct fd_svm_mini_params fd_svm_mini_params_t;
