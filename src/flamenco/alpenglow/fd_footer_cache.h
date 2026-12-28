@@ -11,6 +11,7 @@
 #include "../../ballet/lthash/fd_lthash.h"
 #include "../../choreo/votor/fd_votor_base.h"
 #include "../runtime/program/vote/fd_vote_codec.h"
+#include "../accdb/fd_wavestate.h"
 
 #define FD_FOOTER_CACHE_ALIGN   (64UL)
 #define FD_FOOTER_CACHE_MAGIC   (0xf17eda2cef0c0001UL) /* firedancer footer cache ver 1 */
@@ -22,7 +23,20 @@
 
 struct __attribute__((aligned(64))) fd_footer_cache_memo {
   fd_lthash_value_t lthash;
-  uchar             cv[ 4 ][ FD_BLAKE3_OUTCHAIN_SZ ];
+
+  /* What it takes to edit the image, in one line.  The offsets are those
+     of a V4 state (see vote_state_t), and do not move as long as only
+     the footer writes the account; view_end is 0 if they are not known. */
+  ulong             name __attribute__((aligned(64))); /* the name that WaveState had for the image when it was stored, 0 if none */
+  ulong             data_len;
+  uint              dirty;    /* bit i if cv[i] needs computing */
+  ushort            view_vote;
+  ushort            view_tail;
+  ushort            view_end;
+
+  fd_wavestate_past_t past; /* the versions stored through a view */
+
+  uchar             cv[ 4 ][ FD_BLAKE3_OUTCHAIN_SZ ] __attribute__((aligned(64)));
   /* From lamports through pubkey this is the BLAKE3 input for a
      full-sized vote account, including its serialized padding. */
   ulong             lamports; /* 0 if empty */
@@ -30,8 +44,6 @@ struct __attribute__((aligned(64))) fd_footer_cache_memo {
   uchar             executable;
   uchar             owner [ 32 ];
   uchar             pubkey[ 32 ];
-  uint              dirty; /* bit i if cv[i] needs computing */
-  ulong             data_len;
 };
 typedef struct fd_footer_cache_memo fd_footer_cache_memo_t;
 
@@ -108,6 +120,14 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
                              uchar const *            data,
                              ulong                    data_len,
                              uchar const *            old_data );
+
+/* fd_footer_cache_memo_edited is fd_footer_cache_memo_insert for an
+   image that was edited in place, which had not to be hashed before.
+   acc->_dirty tells where: nothing else is read of it, and nothing at
+   all of the prior data. */
+void
+fd_footer_cache_memo_edited( fd_footer_cache_memo_t * memo,
+                             fd_acc_t const *         acc );
 
 FD_PROTOTYPES_END
 

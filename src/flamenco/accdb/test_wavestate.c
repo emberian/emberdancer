@@ -373,17 +373,21 @@ test_staged_write( void ) {
   fd_wavestate_rec_t const * rec = fd_wavestate_rec( e.ws, r );
   ulong v = rec->ver;
   fd_acc_t acc[1], held[1];
-  FD_TEST( !fd_wavestate_try_write( db, parent, key.uc, buf, sizeof(buf),     acc ) );
-  FD_TEST( !fd_wavestate_try_write( db, child,  key.uc, buf, sizeof(buf)-1UL, acc ) );
+  ulong    name = 0UL;
+  FD_TEST( !fd_wavestate_try_write( db, parent, key.uc, buf, sizeof(buf),     acc, &name ) );
+  FD_TEST( !fd_wavestate_try_write( db, child,  key.uc, buf, sizeof(buf)-1UL, acc, &name ) );
   FD_TEST( fd_wavestate_stage_batch( rd, child, 1UL, &key, NULL, NULL, NULL, held, NULL, 0UL )==1UL );
   ulong copied = fd_accdb_metrics( db )->bytes_copied;
   buf[ 33 ] ^= 1;
   for( int commit=0; commit<=1; commit++ ) {
-    FD_TEST( fd_wavestate_try_write( db, child, key.uc, buf, sizeof(buf), acc ) );
+    /* a hint may be anything */
+    name = commit ? fd_wavestate_name_of( r^1U, 5UL ) : fd_wavestate_name_of( 0x3fffffffU, 5UL );
+    FD_TEST( fd_wavestate_try_write( db, child, key.uc, buf, sizeof(buf), acc, &name ) );
     FD_TEST( acc->data==buf && acc->data[ 33 ]!=orig[ 33 ] && !memcmp( acc->prior_data, orig, sizeof(orig) ) );
-    FD_TEST( rec->ver==v );
+    FD_TEST( rec->ver==v && name==fd_wavestate_name_of( r, v ) );
     acc->commit = commit;
     fd_accdb_unwrite_one( db, acc );
+    FD_TEST( fd_wavestate_put_name( db )==( commit ? fd_wavestate_name_of( r, rec->ver ) : 0UL ) );
   }
   ulong mask = fd_wavestate_chunk_range_mask( 33UL, 1UL, fd_wavestate_chunk_shift( sizeof(buf) ) );
   FD_TEST( rec->ver==v+FD_WAVESTATE_VER_ONE && rec->last_dirty_chunks==mask && rec->dirty_chunks==mask );
@@ -396,6 +400,95 @@ test_staged_write( void ) {
     FD_TEST( ro.data_len==sizeof(buf) && !memcmp( ro.data, cur ? buf : orig, sizeof(buf) ) );
     fd_accdb_unread_one( rd, &ro );
   }
+  env_fini( &e );
+}
+
+/* fd_wavestate_past_t: one writer stores an account over and over, in
+   lines of its older versions if it can get them, while others take free
+   lines too. */
+
+static void
+test_past( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[ 0 ];
+  fd_accdb_t * rd = e.joins[ 1 ];
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, e.root );
+  fd_pubkey_t key, other; make_key( key.uc, 300UL ); make_key( other.uc, 301UL );
+  uchar owner[ 32 ]; make_key( owner, 778UL );
+  static uchar buf[ 3762 ], was[ 3762 ];
+  fill_pattern( buf, sizeof(buf), 9UL );
+  fd_wavestate_follow( db, child, e.root );
+  write_acct_ab( db, child, key.uc, 77UL, owner, buf, sizeof(buf), 0 );
+
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 5U, 0UL ) );
+  fd_wavestate_past_t past[1] = {0};
+  ulong name = 0UL, hits = 0UL, far = 0UL, blocks = 0UL;
+  fd_accdb_fork_id_t back[ 3 ] = { e.root, e.root, child }; /* the last blocks: a version that they have is not free */
+  for( ulong r=0UL; r<2000UL; r++ ) {
+    if( r==1000UL ) fd_wavestate_settle( db, child ); /* as in a footer */
+    if( r>1200UL && !fd_rng_ulong_roll( rng, 3UL ) ) {
+      /* another block, and an older one is rooted */
+      fd_wavestate_settle( db, child );
+      fd_accdb_fork_id_t next = fd_accdb_attach_child( db, child );
+      fd_wavestate_follow( db, next, child );
+      back[ 0 ] = back[ 1 ]; back[ 1 ] = back[ 2 ]; back[ 2 ] = child = next;
+      if( ++blocks>1UL ) fd_accdb_advance_root( db, back[ 0 ] );
+      for( ulong i=0UL; i<4UL; i++ ) { int busy = 0; fd_accdb_background( db, &busy ); }
+    }
+    if( !fd_rng_ulong_roll( rng, 3UL ) ) {
+      /* takes the line that came free last */
+      static uchar tmp[ 3762 ]; fill_pattern( tmp, sizeof(tmp), r );
+      write_acct_ab( fd_rng_ulong_roll( rng, 2UL ) ? db : rd, child, other.uc, 1UL+r, owner, tmp, sizeof(tmp), 0 );
+    }
+    memcpy( was, buf, sizeof(buf) );
+    fd_acc_t acc[1];
+    FD_TEST( fd_wavestate_try_write( db, child, key.uc, buf, sizeof(buf), acc, &name ) );
+    acc->_dirty_shift = 4U;
+    memset( acc->_dirty, 0, sizeof(acc->_dirty) );
+    int late = !fd_rng_ulong_roll( rng, 4UL );
+    if( !late ) fd_wavestate_past_open( db, past, acc, buf );
+    for( ulong w=fd_rng_ulong_roll( rng, 4UL ); w; w-- ) {
+      ulong sz  = 1UL+fd_rng_ulong_roll( rng, 200UL );
+      ulong off = fd_rng_ulong_roll( rng, 3UL ) ? fd_rng_ulong_roll( rng, sizeof(buf)-sz+1UL ) : sizeof(buf)-sz;
+      fd_accdb_acc_own_range( acc, off, sz );
+      memset( buf+off, (int)fd_rng_uchar( rng ), sz );
+    }
+    if( late ) fd_wavestate_past_open( db, past, acc, buf );
+    far += past->cnt>2UL && acc->_staging!=FD_ACCDB_ACC_CIDX_INVAL && acc->_staging!=past->cidx[ 1 ];
+    fd_wavestate_past_fill( db, acc );
+    hits += acc->data!=buf;
+    FD_TEST( !memcmp( acc->data, buf, sizeof(buf) ) && !memcmp( acc->prior_data, was, sizeof(was) ) );
+    acc->commit = !!fd_rng_ulong_roll( rng, 5UL );
+    fd_accdb_unwrite_one( db, acc );
+    FD_TEST( acc->_staging==FD_ACCDB_ACC_CIDX_INVAL );
+    if( acc->commit ) fd_wavestate_past_note( db, past, acc );
+    else              memcpy( buf, was, sizeof(buf) );
+    fd_acc_t ro = fd_accdb_read_one( rd, child, key.uc );
+    FD_TEST( ro.data_len==sizeof(buf) && !memcmp( ro.data, buf, sizeof(buf) ) );
+    fd_accdb_unread_one( rd, &ro );
+  }
+  /* A line that was taken again since it was noted is another version, of
+     the same account too: what is known of older ones is no use then */
+  for( ulong r=0UL; r<4UL; r++ ) {
+    fd_acc_t acc[1];
+    FD_TEST( fd_wavestate_try_write( db, child, key.uc, buf, sizeof(buf), acc, &name ) );
+    acc->_dirty_shift = 4U;
+    memset( acc->_dirty, 0, sizeof(acc->_dirty) );
+    fd_accdb_acc_own_range( acc, 64UL*r, 8UL );
+    memset( buf+64UL*r, 0x5a, 8UL );
+    acc->commit = 1;
+    if( r ) FD_TEST( past->cidx[ 0 ]==acc->_cidx );
+    if( r==3UL ) past->seq[ 0 ] += 2UL;
+    fd_accdb_unwrite_one( db, acc );
+    ulong cnt = past->cnt;
+    fd_wavestate_past_note( db, past, acc );
+    if( r==2UL ) FD_TEST( cnt>=2UL && past->cnt>=3UL );
+    if( r==3UL ) FD_TEST( past->cnt==1UL );
+  }
+  FD_LOG_NOTICE(( "%lu of 2000 stores into a line of an older version, %lu of them not the last but one", hits, far ));
+  FD_TEST( hits>200UL && hits<2000UL && far>50UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
   env_fini( &e );
 }
 
@@ -3018,9 +3111,39 @@ test_fine_marks( void ) {
   FD_LOG_NOTICE(( "pass: test_fine_marks (%lu with marks, %lu of them few, %lu named)", marked, narrow, named ));
 }
 
+/* fd_wavestate_diff_chunks against a byte by byte look, for every length
+   up to 1100 and some larger ones, at odd addresses, and with bytes that
+   differ just outside. */
+
+static void
+test_diff_chunks( void ) {
+  static uchar mem[ 2 ][ 40000 ];
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 7U, 0UL ) );
+  ulong hits = 0UL;
+  for( ulong t=0UL; t<60000UL; t++ ) {
+    ulong len = t<1101UL ? t : t%16UL ? fd_rng_ulong_roll( rng, 1100UL ) : fd_rng_ulong_roll( rng, 33000UL );
+    uchar * a = mem[ 0 ]+64UL+fd_rng_ulong_roll( rng, 64UL );
+    uchar * b = mem[ 1 ]+64UL+fd_rng_ulong_roll( rng, 64UL );
+    for( ulong i=0UL; i<len; i++ ) a[ i ] = b[ i ] = (uchar)( i*7UL+t );
+    a[ -1L ] = 1; b[ -1L ] = 2; a[ len ] = 3; b[ len ] = 4;
+    ulong cnt = fd_rng_ulong_roll( rng, 6UL );
+    if( FD_UNLIKELY( t%97UL==5UL ) ) cnt = len;
+    for( ulong k=0UL; k<cnt && len; k++ ) a[ fd_rng_ulong_roll( rng, len ) ] ^= (uchar)( 1U<<fd_rng_ulong_roll( rng, 8UL ) );
+    if( len && t%5UL==0UL ) a[ len-1UL ] ^= (uchar)0x80;
+    uint  shift = fd_wavestate_chunk_shift( len );
+    ulong want  = 0UL;
+    for( ulong i=0UL; i<len; i++ ) if( a[ i ]!=b[ i ] ) want |= 1UL<<fd_ulong_min( i>>shift, 63UL );
+    FD_TEST( fd_wavestate_diff_chunks( a, b, len )==want );
+    hits += (ulong)!!want;
+  }
+  FD_TEST( hits>40000UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+}
+
 int
 main( int argc, char ** argv ) {
   fd_boot( &argc, &argv );
+  test_diff_chunks();
   test_name_wrap();
   test_dirty_in_place();
   test_in_place_reader();
@@ -3028,6 +3151,7 @@ main( int argc, char ** argv ) {
   test_zero_flush_names_and_read_named();
   test_replace_data();
   test_staged_write();
+  test_past();
   test_zero_copy_stage_batch_and_cow();
   test_mixed_hazards();
   test_empty_parent();

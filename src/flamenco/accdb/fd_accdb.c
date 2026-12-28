@@ -216,6 +216,8 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   ulong             stash_max[ FD_ACCDB_CACHE_CLASS_CNT ];
 
   fd_accdb_resident_t resident[ RESIDENT_MAX ];
+
+  fd_accdb_meta_ring_t * meta_ring;
   ulong      resident_next;       /* entry to replace next */
   ulong      resident_reset_cnt;  /* shmem->cache_reset_cnt the local resident/stash/orphan handles belong to */
 
@@ -268,6 +270,8 @@ struct __attribute__((aligned(FD_ACCDB_ALIGN))) fd_accdb_private {
   int                    ws_verify;
   int                    find_open;
   fd_wavestate_txn_t const * ws_expect;
+  ulong                  ws_put_name; /* see fd_wavestate_put_name */
+  uint                   ws_put_line; /* the line of that version, or REC_NOLINE */
 
   /* Batch metric updates to avoid shared atomics per write. */
   struct {
@@ -462,6 +466,7 @@ fd_accdb_new( void *              ljoin,
   }
 
   for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
+  accdb->meta_ring          = &shmem->meta_ring[ epoch_idx ];
   accdb->resident_next      = 0UL;
   accdb->resident_reset_cnt = shmem->cache_reset_cnt;
 
@@ -543,6 +548,51 @@ accdb_sync_reset( fd_accdb_t * accdb ) {
   for( ulong c=0UL; c<FD_ACCDB_CACHE_CLASS_CNT; c++ ) accdb->stash_cnt[ c ] = 0UL;
   accdb->orphan_cnt = 0UL;
   for( ulong k=0UL; k<RESIDENT_MAX; k++ ) accdb->resident[ k ].acc = UINT_MAX;
+}
+
+/* meta_acquire takes an accmeta for a new version */
+
+static fd_accdb_accmeta_t *
+meta_acquire( fd_accdb_t * accdb ) {
+  fd_accdb_meta_ring_t * r    = accdb->meta_ring;
+  uint *                 slot = &r->e[ r->c.cons%FD_ACCDB_META_RING_N ];
+  uint                   idx  = FD_VOLATILE_CONST( *slot );
+  if( FD_UNLIKELY( idx==UINT_MAX ) ) {
+    if( FD_UNLIKELY( !r->c.want ) ) FD_VOLATILE( r->c.want ) = 1UL;
+    return acc_pool_acquire( accdb->acc_pool_join );
+  }
+  FD_VOLATILE( *slot ) = UINT_MAX;
+  r->c.cons++;
+  return &accdb->acc_pool[ idx ];
+}
+
+/* meta_give gives freed accmetas from the chain that starts at head and
+   ends at tail to the joins that want some, and returns the new head,
+   or UINT_MAX if none are left.  accdb tile only. */
+
+static uint
+meta_give( fd_accdb_t * accdb,
+           uint         head,
+           uint         tail ) {
+  fd_accdb_shmem_t * shmem      = accdb->shmem;
+  ulong              joiner_cnt = fd_ulong_min( FD_VOLATILE_CONST( shmem->joiner_cnt ), FD_ACCDB_MAX_JOINERS );
+  /* Not in a database so small that they would be missed */
+  if( FD_UNLIKELY( 100UL*joiner_cnt*FD_ACCDB_META_RING_N>shmem->max_accounts ) ) return head;
+  for( ulong j=0UL; j<joiner_cnt; j++ ) {
+    fd_accdb_meta_ring_t * r = &shmem->meta_ring[ j ];
+    if( FD_LIKELY( !FD_VOLATILE_CONST( r->c.want ) ) ) continue;
+    for(;;) {
+      uint * slot = &r->e[ r->p.prod%FD_ACCDB_META_RING_N ];
+      if( FD_VOLATILE_CONST( *slot )!=UINT_MAX ) break; /* full */
+      uint next = accdb->acc_pool[ head ].map.next;
+      FD_COMPILER_MFENCE();  /* our use of the accmeta before it is the join's */
+      FD_VOLATILE( *slot ) = head;
+      r->p.prod++;
+      if( FD_UNLIKELY( head==tail ) ) return UINT_MAX;
+      head = next;
+    }
+  }
+  return head;
 }
 
 void
@@ -1384,6 +1434,7 @@ line_grab( fd_accdb_cache_line_t * line ) {
   if( FD_UNLIKELY( FD_ATOMIC_CAS( &line->state, FD_ACCDB_LINE_FREE, FD_ACCDB_LINE_OWNED )!=FD_ACCDB_LINE_FREE ) ) return 0;
   line->pin_cnt  = 0;
   line->pin_dead = 0;
+  line->keep     = 0;
   line_seq_open( line );
   return 1;
 }
@@ -1581,6 +1632,19 @@ retired_put( fd_accdb_t * accdb,
   }
 }
 
+/* retired_free frees the line of a retired version.  One that a writer
+   would like back is not offered to others, but CLOCK takes it if there
+   is nothing better. */
+
+static inline void
+retired_free( fd_accdb_t * accdb,
+              uint         cidx ) {
+  fd_accdb_cache_line_t * line = line_at( accdb, cidx );
+  if( FD_LIKELY( !line->keep ) ) { retired_put( accdb, cidx ); return; }
+  FD_COMPILER_MFENCE();  /* what we did to the line before it is free */
+  FD_VOLATILE( line->state ) = FD_ACCDB_LINE_FREE;
+}
+
 /* retired_get takes a line of class c out of its list, OWNED by us.
    Returns INVAL if the list is empty. */
 
@@ -1735,6 +1799,7 @@ line_reclaim( fd_accdb_t * accdb,
       }
     }
     line[ k ]->pin_dead = 0;
+    line[ k ]->keep     = 0;
     line_seq_open( line[ k ] );
     FD_VOLATILE( line[ k ]->state ) = FD_ACCDB_LINE_OWNED;  /* a waiting holder reloads the word: unbound */
     out[ taken++ ] = cidx[ k ];
@@ -1930,6 +1995,107 @@ resident_find( fd_accdb_t *          accdb,
   return 0;
 }
 
+static inline fd_accdb_lineage_t *
+lineage_of( fd_accdb_t * accdb,
+            ulong        key ) {
+  return &accdb->shmem->lineage[ fd_ulong_hash( key ) % FD_ACCDB_LINEAGE_CNT ];
+}
+
+/* lineage_drop forgets version i>0 */
+
+static void
+lineage_drop( fd_accdb_lineage_t * e,
+              ulong                i ) {
+  if( i+1UL<(ulong)e->cnt ) {
+    for( ulong w=0UL; w<4UL; w++ ) e->ver[ i+1UL ].dirty[ w ] |= e->ver[ i ].dirty[ w ];
+    memmove( &e->ver[ i ], &e->ver[ i+1UL ], ( (ulong)e->cnt-i-1UL )*sizeof(e->ver[ 0 ]) );
+  }
+  e->cnt--;
+}
+
+/* lineage_note remembers that version (cidx,seq) of account key, of the
+   largest class, was made from version (old_cidx,old_seq) by writing to
+   the chunks dirty only.  shift is 0 if that is not known. */
+
+static void
+lineage_note( fd_accdb_t *  accdb,
+              uchar const * pubkey,
+              ulong         data_len,
+              uint          shift,
+              ulong const * dirty,
+              uint          old_cidx,
+              ulong         old_seq,
+              uint          cidx,
+              ulong         seq ) {
+  ulong                key = FD_LOAD( ulong, pubkey );
+  fd_accdb_lineage_t * e   = lineage_of( accdb, key );
+  /* If it is taken, the entry does not get to know this version, and is
+     of no use for it or a later one */
+  if( FD_UNLIKELY( !fd_rwlock_trywrite( &e->lock ) ) ) return;
+  if( FD_LIKELY( shift && e->cnt && e->key==key && e->data_len==(uint)data_len && e->shift==shift &&
+                 e->ver[ 0 ].cidx==old_cidx && e->ver[ 0 ].seq==old_seq ) ) {
+    if( cidx==old_cidx ) {
+      /* Rewritten in place: the old version is gone */
+      if( e->cnt>1U ) for( ulong w=0UL; w<4UL; w++ ) e->ver[ 1 ].dirty[ w ] |= dirty[ w ];
+    } else {
+      e->cnt = fd_uint_min( e->cnt+1U, (uint)FD_ACCDB_LINEAGE_DEPTH );
+      memmove( &e->ver[ 1 ], &e->ver[ 0 ], ( (ulong)e->cnt-1UL )*sizeof(e->ver[ 0 ]) );
+      memcpy( e->ver[ 1 ].dirty, dirty, sizeof(e->ver[ 1 ].dirty) );
+    }
+  } else {
+    e->cnt      = 1U;
+    e->key      = key;
+    e->shift    = shift;
+    e->data_len = (uint)data_len;
+  }
+  e->ver[ 0 ].cidx = cidx;
+  e->ver[ 0 ].seq  = seq;
+  line_at( accdb, cidx )->keep = 1;
+  fd_rwlock_unwrite( &e->lock );
+}
+
+/* lineage_take takes the free line of the youngest older version that is
+   left of the account whose present version is acc.  Returns 1 and sets
+   r if there is one. */
+
+static int
+lineage_take( fd_accdb_t *          accdb,
+              uint                  acc,
+              ulong                 data_len,
+              fd_accdb_resident_t * r ) {
+  fd_accdb_accmeta_t const * m = &accdb->acc_pool[ acc ];
+  ulong                      d = FD_VOLATILE_CONST( m->data );
+  if( FD_UNLIKELY( !FD_ACCDB_SIZE_CACHE_VALID( FD_ACCDB_DATA_ES( d ) ) ) ) return 0;
+  uint                 cidx = FD_ACCDB_DATA_CIDX( d );
+  ulong                seq  = FD_VOLATILE_CONST( line_at( accdb, cidx )->seq );
+  ulong                key  = FD_LOAD( ulong, m->key.pubkey );
+  fd_accdb_lineage_t * e    = lineage_of( accdb, key );
+  if( FD_UNLIKELY( ( seq&1UL ) || !fd_rwlock_trywrite( &e->lock ) ) ) return 0;
+
+  int found = 0;
+  if( FD_LIKELY( e->cnt && e->shift && e->key==key && e->data_len==(uint)data_len && e->ver[ 0 ].cidx==cidx && e->ver[ 0 ].seq==seq ) ) {
+    ulong dirty[ 4 ] = {0};
+    for( ulong i=1UL; !found && i<(ulong)e->cnt; ) {
+      uint                    s    = e->ver[ i ].cidx;
+      ulong                   sseq = e->ver[ i ].seq;
+      fd_accdb_cache_line_t * l    = line_at( accdb, s );
+      for( ulong w=0UL; w<4UL; w++ ) dirty[ w ] |= e->ver[ i ].dirty[ w ];
+      int same = FD_VOLATILE_CONST( l->seq )==sseq;
+      if( same ) {
+        fd_racesan_hook( "accdb_lineage:pre_grab" );
+        if( !line_grab( l ) ) { i++; continue; } /* a fork still has it */
+        found = l->seq==( ( sseq+1UL )|1UL );    /* our grab was the only change */
+        if( FD_UNLIKELY( !found ) ) line_free( accdb, s );
+      }
+      if( found ) *r = (fd_accdb_resident_t){ .acc=acc, .cidx=cidx, .staging=s, .data_len=(uint)data_len, .line_seq=seq, .staging_seq=sseq,
+                                              .shift=e->shift, .dirty={ dirty[ 0 ], dirty[ 1 ], dirty[ 2 ], dirty[ 3 ] } };
+      lineage_drop( e, i );
+    }
+  }
+  fd_rwlock_unwrite( &e->lock );
+  return found;
+}
+
 /* A stale hint can still yield a usable staging line.  Only skip the
    copy if our grab was the sole change to its seq and, after acquiring
    the bound line, its identity, seq and length also match. */
@@ -1956,6 +2122,7 @@ resident_take( fd_accdb_t *          accdb,
       return;
     }
   }
+  if( FD_UNLIKELY( data_len && fd_accdb_cache_class( data_len )==FD_ACCDB_CACHE_CLASS_CNT-1UL && lineage_take( accdb, acc, data_len, r ) ) ) return;
   r->cidx    = FD_ACCDB_ACC_CIDX_INVAL;
   r->staging = FD_ACCDB_ACC_CIDX_INVAL;
 }
@@ -2109,7 +2276,7 @@ lines_retire( fd_accdb_t * accdb,
     uint es = FD_ACCDB_DATA_ES( meta[ k ]->data );
     FD_VOLATILE( meta[ k ]->data ) = FD_ACCDB_DATA( FD_ACCDB_ACC_CIDX_INVAL, es & ~FD_ACCDB_SIZE_CACHE_VALID_BIT );
     accdb->metrics->lines_retired_per_class[ FD_ACCDB_ACC_CIDX_CLASS( cidx[ k ] ) ]++;
-    retired_put( accdb, cidx[ k ] );
+    retired_free( accdb, cidx[ k ] );
   }
 }
 
@@ -2155,7 +2322,7 @@ orphans_free( fd_accdb_t * accdb ) {
       FD_VOLATILE( l->state ) = FD_ACCDB_LINE_SHARED;
       continue;
     }
-    retired_put( accdb, cidx[ k ] );
+    retired_free( accdb, cidx[ k ] );
     accdb->metrics->lines_orphaned++;
   }
 }
@@ -2195,7 +2362,8 @@ drain_deferred_frees( fd_accdb_t * accdb ) {
     if( FD_UNLIKELY( a==tail_idx ) ) break;
   }
 
-  acc_pool_release_chain( accdb->acc_pool_join, &accdb->acc_pool[ head_idx ], &accdb->acc_pool[ tail_idx ] );
+  head_idx = meta_give( accdb, head_idx, tail_idx );
+  if( FD_LIKELY( head_idx!=UINT_MAX ) ) acc_pool_release_chain( accdb->acc_pool_join, &accdb->acc_pool[ head_idx ], &accdb->acc_pool[ tail_idx ] );
   shmem->deferred_acc_head = UINT_MAX;
   shmem->deferred_acc_tail = UINT_MAX;
 }
@@ -4108,6 +4276,14 @@ out:
       out->data = (uchar *)( line_at( accdb, resident[ i ].staging )+1UL );
       if( FD_UNLIKELY( r->cidx==c && r->line_seq==FD_VOLATILE_CONST( l->seq ) && r->data_len==out->data_len ) ) {
         accdb->metrics->bytes_resident += out->data_len;
+        if( r->shift ) for( ulong w=0UL; w<4UL; w++ ) for( ulong b=r->dirty[ w ]; b; b&=b-1UL ) {
+          /* bring the older version up to date */
+          ulong lo = ( 64UL*w+(ulong)fd_ulong_find_lsb( b ) )<<r->shift;
+          ulong sz = fd_ulong_min( 1UL<<r->shift, out->data_len-lo );
+          fd_memcpy( out->data+lo, (uchar const *)( l+1UL )+lo, sz );
+          accdb->metrics->bytes_copied   += sz;
+          accdb->metrics->bytes_resident -= sz;
+        }
 #if TRACK_CHECK
         FD_TEST( !memcmp( out->data, l+1UL, out->data_len ) );
 #endif
@@ -4598,9 +4774,9 @@ ws_dirty_chunks_of( fd_accdb_t *               accdb,
                     int                        same_bytes ) {
   if( same_bytes || !a->lamports || !a->data_len || a->data==a->prior_data ) return 0UL;
   if( a->data_len!=a->prior_data_len ) return ~0UL;
-  uint shift = fd_wavestate_chunk_shift( a->data_len );
   if( a->_dirty_shift ) {
-    ulong mask = 0UL;
+    uint  shift = fd_wavestate_chunk_shift( a->data_len );
+    ulong mask  = 0UL;
     for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( a, &lo, &hi ); ) {
       mask |= fd_wavestate_chunk_range_mask( lo, hi-lo, shift );
     }
@@ -4613,36 +4789,7 @@ ws_dirty_chunks_of( fd_accdb_t *               accdb,
     prev = (uchar const *)( line_at( accdb, rec->line )+1UL );
   }
   if( FD_UNLIKELY( !prev ) ) return ~0UL;
-  ulong mask     = 0UL;
-  ulong dlen     = a->data_len;
-  if( FD_LIKELY( shift==2U ) ) {
-    ulong n_full = dlen>>2;
-    for( ulong c=0UL; c<n_full; c++ ) {
-      ulong lo = c<<2;
-      if( FD_LOAD( uint, a->data+lo )!=FD_LOAD( uint, prev+lo ) ) mask |= ( 1UL<<c );
-    }
-    ulong tail = n_full<<2;
-    if( tail<dlen && memcmp( a->data+tail, prev+tail, dlen-tail ) ) mask |= ( 1UL<<n_full );
-    return mask;
-  }
-  if( shift==3U ) {
-    ulong n_full = dlen>>3;
-    for( ulong c=0UL; c<n_full; c++ ) {
-      ulong lo = c<<3;
-      if( FD_LOAD( ulong, a->data+lo )!=FD_LOAD( ulong, prev+lo ) ) mask |= ( 1UL<<c );
-    }
-    ulong tail = n_full<<3;
-    if( tail<dlen && memcmp( a->data+tail, prev+tail, dlen-tail ) ) mask |= ( 1UL<<n_full );
-    return mask;
-  }
-  ulong chunk_sz = 1UL<<shift;
-  for( ulong c=0UL; c<64UL; c++ ) {
-    ulong lo = c<<shift;
-    if( lo>=dlen ) break;
-    ulong hi = ( c==63UL ) ? dlen : fd_ulong_min( lo+chunk_sz, dlen );
-    if( memcmp( a->data+lo, prev+lo, hi-lo ) ) mask |= ( 1UL<<c );
-  }
-  return mask;
+  return fd_wavestate_diff_chunks( a->data, prev, a->data_len );
 }
 
 /* After this many versions a base from which something was written is
@@ -4818,8 +4965,9 @@ ws_commit( fd_accdb_t *     accdb,
 /* db_put writes one account version into fd_accdb's index for fork_id,
    either overwriting fork_id's existing accmeta or prepending a new
    one.  If src_line is a WaveState-owned SHARED line (acc_idx==UINT_MAX)
-   matching the class and owner, it is adopted zero-copy.  Returns the
-   index of the accmeta. */
+   matching the class and owner, it is adopted zero-copy.  fresh is 1
+   if fork_id is known to have no version of its own.  Returns the index
+   of the accmeta. */
 
 static uint
 db_put( fd_accdb_t *       accdb,
@@ -4831,7 +4979,8 @@ db_put( fd_accdb_t *       accdb,
         uchar const *      owner,
         ulong              data_len,
         uint               src_line,
-        uchar const *      src_data ) {
+        uchar const *      src_data,
+        int                fresh ) {
   int publish_epoch = FD_VOLATILE_CONST( *accdb->my_epoch_slot )==ULONG_MAX;
   if( publish_epoch ) {
     FD_COMPILER_MFENCE();
@@ -4850,7 +4999,12 @@ db_put( fd_accdb_t *       accdb,
   uint              root_generation = accdb->fork_pool[ FD_VOLATILE_CONST( accdb->shmem->root_fork_id.val ) ].shmem->generation;
   FD_COMPILER_MFENCE();
   uint map_idx = (uint)( fd_hash32( key, accdb->shmem->seed ) & ( accdb->shmem->chain_cnt-1UL ) );
-  uint acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ map_idx ] );
+#if !TRACK_CHECK
+  int  walk    = !fresh;
+#else
+  int  walk    = 1;
+#endif
+  uint acc_idx = walk ? FD_VOLATILE_CONST( accdb->acc_map[ map_idx ] ) : UINT_MAX;
   while( acc_idx!=UINT_MAX ) {
     fd_accdb_accmeta_t const * m    = &accdb->acc_pool[ acc_idx ];
     uint                       next = FD_VOLATILE_CONST( m->map.next );
@@ -4871,6 +5025,9 @@ db_put( fd_accdb_t *       accdb,
   }
 
   int overwrite = acc_idx!=UINT_MAX && accdb->acc_pool[ acc_idx ].key.generation==fork->shmem->generation;
+#if TRACK_CHECK
+  FD_TEST( !( fresh && overwrite ) );
+#endif
   if( FD_LIKELY( overwrite ) ) {
     fd_accdb_accmeta_t * m   = &accdb->acc_pool[ acc_idx ];
     ulong                od  = FD_VOLATILE_CONST( m->data );
@@ -4947,7 +5104,7 @@ db_put( fd_accdb_t *       accdb,
       }
     }
 
-    fd_accdb_accmeta_t * m = acc_pool_acquire( accdb->acc_pool_join );
+    fd_accdb_accmeta_t * m = meta_acquire( accdb );
     if( FD_UNLIKELY( !m ) ) FD_LOG_ERR(( "accounts database ran out of space, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
     uint new_idx = (uint)acc_pool_idx( accdb->acc_pool_join, m );
     fd_memcpy( m->key.pubkey, key, 32UL );
@@ -5000,7 +5157,7 @@ ws_flush_locked( fd_accdb_t *       accdb,
   uint acc_idx = db_put( accdb, (fd_accdb_fork_id_t){ .val = cur.fork }, rec->key, rec->lamports,
                          !!( rec->flags & FD_WAVESTATE_REC_EXECUTABLE ),
                          !!( rec->flags & FD_WAVESTATE_REC_PD_WRITE ),
-                         rec->owner, rec->data_len, rec->line, data );
+                         rec->owner, rec->data_len, rec->line, data, 0 );
   FD_VOLATILE( fd_wavestate_origin( ws, r )->acc ) = acc_idx;
   rec->flags &= (uchar)~FD_WAVESTATE_REC_DIRTY;
   ws->going[ accdb->join_idx ].stored++;
@@ -5065,19 +5222,24 @@ ws_write( fd_accdb_t * accdb,
     if( same_bytes ) {
       new_line = rec->line;
     } else {
-      ulong c = fd_accdb_cache_class( a->data_len );
-      uint  L = line_alloc_try( accdb, c );
+      ulong c    = fd_accdb_cache_class( a->data_len );
+      uint  L    = a->_staging;
+      int   full = L!=FD_ACCDB_ACC_CIDX_INVAL && FD_ACCDB_ACC_CIDX_CLASS( L )==c && a->data==(uchar *)( line_at( accdb, L )+1UL );
+      if( FD_LIKELY( full ) ) a->_staging = FD_ACCDB_ACC_CIDX_INVAL; /* has the data already */
+      else                    L           = line_alloc_try( accdb, c );
       if( FD_LIKELY( L!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
         /* Reserve the pin while the line is still private.  If the
            class is full, only db_put needs to copy the payload. */
         if( FD_LIKELY( ws_pin_add( accdb, L ) ) ) {
           fd_accdb_cache_line_t * l = line_at( accdb, L );
           fd_memcpy( l->owner, a->owner, 32UL );
-          fd_memcpy( l+1UL,    a->data,  a->data_len );
+          if( FD_LIKELY( !full ) ) fd_memcpy( l+1UL, a->data, a->data_len );
           l->acc_idx = UINT_MAX;
           line_seq_close( l );
           line_publish( l );
           new_line = L;
+        } else if( FD_UNLIKELY( full ) ) {
+          a->_staging = L; /* db_put reads it */
         } else {
           line_free( accdb, L );
         }
@@ -5093,7 +5255,7 @@ ws_write( fd_accdb_t * accdb,
      data_len exceeds FD_WAVESTATE_STORE_MAX, or pinning failed. */
   if( FD_UNLIKELY( write_through || ( a->lamports && a->data_len && new_line==FD_WAVESTATE_REC_NOLINE ) ) ) {
     uint acc_idx = db_put( accdb, (fd_accdb_fork_id_t){ .val = cur.fork }, a->pubkey, a->lamports,
-                           a->executable, !!( pd_bit ), a->owner, a->data_len, new_line, a->data );
+                           a->executable, !!( pd_bit ), a->owner, a->data_len, new_line, a->data, !was_same_step );
     *fd_wavestate_origin( ws, r ) = (fd_wavestate_origin_t){ .acc = acc_idx, .own_cnt = 0U };
     rec->lamports = a->lamports;
     rec->data_len = (uint)a->data_len;
@@ -5108,6 +5270,8 @@ ws_write( fd_accdb_t * accdb,
     ws_pin_replace( accdb, rec, new_line );
     if( FD_UNLIKELY( was_dirty ) ) ws->going[ accdb->join_idx ].stored++;
     accdb->ws_metrics->commit_db++;
+    accdb->ws_put_name = fd_wavestate_name_of( r, v+FD_WAVESTATE_VER_ONE );
+    accdb->ws_put_line = new_line;
     ws_unlock( rec, v );
     return;
   }
@@ -5129,6 +5293,8 @@ ws_write( fd_accdb_t * accdb,
   ws_pin_replace( accdb, rec, new_line );
   if( !was_dirty ) ws->going[ accdb->join_idx ].dirtied++;
   accdb->ws_metrics->commit++;
+  accdb->ws_put_name = fd_wavestate_name_of( r, v+FD_WAVESTATE_VER_ONE );
+  accdb->ws_put_line = new_line;
   ws_unlock( rec, v );
 }
 
@@ -5148,6 +5314,7 @@ release_inner( fd_accdb_t * accdb,
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
   FD_HW_MFENCE(); /* StoreLoad: our epoch before we touch accmetas */
+  accdb->ws_put_name = 0UL;
 
   for( ulong i=0UL; i<accs_cnt; i++ ) {
     fd_acc_t * a = &accs[ i ];
@@ -5165,8 +5332,12 @@ release_inner( fd_accdb_t * accdb,
           ws_write( accdb, a );
         } else {
           db_put( accdb, (fd_accdb_fork_id_t){ .val = a->_fork_id }, a->pubkey, a->lamports,
-                  a->executable, a->pd_write, a->owner, a->data_len, FD_WAVESTATE_REC_NOLINE, a->data );
+                  a->executable, a->pd_write, a->owner, a->data_len, FD_WAVESTATE_REC_NOLINE, a->data, 0 );
         }
+      }
+      if( FD_UNLIKELY( a->_staging!=FD_ACCDB_ACC_CIDX_INVAL ) ) {
+        line_free( accdb, a->_staging );
+        a->_staging = FD_ACCDB_ACC_CIDX_INVAL;
       }
       continue;
     }
@@ -5201,6 +5372,16 @@ release_inner( fd_accdb_t * accdb,
        the staging line, so it has to be there, unless we may get to
        write only the chunks that changed. */
     ulong c     = fd_accdb_cache_class( a->data_len );
+    /* For lineage_note.  Marks are lost in fd_accdb_acc_own. */
+    int   big     = c==FD_ACCDB_CACHE_CLASS_CNT-1UL;
+    uint  l_shift = 0U;
+    ulong l_dirty[ 4 ];
+    ulong l_seq   = 0UL;
+    if( FD_UNLIKELY( big && a->_dirty_shift && a->prior_data && a->_cidx!=FD_ACCDB_ACC_CIDX_INVAL && a->data_len==a->prior_data_len ) ) {
+      l_shift = a->_dirty_shift;
+      l_seq   = line_at( accdb, a->_cidx )->seq;
+      memcpy( l_dirty, a->_dirty, sizeof(l_dirty) );
+    }
     int   parts = a->_overwrite && a->_dirty_shift && a->data_len<=a->prior_data_len;
     if( FD_UNLIKELY( c==FD_ACCDB_CACHE_CLASS_CNT-1UL && !parts ) ) fd_accdb_acc_own( a );
     int           unown = a->_lazy==FD_ACCDB_LAZY_UNOWN;
@@ -5287,6 +5468,7 @@ release_inner( fd_accdb_t * accdb,
         line_publish( line_at( accdb, D ) );
         orphan_note( accdb, og );
       }
+      if( FD_UNLIKELY( big ) ) lineage_note( accdb, a->pubkey, a->data_len, l_shift, l_dirty, og, l_seq, D, line_at( accdb, D )->seq );
       if( ws_h==1 ) ws_commit( accdb, ws_r, ws_v, a, a->_acc, D, info );
       continue;
     }
@@ -5311,7 +5493,7 @@ release_inner( fd_accdb_t * accdb,
     }
 
     /* Fill a new accmeta (unreachable until the head CAS) */
-    fd_accdb_accmeta_t * m = acc_pool_acquire( accdb->acc_pool_join );
+    fd_accdb_accmeta_t * m = meta_acquire( accdb );
     if( FD_UNLIKELY( !m ) ) FD_LOG_ERR(( "accounts database ran out of space, increase [accounts.max_accounts], current value is %lu", acc_pool_ele_max( accdb->acc_pool_join ) ));
     uint acc_idx = (uint)acc_pool_idx( accdb->acc_pool_join, m );
     fd_memcpy( m->key.pubkey, a->pubkey, 32UL );
@@ -5322,6 +5504,7 @@ release_inner( fd_accdb_t * accdb,
     if( FD_LIKELY( Ld ) ) {
       Ld->acc_idx = acc_idx;
       line_seq_close( Ld );
+      if( FD_UNLIKELY( big ) ) lineage_note( accdb, a->pubkey, a->data_len, l_shift, l_dirty, a->_cidx, l_seq, D, Ld->seq );
       if(      D!=s && !unown ) resident_free( accdb, s, D, acc_idx, a->data_len );
       else if( D!=s           ) line_free( accdb, s );
       line_publish( Ld );
@@ -5436,11 +5619,15 @@ fd_wavestate_try_write( fd_accdb_t *       accdb,
                         uchar const *      key,
                         uchar *            buf,
                         ulong              len,
-                        fd_acc_t *         out ) {
+                        fd_acc_t *         out,
+                        ulong *            name ) {
   FD_TEST( accdb->acquire_state==FD_ACCDB_ACQUIRE_STATE_IDLE && !accdb->lookup_open && !accdb->find_open );
   if( FD_UNLIKELY( !len || len>=FD_WAVESTATE_STORE_MAX || accdb->ws_verify || accdb->ws_open ) ) return 0;
   fd_accdb_found_t f[ 1 ];
-  if( FD_UNLIKELY( ws_enter( accdb, fork_id )!=1 || !ws_found( accdb, key, FD_WAVESTATE_REC_NULL, f ) ||
+  if( FD_UNLIKELY( ws_enter( accdb, fork_id )!=1 ) ) { ws_exit( accdb ); return 0; }
+  uint r = *name ? fd_wavestate_name_rec( *name ) : FD_WAVESTATE_REC_NULL;
+  if( FD_UNLIKELY( r!=FD_WAVESTATE_REC_NULL && ( r>=accdb->ws->rec_max || !fd_wavestate_keep( accdb->ws, r, key ) ) ) ) r = FD_WAVESTATE_REC_NULL;
+  if( FD_UNLIKELY( !ws_found( accdb, key, r, f ) ||
                    !f->lamports || f->data_len!=len ) ) {
     ws_exit( accdb );
     return 0;
@@ -5450,7 +5637,88 @@ fd_wavestate_try_write( fd_accdb_t *       accdb,
   ws_out( accdb, out, fork_id, key, f->_rec, 1, 1, buf );
   out->data  = buf;
   out->_lazy = FD_ACCDB_LAZY_NONE;
+  *name = fd_wavestate_name_of( f->_rec, f->_rec_ver );
   return 1;
+}
+
+ulong
+fd_wavestate_put_name( fd_accdb_t const * accdb ) {
+  return accdb->ws_put_name;
+}
+
+/* past_pieces returns acc->_dirty as 64 byte pieces */
+
+static inline ulong
+past_pieces( fd_acc_t const * acc ) {
+  ulong m = 0UL;
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) m |= ( ~0UL>>( 63UL-( ( hi-1UL )>>6 ) ) ) & ( ~0UL<<( lo>>6 ) );
+  return m;
+}
+
+static inline void
+past_copy( uchar *       dst,
+           uchar const * src,
+           ulong         sz,
+           ulong         pieces ) {
+  for( ; pieces; pieces&=pieces-1UL ) {
+    ulong lo = 64UL*(ulong)fd_ulong_find_lsb( pieces );
+    fd_memcpy( dst+lo, src+lo, fd_ulong_min( 64UL, sz-lo ) );
+  }
+}
+
+void
+fd_wavestate_past_open( fd_accdb_t *          accdb,
+                        fd_wavestate_past_t * past,
+                        fd_acc_t *            acc,
+                        uchar const *         image ) {
+  if( FD_UNLIKELY( past->cnt<2UL || acc->_cidx!=past->cidx[ 0 ] || line_at( accdb, acc->_cidx )->seq!=past->seq[ 0 ] ) ) return;
+  ulong pieces = 0UL;
+  for( ulong i=1UL; i<past->cnt; i++ ) {
+    pieces |= past->dirty[ i ];
+    ulong                   seq = past->seq[ i ];
+    fd_accdb_cache_line_t * l   = line_at( accdb, past->cidx[ i ] );
+    if( FD_VOLATILE_CONST( l->seq )!=seq || !line_grab( l ) ) continue;
+    if( FD_UNLIKELY( l->seq!=( ( seq+1UL )|1UL ) ) ) { line_free( accdb, past->cidx[ i ] ); continue; }
+    past_copy( (uchar *)( l+1UL ), image, acc->prior_data_len, pieces );
+    acc->_staging = past->cidx[ i ];
+    return;
+  }
+}
+
+void
+fd_wavestate_past_fill( fd_accdb_t * accdb,
+                        fd_acc_t *   acc ) {
+  if( FD_UNLIKELY( acc->_rec==FD_WAVESTATE_REC_NULL || acc->_staging==FD_ACCDB_ACC_CIDX_INVAL ) ) return;
+  uchar * data = (uchar *)( line_at( accdb, acc->_staging )+1UL );
+  past_copy( data, acc->data, acc->data_len, past_pieces( acc ) );
+#if TRACK_CHECK
+  FD_TEST( !memcmp( data, acc->data, acc->data_len ) );
+#endif
+  acc->data = data;
+}
+
+void
+fd_wavestate_past_note( fd_accdb_t *          accdb,
+                        fd_wavestate_past_t * past,
+                        fd_acc_t const *      acc ) {
+  if( FD_UNLIKELY( !accdb->ws_put_name || accdb->ws_put_line==FD_WAVESTATE_REC_NOLINE || acc->data_len>FD_WAVESTATE_PAST_SZ ) ) { past->cnt = 0UL; return; }
+  uint  cidx = accdb->ws_put_line;
+  ulong seq  = line_at( accdb, cidx )->seq;
+  int   next = past->cnt && acc->_dirty_shift && acc->data_len==acc->prior_data_len && past->cidx[ 0 ]==acc->_cidx &&
+               line_at( accdb, acc->_cidx )->seq==past->seq[ 0 ];
+  if( FD_UNLIKELY( !next ) ) past->cnt = 0UL;
+  else {
+    for( ulong i=FD_WAVESTATE_PAST_MAX-1UL; i; i-- ) {
+      past->seq  [ i ] = past->seq  [ i-1UL ];
+      past->dirty[ i ] = past->dirty[ i-1UL ];
+      past->cidx [ i ] = past->cidx [ i-1UL ];
+    }
+    past->dirty[ 1 ] = past_pieces( acc );
+  }
+  past->cnt     = fd_ulong_min( past->cnt+1UL, FD_WAVESTATE_PAST_MAX );
+  past->cidx[ 0 ] = cidx;
+  past->seq [ 0 ] = seq;
+  line_at( accdb, cidx )->keep = 1;
 }
 
 fd_acc_t

@@ -411,6 +411,7 @@ typedef struct {
   fd_vote_state_versioned_t * decoded;
   uchar *                     vote;
   fd_vote_epoch_credits_t *   tail;
+  ulong                       end; /* of the state that a V4 view is of */
 } vote_state_t;
 
 /* Find the mutable fields of a V4 account that needs no change to any
@@ -418,14 +419,24 @@ typedef struct {
    has no prior_voters.  All offsets up to the map are bounded by the
    fixed account size and the one-byte BLS option. */
 
+/* vote_state_v4_tail_ok returns 1 if credits of epoch may be added to
+   tail, the last entry of the epoch credits */
+
+static inline int
+vote_state_v4_tail_ok( fd_vote_epoch_credits_t const * tail,
+                       ulong                           epoch,
+                       ulong                           migration_epoch ) {
+  return epoch!=migration_epoch && epoch!=ULONG_MAX && !fd_vote_epoch_credits_is_alpenglow_marker( tail ) &&
+         ( tail->epoch==epoch || tail->credits==tail->prev_credits );
+}
+
 static int
-vote_state_v4_view( vote_state_t * state,
+vote_state_v4_find( vote_state_t * state,
                     uchar *        data,
                     ulong          sz,
                     ulong          epoch,
                     ulong          migration_epoch ) {
-  if( FD_UNLIKELY( sz!=FD_VOTE_STATE_V4_SZ || FD_LOAD( uint, data )!=fd_vote_state_versioned_enum_v4 ||
-                   epoch==migration_epoch || epoch==ULONG_MAX ) ) return 0;
+  if( FD_UNLIKELY( sz!=FD_VOTE_STATE_V4_SZ || FD_LOAD( uint, data )!=fd_vote_state_versioned_enum_v4 ) ) return 0;
 
   /* Tag, four public keys, two commissions, pending rewards. */
   ulong bls = 4UL + 4UL*32UL + 2UL*2UL + 8UL;
@@ -451,14 +462,61 @@ vote_state_v4_view( vote_state_t * state,
   ulong end = ts+sizeof(fd_vote_block_timestamp_t);
   if( FD_UNLIKELY( end>sz ) ) return 0;
   fd_vote_epoch_credits_t * tail = (fd_vote_epoch_credits_t *)(data+ts-sizeof(fd_vote_epoch_credits_t));
-  if( FD_UNLIKELY( fd_vote_epoch_credits_is_alpenglow_marker( tail ) ||
-                   (tail->epoch!=epoch && tail->credits!=tail->prev_credits) ) ) return 0;
+  if( FD_UNLIKELY( !vote_state_v4_tail_ok( tail, epoch, migration_epoch ) ) ) return 0;
 
-  /* The footer serializes into a zeroed account.  A prior transaction
-     may have left bytes beyond the serialized timestamp. */
-  fd_memset( data+end, 0, sz-end );
   state->vote = data+votes+8UL;
   state->tail = tail;
+  state->end  = end;
+  return 1;
+}
+
+static int
+vote_state_v4_view( vote_state_t * state,
+                    uchar *        data,
+                    ulong          sz,
+                    ulong          epoch,
+                    ulong          migration_epoch ) {
+  if( FD_UNLIKELY( !vote_state_v4_find( state, data, sz, epoch, migration_epoch ) ) ) return 0;
+  /* The footer serializes into a zeroed account.  A prior transaction
+     may have left bytes beyond the serialized timestamp. */
+  fd_memset( data+state->end, 0, sz-state->end );
+  return 1;
+}
+
+/* memo_open makes acc, which fd_wavestate_try_write opened with
+   memo->data as its new data, ready for vote_update_apply.  The memo is
+   the account's image if the account still has the name under which the
+   memo was stored, so its present data need not be read. */
+
+#define MEMO_DIRTY_SHIFT (4U)
+FD_STATIC_ASSERT( FD_VOTE_STATE_V4_SZ<=(256UL<<MEMO_DIRTY_SHIFT), memo_dirty );
+
+static int
+memo_open( fd_footer_cache_memo_t * memo,
+           fd_acc_t *               acc,
+           ulong                    name,
+           ulong                    epoch,
+           ulong                    migration_epoch,
+           vote_state_t *           state ) {
+  int known = memo->name && memo->name==name;
+  if( FD_LIKELY( known && memo->view_end ) ) {
+    /* Stored through a view, and since then nothing has moved */
+    fd_vote_epoch_credits_t * tail = (fd_vote_epoch_credits_t *)( acc->data+memo->view_tail );
+    if( FD_UNLIKELY( !vote_state_v4_tail_ok( tail, epoch, migration_epoch ) ) ) return 0;
+    *state = (vote_state_t){ .vote=acc->data+memo->view_vote, .tail=tail, .end=memo->view_end };
+    acc->_dirty_shift = MEMO_DIRTY_SHIFT;
+    memset( acc->_dirty, 0, sizeof(acc->_dirty) );
+    return 1;
+  }
+  if( FD_UNLIKELY( !known && !fd_footer_cache_memo_query( memo, acc->pubkey, acc->prior_owner, acc->prior_lamports,
+                                                          acc->prior_executable, acc->prior_data, acc->prior_data_len ) ) ) return 0;
+  if( FD_UNLIKELY( !fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->data, acc->data_len ) ) ) return 0;
+  if( fd_vote_account_is_valid_v5( acc->data, acc->data_len ) ) return 1;
+  if( FD_UNLIKELY( !vote_state_v4_find( state, acc->data, acc->data_len, epoch, migration_epoch ) ) ) return 0;
+
+  /* Whatever stored the memo has cleared what is behind the state */
+  acc->_dirty_shift = MEMO_DIRTY_SHIFT;
+  memset( acc->_dirty, 0, sizeof(acc->_dirty) );
   return 1;
 }
 
@@ -501,16 +559,16 @@ vote_account_open( fd_bank_t *              bank,
      use by speculative readers.  Edit the private memo instead.  A
      dirty full-size image is still queued for hashing.  V5 hashes
      synchronously.  The direct views cannot fail after mutation. */
+  ulong name = memo ? memo->name : 0UL;
   if( FD_LIKELY( memo && memo->lamports && !capture_ctx && !fd_vote_queue_verify() &&
                  !fd_zk_sidecar_active( bank ) && !fd_exec_gpu_lthash_active( bank ) &&
                  ( ( memo->data_len==FD_VOTE_STATE_V4_SZ && !memo->dirty ) || memo->data_len==FD_VOTE_STATE_V5_SZ ) &&
-                 fd_wavestate_try_write( accdb, bank->accdb_fork_id, pk->uc, memo->data, memo->data_len, acc ) ) ) {
+                 fd_wavestate_try_write( accdb, bank->accdb_fork_id, pk->uc, memo->data, memo->data_len, acc, &name ) ) ) {
     *state = (vote_state_t){0};
-    if( FD_LIKELY( fd_footer_cache_memo_query( memo, acc->pubkey, acc->prior_owner, acc->prior_lamports,
-                                              acc->prior_executable, acc->prior_data, acc->prior_data_len ) &&
-                   fd_vsv_is_correct_size_owner_and_init( acc->prior_owner, acc->prior_data, acc->prior_data_len ) &&
-                   ( fd_vote_account_is_valid_v5( acc->data, acc->data_len ) ||
-                     vote_state_v4_view( state, acc->data, acc->data_len, epoch, migration_epoch ) ) ) ) return 1;
+    if( FD_LIKELY( memo_open( memo, acc, name, epoch, migration_epoch, state ) ) ) {
+      if( FD_LIKELY( acc->_dirty_shift ) ) fd_wavestate_past_open( accdb, &memo->past, acc, memo->data );
+      return 1;
+    }
     fd_accdb_unwrite_one( accdb, acc );
   }
 
@@ -564,7 +622,14 @@ static void
 vote_update_apply( vote_state_t *        state,
                    fd_acc_t *            acc,
                    vote_update_t const * upd ) {
-  if( state->vote ) vote_update_apply_v4( state, upd );
+  if( state->vote ) {
+    if( FD_LIKELY( acc->_dirty_shift ) ) {
+      /* all that vote_update_apply_v4 may write */
+      fd_accdb_acc_own_range( acc, (ulong)( state->vote         -acc->data ), 13UL+1UL+8UL );
+      fd_accdb_acc_own_range( acc, (ulong)( (uchar *)state->tail-acc->data ), sizeof(fd_vote_epoch_credits_t)+sizeof(fd_vote_block_timestamp_t) );
+    }
+    vote_update_apply_v4( state, upd );
+  }
   else if( !state->decoded ) {
     vote_update_apply_v5( fd_vote_account_v5( acc->data ), upd );
     return;
@@ -603,6 +668,7 @@ vote_account_store( fd_bank_t *              bank,
     }
   }
   acc->executable = 0;
+  uchar const * image = acc->data; /* the one that state is about */
 
   if( FD_UNLIKELY( fd_zk_sidecar_active( bank ) ) ) {
     ulong prior_lamports = acc->prior_data ? acc->prior_lamports : 0UL;
@@ -614,11 +680,20 @@ vote_account_store( fd_bank_t *              bank,
     if( memo ) memo->lamports = 0UL;
   } else {
     fd_vote_queue_store( q, acc, memo );
+    fd_wavestate_past_fill( accdb, acc );
   }
   fd_hashes_capture_account( acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len, bank, capture_ctx );
 
   acc->commit = 1;
   fd_accdb_unwrite_one( accdb, acc );
+  if( memo ) {
+    memo->name = fd_wavestate_put_name( accdb );
+    fd_wavestate_past_note( accdb, &memo->past, acc );
+    int view = !!state->vote;
+    memo->view_vote = (ushort)( view ? (ulong)( state->vote         -image ) : 0UL );
+    memo->view_tail = (ushort)( view ? (ulong)( (uchar *)state->tail-image ) : 0UL );
+    memo->view_end  = (ushort)( view ? state->end : 0UL );
+  }
 }
 
 void

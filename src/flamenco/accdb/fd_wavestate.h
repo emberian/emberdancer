@@ -704,6 +704,9 @@ fd_wavestate_read_words( fd_accdb_t *       accdb,
    staging.  On success prior_data still points to the pinned image,
    data points to buf (untouched), and the caller must initialize
    all len bytes before committing and call fd_accdb_unwrite_one.
+   *name is the name (fd_wavestate_name_of) of the prior image.  Before
+   the call it is a name that the account had before, whose record is
+   looked at first, or 0.
    On failure no bracket is open.  Same exclusion as write_one. */
 
 int
@@ -712,7 +715,63 @@ fd_wavestate_try_write( fd_accdb_t *       accdb,
                         uchar const *      key,
                         uchar *            buf,
                         ulong              len,
-                        fd_acc_t *         out );
+                        fd_acc_t *         out ,
+                        ulong *            name );
+
+/* fd_wavestate_put_name returns the name that the version has which the
+   last release of this join put into WaveState (the last one of them if
+   it was several), or 0 if it put none there.  A record's version only
+   grows, whatever happens to it, so an image that was stored under a
+   name is the account's image as long as the account has that name. */
+
+ulong
+fd_wavestate_put_name( fd_accdb_t const * accdb );
+
+/* fd_wavestate_past_t remembers the lines of the last versions of an
+   account whose one writer stores it again and again and changes little
+   (at most FD_WAVESTATE_PAST_SZ bytes of data).  A version's line is
+   freed soon after a newer version is rooted, and its bytes stay until
+   somebody takes it.  Then the writer can take it, bring it up to date,
+   and commit it as the next version, instead of a line that it has to
+   fill.  All zero is empty.
+
+   fd_wavestate_past_open looks for such a line for acc, which
+   fd_wavestate_try_write opened.  image is acc's prior data, or already
+   has some of the changes that acc->_dirty tells.  If there is none, or
+   past is not about the present version, acc stays as it is.
+
+   fd_wavestate_past_fill completes the line with the changes that
+   acc->_dirty tells, all by then, and makes it acc->data.  Does nothing
+   if there is no line.
+
+   fd_wavestate_past_note is to be called after acc was committed and
+   released. */
+
+#define FD_WAVESTATE_PAST_SZ  (4096UL)
+#define FD_WAVESTATE_PAST_MAX (6UL)
+
+struct fd_wavestate_past {
+  ulong cnt;
+  ulong seq  [ FD_WAVESTATE_PAST_MAX ]; /* newest first */
+  ulong dirty[ FD_WAVESTATE_PAST_MAX ]; /* the 64 byte pieces in which version i may differ from version i-1 */
+  uint  cidx [ FD_WAVESTATE_PAST_MAX ];
+};
+typedef struct fd_wavestate_past fd_wavestate_past_t;
+
+void
+fd_wavestate_past_open( fd_accdb_t *          accdb,
+                        fd_wavestate_past_t * past,
+                        fd_acc_t *            acc,
+                        uchar const *         image );
+
+void
+fd_wavestate_past_fill( fd_accdb_t * accdb,
+                        fd_acc_t *   acc );
+
+void
+fd_wavestate_past_note( fd_accdb_t *          accdb,
+                        fd_wavestate_past_t * past,
+                        fd_acc_t const *      acc );
 
 void
 fd_wavestate_set_stage( fd_accdb_t * accdb,
@@ -944,6 +1003,15 @@ fd_wavestate_chunk_range_mask( ulong off,
   ulong cnt = c1 - c0 + 1UL;
   return ( cnt >= 64UL ? ULONG_MAX : ( ( 1UL << cnt ) - 1UL ) ) << c0;
 }
+
+/* fd_wavestate_diff_chunks returns the mask of the chunks (of
+   fd_wavestate_chunk_shift( len ) bytes, the last one with all that is
+   left) in which the len bytes at a and at b differ. */
+
+FD_FN_PURE ulong
+fd_wavestate_diff_chunks( uchar const * a,
+                          uchar const * b,
+                          ulong         len );
 
 uchar const *
 fd_wavestate_line_data( fd_accdb_t * accdb,

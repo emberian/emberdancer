@@ -506,6 +506,111 @@ test_vote_memo_write( fd_svm_mini_t * mini ) {
   free( mem );
 }
 
+/* Every single mark, and runs of them, against the chunks that hold the
+   bytes: the hashed image has the balance in front of the data. */
+
+static void
+test_memo_edited( void ) {
+  static fd_footer_cache_memo_t memo[1];
+  for( ulong n=1UL; n<=4UL; n++ ) for( ulong c=0UL; c+n<=FD_VOTE_STATE_V4_SZ/16UL; c++ ) {
+    fd_acc_t acc[1] = {0};
+    acc->lamports       = 7UL;
+    acc->data_len       = FD_VOTE_STATE_V4_SZ;
+    acc->prior_data_len = FD_VOTE_STATE_V4_SZ;
+    acc->_dirty_shift   = 4U;
+    for( ulong k=c; k<c+n; k++ ) acc->_dirty[ k/64UL ] |= 1UL<<( k%64UL );
+    memset( memo, 0, sizeof(memo) );
+    memo->lamports = 7UL;
+    fd_footer_cache_memo_edited( memo, acc );
+    uint want = 0U;
+    for( ulong b=16UL*c; b<16UL*( c+n ); b++ ) want |= 1U<<( ( b+8UL )/FD_BLAKE3_CHUNK_SZ );
+    FD_TEST( memo->dirty==want );
+  }
+}
+
+/* The same updates to two accounts with the same V4 state, one through a
+   memo and one without, for every length of the epoch credits, so that
+   what is written crosses all of the image's chunk boundaries.  Both
+   have bytes behind the state at first. */
+
+static void
+test_vote_memo_edits( fd_svm_mini_t * mini ) {
+  fd_svm_mini_params_t params[1];
+  fd_svm_mini_params_default( params );
+  ulong root_idx = fd_svm_mini_reset( mini, params );
+  static fd_vote_state_versioned_t v4[1];
+  static fd_pubkey_t key[ 2 ][ MAX_EPOCH_CREDITS_HISTORY+1UL ];
+  for( ulong n=1UL; n<=MAX_EPOCH_CREDITS_HISTORY; n++ ) {
+    FD_TEST( fd_vote_state_versioned_new( v4, fd_vote_state_versioned_enum_v4 ) );
+    v4->v4.has_bls_pubkey_compressed = (uchar)( n&1UL );
+    v4->v4.has_root_slot = 1;
+    deq_fd_landed_vote_t_push_tail( v4->v4.votes, (fd_landed_vote_t){ .lockout={ .slot=1UL, .confirmation_count=1U } } );
+    for( ulong e=0UL; e<n; e++ ) deq_fd_vote_epoch_credits_t_push_tail( v4->v4.epoch_credits, (fd_vote_epoch_credits_t){ .epoch=91UL-n+e, .credits=5UL, .prev_credits=5UL } );
+    uchar image[ FD_VOTE_STATE_V4_SZ ] = {0};
+    FD_TEST( !fd_vote_state_versioned_serialize( v4, image, sizeof(image) ) );
+    ulong end = sizeof(image); while( !image[ end-1UL ] ) end--;
+    memset( image+fd_ulong_min( end+64UL, sizeof(image) ), 0x5a, sizeof(image)-fd_ulong_min( end+64UL, sizeof(image) ) );
+    for( ulong k=0UL; k<2UL; k++ ) {
+      key[ k ][ n ] = (fd_pubkey_t){ .ul={ 1000UL*( k+1UL )+n } };
+      put_vote_account( mini, &key[ k ][ n ], image, sizeof(image) );
+    }
+  }
+  fd_bank_t *  root = fd_svm_mini_bank( mini, root_idx );
+  fd_bank_t *  bank = fd_svm_mini_bank( mini, fd_svm_mini_attach_child( mini, root_idx, params->root_slot+1UL ) );
+  fd_accdb_t * db   = mini->runtime->accdb;
+  void * mem = aligned_alloc( FD_WAVESTATE_ALIGN, fd_wavestate_footprint( 1024UL, 256UL, 8UL ) );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 1024UL, 256UL, 8UL, 77UL ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( db, ws );
+  uchar stage[ FD_VOTE_STATE_V4_SZ ];
+  fd_wavestate_set_stage( db, stage, 0 );
+  fd_wavestate_follow( db, bank->accdb_fork_id, root->accdb_fork_id );
+  ulong edits = 0UL, views = 0UL, older = 0UL;
+  for( ulong n=1UL; n<=MAX_EPOCH_CREDITS_HISTORY; n++ ) {
+    fd_footer_cache_memo_t memo[1] = {0};
+    for( ulong j=0UL; j<12UL; j++ ) {
+      uchar q_mem[ 2 ][ FD_VOTE_QUEUE_FOOTPRINT ] __attribute__((aligned(FD_VOTE_QUEUE_ALIGN)));
+      vote_update_t upd = { .update_votes=1, .vote_slot=10UL+j, .vote_ts_ns=(long)( j*3UL )*1000000000L, .credits=( j%3UL )*7UL,
+                            .update_root=!( j&1UL ), .root_slot=5UL+j, .current_epoch=91UL, .migration_epoch=3UL };
+      fd_lthash_value_t want[1], got[1];
+      for( ulong k=0UL; k<2UL; k++ ) {
+        fd_vote_queue_t * q = fd_vote_queue_init( q_mem[ k ] );
+        vote_state_t      vs[1];
+        fd_acc_t          acc;
+        ulong views_was = memo->view_end;
+        FD_TEST( vote_account_open( bank, db, &key[ k ][ n ], upd.current_epoch, upd.migration_epoch, NULL, k ? NULL : memo, vs, &acc ) );
+        if( !k ) {
+          edits += acc.data==memo->data;
+          views += acc.data==memo->data && views_was;
+          older += acc.data==memo->data && acc._staging!=UINT_MAX;
+          fd_hashes_account_lthash_simple( acc.pubkey, acc.prior_owner, acc.prior_lamports, acc.prior_executable, acc.prior_data, acc.prior_data_len, want );
+          fd_lthash_zero( got ); fd_lthash_sub( got, want );
+        }
+        vote_update_apply( vs, &acc, &upd );
+        if( !k ) {
+          fd_hashes_account_lthash_simple( acc.pubkey, acc.owner, acc.lamports, acc.executable, acc.data, acc.data_len, want );
+          fd_lthash_add( got, want );
+        }
+        vote_account_store( bank, db, NULL, &acc, vs, k ? NULL : memo, q );
+        fd_lthash_value_t const * delta = fd_vote_queue_fini( q );
+        if( !k ) FD_TEST( fd_lthash_eq( got, delta ) );
+      }
+      fd_acc_t a = fd_accdb_read_one( db, bank->accdb_fork_id, key[ 0 ][ n ].uc );
+      uchar    copy[ FD_VOTE_STATE_V4_SZ ]; FD_TEST( a.data_len==sizeof(copy) ); memcpy( copy, a.data, sizeof(copy) );
+      fd_accdb_unread_one( db, &a );
+      a = fd_accdb_read_one( db, bank->accdb_fork_id, key[ 1 ][ n ].uc );
+      FD_TEST( a.data_len==sizeof(copy) && !memcmp( a.data, copy, sizeof(copy) ) && !memcmp( memo->data, copy, sizeof(copy) ) );
+      fd_accdb_unread_one( db, &a );
+    }
+  }
+  FD_LOG_NOTICE(( "%lu edits, %lu by a known view, %lu in a line of an older version", edits, views, older ));
+  if( !fd_vote_queue_verify() ) FD_TEST( edits==11UL*MAX_EPOCH_CREDITS_HISTORY && views==edits && older>edits/2UL );
+  fd_wavestate_settle( db, bank->accdb_fork_id );
+  fd_wavestate_set_stage( db, NULL, 0 );
+  fd_wavestate_attach( db, NULL );
+  free( mem );
+}
+
 /* test_rewards_slices applies one plan to the same accounts in one
    slice on one fork and in several slices on another, and expects the
    same lthash change, leader credits and account images.  The leader
@@ -737,6 +842,8 @@ main( int     argc,
   for( ulong iter=0UL; iter<4UL;  iter++ ) test_rewards_slices( mini, rng, (int)(iter&1UL), (int)(iter>>1) );
 
   test_vote_memo_write( mini );
+  test_memo_edited();
+  test_vote_memo_edits( mini );
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));
   fd_svm_test_halt( mini );

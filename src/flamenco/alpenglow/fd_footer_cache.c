@@ -129,6 +129,21 @@ fd_footer_cache_memo_insert( fd_footer_cache_memo_t * memo,
   return 1;
 }
 
+void
+fd_footer_cache_memo_edited( fd_footer_cache_memo_t * memo,
+                             fd_acc_t const *         acc ) {
+  /* The hashed image begins with the balance, eight bytes before the
+     data, and ends with the executable flag and the keys in its last
+     chunk. */
+  if( FD_UNLIKELY( memo->lamports!=acc->lamports       ) ) memo->dirty |= 1U;
+  if( FD_UNLIKELY( memo->executable!=!!acc->executable ) ) memo->dirty |= 8U;
+  for( ulong lo, hi=0UL; fd_accdb_acc_dirty_next( acc, &lo, &hi ); ) {
+    for( ulong i=( lo+8UL )/FD_BLAKE3_CHUNK_SZ; i<=( hi+7UL )/FD_BLAKE3_CHUNK_SZ; i++ ) memo->dirty |= 1U<<i;
+  }
+  memo->lamports   = acc->lamports;
+  memo->executable = !!acc->executable;
+}
+
 fd_bls_hash_t const *
 fd_footer_cache_hash_query( fd_footer_cache_t const * cache,
                             uchar const *             msg,

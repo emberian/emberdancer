@@ -46,7 +46,9 @@ struct fd_accdb_entry {
 
   /* _acc is the version acquired (UINT_MAX if none), _cidx the line
      held for it, and _staging (writable only) the 10 MiB line the
-     account is written in.  Lines are packed cidx (class, index). */
+     account is written in.  Lines are packed cidx (class, index).  In an
+     account of WaveState, _staging is a line to commit (see
+     fd_wavestate_past_t), if any. */
   uint    _acc;
   uint    _cidx;
   uint    _staging;

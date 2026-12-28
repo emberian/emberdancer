@@ -1,4 +1,7 @@
 #include "fd_wavestate.h"
+#if FD_HAS_AVX
+#include <immintrin.h>
+#endif
 #include "../../util/fd_hash32.h"
 #include "../../util/racesan/fd_racesan_target.h"
 
@@ -40,6 +43,56 @@ ws_layout( ws_layout_t * out,
 # undef PUT
   out->footprint = l;
   return 1;
+}
+
+/* diff_line returns the mask of the bytes in which the sz<=64 bytes at a
+   and at b differ */
+
+static inline ulong
+diff_line( uchar const * a,
+           uchar const * b,
+           ulong         sz ) {
+#if FD_HAS_AVX512
+  __mmask64 m = fd_ulong_mask_lsb( (int)sz );
+  return _mm512_mask_cmpneq_epu8_mask( m, _mm512_maskz_loadu_epi8( m, a ), _mm512_maskz_loadu_epi8( m, b ) );
+#else
+  uchar _a[ 64 ];
+  uchar _b[ 64 ];
+  if( FD_UNLIKELY( sz<64UL ) ) {
+    memset( _a, 0, 64UL ); fd_memcpy( _a, a, sz ); a = _a;
+    memset( _b, 0, 64UL ); fd_memcpy( _b, b, sz ); b = _b;
+  }
+#if FD_HAS_AVX
+  ulong lo = (ulong)(uint)_mm256_movemask_epi8( _mm256_cmpeq_epi8( _mm256_loadu_si256( (__m256i const *)( a       ) ), _mm256_loadu_si256( (__m256i const *)( b       ) ) ) );
+  ulong hi = (ulong)(uint)_mm256_movemask_epi8( _mm256_cmpeq_epi8( _mm256_loadu_si256( (__m256i const *)( a+32UL ) ), _mm256_loadu_si256( (__m256i const *)( b+32UL ) ) ) );
+  return ~( lo | ( hi<<32 ) );
+#else
+  ulong m = 0UL;
+  for( ulong i=0UL; i<64UL; i++ ) m |= (ulong)( a[ i ]!=b[ i ] )<<i;
+  return m;
+#endif
+#endif
+}
+
+ulong
+fd_wavestate_diff_chunks( uchar const * a,
+                          uchar const * b,
+                          ulong         len ) {
+  uint  shift = fd_wavestate_chunk_shift( len );
+  ulong mask  = 0UL;
+  for( ulong off=0UL; off<len; off+=64UL ) {
+    ulong m = diff_line( a+off, b+off, fd_ulong_min( 64UL, len-off ) );
+    while( FD_UNLIKELY( m ) ) {
+      ulong at = (ulong)fd_ulong_find_lsb( m );
+      ulong c  = fd_ulong_min( ( off+at )>>shift, 63UL );
+      mask |= 1UL<<c;
+      /* on to the first byte of the next chunk */
+      ulong next = ( ( ( off+at )>>shift )+1UL )<<shift;
+      if( next>=off+64UL ) break;
+      m &= ~0UL<<( next-off );
+    }
+  }
+  return mask;
 }
 
 ulong

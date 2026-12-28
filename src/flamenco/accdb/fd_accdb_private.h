@@ -430,7 +430,8 @@ struct fd_accdb_cache_line {
   uchar listed;   /* 1 from before the line is put into that list until after it is taken out */
   uchar pin_cnt;  /* WaveState pin refcount (rec->line and/or dirty[].base_line) */
   uchar pin_dead; /* 1 if its accmeta was retired while pin_cnt>0; unpinning to 0 frees via orphan_note */
-  uchar _pad1[ 11 ];
+  uchar keep;     /* hint: once the version is retired, the account's next writer would like the line back (see fd_accdb_lineage_t) */
+  uchar _pad1[ 10 ];
   uchar owner[ 32UL ];
 };
 
@@ -536,6 +537,21 @@ struct __attribute__((aligned(64))) fd_accdb_ring {
 
 typedef struct fd_accdb_ring fd_accdb_ring_t;
 
+/* fd_accdb_meta_ring_t is one join's ring of accmetas that the accdb tile
+   has freed for it, by index.  Taking one from acc_pool reads the free
+   accmeta for its link, which nobody has touched for some blocks, while
+   all tiles want one.  Works like fd_accdb_ring_t, but what is in it
+   belongs to the join.  The join sets want for good when it needs one. */
+
+#define FD_ACCDB_META_RING_N (512UL)
+
+struct __attribute__((aligned(64))) fd_accdb_meta_ring {
+  struct __attribute__((aligned(64))) { ulong prod;             } p;
+  struct __attribute__((aligned(64))) { ulong cons; ulong want; } c;
+  uint e[ FD_ACCDB_META_RING_N ];
+};
+typedef struct fd_accdb_meta_ring fd_accdb_meta_ring_t;
+
 /* Lock-free bounded MPSC queue of cold on-disk acc_idx hints populated
    by coming-block parsers / fd_accdb_prefetch and drained off-thread by
    fd_accdb_background (fd_accdb_tile).  dedup is a 64K-bit atomic
@@ -563,6 +579,11 @@ struct fd_accdb_resident {
   uint  data_len;
   ulong line_seq;
   ulong staging_seq;
+
+  /* If shift is not 0, the staging line is some versions behind, and may
+     differ in the chunks (of 1<<shift bytes) that have a bit here */
+  uint  shift;
+  ulong dirty[ 4 ];
 };
 typedef struct fd_accdb_resident fd_accdb_resident_t;
 
@@ -575,6 +596,32 @@ struct __attribute__((aligned(64))) fd_accdb_resident_bucket {
   fd_accdb_resident_t entry[ FD_ACCDB_RESIDENT_WAYS ];
 };
 typedef struct fd_accdb_resident_bucket fd_accdb_resident_bucket_t;
+
+/* The last versions of an account of the largest class, newest first, by
+   the line and seq that hold them, and in which chunks each may differ
+   from the one after it.  Such a commit gives its staging line away, so
+   there is no copy left for the next writer.  But the line of an older
+   version is freed soon after a newer one is rooted, and its bytes stay
+   until somebody takes it.  Holds nothing: a line is what it was iff its
+   seq is, see "Resident staging lines" in fd_accdb.c.  Accounts share
+   entries by a hash of their key, the last one to commit has it. */
+
+#define FD_ACCDB_LINEAGE_CNT   (64UL)
+#define FD_ACCDB_LINEAGE_DEPTH (16UL)
+
+struct __attribute__((aligned(64))) fd_accdb_lineage {
+  fd_rwlock_t lock;
+  uint        cnt;      /* 0 if empty */
+  uint        shift;
+  uint        data_len;
+  ulong       key;      /* first bytes of the pubkey */
+  struct {
+    ulong seq;
+    uint  cidx;
+    ulong dirty[ 4 ];   /* against ver[ i-1 ], not used in ver[ 0 ] */
+  } ver[ FD_ACCDB_LINEAGE_DEPTH ];
+};
+typedef struct fd_accdb_lineage fd_accdb_lineage_t;
 
 struct fd_accdb_shmem_private {
   fd_spinlock_t partition_lock __attribute__((aligned(64)));
@@ -612,6 +659,8 @@ struct fd_accdb_shmem_private {
 
   /* Per-join, per-class rings of free line hints. */
   fd_accdb_ring_t cache_ring[ FD_ACCDB_MAX_JOINERS ][ FD_ACCDB_CACHE_CLASS_CNT ];
+
+  fd_accdb_meta_ring_t meta_ring[ FD_ACCDB_MAX_JOINERS ];
 
   /* Per-join hazard lists: the cidx of every line join j holds for its
      current acquire bracket (staged WaveState holds, parent-fork holds,
@@ -833,6 +882,7 @@ struct fd_accdb_shmem_private {
   ulong cache_reset_cnt;
 
   fd_accdb_resident_bucket_t resident[ FD_ACCDB_RESIDENT_BUCKETS ];
+  fd_accdb_lineage_t         lineage [ FD_ACCDB_LINEAGE_CNT      ];
 
   /* Byte offset from shmem base to uint[max_accounts]: commits that
      rewrote a version in place, indexed 1:1 by accmeta index.  See
@@ -874,12 +924,20 @@ fd_accdb_shmem_cache_alloc_reset( fd_accdb_shmem_t * shmem ) {
       shmem->join_cred [ j ].val[ c ]    = 0UL;
     }
     shmem->cache_hazard[ j ].cnt = 0UL;
+    fd_accdb_meta_ring_t * r = &shmem->meta_ring[ j ];
+    r->p.prod = 0UL;
+    r->c.cons = 0UL; r->c.want = 0UL;
+    memset( r->e, 0xFF, sizeof(r->e) );
   }
   for( ulong i=0UL; i<FD_ACCDB_RESIDENT_BUCKETS; i++ ) {
     fd_accdb_resident_bucket_t * b = &shmem->resident[ i ];
     fd_rwlock_new( &b->lock );
     b->next = 0U;
     for( ulong k=0UL; k<FD_ACCDB_RESIDENT_WAYS; k++ ) b->entry[ k ].acc = UINT_MAX;
+  }
+  for( ulong i=0UL; i<FD_ACCDB_LINEAGE_CNT; i++ ) {
+    fd_rwlock_new( &shmem->lineage[ i ].lock );
+    shmem->lineage[ i ].cnt = 0U;
   }
   shmem->prefetch_q.p.prod = 0UL;
   shmem->prefetch_q.c.cons = 0UL;

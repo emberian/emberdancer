@@ -143,7 +143,9 @@ fd_vote_queue_store( fd_vote_queue_t *        q,
     fd_lthash_add( q->reference, h );
   }
 
-  int kept = memo && fd_footer_cache_memo_insert( memo, acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len,
+  int kept = 1;
+  if( edited && acc->_dirty_shift ) fd_footer_cache_memo_edited( memo, acc );
+  else kept = memo && fd_footer_cache_memo_insert( memo, acc->pubkey, acc->owner, acc->lamports, acc->executable, acc->data, acc->data_len,
                                                     edited ? acc->prior_data : memo->data );
   if( pre ) fd_lthash_sub( q->delta, pre ); /* before overwriting the hash */
   if( FD_UNLIKELY( !kept || acc->data_len!=FD_FOOTER_CACHE_MEMO_DATA_MAX ) ) {

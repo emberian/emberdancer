@@ -3832,6 +3832,142 @@ test_resident_staging( void ) {
   test_teardown( a, fd );
 }
 
+/* Freed accmetas go to the joins that want some.  Every accmeta is in
+   use, in the pool or in one ring, once. */
+
+static void
+test_meta_ring( void ) {
+  ulong const max = 210000UL; /* enough for the rings of two joins */
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, max, 16UL, 8192UL, 64UL, 1UL<<30UL, resident_cache_fp( 3UL ), 3UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  uchar key[ 32 ] = {0};
+  ulong took = 0UL;
+  for( ulong b=0UL; b<40UL; b++ ) {
+    fd_accdb_fork_id_t c = fd_accdb_attach_child( j[ 0 ], f );
+    for( ulong i=0UL; i<900UL; i++ ) {
+      FD_STORE( ulong, key, 1UL+i );
+      ulong before = test_shmem_mem->meta_ring[ i&1UL ].c.cons;
+      accdb_write( j[ i&1UL ], c, key, 1UL+b, NULL, 0UL, owner2 );
+      took += test_shmem_mem->meta_ring[ i&1UL ].c.cons-before;
+    }
+    fd_accdb_advance_root( j[ 0 ], c );
+    drain_background( j[ 0 ] ); drain_background( j[ 0 ] );
+    f = c;
+  }
+  FD_LOG_NOTICE(( "%lu of %lu new versions out of the rings", took, 40UL*900UL ));
+  FD_TEST( took>30UL*900UL );
+  for( ulong i=0UL; i<900UL; i++ ) {
+    FD_STORE( ulong, key, 1UL+i );
+    FD_TEST( fd_accdb_lamports( j[ 0 ], f, key )==40UL );
+  }
+
+  static uchar seen[ 210000UL ];
+  ulong free_cnt = 0UL;
+  for( ulong k=0UL; k<2UL; k++ ) {
+    for( ulong i=0UL; i<FD_ACCDB_META_RING_N; i++ ) {
+      uint e = test_shmem_mem->meta_ring[ k ].e[ i ];
+      if( e==UINT_MAX ) continue;
+      FD_TEST( e<max && !seen[ e ] );
+      seen[ e ] = 1; free_cnt++;
+    }
+  }
+  acc_pool_t pool_join[ 1 ];
+  FD_TEST( acc_pool_join( pool_join, test_shmem_mem->acc_pool, par_acc_ele( max ), max ) );
+  for( fd_accdb_accmeta_t * m; (m=acc_pool_acquire( pool_join )); ) {
+    ulong e = acc_pool_idx( pool_join, m );
+    FD_TEST( !seen[ e ] );
+    seen[ e ] = 1; free_cnt++;
+  }
+  FD_LOG_NOTICE(( "%lu free, %lu live", free_cnt, test_shmem_mem->shmetrics->accounts_total ));
+  FD_TEST( free_cnt>=max-2UL*900UL && free_cnt<=max-900UL ); /* the last root's versions may still wait */
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+}
+
+/* Accounts of the largest class, written by two joins on a chain of
+   forks whose root follows, with forks that are given up in between,
+   against a model.  Older versions that are left in free lines have to
+   save most of the copying. */
+
+static void
+test_lineage( void ) {
+# define N (3UL)
+  int fd;
+  fd_accdb_t * j[ 2 ];
+  j[ 0 ] = test_setup_ex( &fd, 1024UL, 16UL, 1024UL, 64UL, 11UL<<20UL, 560UL<<20, 16UL, 2UL, 0UL );
+  j[ 1 ] = test_join_writer( fd );
+  fd_rng_t _rng[1]; fd_rng_t * rng = fd_rng_join( fd_rng_new( _rng, 11U, 0UL ) );
+  ulong sz[ N ] = { 1300000UL, (1UL<<20)+1UL, 2222222UL };
+  static uchar model[ N ][ 2300000UL ], saved[ N ][ 2300000UL ];
+  uchar keys[ N ][ 32 ];
+  fd_accdb_fork_id_t live[ 8 ]; ulong live_cnt = 0UL;
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( j[ 0 ], SENTINEL );
+  for( ulong n=0UL; n<N; n++ ) {
+    memset( keys[ n ], 0x40+(int)n, 32UL );
+    for( ulong k=0UL; k<sz[ n ]; k++ ) model[ n ][ k ] = (uchar)( k*13UL+( k>>12 )+n );
+    accdb_write( j[ 0 ], f, keys[ n ], 1UL, model[ n ], sz[ n ], owner2 );
+  }
+  ulong opened = 0UL, copied = 0UL;
+  int   side   = 0; /* on a fork that will be given up */
+  for( ulong r=0UL; r<3000UL; r++ ) {
+    if( !fd_rng_ulong_roll( rng, 5UL ) ) {
+      if( side ) {
+        fd_accdb_purge( j[ 0 ], f );
+        drain_background( j[ 0 ] );
+        memcpy( model, saved, sizeof(model) );
+        f    = live[ live_cnt-1UL ];
+        side = 0;
+      }
+      if( !live_cnt || live[ live_cnt-1UL ].val!=f.val ) live[ live_cnt++ ] = f;
+      if( !fd_rng_ulong_roll( rng, 4UL ) ) {
+        memcpy( saved, model, sizeof(model) );
+        side = 1;
+      }
+      f = fd_accdb_attach_child( j[ 0 ], f );
+      if( !side && live_cnt>=4UL ) {
+        fd_accdb_advance_root( j[ 0 ], live[ 1 ] );
+        drain_background( j[ 0 ] );
+        memmove( live, live+1UL, ( --live_cnt )*sizeof(live[ 0 ]) );
+      }
+    }
+    fd_accdb_t *  accdb = j[ fd_rng_ulong_roll( rng, 2UL ) ];
+    ulong         n     = fd_rng_ulong_roll( rng, N );
+    uchar const * pks[ 1 ] = { keys[ n ] };
+    int           wr [ 1 ] = { 1 };
+    fd_acc_t      acc[ 1 ];
+    ulong         before   = fd_accdb_metrics( accdb )->bytes_copied;
+    acquire_ab( accdb, f, 1UL, pks, wr, acc, f, 0UL, NULL, NULL );
+    FD_TEST( acc->data_len==sz[ n ] && !memcmp( acc->data, model[ n ], sz[ n ] ) && !memcmp( acc->prior_data, model[ n ], sz[ n ] ) );
+    acc->commit = !!fd_rng_ulong_roll( rng, 5UL );
+    ulong kind  = fd_rng_ulong_roll( rng, 24UL );
+    if( FD_UNLIKELY( !kind ) ) fd_accdb_acc_own( acc ); /* no marks */
+    ulong writes = kind==1UL ? 0UL : 1UL+fd_rng_ulong_roll( rng, 3UL );
+    for( ulong w=0UL; w<writes; w++ ) {
+      ulong len = 1UL+fd_rng_ulong_roll( rng, 9000UL );
+      ulong off = fd_rng_ulong_roll( rng, 4UL ) ? fd_rng_ulong_roll( rng, sz[ n ]-len+1UL ) : sz[ n ]-len;
+      fd_accdb_acc_own_range( acc, off, len );
+      FD_TEST( acc->data!=acc->prior_data );
+      uchar tag = fd_rng_uchar( rng );
+      memset( acc->data+off, tag, len );
+      if( acc->commit ) memset( model[ n ]+off, tag, len );
+    }
+    if( FD_UNLIKELY( kind==2UL && acc->commit && !side ) ) acc->data_len = --sz[ n ]; /* another length */
+    if( acc->commit ) acc->lamports++;
+    opened += acc->prior_data_len;
+    fd_accdb_release( accdb, 1UL, acc );
+    copied += fd_accdb_metrics( accdb )->bytes_copied-before;
+  }
+  FD_LOG_NOTICE(( "opened %lu MB for writing, copied %lu MB", opened>>20, copied>>20 ));
+  FD_TEST( copied<opened/2UL );
+  fd_rng_delete( fd_rng_leave( rng ) );
+  free( j[ 1 ] );
+  test_teardown( j[ 0 ], fd );
+# undef N
+}
+
 /* Random writers on two joins, against a model.  Sizes straddle the
    class boundaries and the least size worth remembering; more accounts
    than a join remembers, so entries get replaced. */
@@ -4864,6 +5000,8 @@ main( int     argc,
   test_resident_staging();
   FD_LOG_NOTICE(( "test_resident_staging_random ..." ));
   test_resident_staging_random();
+  test_lineage();
+  test_meta_ring();
   FD_LOG_NOTICE(( "test_lazy_acquire ..." ));
   test_lazy_acquire();
   FD_LOG_NOTICE(( "test_lazy_acquire... ok" ));
