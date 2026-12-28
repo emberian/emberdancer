@@ -1495,7 +1495,7 @@ pay_prog( fd_rng_t * rng,
   return n;
 }
 
-/* watch: 0 for a run like any other, else its payer is watched */
+/* watch: 0 for an ordinary run, 1 to watch the payer, 2 to watch both balances */
 static struct mem_result
 pay_run( fd_exec_instr_ctx_t * instr_ctx,
          pay_world_t *         w,
@@ -1521,6 +1521,7 @@ pay_run( fd_exec_instr_ctx_t * instr_ctx,
   if( watch ) {
     fd_exec_payer_begin( p, show );
     fd_exec_payer_watch( &w->acc[ payer ] );
+    if( watch==2 ) fd_exec_payer_watch_extra( &w->acc[ 1UL-payer ], 1U );
     fd_exec_payer_vm_enter( p, vm );
   }
   r.err = fd_vm_exec_cached( vm, &rec );
@@ -1548,6 +1549,49 @@ pay_same( struct mem_result const * a,
     if( wa->hdr[ h ][ i ]!=wb->hdr[ h ][ i ] ) return 0;
   }
   return 1;
+}
+
+/* Reading the first balance shifts the second header in the native
+   table.  Exercise both orders, with and without reading the second
+   balance.  A final store and load use the data row after both headers. */
+static void
+test_balance_joins( fd_exec_instr_ctx_t * instr_ctx ) {
+  static pay_world_t w[ 2 ];
+  for( ulong first=0UL; first<2UL; first++ ) for( ulong both=0UL; both<2UL; both++ ) {
+    ulong id = 500UL+2UL*first+both;
+    ulong a  = pay_at[ 2UL*first ]+PAY_LAM;
+    ulong b  = pay_at[ 2UL*(1UL-first) ]+PAY_LAM;
+    ulong prog[] = {
+      fd_vm_instr( FD_SBPF_OP_MOV64_IMM, 6UL, 0UL, 0, 4U ),
+      fd_vm_instr( FD_SBPF_OP_LSH64_IMM, 6UL, 0UL, 0, 32U ),
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 1UL, 6UL, (short)(a-1UL), 0U ),
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 2UL, 6UL, (short)(both ? b+1UL : b+8UL), 0U ),
+      fd_vm_instr( FD_SBPF_OP_ADD64_REG, 1UL, 2UL, 0, 0U ),
+      fd_vm_instr( FD_SBPF_OP_STXDW, 6UL, 1UL, (short)pay_at[ 3 ], 0U ),
+      fd_vm_instr( FD_SBPF_OP_LDXDW, 0UL, 6UL, (short)pay_at[ 3 ], 0U ),
+      fd_vm_instr( FD_SBPF_OP_EXIT, 0UL, 0UL, 0, 0U )
+    };
+    ulong n = sizeof(prog)/sizeof(prog[ 0 ]);
+    ulong since;
+    for( ulong k=0UL; warming( &since, k ); k++ ) {
+      pay_world_init( w, 0UL, 1234UL );
+      pay_run( instr_ctx, w, prog, n, id, 0UL, 0, 0, NULL );
+    }
+    pay_world_init( w,   0UL, 1234UL );
+    pay_world_init( w+1, 0UL, 1234UL );
+    struct mem_result want = pay_run( instr_ctx, w, prog, n, id, 0UL, 0, 0, NULL );
+    fd_exec_payer_t p[ 1 ];
+    ulong owned = fd_accdb_own_cnt;
+    struct mem_result got = pay_run( instr_ctx, w+1, prog, n, id, 0UL, 2, 0, p );
+    FD_TEST( fd_accdb_own_cnt==owned && want.err==FD_VM_SUCCESS );
+    FD_TEST( p->extra_cnt==1UL );
+    if( p->fault ) { /* old library without load resumption */
+      FD_TEST( got.err==FD_VM_ERR_EBPF_ACCESS_VIOLATION );
+      continue;
+    }
+    FD_TEST( p->fault_mask==(both ? 3U : 1U<<first) );
+    FD_TEST( pay_same( &want, w, &got, w+1, 0UL, 0 ) );
+  }
 }
 
 static void
@@ -1614,7 +1658,10 @@ test_payer( fd_exec_instr_ctx_t * instr_ctx ) {
     fd_vm_trjitt_get_stats( &st1 );
     FD_TEST( st1.native_calls-st0.native_calls>=2UL );
   }
-  if( jit ) FD_TEST( unseen>50UL && fault>50UL && syscall>20UL );
+  if( jit ) {
+    FD_TEST( unseen>50UL && fault>50UL && syscall>20UL );
+    test_balance_joins( instr_ctx );
+  }
   fd_rng_delete( fd_rng_leave( rng ) );
   instr_ctx->instr = was;
   FD_LOG_NOTICE(( "PASS: test_payer: %lu programs that do not see the balance, %lu that touch it, %lu whose syscalls do", unseen, fault, syscall ));

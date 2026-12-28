@@ -3045,6 +3045,36 @@ trjitt_check_table( fd_vm_trjitt_inv_t const * inv ) {
 # undef CHECK
 }
 
+/* A hidden balance is an eight-byte gap between two pieces of one
+   header.  Keep the left address and the right end (including the flags
+   for an access past that end).  The rows following the pair change
+   number, but every cached window still names the same bytes with the
+   same rights.  This is HostLayout.joinAt in the compiler.  Keep
+   has_split set even at the last gap: the active table is still split[]
+   and has to follow the next change to regions[]. */
+static inline int
+trjitt_join_balance( fd_vm_trjitt_inv_t * inv,
+                     uint                 j,
+                     ulong                addr ) {
+  TrjittNativeCtx * c = &inv->ctx;
+  if( FD_UNLIKELY( c->ext_regions_ptr!=inv->split ) ) return 0;
+  ulong n = c->ext_regions_count;
+  for( ulong i=1UL; i<n; i++ ) {
+    TrjittExtRegion * right = inv->split + i;
+    if( right->vm_addr!=addr+8UL || right->region_index!=j ) continue;
+    TrjittExtRegion * left = right-1;
+    if( FD_UNLIKELY( left->region_index!=j || left->vm_addr+left->len!=addr ||
+                     left->host_ptr+left->len+8UL!=right->host_ptr ||
+                     ((left->flags ^ right->flags) & (TRJITT_EXT_REGION_WRITABLE | TRJITT_EXT_REGION_COW)) ) ) return 0;
+    left->len   = right->vm_addr - left->vm_addr + right->len;
+    left->flags = right->flags;
+    memmove( right, right+1, (n-i-1UL)*sizeof(TrjittExtRegion) );
+    c->ext_regions_count = n-1UL;
+    return 1;
+  }
+  return 0;
+}
+
 /* Points native code at the region table: inv->regions, or a copy of it
    that has accounts of which some chunks are open or can be stored to in
    pieces */
@@ -3936,16 +3966,23 @@ trjitt_callback_general( TrjittNativeCtx * c ) {
       }
       uint const j   = v->input_cur_idx;
       int        any = 0;
+      int        joined = 1;
       for( uint h = 0U; h < inv->hole_cnt; h++ ) {
         if( inv->hole_region[ h ] != j || ( hole != UINT_MAX && hole != h ) ) continue;
         fd_exec_payer_saw_slot( fd_exec_payer_tls, inv->hole_slot[ h ], FD_EXEC_PAYER_SEEN_PROGRAM );
         fd_exec_payer_tls->fault_mask |= 1U << inv->hole_slot[ h ];
+        joined = joined && trjitt_join_balance( inv, j, inv->hole_vaddr[ h ] );
         inv->hole_region[ h ] = UINT_MAX;
         any = 1;
       }
       if( FD_LIKELY( any ) ) {
         inv->has_split = 1U;
-        trjitt_publish_regions( inv );
+        if( FD_LIKELY( joined ) ) {
+          trjitt_guess_regions( c, inv->bounded ? FD_TRJITT_REGION_LEAD : 0U );
+          if( FD_UNLIKELY( g_trjitt.scratch_check ) ) trjitt_check_table( inv );
+        } else {
+          trjitt_publish_regions( inv );
+        }
         c->fault_vaddr = 0UL;
         c->fault_len   = 0U;
         c->fault_kind  = 0U;
