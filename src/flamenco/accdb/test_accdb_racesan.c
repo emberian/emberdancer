@@ -23,6 +23,7 @@
 #include "fd_accdb.h"
 #include "fd_accdb_cache.h"
 #include "fd_accdb_private.h"
+#include "fd_wavestate.h"
 #include "../../util/fd_util.h"
 #include "../../util/racesan/fd_racesan_async.h"
 #include "../../util/racesan/fd_racesan_weave.h"
@@ -69,16 +70,17 @@ static int                g_fd;
 static fd_accdb_shmem_t *
 test_shmem_new_cfg2( ulong cache_fp,
                      ulong acquire_acct_max,
-                     ulong partition_sz ) {
+                     ulong partition_sz,
+                     ulong max_accounts ) {
   g_fd = memfd_create( "accdb_racesan", 0 );
   if( FD_UNLIKELY( g_fd<0 ) ) FD_LOG_ERR(( "memfd_create failed" ));
 
-  ulong shmem_fp = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
+  ulong shmem_fp = fd_accdb_shmem_footprint( max_accounts, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, cache_fp, acquire_acct_max, T_JOINER_CNT, 0UL );
   FD_TEST( shmem_fp );
   g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), shmem_fp );
   FD_TEST( g_shmem_mem );
   g_shmem = fd_accdb_shmem_join(
-      fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS,
+      fd_accdb_shmem_new( g_shmem_mem, max_accounts, T_MAX_LIVE_SLOTS,
                           T_WRITES_PER_SLOT, T_PARTITION_CNT,
                           partition_sz, cache_fp, acquire_acct_max, 0, 42UL, T_JOINER_CNT, 0UL ) );
   FD_TEST( g_shmem );
@@ -88,7 +90,7 @@ test_shmem_new_cfg2( ulong cache_fp,
 static fd_accdb_shmem_t *
 test_shmem_new_cfg( ulong cache_fp,
                     ulong acquire_acct_max ) {
-  return test_shmem_new_cfg2( cache_fp, acquire_acct_max, T_PARTITION_SZ );
+  return test_shmem_new_cfg2( cache_fp, acquire_acct_max, T_PARTITION_SZ, T_MAX_ACCOUNTS );
 }
 
 static fd_accdb_shmem_t *
@@ -134,7 +136,7 @@ test_shmem_new_tiny( void ) {
 
 static fd_accdb_shmem_t *
 test_shmem_new_smallpart( void ) {
-  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, T_SMALL_PARTITION_SZ );
+  return test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, T_SMALL_PARTITION_SZ, T_MAX_ACCOUNTS );
 }
 
 static void
@@ -1743,7 +1745,7 @@ test_compact_reloc_integrity( void ) {
 
 static void
 test_compact_batch( void ) {
-  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, 24UL<<20 );
+  test_shmem_new_cfg2( test_tiny_cache_footprint(), TEST_TINY_ACQUIRE_ACCT_MAX, 24UL<<20, T_MAX_ACCOUNTS );
   fd_accdb_t * ctl = join_new();
   fd_accdb_t * jc  = join_new();
 
@@ -4781,6 +4783,311 @@ test_bg_prefetch_vs_acquire_and_evict( void ) {
   test_shmem_delete();
 }
 
+/* Writes on R -> A -> B -> C -> D or E.  The first tracked version
+   starts the history.  B changes two chunks straddling a bitmap word
+   and then a third in place.  C changes the short last chunk. */
+
+#define LINEAGE_SZ ((2UL<<20)-13UL)
+
+static void
+lineage_edit( fd_accdb_t *       db,
+              fd_accdb_fork_id_t fork,
+              uchar const *      key,
+              ulong              off,
+              ulong              len,
+              uchar              tag ) {
+  fd_accdb_found_t found[1];
+  fd_acc_t         acc  [1];
+  fd_accdb_find( db, fork, 1UL, &key, found );
+  fd_accdb_acquire_ab( db, fork, 1UL, &key, (int[]){1}, found, acc, 0UL, NULL, NULL, NULL );
+  FD_TEST( acc->data_len==LINEAGE_SZ && acc->_dirty_shift==13U );
+  fd_accdb_acc_own_range( acc, off, len );
+  memset( acc->data+off, tag, len );
+  acc->lamports = tag;
+  acc->commit   = 1;
+  fd_accdb_release_ab( db, 1UL, acc, 0UL, NULL );
+}
+
+static void
+fiber_lineage_exec( void * ctx ) {
+  fiber_t * f = ctx;
+  lineage_edit( f->accdb, f->probe.fork_id, f->probe.pubkey, 73UL, 1UL, 0xD4 );
+}
+
+static uint
+lineage_check( fd_accdb_t *       db,
+               fd_accdb_fork_id_t fork,
+               uchar const *      key,
+               ulong              lamports,
+               uchar const *      model ) {
+  fd_acc_t a = fd_accdb_read_one( db, fork, key );
+  FD_TEST( a.lamports==lamports && a.data_len==LINEAGE_SZ );
+  FD_TEST( !memcmp( a.data, model, LINEAGE_SZ ) );
+  uint line = a._cidx;
+  fd_accdb_unread_one( db, &a );
+  return line;
+}
+
+static void
+test_lineage_vs_reuse( void ) {
+  enum { UNCHANGED, REUSE_OLDER, RELOAD_CURRENT };
+  for( int mode=UNCHANGED; mode<=RELOAD_CURRENT; mode++ ) {
+    test_shmem_new_tiny();
+    fd_accdb_t * ctl = join_new();
+    fd_accdb_t * w   = join_new();
+    fd_accdb_t * x   = join_new();
+    uchar key[ 32 ] = { 7 }, other[ 32 ] = { 7 };
+    other[ 31 ] = 1; /* same lineage key, different account */
+    fd_accdb_fork_id_t r = fd_accdb_attach_child( ctl, SENTINEL );
+    seq_write_data( ctl, r, other, 2UL, NULL, LINEAGE_SZ, 0x22 );
+    seq_write_data( ctl, r, key,   1UL, NULL, LINEAGE_SZ, 0x11 );
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, r );
+    lineage_edit( ctl, a, key, 17UL, 1UL, 0xA1 );
+    fd_accdb_fork_id_t b = fd_accdb_attach_child( ctl, a );
+    lineage_edit( ctl, b, key, (1UL<<19)-1UL, 2UL, 0xB2 );
+    lineage_edit( ctl, b, key, 1UL<<20,       1UL, 0xB3 );
+    fd_accdb_fork_id_t c = fd_accdb_attach_child( ctl, b );
+    lineage_edit( ctl, c, key, LINEAGE_SZ-1UL, 1UL, 0xC3 );
+    fd_accdb_advance_root( ctl, a );
+    fd_accdb_advance_root( ctl, b );
+    fd_accdb_advance_root( ctl, c );
+    catch_up( ctl );
+
+    static uchar model[ LINEAGE_SZ ];
+    memset( model, 0x11, LINEAGE_SZ );
+    model[ 17 ] = 0xA1;
+    model[ 524287 ] = model[ 524288 ] = 0xB2;
+    model[ 1048576 ] = 0xB3;
+    model[ LINEAGE_SZ-1UL ] = 0xC3;
+    fd_accdb_lineage_t * h = &g_shmem->lineage[ fd_ulong_hash( 7UL )%FD_ACCDB_LINEAGE_CNT ];
+    FD_TEST( h->cnt==3U && h->ver[ 0 ].cidx==lineage_check( ctl, c, key, 0xC3, model ) );
+    uint line_b = h->ver[ 1 ].cidx;
+    uint line_a = h->ver[ 2 ].cidx;
+    ulong cls   = FD_ACCDB_CACHE_CLASS_CNT-1UL;
+
+    /* D holds the history lock after checking B's seq.  E commits
+       against the same parent while both its take and note must miss. */
+    fd_accdb_fork_id_t d = fd_accdb_attach_child( ctl, c );
+    fd_accdb_fork_id_t e = fd_accdb_attach_child( ctl, c );
+    memcpy( g_fiber[0].probe.pubkey, key, 32UL );
+    fd_racesan_async_t * writer = fiber_t1( &g_fiber[0], fiber_lineage_exec, w, d );
+    FD_TEST( fd_racesan_async_step_until( writer, "accdb_lineage:pre_grab", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    lineage_edit( x, e, key, 300000UL, 1UL, 0xE5 );
+    FD_TEST( !fd_accdb_metrics( x )->bytes_resident && h->cnt==3U );
+
+    if( mode==REUSE_OLDER ) {
+      /* CLOCK gives B to a cancelled write of another account.
+         B is FREE again, but even its untouched chunks are wrong. */
+      test_force_clock( cls );
+      g_shmem->clock_hand[ cls ].val = FD_ACCDB_ACC_CIDX_IDX( line_b );
+      fd_acc_t tmp = fd_accdb_write_one( ctl, e, other );
+      FD_TEST( tmp._staging==line_b );
+      memset( tmp.data, 0xDD, LINEAGE_SZ );
+      fd_accdb_unwrite_one( ctl, &tmp );
+      fd_accdb_cache_line_t * l = fd_accdb_debug_line_addr( ctl, cls, FD_ACCDB_ACC_CIDX_IDX( line_b ) );
+      FD_TEST( l->state==FD_ACCDB_LINE_FREE && l->seq!=h->ver[ 1 ].seq );
+    } else if( mode==RELOAD_CURRENT ) {
+      /* B has been taken.  Evict C before the hazard and reload it
+         at the very same index.  The saved delta is now stale. */
+      FD_TEST( fd_racesan_async_step_until( writer, "accdb_acquire:pre_hold", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+      uint idx = (uint)FD_ACCDB_ACC_CIDX_IDX( h->ver[ 0 ].cidx );
+      FD_TEST( evict_line( ctl, cls, idx ) );
+      FD_TEST( lineage_check( ctl, c, key, 0xC3, model )==h->ver[ 0 ].cidx );
+      fd_accdb_cache_line_t * l = fd_accdb_debug_line_addr( ctl, cls, idx );
+      FD_TEST( l->seq!=h->ver[ 0 ].seq );
+    }
+
+    /* D's history is published before the index CAS.  Neither the
+       colliding account nor E can use D's deltas. */
+    FD_TEST( fd_racesan_async_step_until( writer, "accdb_release:pre_chain_cas", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+    uint dst = mode==REUSE_OLDER ? line_a : line_b;
+    FD_TEST( h->ver[ 0 ].cidx==dst );
+    fd_acc_t tmp = fd_accdb_write_one( x, e, other );
+    FD_TEST( tmp.data_len==LINEAGE_SZ && tmp.lamports==2UL );
+    for( ulong i=0UL; i<LINEAGE_SZ; i++ ) FD_TEST( tmp.data[ i ]==0x22 );
+    fd_accdb_unwrite_one( x, &tmp );
+    async_finish( writer );
+    fiber_done( &g_fiber[0] );
+
+    model[ 73 ] = 0xD4;
+    FD_TEST( lineage_check( ctl, d, key, 0xD4, model )==dst );
+    ulong copied = mode==RELOAD_CURRENT ? LINEAGE_SZ : (8192UL-13UL) + ( mode==REUSE_OLDER ? 3UL*8192UL : 0UL );
+    FD_TEST( fd_accdb_metrics( w )->bytes_copied==copied );
+    FD_TEST( fd_accdb_metrics( w )->bytes_resident==LINEAGE_SZ-copied );
+
+    model[ 73 ] = 0x11;
+    lineage_check( ctl, c, key, 0xC3, model );
+    model[ 300000 ] = 0xE5;
+    lineage_check( ctl, e, key, 0xE5, model );
+    fd_accdb_advance_root( ctl, e ); /* purges D, whose hint survives */
+    catch_up( ctl );
+    tmp = fd_accdb_write_one( x, e, key );
+    FD_TEST( tmp.data_len==LINEAGE_SZ && !memcmp( tmp.data, model, LINEAGE_SZ ) );
+    fd_accdb_unwrite_one( x, &tmp );
+    FD_TEST( !fd_accdb_metrics( x )->bytes_resident );
+
+    join_delete( ctl );
+    join_delete( w );
+    join_delete( x );
+    test_shmem_delete();
+  }
+}
+
+#undef LINEAGE_SZ
+
+/* Key i in a batch has a distinct balance, owner tag and payload.
+   Check the externally visible image before checking which accmeta
+   was used for it. */
+
+static uint
+meta_check( fd_accdb_t *       db,
+            fd_accdb_fork_id_t fork,
+            ulong              i,
+            uchar              tag ) {
+  uchar key[ 32 ], owner[ 32 ] = { tag }, data[ 73 ];
+  mk_key( i+1UL, key );
+  memset( data, (uchar)(tag+i), sizeof(data) );
+  fd_acc_t a = fd_accdb_read_one( db, fork, key );
+  FD_TEST( a.lamports==1000UL*tag+i && !a.executable && a.data_len==sizeof(data) );
+  FD_TEST( !memcmp( a.pubkey, key, 32UL ) && !memcmp( a.owner, owner, 32UL ) );
+  FD_TEST( !memcmp( a.data, data, sizeof(data) ) );
+  uint idx = a._acc;
+  fd_accdb_unread_one( db, &a );
+  return idx;
+}
+
+static void
+meta_write( fd_accdb_t *       db,
+            fd_accdb_fork_id_t fork,
+            ulong              i,
+            uchar              tag ) {
+  uchar key[ 32 ], owner[ 32 ] = { tag };
+  mk_key( i+1UL, key );
+  seq_write_data( db, fork, key, 1000UL*tag+i, owner, 73UL, (uchar)(tag+i) );
+}
+
+/* Retire enough versions to fill one ring and spill into the next.
+   A walker delays publication.  Two writers then take the indices
+   before T2 announces completion and race to prepend the same key on
+   different forks.  Recycle the loser's index across the ring wrap. */
+
+static void
+test_meta_ring_vs_publish( void ) {
+# define N   FD_ACCDB_META_RING_N
+# define MAX (100UL*4UL*N) /* meta_give needs this many accounts for four joins */
+  test_shmem_new_cfg2( TEST_CACHE_FOOTPRINT, TEST_ACQUIRE_ACCT_MAX, T_PARTITION_SZ, MAX );
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jw  = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_meta_ring_t * r = &g_shmem->meta_ring[ 0 ];
+  fd_accdb_meta_ring_t * s = &g_shmem->meta_ring[ 1 ];
+
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  meta_write( ctl, root, 0UL, 1 );
+  fd_accdb_fork_id_t dead = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t keep = fd_accdb_attach_child( ctl, root );
+  fd_accdb_fork_id_t side = fd_accdb_attach_child( ctl, root );
+  uchar retired[ MAX ] = {0};
+  for( ulong i=N+1UL; i; ) {
+    i--;
+    meta_write( jw, dead, i, 2 );
+    uint idx = meta_check( jr, dead, i, 2 );
+    FD_TEST( idx<MAX && !retired[ idx ] );
+    retired[ idx ] = 1;
+  }
+  FD_TEST( r->c.want && s->c.want && !g_shmem->meta_ring[ 2 ].c.want );
+
+  /* The last prepend is the walker's first link.  After unlink it
+     must restart on the root version, before reuse is allowed. */
+  uchar key[ 32 ]; mk_key( 1UL, key );
+  fd_racesan_async_t * rd = fiber_io( &g_fiber[0], fiber_read_check_exec, jr, keep, key, 1000UL, 1, 73UL, 1 );
+  FD_TEST( fd_racesan_async_step_until( rd, "accdb_acquire:post_next", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  fd_accdb_purge( ctl, dead );
+  drain_background( jb );
+  FD_TEST( g_shmem->done.retiring && !r->p.prod && !s->p.prod );
+  FD_TEST( fd_racesan_async_step_until( rd, "accdb_acquire:restart", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  async_finish( rd );
+  fiber_done( &g_fiber[0] );
+
+  /* Park the consumer before meta_acquire and bracket meta_give with
+     the last line retirements and the release completion hook. */
+  fd_racesan_async_t * bg = fiber_background( &g_fiber[0], jb );
+  FD_TEST( fd_racesan_async_step_until( bg, "accdb_retire:post_claim", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  fd_racesan_async_t * w = fiber_io( &g_fiber[1], fiber_write_exec, ctl, keep, key, 3000UL, 3, 73UL, 3 );
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_commit:pre", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  FD_TEST( r->e[ 0 ]==UINT_MAX && s->e[ 0 ]==UINT_MAX );
+  FD_TEST( fd_racesan_async_step_until( bg, "accdb_release:pre_done", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  FD_TEST( r->p.prod==N && s->p.prod==1UL && !r->c.cons && !s->c.cons );
+  uint fifo[ N ];
+  memcpy( fifo, r->e, sizeof(fifo) );
+  uint spill = s->e[ 0 ];
+  for( ulong i=0UL; i<=N; i++ ) {
+    uint idx = i<N ? fifo[ i ] : spill;
+    FD_TEST( idx<MAX && retired[ idx ] );
+    retired[ idx ] = 0;
+  }
+
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_chain_cas", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  FD_TEST( r->c.cons==1UL && r->e[ 0 ]==UINT_MAX );
+  meta_write( jw, side, 0UL, 4 );
+  FD_TEST( s->c.cons==1UL && s->e[ 0 ]==UINT_MAX );
+  FD_TEST( meta_check( jr, side, 0UL, 4 )==spill );
+  FD_TEST( fd_racesan_async_step_until( w, "accdb_release:pre_chain_cas", STEP_MAX )==FD_RACESAN_ASYNC_RET_HOOK );
+  async_finish( w );
+  async_finish( bg );
+  fiber_done( &g_fiber[1] );
+  fiber_done( &g_fiber[0] );
+  FD_TEST( r->c.cons==1UL && meta_check( jr, keep, 0UL, 3 )==fifo[ 0 ] );
+  FD_TEST( meta_check( jr, side, 0UL, 4 )==spill );
+
+  /* Only slot zero is free in r.  Its new index must wait behind
+     every other slot, even though the producer has wrapped. */
+  fd_accdb_purge( ctl, side );
+  catch_up( jb );
+  FD_TEST( r->p.prod==N+1UL && r->e[ 0 ]==spill );
+  for( ulong i=1UL; i<N; i++ ) meta_write( ctl, keep, i, 3 );
+  FD_TEST( r->c.cons==N && r->e[ 0 ]==spill );
+  for( ulong i=0UL; i<N; i++ ) FD_TEST( meta_check( jr, keep, i, 3 )==fifo[ i ] );
+
+  /* Consume the wrapped slot via WaveState's db_put.  The database
+     reader has no WaveState, so it checks the actual flushed bytes. */
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( ctl, keep );
+  ulong sz = fd_wavestate_footprint( 16UL, 1UL, 1UL );
+  void * mem = aligned_alloc( fd_wavestate_align(), sz );
+  FD_TEST( sz && mem );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 16UL, 1UL, 1UL, 42UL ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( ctl, ws );
+  fd_wavestate_follow( ctl, child, keep );
+  uchar buf[ 73 ]; memset( buf, 5, sizeof(buf) );
+  fd_acc_t acc[1];
+  ulong name = 0UL;
+  FD_TEST( fd_wavestate_try_write( ctl, child, key, buf, sizeof(buf), acc, &name ) );
+  acc->lamports = 5000UL;
+  acc->owner[ 0 ] = 5;
+  acc->commit = 1;
+  fd_accdb_unwrite_one( ctl, acc );
+  FD_TEST( r->c.cons==N && fd_wavestate_put_name( ctl ) );
+  fd_wavestate_settle( ctl, child );
+  FD_TEST( r->c.cons==N+1UL && r->e[ 0 ]==UINT_MAX );
+  FD_TEST( meta_check( jr, child, 0UL, 5 )==spill );
+  FD_TEST( meta_check( jr, keep, 0UL, 3 )==fifo[ 0 ] );
+  meta_check( jr, root, 0UL, 1 );
+  for( ulong i=0UL; i<N; i++ ) FD_TEST( r->e[ i ]==UINT_MAX && s->e[ i ]==UINT_MAX );
+
+  fd_wavestate_follow( ctl, SENTINEL, SENTINEL );
+  fd_wavestate_attach( ctl, NULL );
+  free( mem );
+  join_delete( ctl );
+  join_delete( jw );
+  join_delete( jr );
+  join_delete( jb );
+  test_shmem_delete();
+# undef MAX
+# undef N
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -4832,6 +5139,8 @@ main( int     argc,
     TEST( test_retire_vs_hold ),
     TEST( test_retire_vs_evict ),
     TEST( test_resident_vs_reclaim ),
+    TEST( test_lineage_vs_reuse ),
+    TEST( test_meta_ring_vs_publish ),
     TEST( test_retired_list ),
     TEST( test_alloc_reclaim_vs_reader ),
     TEST( test_preevict_batch ),
