@@ -3700,12 +3700,16 @@ fd_accdb_find( fd_accdb_t *          accdb,
     __builtin_prefetch( r,      0, 3 );
     __builtin_prefetch( r->key, 0, 3 );
   }
+  int all_active = mode==1;
   for( ulong i=0UL; i<cnt; i++ ) {
     uint hint = i<recs_cnt ? recs[ i ] : FD_WAVESTATE_REC_NULL;
     int  hit  = mode==1 ? ws_found( accdb, pubkeys[ i ], hint, &out[ i ] ) :
                 mode==2 ? ws_found_parent( accdb, pubkeys[ i ], hint, &out[ i ] ) : 0;
     rec[ i ] = hit ? out[ i ]._rec : FD_WAVESTATE_REC_NULL;
+    all_active &= hit;
   }
+  /* No misses to gather or fill.  Keep the find bracket open. */
+  if( FD_LIKELY( all_active ) ) return;
   index_find_some( accdb, fork_id, cnt, pubkeys, rec, acc, map_idx );
   for( ulong i=0UL; i<cnt; i++ ) if( FD_UNLIKELY( rec[ i ]==FD_WAVESTATE_REC_NULL ) ) found_fill( accdb, acc[ i ], map_idx[ i ], &out[ i ] );
 }
@@ -4324,6 +4328,34 @@ fd_accdb_acquire( fd_accdb_t *          accdb,
   acquire_inner( accdb, fork_id, pubkeys_cnt, pubkeys, writable, NULL, 0, pubkeys_cnt, out_accs, NULL );
 }
 
+/* Only the active fork can use its records directly.  Check both
+   spans before writing any output.  Even a single database row or
+   unstaged writer needs the normal reservation and hold protocol. */
+static inline int
+ws_can_acquire_ab( fd_accdb_t const *       accdb,
+                   fd_accdb_fork_id_t       fork_id,
+                   ulong                    accs_cnt,
+                   int const *              writable,
+                   fd_accdb_found_t const * found,
+                   ulong                    execs_cnt,
+                   fd_accdb_found_t const * exec_found ) {
+  if( FD_UNLIKELY( accdb->ws_open!=1 || accdb->ws_cur.fork!=fork_id.val ) ) return 0;
+  for( ulong i=0UL; i<execs_cnt; i++ )
+    if( FD_UNLIKELY( exec_found[i]._rec==FD_WAVESTATE_REC_NULL ) ) return 0;
+
+  ulong stage_cnt = 0UL;
+  for( ulong i=0UL; i<accs_cnt; i++ ) {
+    uint r = found[i]._rec;
+    if( FD_UNLIKELY( r==FD_WAVESTATE_REC_NULL ) ) return 0;
+    if( writable[i] ) {
+      if( FD_UNLIKELY( !accdb->ws_stage || stage_cnt>=FD_WAVESTATE_STAGE_CNT ||
+                       fd_wavestate_rec( accdb->ws, r )->data_len>=FD_WAVESTATE_STORE_MAX ) ) return 0;
+      stage_cnt++;
+    }
+  }
+  return 1;
+}
+
 void
 fd_accdb_acquire_ab( fd_accdb_t *             accdb,
                      fd_accdb_fork_id_t       fork_id,
@@ -4340,6 +4372,26 @@ fd_accdb_acquire_ab( fd_accdb_t *             accdb,
   ulong max = accdb->shmem->bundle_enabled ? FD_ACCDB_MAX_ACQUIRE_CNT : FD_ACCDB_MAX_TX_ACCOUNT_LOCKS;
   FD_TEST( accs_cnt<=max && execs_cnt<=max );
   accdb->acquire_state = FD_ACCDB_ACQUIRE_STATE_OPEN;
+
+  if( FD_LIKELY( ws_can_acquire_ab( accdb, fork_id, accs_cnt, writable, found, execs_cnt, exec_found ) ) ) {
+    accdb->metrics->acquire_calls++;
+    ulong stage_cnt = 0UL;
+    for( ulong i=0UL; i<accs_cnt; i++ ) {
+      int w = writable[i];
+      uchar * stage = w ? accdb->ws_stage + stage_cnt*FD_WAVESTATE_STAGE_STRIDE : NULL;
+      ws_out( accdb, out_accs+i, fork_id, pubkeys[i], found[i]._rec, w, 1, stage );
+      stage_cnt += (ulong)!!w;
+    }
+    for( ulong i=0UL; i<execs_cnt; i++ )
+      ws_out( accdb, out_execs+i, fork_id, exec_pubkeys[i], exec_found[i]._rec, 0, 1, NULL );
+
+    /* A row found in the index can have been left out of the acquire.
+       Retire its lookup but keep the active WaveState bracket and any
+       pre-existing hazards until release, just as acquire_inner does. */
+    if( FD_UNLIKELY( accdb->lookup_open ) ) lookup_end( accdb );
+    accdb->find_open = 0;
+    return;
+  }
 
   uchar const *    all_pubkeys [ ACQUIRE_MAX ];
   int              all_writable[ ACQUIRE_MAX ];

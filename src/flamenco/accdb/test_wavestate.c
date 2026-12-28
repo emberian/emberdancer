@@ -54,7 +54,7 @@ typedef struct {
 } env_t;
 
 static void
-env_init_sz( env_t * e, ulong join_cnt, ulong max_accounts, ulong rec_max ) {
+env_init_sz( env_t * e, ulong join_cnt, ulong max_accounts, ulong rec_max, int bundle ) {
   memset( e, 0, sizeof(*e) );
   e->join_cnt = join_cnt;
   e->fd = memfd_create( "wavestate_test", 0 );
@@ -71,7 +71,7 @@ env_init_sz( env_t * e, ulong join_cnt, ulong max_accounts, ulong rec_max ) {
   e->accdb_mem = mmap( NULL, e->accdb_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0 );
   FD_TEST( e->accdb_mem!=MAP_FAILED );
 
-  void * sh = fd_accdb_shmem_new( e->accdb_mem, max_accounts, max_live_slots, max_writes, partition_cnt, partition_sz, cache_fp, acquire_acct_max, 0, 12345UL, join_cnt, 0UL );
+  void * sh = fd_accdb_shmem_new( e->accdb_mem, max_accounts, max_live_slots, max_writes, partition_cnt, partition_sz, cache_fp, acquire_acct_max, bundle, 12345UL, join_cnt, 0UL );
   FD_TEST( sh );
   e->shmem = fd_accdb_shmem_join( sh );
   FD_TEST( e->shmem );
@@ -103,7 +103,7 @@ env_init_sz( env_t * e, ulong join_cnt, ulong max_accounts, ulong rec_max ) {
 
 static void
 env_init( env_t * e, ulong join_cnt ) {
-  env_init_sz( e, join_cnt, 16384UL, 4096UL );
+  env_init_sz( e, join_cnt, 16384UL, 4096UL, 0 );
 }
 
 static void
@@ -489,6 +489,112 @@ test_past( void ) {
   FD_LOG_NOTICE(( "%lu of 2000 stores into a line of an older version, %lu of them not the last but one", hits, far ));
   FD_TEST( hits>200UL && hits<2000UL && far>50UL );
   fd_rng_delete( fd_rng_leave( rng ) );
+  env_fini( &e );
+}
+
+/* A find can cover more rows than the acquire.  Leave out the last
+   row (index only) and keep a staged read alive across both spans.
+   The epoch ends at acquire, the earlier hold at release. */
+static void
+test_active_spans( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[1];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  fd_pubkey_t keys[5];
+  uchar const * pk[5];
+  uchar owner[32], data[FD_WAVESTATE_STORE_MAX+1UL];
+  make_key( owner, 9100UL );
+  fill_pattern( data, sizeof(data), 91UL );
+  for( ulong i=0UL; i<5UL; i++ ) {
+    make_key( keys[i].uc, 9101UL+i );
+    pk[i] = keys[i].uc;
+    write_acct_ab( db, parent, pk[i], 20UL+i, owner, data, i==4UL ? sizeof(data) : 64UL, 0 );
+  }
+  fd_accdb_fork_id_t fork = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, fork, parent );
+  fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+  for( ulong i=0UL; i<5UL; i++ )
+    FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( e.ws, pk[i], m ) ) );
+
+  fd_accdb_found_t found[4], program[1];
+  fd_acc_t acc[3], exe[1], held[1];
+  int wr[3] = { 1, 0, 1 };
+  for( ulong pass=0UL; pass<2UL; pass++ ) {
+    FD_TEST( fd_wavestate_stage_batch( db, fork, 1UL, keys, NULL, NULL, NULL, held, NULL, 0UL )==1UL );
+    ulong calls = fd_accdb_metrics( db )->acquire_calls;
+    ulong got   = m->acquired;
+    fd_accdb_find( db, fork, pass ? 4UL : 3UL, pk+1, found );
+    if( pass ) FD_TEST( found[3]._rec==FD_WAVESTATE_REC_NULL && e.shmem->joiner_epochs[1].val!=ULONG_MAX );
+    int pd_write;
+    ulong len, lamports;
+    FD_TEST( !fd_accdb_find_programdata( db, fork, parent, pk[0], program, &pd_write, &len, &lamports ) );
+    FD_TEST( program->_rec!=FD_WAVESTATE_REC_NULL );
+    fd_accdb_acquire_ab( db, fork, 3UL, pk+1, wr, found, acc, 1UL, pk, program, exe );
+    FD_TEST( fd_accdb_metrics( db )->acquire_calls==calls+1UL && m->acquired==got+4UL );
+    FD_TEST( e.shmem->joiner_epochs[1].val==ULONG_MAX && e.ws->going[1].val );
+    FD_TEST( e.shmem->cache_hazard[1].cnt==1UL && e.shmem->cache_hazard[1].cidx[0]==held->_cidx );
+    FD_TEST( !exe->_writable && exe->data==held->data && exe->_rec==held->_rec );
+    FD_TEST( acc[0]._own==e.stage[1] && acc[2]._own==(uchar *)e.stage[1]+FD_WAVESTATE_STAGE_STRIDE );
+    for( ulong i=0UL; i<3UL; i++ ) {
+      FD_TEST( acc[i]._writable==wr[i] && acc[i]._rec==found[i]._rec );
+      FD_TEST( acc[i].data==acc[i].prior_data && !memcmp( acc[i].data, data, 64UL ) );
+      if( wr[i] ) {
+        fd_accdb_acc_own( acc+i );
+        acc[i].data[0] ^= 1U;
+        FD_TEST( acc[i].prior_data[0]==data[0] );
+      }
+    }
+    fd_accdb_release_ab( db, 3UL, acc, 1UL, exe );
+    FD_TEST( !e.shmem->cache_hazard[1].cnt && !e.ws->going[1].val );
+  }
+
+  /* An empty selection still opens one releasable acquisition. */
+  fd_accdb_find( db, fork, 0UL, NULL, NULL );
+  fd_accdb_acquire_ab( db, fork, 0UL, NULL, NULL, NULL, NULL, 0UL, NULL, NULL, NULL );
+  fd_accdb_release_ab( db, 0UL, NULL, 0UL, NULL );
+  FD_TEST( !e.ws->going[1].val );
+
+  /* With no stage, a read can still use the pinned record. */
+  fd_wavestate_set_stage( db, NULL, 0 );
+  fd_accdb_find( db, fork, 1UL, pk, found );
+  fd_accdb_acquire_ab( db, fork, 1UL, pk, (int[]){0}, found, acc, 0UL, NULL, NULL, NULL );
+  FD_TEST( acc->_rec!=FD_WAVESTATE_REC_NULL && !acc->_writable && !memcmp( acc->data, data, 64UL ) );
+  fd_accdb_release_ab( db, 1UL, acc, 0UL, NULL );
+  fd_wavestate_settle( db, fork );
+  env_fini( &e );
+}
+
+/* A bundle can name more writable rows than there are stage slots.
+   The last writer needs a real database reservation. */
+static void
+test_active_stage_capacity( void ) {
+  env_t e;
+  env_init_sz( &e, 1UL, 16384UL, 4096UL, 1 );
+  fd_accdb_t * db = e.joins[0];
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
+  fd_wavestate_follow( db, f, e.root );
+  ulong const n = FD_WAVESTATE_STAGE_CNT+1UL;
+  fd_pubkey_t keys[ FD_WAVESTATE_STAGE_CNT+1UL ];
+  uchar const * pk[ FD_WAVESTATE_STAGE_CNT+1UL ];
+  int wr[ FD_WAVESTATE_STAGE_CNT+1UL ];
+  fd_accdb_found_t found[ FD_WAVESTATE_STAGE_CNT+1UL ];
+  fd_acc_t acc[ FD_WAVESTATE_STAGE_CNT+1UL ];
+  for( ulong i=0UL; i<n; i++ ) {
+    make_key( keys[i].uc, 9300UL+i );
+    pk[i] = keys[i].uc;
+    wr[i] = 1;
+  }
+  fd_accdb_find( db, f, n, pk, found );
+  for( ulong i=0UL; i<n; i++ ) FD_TEST( found[i]._rec!=FD_WAVESTATE_REC_NULL );
+  fd_accdb_acquire_ab( db, f, n, pk, wr, found, acc, 0UL, NULL, NULL, NULL );
+  for( ulong i=0UL; i<n-1UL; i++ ) {
+    FD_TEST( acc[i]._rec==found[i]._rec );
+    FD_TEST( acc[i].data==(uchar *)e.stage[0]+i*FD_WAVESTATE_STAGE_STRIDE );
+  }
+  FD_TEST( acc[n-1UL]._rec==FD_WAVESTATE_REC_NULL && acc[n-1UL]._staging!=FD_ACCDB_ACC_CIDX_INVAL );
+  fd_accdb_release_ab( db, n, acc, 0UL, NULL );
+  fd_wavestate_settle( db, f );
   env_fini( &e );
 }
 
@@ -2363,7 +2469,7 @@ test_dirty_chunks_unseen_commit( void ) {
 static void
 test_dirty_list_holds_block( void ) {
   env_t e;
-  env_init_sz( &e, 1UL, 1UL<<18, 1UL<<18 );
+  env_init_sz( &e, 1UL, 1UL<<18, 1UL<<18, 0 );
   fd_accdb_t * db = e.joins[ 0 ];
   fd_accdb_fork_id_t f = fd_accdb_attach_child( db, e.root );
   fd_wavestate_follow( db, f, e.root );
@@ -3153,6 +3259,8 @@ main( int argc, char ** argv ) {
   test_staged_write();
   test_past();
   test_zero_copy_stage_batch_and_cow();
+  test_active_spans();
+  test_active_stage_capacity();
   test_mixed_hazards();
   test_empty_parent();
   test_parent_read_and_follow();
