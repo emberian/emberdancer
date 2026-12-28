@@ -20,123 +20,66 @@ fd_vm_syscall_cpi_is_signer( fd_pubkey_t const * account,
   return 0;
 }
 
-/*
-fd_vm_prepare_instruction populates instruction_accounts and instruction_accounts_cnt
-with the instruction accounts ready for execution.
+/* One row per transaction account, in first mention order.  Keep the
+   union of requested permissions here until all privilege checks pass.
+   A rejected privilege request leaves the original metas in the trace. */
+typedef struct {
+  fd_instruction_account_t account[ MAX_TX_ACCOUNT_LOCKS ];
+  uchar                    pos    [ MAX_TX_ACCOUNT_LOCKS ];
+  ulong                    cnt;
+} fd_vm_cpi_accounts_t;
 
-The majority of this logic is taken from
-https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L332-L491,
-and is not vm-specific, but a part of the runtime.
-TODO: should we move this out of the CPI section?
+static inline void
+fd_vm_cpi_accounts_init( fd_vm_cpi_accounts_t * accounts ) {
+  accounts->cnt = 0UL;
+  memset( accounts->pos, 0xff, sizeof(accounts->pos) );
+}
 
-The bulk of the logic is concerned with unifying the privileges for each duplicated account,
-ensuring that each duplicate account referenced has the same privileges. It also performs some
-privilege checks, for example ensuring the necessary signatures are present.
-
-TODO: instruction calling convention: const parameters after non-const.
-
-Assumptions:
-- callee_instr and instr_ctx are valid.
-- callee_instr->acct_cnt is at most FD_TXN_INSTR_ACCT_MAX.
-- caller_map maps transaction indices to the first caller position or USHORT_MAX.
-- instr_acct_keys contains keys only for missing transaction accounts.
-- Account index_in_transaction values are USHORT_MAX for missing accounts
-  or valid transaction indices below MAX_TX_ACCOUNT_LOCKS.
-- Account index_in_caller values are USHORT_MAX for missing accounts
-  or valid indices into the caller instruction.
-- callee_instr->program_id is UCHAR_MAX if the program is not in the transaction.
-- instruction_accounts has room for FD_TXN_INSTR_ACCT_MAX entries.
-
-Parameters:
-- callee_instr
-- instr_ctx
-- instruction_accounts
-- instruction_accounts_cnt
-- signers
-- signers_cnt
-
-Returns:
-- instruction_accounts
-- instruction_accounts_cnt
-Populated with the instruction accounts with normalized permissions.
-*/
-int
-fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
-                           fd_exec_instr_ctx_t *    instr_ctx,
-                           ushort const             caller_map[ MAX_TX_ACCOUNT_LOCKS ],
-                           fd_pubkey_t const *      callee_program_id_pubkey,
-                           fd_pubkey_t const        instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ],
-                           fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ],
-                           ulong *                  instruction_accounts_cnt,
-                           fd_pubkey_t const *      signers,
-                           ulong                    signers_cnt ) {
-
-  /* De-duplicate the instruction accounts, using the same logic as Solana */
-  ulong deduplicated_instruction_accounts_cnt = 0;
-  fd_instruction_account_t deduplicated_instruction_accounts[ MAX_TX_ACCOUNT_LOCKS ];
-  uchar dedup_idx[ MAX_TX_ACCOUNT_LOCKS ]; /* index_in_transaction -> deduplicated index, UCHAR_MAX if none */
-  memset( dedup_idx, 0xff, sizeof(dedup_idx) );
-
-  /* This function is either called by a true CPI or by a native cpi invocation.
-     The native CPI invocation is never called with more than 3 instruction
-     accounts, and the true CPI is never called with more than
-     FD_TXN_INSTR_ACCT_MAX. */
-  if( FD_UNLIKELY( callee_instr->acct_cnt > FD_TXN_INSTR_ACCT_MAX ) ) {
-    FD_LOG_CRIT(( "invariant violation: too many accounts %u", callee_instr->acct_cnt ));
-  }
-
-  /* Normalize the privileges of each instruction account in the callee, after de-duping
-     the account references.
-    https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L414-L454 */
-  for( ulong i=0UL; i<callee_instr->acct_cnt; i++ ) {
-    ushort index_in_transaction = callee_instr->accounts[i].index_in_transaction;
-    ushort index_in_caller      = callee_instr->accounts[i].index_in_caller;
-
-    if( index_in_transaction==USHORT_MAX ) {
-      /* In this case the callee instruction is referencing an unknown account not listed in the
-         transactions accounts. */
-      FD_BASE58_ENCODE_32_BYTES( instr_acct_keys[i].uc, id_b58 );
-      fd_log_collector_msg_many( instr_ctx, 2, "Instruction references an unknown account ", 42UL, id_b58, id_b58_len );
-      FD_TXN_ERR_FOR_LOG_INSTR( instr_ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, instr_ctx->txn_out->err.exec_err_idx );
+/* The caller has resolved a valid transaction index.  The same position
+   lookup that merges permissions also gives the trace's duplicate bit. */
+static inline int
+fd_vm_cpi_bind_account( fd_vm_cpi_accounts_t *   accounts,
+                        fd_exec_instr_ctx_t *    ctx,
+                        fd_instruction_account_t a,
+                        uchar *                  duplicate ) {
+  ulong t = a.index_in_transaction;
+  uchar p = accounts->pos[ t ];
+  if( duplicate ) *duplicate = (uchar)( p!=UCHAR_MAX );
+  if( p==UCHAR_MAX ) {
+    accounts->pos[ t ] = (uchar)accounts->cnt;
+    accounts->account[ accounts->cnt++ ] = a;
+  } else {
+    if( FD_UNLIKELY( p>=accounts->cnt ) ) {
+      FD_TXN_ERR_FOR_LOG_INSTR( ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, ctx->txn_out->err.exec_err_idx );
       return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
     }
-
-    /* If there was an instruction account before this one which referenced the same
-       transaction account index, find it's index in the deduplicated_instruction_accounts
-       array. */
-    uchar duplicate_index = dedup_idx[ index_in_transaction ];
-
-    /* If this was account referenced in a previous iteration, update the flags to include those set
-       in this iteration. This ensures that after all the iterations, the de-duplicated account flags
-       for each account are the union of all the flags in all the references to that account in this instruction. */
-
-    /* TODO: FD_UNLIKELY? Need to check which branch is more common by running against a larger mainnet ledger */
-    /* TODO: this code would maybe be easier to read if we inverted the branches */
-    if( duplicate_index!=UCHAR_MAX ) {
-      if ( FD_UNLIKELY( duplicate_index >= deduplicated_instruction_accounts_cnt ) ) {
-        FD_TXN_ERR_FOR_LOG_INSTR( instr_ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, instr_ctx->txn_out->err.exec_err_idx );
-        return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
-      }
-
-      fd_instruction_account_t * instruction_account = &deduplicated_instruction_accounts[duplicate_index];
-      instruction_account->is_signer   = !!(instruction_account->is_signer   | callee_instr->accounts[i].is_signer);
-      instruction_account->is_writable = !!(instruction_account->is_writable | callee_instr->accounts[i].is_writable);
-    } else {
-      /* In the case where the callee instruction is NOT a duplicate, we need to
-         create the deduplicated_instruction_accounts fd_instruction_account_t object. */
-
-      dedup_idx[ index_in_transaction ] = (uchar)deduplicated_instruction_accounts_cnt;
-
-      /* Initialize the instruction account in the deduplicated_instruction_accounts array */
-      fd_instruction_account_t * instruction_account = &deduplicated_instruction_accounts[deduplicated_instruction_accounts_cnt++];
-      *instruction_account = fd_instruction_account_init( index_in_transaction,
-                                                          index_in_caller,
-                                                          (ushort)i,
-                                                          !!(callee_instr->accounts[i].is_writable),
-                                                          !!(callee_instr->accounts[i].is_signer) );
-    }
+    accounts->account[ p ].is_writable |= a.is_writable;
+    accounts->account[ p ].is_signer   |= a.is_signer;
   }
+  return FD_EXECUTOR_INSTR_SUCCESS;
+}
 
+static int
+fd_vm_cpi_missing_account( fd_exec_instr_ctx_t * ctx,
+                           fd_pubkey_t const *   key ) {
+  FD_BASE58_ENCODE_32_BYTES( key->uc, id_b58 );
+  fd_log_collector_msg_many( ctx, 2, "Instruction references an unknown account ", 42UL, id_b58, id_b58_len );
+  FD_TXN_ERR_FOR_LOG_INSTR( ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, ctx->txn_out->err.exec_err_idx );
+  return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+}
+
+/* The native interface requests an expanded output, one row per meta
+   with index_in_callee set to its first position.  Syscalls translate
+   the distinct accounts directly and only need the normalized trace. */
+static int
+fd_vm_cpi_check_accounts( fd_instr_info_t *            callee_instr,
+                          fd_exec_instr_ctx_t *        instr_ctx,
+                          ushort const                 caller_map[ MAX_TX_ACCOUNT_LOCKS ],
+                          fd_pubkey_t const *          callee_program_id_pubkey,
+                          fd_vm_cpi_accounts_t const * accounts,
+                          fd_instruction_account_t *   expanded,
+                          fd_pubkey_t const *          signers,
+                          ulong                        signers_cnt ) {
   /* The callee program must be one of the transaction accounts.  Agave
      checks this before the privilege checks below.
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L466-L472 */
@@ -150,8 +93,8 @@ fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
 
   /* Check the normalized account permissions for privilege escalation.
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L340-L377 */
-  for( ulong i = 0; i < deduplicated_instruction_accounts_cnt; i++ ) {
-    fd_instruction_account_t * instruction_account = &deduplicated_instruction_accounts[i];
+  for( ulong i=0UL; i<accounts->cnt; i++ ) {
+    fd_instruction_account_t const * instruction_account = &accounts->account[ i ];
 
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L348-L362 */
     ushort caller_idx                 = instruction_account->index_in_caller;
@@ -179,22 +122,20 @@ fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
     }
   }
 
-  /* Copy the accounts with their normalized permissions over to the final instruction_accounts array,
-     and set the callee_instr acct_flags. */
-  for( ulong i=0UL; i<callee_instr->acct_cnt; i++ ) {
-    uchar duplicate_index = dedup_idx[ callee_instr->accounts[i].index_in_transaction ];
-
-    /* Failing this condition is technically impossible, but it is probably safest to keep this in
-       so that we throw InstructionError::NotEnoughAccountKeys at the same point at Solana does,
-       in the event any surrounding code is changed.
-       https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/invoke_context.rs#L432-L445 */
-    if ( FD_LIKELY( duplicate_index < deduplicated_instruction_accounts_cnt ) ) {
-      instruction_accounts[i] = deduplicated_instruction_accounts[duplicate_index];
-      callee_instr->accounts[i].is_writable = !!(instruction_accounts[i].is_writable);
-      callee_instr->accounts[i].is_signer   = !!(instruction_accounts[i].is_signer);
-    } else {
-      FD_TXN_ERR_FOR_LOG_INSTR( instr_ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, instr_ctx->txn_out->err.exec_err_idx );
-      return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+  /* With no duplicates the syscall's trace already has the final
+     permissions.  With duplicates, publish the union only now, before
+     checking the program's presence in the caller as in Agave. */
+  if( expanded || accounts->cnt!=callee_instr->acct_cnt ) {
+    for( ulong i=0UL; i<callee_instr->acct_cnt; i++ ) {
+      fd_instruction_account_t * a = &callee_instr->accounts[ i ];
+      uchar p = accounts->pos[ a->index_in_transaction ];
+      if( FD_UNLIKELY( p>=accounts->cnt ) ) {
+        FD_TXN_ERR_FOR_LOG_INSTR( instr_ctx->txn_out, FD_EXECUTOR_INSTR_ERR_MISSING_ACC, instr_ctx->txn_out->err.exec_err_idx );
+        return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
+      }
+      if( expanded ) expanded[ i ] = accounts->account[ p ];
+      a->is_writable = accounts->account[ p ].is_writable;
+      a->is_signer   = accounts->account[ p ].is_signer;
     }
   }
 
@@ -208,9 +149,44 @@ fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
     return FD_EXECUTOR_INSTR_ERR_MISSING_ACC;
   }
 
-  *instruction_accounts_cnt = callee_instr->acct_cnt;
+  return FD_EXECUTOR_INSTR_SUCCESS;
+}
 
-  return 0;
+/* Native CPI supplies a populated trace and receives an expanded row
+   for each meta.  As before, normalize its flags and use the array
+   position of the first mention as the row's callee index. */
+int
+fd_vm_prepare_instruction( fd_instr_info_t *        callee_instr,
+                           fd_exec_instr_ctx_t *    instr_ctx,
+                           ushort const             caller_map[ MAX_TX_ACCOUNT_LOCKS ],
+                           fd_pubkey_t const *      callee_program_id_pubkey,
+                           fd_pubkey_t const        instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ],
+                           fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ],
+                           ulong *                  instruction_accounts_cnt,
+                           fd_pubkey_t const *      signers,
+                           ulong                    signers_cnt ) {
+
+  if( FD_UNLIKELY( callee_instr->acct_cnt > FD_TXN_INSTR_ACCT_MAX ) ) {
+    FD_LOG_CRIT(( "invariant violation: too many accounts %u", callee_instr->acct_cnt ));
+  }
+
+  fd_vm_cpi_accounts_t accounts;
+  fd_vm_cpi_accounts_init( &accounts );
+  for( ulong i=0UL; i<callee_instr->acct_cnt; i++ ) {
+    fd_instruction_account_t a = callee_instr->accounts[ i ];
+    if( FD_UNLIKELY( a.index_in_transaction==USHORT_MAX ) ) return fd_vm_cpi_missing_account( instr_ctx, &instr_acct_keys[ i ] );
+    a.index_in_callee = (ushort)i;
+    a.is_writable     = (uchar)!!a.is_writable;
+    a.is_signer       = (uchar)!!a.is_signer;
+    int err = fd_vm_cpi_bind_account( &accounts, instr_ctx, a, NULL );
+    if( FD_UNLIKELY( err ) ) return err;
+  }
+
+  int err = fd_vm_cpi_check_accounts( callee_instr, instr_ctx, caller_map, callee_program_id_pubkey,
+                                      &accounts, instruction_accounts, signers, signers_cnt );
+  if( FD_UNLIKELY( err ) ) return err;
+  *instruction_accounts_cnt = callee_instr->acct_cnt;
+  return FD_EXECUTOR_INSTR_SUCCESS;
 }
 
 /**********************************************************************

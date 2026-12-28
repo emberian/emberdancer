@@ -31,37 +31,12 @@
     return FD_VM_SYSCALL_ERR_INVALID_POINTER;                                                             \
   }
 
-/* fd_vm_syscall_cpi_instruction_to_instr_{c/rust} takes the translated
-   CPI ABI structures (instruction and account meta list), and uses these
-   to populate a fd_instr_info_t struct. This struct can then be given to the
-   FD runtime for execution.
-
-   WARNING:  out_instr will be partially filled if there are unmatched account
-   metas (i.e,. no corresponding entry in the transaction accounts list). This
-   is not an error condition. fd_vm_prepare_instruction has to handle that case
-   in order to match Agave's behavior of checking presence in both transaction
-   accounts list and caller instruction accounts list in a single loop iteration.
-
-Parameters:
-- vm: handle to the vm
-- cpi_instr: instruction to execute laid out in the CPI ABI format (Rust or C)
-- cpi_acc_metas: list of account metas, again in the CPI ABI format
-- meta_keys: translated pubkeys of the account metas
-- meta_callers: for each, the caller's account that it probably is,
-  USHORT_MAX if unknown
-- program_id: translated program pubkey
-- program_caller: likewise for program_id
-- out_instr: output instruction
-- caller_map: output mapping from transaction indices to caller indices
-- out_instr_acct_keys: pubkeys for missing transaction accounts only
-- cpi_instr_data: instruction data in host address space
-
-TODO: return codes/errors?
-*/
+/* Populate the complete instruction trace and bind distinct accounts
+   while resolving the metas.  Report the first missing account only
+   after filling all trace rows, before program and privilege checks. */
 #define VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC FD_EXPAND_THEN_CONCAT2(fd_vm_syscall_cpi_instruction_to_instr_, VM_SYSCALL_CPI_ABI)
 static int
 VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
-                                          ushort                            caller_map[ MAX_TX_ACCOUNT_LOCKS ],
                                           VM_SYSCALL_CPI_INSTR_T const *    cpi_instr,
                                           VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_metas,
                                           fd_pubkey_t const * const *       meta_keys,
@@ -70,7 +45,9 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
                                           ushort                            program_caller,
                                           uchar const *                     cpi_instr_data,
                                           fd_instr_info_t *                 out_instr,
-                                          fd_pubkey_t                       out_instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ] ) {
+                                          fd_vm_cpi_accounts_t *            accounts,
+                                          fd_pubkey_t const *               signers,
+                                          ulong                             signers_cnt ) {
 
   out_instr->program_id   = UCHAR_MAX;
   out_instr->stack_height = (uchar)( vm->instr_ctx->runtime->instr.stack_sz+1 );
@@ -86,29 +63,32 @@ VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( fd_vm_t *                         vm,
   ulong program_id_idx = fd_vm_cpi_txn_idx( vm, program_id, program_caller, use_index, &indexed, &txn_index );
   if( FD_LIKELY( program_id_idx!=ULONG_MAX ) ) out_instr->program_id = (uchar)program_id_idx;
 
-  uchar acc_idx_seen[ FD_TXN_ACCT_ADDR_MAX ] = {0};
+  ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
   fd_exec_instr_ctx_instr_account_map( vm->instr_ctx, caller_map );
-
-  for( ushort i=0; i<VM_SYSCALL_CPI_INSTR_ACCS_LEN( cpi_instr ); i++ ) {
-    VM_SYSCALL_CPI_ACC_META_T const * cpi_acct_meta = &cpi_acct_metas[i];
-    fd_pubkey_t const * pubkey = meta_keys[i];
-
-    /* fd_vm_prepare_instruction checks privileges and reports missing keys
-       after all metas have been translated. */
-    ulong idx_in_txn = fd_vm_cpi_txn_idx( vm, pubkey, meta_callers[i], use_index, &indexed, &txn_index );
-    if( FD_UNLIKELY( idx_in_txn==ULONG_MAX ) ) out_instr_acct_keys[i] = *pubkey;
-
-    fd_instr_info_setup_instr_account( out_instr,
-                                       acc_idx_seen,
-                                       idx_in_txn!=ULONG_MAX ? (ushort)idx_in_txn : USHORT_MAX,
-                                       idx_in_txn!=ULONG_MAX ? caller_map[ idx_in_txn ] : USHORT_MAX,
-                                       i,
-                                       VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( cpi_acct_meta ),
-                                       VM_SYSCALL_CPI_ACC_META_IS_SIGNER( cpi_acct_meta ) );
-
+  fd_vm_cpi_accounts_init( accounts );
+  fd_pubkey_t const * missing = NULL;
+  for( ushort i=0; i<out_instr->acct_cnt; i++ ) {
+    VM_SYSCALL_CPI_ACC_META_T const * meta = &cpi_acct_metas[ i ];
+    ulong t = fd_vm_cpi_txn_idx( vm, meta_keys[ i ], meta_callers[ i ], use_index, &indexed, &txn_index );
+    fd_instruction_account_t a = fd_instruction_account_init( t!=ULONG_MAX ? (ushort)t : USHORT_MAX,
+                                                              t!=ULONG_MAX ? caller_map[ t ] : USHORT_MAX,
+                                                              i,
+                                                              VM_SYSCALL_CPI_ACC_META_IS_WRITABLE( meta ),
+                                                              VM_SYSCALL_CPI_ACC_META_IS_SIGNER( meta ) );
+    out_instr->accounts[ i ] = a;
+    if( FD_UNLIKELY( t==ULONG_MAX ) ) {
+      /* All keys are already translated and the guest cannot write
+         them while we finish the trace. */
+      if( !missing ) missing = meta_keys[ i ];
+      continue;
+    }
+    int err = fd_vm_cpi_bind_account( accounts, vm->instr_ctx, a, &out_instr->is_duplicate[ i ] );
+    if( FD_UNLIKELY( err ) ) return err;
   }
+  if( FD_UNLIKELY( missing ) ) return fd_vm_cpi_missing_account( vm->instr_ctx, missing );
 
-  return FD_VM_SUCCESS;
+  return fd_vm_cpi_check_accounts( out_instr, vm->instr_ctx, caller_map, program_id,
+                                   accounts, NULL, signers, signers_cnt );
 }
 
 /*
@@ -207,7 +187,7 @@ syscall entrypoint updates the callee accounts after translation.
 
 Parameters:
 - vm: pointer to the virtual machine handle
-- instruction_accounts: array of instruction accounts
+- instruction_accounts: distinct instruction accounts in first mention order
 - instruction_accounts_cnt: length of the instruction_accounts array
 - account_infos: array of account infos
 - account_infos_length: length of the account_infos array
@@ -231,15 +211,8 @@ VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
                               fd_vm_cpi_translated_account_t *  translated_accounts,
                               ulong *                           out_len ) {
   for( ulong i=0UL; i<instruction_accounts_cnt; i++ ) {
-    if( i!=instruction_accounts[i].index_in_callee ) {
-      /* Skip duplicate accounts */
-      continue;
-    }
-
-    /* `fd_vm_prepare_instruction()` will always set up a valid index for `index_in_caller`, so we can access the borrowed account directly.
-       A borrowed account will always have non-NULL meta (if the account doesn't exist, `fd_executor_setup_accounts_for_txn()`
-       will set its meta up) */
-
+    /* The privilege checks established a valid caller index for every
+       distinct account. */
     /* https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1197 */
     fd_guarded_borrowed_account_t callee_acct = {0};
     FD_TRY_BORROW_INSTR_ACCOUNT_DEFAULT_ERR_CHECK( vm->instr_ctx, instruction_accounts[i].index_in_caller, &callee_acct );
@@ -910,24 +883,12 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
   /* Create the instruction to execute (in the input format the FD runtime expects) from
      the translated CPI ABI inputs.
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1014 */
-  fd_pubkey_t cpi_instr_acct_keys[ FD_TXN_INSTR_ACCT_MAX ];
+  fd_vm_cpi_accounts_t accounts;
   instruction_to_execute = &vm->instr_ctx->runtime->instr.trace[ vm->instr_ctx->runtime->instr.trace_length++ ];
-
-  ushort caller_map[ MAX_TX_ACCOUNT_LOCKS ];
-  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, caller_map, cpi_instruction, cpi_account_metas, meta_keys, meta_callers, program_id, program_caller, data, instruction_to_execute, cpi_instr_acct_keys );
-  if( FD_UNLIKELY( err ) ) {
-    return err;
-  }
-
-  /* Prepare the instruction for execution in the runtime. This is required by the runtime
-     before we can pass an instruction to the executor. */
-  fd_instruction_account_t instruction_accounts[ FD_TXN_INSTR_ACCT_MAX ];
-  ulong instruction_accounts_cnt;
-  err = fd_vm_prepare_instruction( instruction_to_execute, vm->instr_ctx, caller_map, program_id, cpi_instr_acct_keys, instruction_accounts, &instruction_accounts_cnt, signers, signers_seeds_cnt );
-  /* Errors are propagated in the function itself. */
-  if( FD_UNLIKELY( err ) ) {
-    return err;
-  }
+  err = VM_SYSCALL_CPI_INSTRUCTION_TO_INSTR_FUNC( vm, cpi_instruction, cpi_account_metas, meta_keys, meta_callers,
+                                                  program_id, program_caller, data, instruction_to_execute,
+                                                  &accounts, signers, signers_seeds_cnt );
+  if( FD_UNLIKELY( err ) ) return err;
 
   /* Translate account infos
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1017-L1018
@@ -976,8 +937,8 @@ VM_SYSCALL_CPI_ENTRYPOINT( void *  _vm,
      https://github.com/anza-xyz/agave/blob/v4.5.0/program-runtime/src/cpi.rs#L1151-L1263 */
   err = VM_SYSCALL_CPI_TRANSLATE_AND_UPDATE_ACCOUNTS_FUNC(
     vm,
-    instruction_accounts,
-    instruction_accounts_cnt,
+    accounts.account,
+    accounts.cnt,
     acct_infos_va,
     acct_info_keys,
     acct_info_w0,
