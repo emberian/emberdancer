@@ -6,6 +6,7 @@
 #include "../types/fd_cast.h"
 #include "fd_alut.h"
 #include "fd_executor.h"
+#include "fd_account_load.h"
 #include "fd_exec_conveyor.h"
 #include "fd_exec_gpu.h"
 #include "fd_zk_sidecar.h"
@@ -1012,11 +1013,13 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
      earlier bundle transaction can deploy a program, which changes
      whether a pool account parses as a program account, and therefore
      which PD account is being implicitly accounted for. */
+  fd_account_load_plan_t plan;
+  plan.cnt = 0U;
   if( FD_UNLIKELY( txn_in->bundle.is_bundle ) ) {
     fd_executor_setup_accounts_for_txn_bundle( runtime, txn_in, txn_out );
     err = fd_runtime_setup_bundle_executables( runtime, bank, txn_out );
   } else {
-    err = fd_executor_setup_accounts_for_txn( runtime, bank, txn_in, txn_out );
+    err = fd_executor_setup_accounts_plan( runtime, bank, txn_in, txn_out, &plan );
   }
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
     txn_out->err.is_committable = 0;
@@ -1074,7 +1077,7 @@ fd_runtime_pre_execute_check( fd_runtime_t *      runtime,
     txn_out->details.loaded_accounts_data_size = txn_out->details.compute_budget.loaded_accounts_data_size_limit;
     err = FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED;
   } else {
-    err = fd_executor_load_transaction_accounts( bank, txn_in, txn_out );
+    err = fd_executor_load_accounts_plan( bank, txn_in, txn_out, &plan );
   }
   if( FD_UNLIKELY( err!=FD_RUNTIME_EXECUTE_SUCCESS ) ) {
     /* Regardless of whether transaction accounts were loaded successfully, the transaction is
@@ -2019,17 +2022,6 @@ fd_txn_account_has_bpf_loader_upgradeable( fd_pubkey_t const * account_keys,
   return 0U;
 }
 
-/* Apply the message and reserved-key rules before program demotion.
-   https://github.com/anza-xyz/solana-sdk/blob/message%40v6.0.0/message/src/sanitized.rs#L35-L36 */
-static inline int
-account_writable_candidate( fd_txn_t const *    txn,
-                            fd_pubkey_t const * key,
-                            ushort              idx ) {
-  return fd_txn_is_writable( txn, idx ) &&
-         !fd_pubkey_is_active_reserved_key( key ) &&
-         !fd_pubkey_is_pending_reserved_key( key );
-}
-
 int
 fd_runtime_account_is_writable_idx_flat( const ushort        idx,
                                          const fd_pubkey_t * addr_at_idx,
@@ -2044,16 +2036,7 @@ fd_runtime_compute_writable( fd_txn_t const *    txn,
                              fd_pubkey_t const * keys,
                              ulong               cnt,
                              uchar *             writable ) {
-  uint upgradeable = fd_txn_account_has_bpf_loader_upgradeable( keys, cnt );
-  for( ushort i=0U; i<cnt; i++ )
-    writable[i] = (uchar)account_writable_candidate( txn, &keys[i], i );
-
-  if( FD_LIKELY( !upgradeable ) ) {
-    for( ushort i=0U; i<txn->instr_cnt; i++ ) {
-      ushort idx = txn->instr[i].program_id;
-      if( FD_LIKELY( idx<cnt ) ) writable[idx] = 0U;
-    }
-  }
+  fd_account_load_flags( txn, keys, cnt, writable, NULL, NULL, NULL );
 }
 
 /* This function aims to mimic the writable accounts check to populate the writable accounts cache, used

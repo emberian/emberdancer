@@ -1,6 +1,9 @@
 #include "tests/fd_svm_mini.h"
 #include "fd_runtime.h"
 #include "fd_executor.h"
+#include "fd_account_load.h"
+#include "../accdb/fd_wavestate.h"
+#include "fd_exec_conveyor.h"
 #include "fd_bank.h"
 #include "fd_system_ids.h"
 #include "fd_alut.h"
@@ -1754,6 +1757,324 @@ test_compute_writable( void ) {
   }
 }
 
+/* The common path groups plain charges.  Compare it to charging each
+   account in order on new acquisitions of the same fork.  The two
+   programs name one PD, the first one is message-writable, and the
+   last lookup-table key can undo program demotion. */
+#define LOAD_CNT (29UL)
+#define LOAD_FEE (5000UL)
+
+static void
+load_keys( fd_pubkey_t keys[ LOAD_CNT ] ) {
+  for( ulong i=0UL; i<LOAD_CNT; i++ ) keys[i] = (fd_pubkey_t){ .ul={ 0x12340000UL+i } };
+}
+
+static void
+load_fixture( fd_svm_mini_t * mini ) {
+  setup_env( env, mini );
+  fd_pubkey_t keys[ LOAD_CNT ];
+  load_keys( keys );
+  fd_pubkey_t pd = { .ul={ 0x56781234UL } };
+  fd_bpf_state_t state = { .discriminant=FD_BPF_STATE_PROGRAM, .inner.program.programdata_address=pd };
+  uchar data[ 256 ] = {0};
+  ulong len;
+  FD_TEST( !fd_bpf_state_encode( &state, data, sizeof(data), &len ) && len==SIZE_OF_PROGRAM );
+  for( ulong i=0UL; i<LOAD_CNT; i++ ) {
+    if( i==8UL ) continue;
+    int program = i==5UL || i==15UL;
+    uint sz = program ? SIZE_OF_PROGRAM : (uint)( (i%4UL)*8UL );
+    create_test_account( env->runtime->accdb, env->fork_id, keys+i, 1000000000UL+i, sz, data,
+                         program ? &fd_solana_bpf_loader_upgradeable_program_id : &fd_solana_system_program_id );
+  }
+  create_test_account( env->runtime->accdb, env->bank->parent_accdb_fork_id, &pd, 1000000UL, sizeof(data), data,
+                       &fd_solana_bpf_loader_upgradeable_program_id );
+}
+
+static void
+load_packet( fd_txn_p_t *  packet,
+             fd_pubkey_t * keys,
+             uchar         program,
+             int           alt ) {
+  fd_signature_t sig = {0};
+  fd_hash_t hash = {0};
+  uchar accounts[] = { 12U, 0U, 5U, 8U };
+  uchar data[] = { 1U };
+  txn_instr_t instr = { .program_id_idx=program, .account_idxs=accounts, .account_idxs_cnt=4U, .data=data, .data_sz=1U };
+  ulong cnt = alt ? LOAD_CNT-4UL : LOAD_CNT;
+  ulong sz = txn_serialize_with_instrs( packet->payload, 1UL, &sig, 1UL, 0UL, cnt-13UL, cnt, keys, &hash, &instr, 1U );
+  FD_TEST( sz<FD_TXN_MTU-38UL );
+  if( alt ) {
+    uchar * p = packet->payload+sz-1UL;
+    *p++ = 1U;
+    memset( p, 0x5a, 32UL ); p += 32UL;
+    *p++ = 1U; *p++ = 0U;
+    *p++ = 3U; *p++ = 1U; *p++ = 2U; *p++ = 3U;
+    sz = (ulong)(p-packet->payload);
+  }
+  packet->payload_sz = (ushort)sz;
+  FD_TEST( fd_txn_parse( packet->payload, sz, TXN( packet ), NULL ) );
+  /* As in replay the keys are resolved, even for an empty list. */
+  env->txn_in = (fd_txn_in_t){ .txn=packet, .resolved_alt=keys+cnt };
+}
+
+static void
+load_reset( fd_txn_out_t * out,
+            ulong          limit ) {
+  memset( &out->details, 0, sizeof(out->details) );
+  memset( &out->err, 0, sizeof(out->err) );
+  out->accounts.is_setup = 0;
+  out->accounts.is_bundle = 0;
+  out->accounts.executable_skipped_cnt = 0;
+  memset( out->accounts.sysvar_instructions_data, 0, sizeof(out->accounts.sysvar_instructions_data) );
+  out->details.execution_fee = LOAD_FEE;
+  out->details.compute_budget.loaded_accounts_data_size_limit = limit;
+}
+
+static void
+test_load_plan( fd_svm_mini_t * mini ) {
+  load_fixture( mini );
+  fd_txn_p_t packet = {0};
+  fd_pubkey_t keys[ LOAD_CNT ];
+  fd_runtime_t * rt   = env->runtime;
+  fd_bank_t *    bank = env->bank;
+  fd_txn_in_t *  in   = &env->txn_in;
+  fd_txn_out_t * out  = env->txn_out;
+  fd_account_load_plan_t plan[1];
+
+  for( uint mode=0U; mode<16U; mode++ ) {
+    int alt = !!(mode&1U);
+    load_keys( keys );
+    keys[19] = fd_sysvar_instructions_id;
+    keys[21] = fd_sysvar_clock_id;
+    if( mode&2U ) keys[LOAD_CNT-1UL] = fd_solana_bpf_loader_upgradeable_program_id;
+    bank->f.features.formalize_loaded_transaction_data_size = (mode&4U) ? 0UL : FD_FEATURE_DISABLED;
+    bank->f.features.loaderv3_programdata_size_floor        = (mode&8U) ? 0UL : FD_FEATURE_DISABLED;
+    load_packet( &packet, keys, 5U, alt );
+    ulong prefix = alt ? FD_ADDRESS_LOOKUP_TABLE_BASE_SIZE : 0UL;
+    ulong limits[] = { 65536UL, prefix+620UL, prefix+1240UL, prefix+1680UL, prefix+2300UL, prefix+2560UL, 800UL };
+    for( ulong k=0UL; k<sizeof(limits)/sizeof(limits[0]); k++ ) {
+      int err[2];
+      for( ulong j=0UL; j<2UL; j++ ) {
+        load_reset( out+j, limits[k] );
+        FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out+j, plan ) );
+        FD_TEST( plan->cnt==4U && plan->idx[0]==5U && plan->idx[1]==15U &&
+                 plan->idx[2]==19U && plan->idx[3]==LOAD_CNT );
+        FD_TEST( rt->accounts.account_cnt==LOAD_CNT );
+        for( ushort i=0U; i<LOAD_CNT; i++ ) {
+          FD_TEST( out[j].accounts.account[i]==rt->accounts.account+i );
+          FD_TEST( out[j].accounts.account_acquired[i] && !rt->accounts.refcnt[i] );
+          FD_TEST( fd_pubkey_eq( &out[j].accounts.keys[i], keys+i ) );
+          FD_TEST( out[j].accounts.is_writable[i]==fd_runtime_account_is_writable_idx_flat( i, keys+i, TXN( &packet ), !!(mode&2U) ) );
+        }
+        FD_TEST( !fd_executor_validate_transaction_fee_payer( bank, in, out+j ) );
+        err[j] = j ? fd_executor_load_accounts_plan( bank, in, out+j, plan )
+                   : fd_executor_load_transaction_accounts( bank, in, out+j );
+        if( !k ) {
+          FD_TEST( !err[j] && out[j].accounts.executable_cnt==2UL );
+          FD_TEST( out[j].accounts.sysvar_instructions_data[0]==1U );
+          FD_TEST( out[j].accounts.starting_lamports[8]==0UL );
+        }
+        if( k==1UL ) FD_TEST( err[j]==FD_RUNTIME_TXN_ERR_MAX_LOADED_ACCOUNTS_DATA_SIZE_EXCEEDED );
+        fd_runtime_cancel_txn( rt, bank, in, out+j );
+      }
+      FD_TEST( err[0]==err[1] );
+      FD_TEST( out[0].details.loaded_accounts_data_size==out[1].details.loaded_accounts_data_size );
+      FD_TEST( !memcmp( out[0].accounts.sysvar_instructions_data, out[1].accounts.sysvar_instructions_data,
+                        sizeof(out[0].accounts.sysvar_instructions_data) ) );
+    }
+  }
+
+  load_keys( keys );
+  load_packet( &packet, keys, 5U, 0 );
+  /* Skips leave holes, never move the nonce's bytes to another key.
+     A following full acquire must see the original payer. */
+  for( int fee=0; fee<2; fee++ ) {
+    load_reset( out, fee ? 65536UL : 1UL );
+    if( fee ) out->details.execution_fee = 1000000001UL;
+    FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+    FD_TEST( !plan->cnt && rt->accounts.account_cnt==2UL );
+    FD_TEST( out->accounts.account[12]==rt->accounts.account+1 );
+    FD_TEST( out->accounts.starting_lamports[12]==1000000012UL );
+    for( ulong i=1UL; i<LOAD_CNT; i++ ) if( i!=12UL )
+      FD_TEST( !out->accounts.account[i] && !out->accounts.account_acquired[i] );
+    fd_runtime_cancel_txn( rt, bank, in, out );
+  }
+
+  fd_acc_t staged[2] = {0};
+  fd_exec_spec_bind_t bind = { .cnt=2U };
+  for( uint j=0U; j<2U; j++ ) {
+    bind.acct[j].key    = keys[ j ? 2 : 7 ];
+    bind.acct[j].staged = staged+j;
+    staged[j].lamports = staged[j].prior_lamports = 100UL+j;
+  }
+  fd_exec_spec_tls_bind = &bind;
+  load_reset( out, 65536UL );
+  FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+  FD_TEST( !plan->cnt && bind.bound_cnt==2U && rt->accounts.account_cnt==LOAD_CNT-2UL );
+  FD_TEST( out->accounts.account[2]==staged+1 && out->accounts.account[7]==staged );
+  FD_TEST( !out->accounts.account_acquired[2] && !out->accounts.account_acquired[7] );
+  FD_TEST( out->accounts.executable_cnt==2UL && out->accounts.starting_lamports[0]==1000000000UL );
+  for( ulong i=0UL; i<LOAD_CNT; i++ ) if( i!=2UL && i!=7UL ) {
+    FD_TEST( !memcmp( out->accounts.account[i]->pubkey, keys+i, 32UL ) );
+    FD_TEST( out->accounts.account[i]->_writable==out->accounts.is_writable[i] );
+  }
+  fd_runtime_cancel_txn( rt, bank, in, out );
+  fd_exec_spec_tls_bind = NULL;
+
+  /* The nonce input follows both skipped real rows and overrides.
+     The compact find list uses neither set of transaction indices. */
+  fd_exec_spec_tls_bind = &bind;
+  load_reset( out, 1UL );
+  FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+  FD_TEST( !bind.bound_cnt && !plan->cnt && rt->accounts.account_cnt==2UL );
+  FD_TEST( out->accounts.account[12]==rt->accounts.account+1 );
+  FD_TEST( out->accounts.starting_lamports[12]==1000000012UL );
+  FD_TEST( !out->accounts.account[2] && !out->accounts.account[7] );
+  fd_runtime_cancel_txn( rt, bank, in, out );
+  fd_exec_spec_tls_bind = NULL;
+
+  /* The filter is only a negative test.  The programdata address
+     and the last key of a lookup table share the entire first word. */
+  load_keys( keys );
+  keys[28] = (fd_pubkey_t){ .ul={ 0x56781234UL, 1UL } };
+  for( ulong hit=0UL; hit<2UL; hit++ ) {
+    load_packet( &packet, keys, 5U, 1 );
+    load_reset( out, 65536UL );
+    FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+    FD_TEST( out->accounts.executable_cnt==(hit ? 0UL : 2UL) );
+    FD_TEST( !fd_executor_load_accounts_plan( bank, in, out, plan ) );
+    ulong charged = out->details.loaded_accounts_data_size;
+    out->details.loaded_accounts_data_size = 0UL;
+    FD_TEST( !fd_executor_load_transaction_accounts( bank, in, out ) );
+    FD_TEST( out->details.loaded_accounts_data_size==charged );
+    fd_runtime_cancel_txn( rt, bank, in, out );
+    keys[28].ul[1] = 0UL;
+  }
+
+  /* A nonce marker selects ordered charging.  An ordinary account
+     that has since changed must not be charged at its old size. */
+  load_keys( keys );
+  load_packet( &packet, keys, 5U, 0 );
+  load_reset( out, 65536UL );
+  FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+  FD_TEST( !fd_executor_load_accounts_plan( bank, in, out, plan ) );
+  ulong old_sz = out->details.loaded_accounts_data_size;
+  out->accounts.nonce_idx_in_txn = 12UL;
+  out->accounts.account[1]->data_len--;
+  out->details.loaded_accounts_data_size = 0UL;
+  FD_TEST( !fd_executor_load_accounts_plan( bank, in, out, plan ) );
+  FD_TEST( out->details.loaded_accounts_data_size==old_sz-1UL );
+  out->accounts.account[1]->data_len++;
+  fd_runtime_cancel_txn( rt, bank, in, out );
+
+  /* Invalid program after successful charging, then a duplicate key
+     from an already resolved table before any acquisition. */
+  for( uint bad=0U; bad<2U; bad++ ) {
+    load_packet( &packet, keys, bad ? 8U : 3U, 0 );
+    load_reset( out, 65536UL );
+    FD_TEST( !fd_executor_setup_accounts_plan( rt, bank, in, out, plan ) );
+    FD_TEST( fd_executor_load_accounts_plan( bank, in, out, plan )==
+             (bad ? FD_RUNTIME_TXN_ERR_PROGRAM_ACCOUNT_NOT_FOUND : FD_RUNTIME_TXN_ERR_INVALID_PROGRAM_FOR_EXECUTION) );
+    fd_runtime_cancel_txn( rt, bank, in, out );
+  }
+  keys[LOAD_CNT-1UL] = keys[0];
+  load_packet( &packet, keys, 5U, 1 );
+  load_reset( out, 65536UL );
+  FD_TEST( fd_executor_setup_accounts_plan( rt, bank, in, out, plan )==FD_RUNTIME_TXN_ERR_ACCOUNT_LOADED_TWICE );
+  FD_TEST( !plan->cnt && !out->accounts.is_setup && !rt->accounts.account_cnt );
+  FD_LOG_NOTICE(( "test_load_plan passed" ));
+}
+
+/* Run the same transaction as a turn, with good and stale scheduler
+   hints, and as a read of the active fork's parent.  A missing stage
+   forces only writable accounts to the database.  A child write must
+   force its own row back to the parent version. */
+static void
+test_load_hints( fd_svm_mini_t * mini ) {
+  load_fixture( mini );
+  fd_runtime_t * rt = env->runtime;
+  fd_accdb_t * db = rt->accdb;
+  env->bank->f.features.formalize_loaded_transaction_data_size = 0UL;
+  env->bank->f.features.loaderv3_programdata_size_floor        = 0UL;
+
+  fd_txn_p_t packet = {0};
+  fd_pubkey_t keys[ LOAD_CNT ];
+  load_keys( keys );
+  load_packet( &packet, keys, 5U, 0 );
+
+  ulong sz = fd_wavestate_footprint( 256UL, 256UL, 8UL );
+  void * mem = aligned_alloc( FD_WAVESTATE_ALIGN, sz );
+  void * stage = malloc( FD_WAVESTATE_STAGE_SZ );
+  FD_TEST( mem && stage && !fd_wavestate_attached( db ) );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 256UL, 256UL, 8UL, 77UL ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( db, ws );
+  fd_accdb_fork_id_t active = env->fork_id;
+  fd_wavestate_follow( db, active, env->bank->parent_accdb_fork_id );
+  fd_wavestate_block_open( ws, 0UL );
+  fd_wavestate_intern_txn( ws, 0UL, (fd_acct_addr_t const *)keys, LOAD_CNT, NULL, 0UL, fd_wavestate_metrics( db ) );
+  fd_wavestate_txn_t const * interned = fd_wavestate_txn( ws, 0UL );
+  FD_TEST( interned->cnt==LOAD_CNT );
+  for( ulong i=0UL; i<LOAD_CNT; i++ ) {
+    FD_TEST( interned->rec[i]!=FD_WAVESTATE_REC_NULL );
+    FD_TEST( fd_wavestate_fill( db, interned->rec[i] ) );
+  }
+
+  for( int mode=0; mode<=6; mode++ ) {
+    fd_wavestate_txn_t hint = *interned;
+    if( mode==2 ) {
+      hint.rec[1] = interned->rec[2];
+      hint.rec[2] = interned->rec[1];
+    }
+    if( mode==3 ) hint.cnt = 13U;
+    fd_wavestate_set_stage( db, mode==4 ? NULL : stage, 0 );
+    if( mode==5 ) {
+      active = fd_accdb_attach_child( db, env->fork_id );
+      fd_wavestate_follow( db, active, env->fork_id );
+    }
+    if( mode==6 ) {
+      fd_acc_t a = fd_accdb_write_one( db, active, keys[1].uc );
+      FD_TEST( a.lamports==1000000001UL && a.data_len==8UL );
+      fd_accdb_acc_own( &a );
+      a.data[0] ^= 1U;
+      a.lamports = 42UL;
+      a.commit = 1;
+      fd_accdb_unwrite_one( db, &a );
+    }
+
+    fd_txn_out_t * out = env->txn_out;
+    load_reset( out, 65536UL );
+    if( mode ) fd_wavestate_expect( db, &hint );
+    fd_account_load_plan_t plan[1];
+    FD_TEST( !fd_executor_setup_accounts_plan( rt, env->bank, &env->txn_in, out, plan ) );
+    FD_TEST( rt->accounts.account_cnt==LOAD_CNT && rt->accounts.executable_cnt==2UL );
+    for( ulong i=0UL; i<LOAD_CNT; i++ ) {
+      fd_acc_t const * a = out->accounts.account[i];
+      int from_db = ( mode==4 && out->accounts.is_writable[i] ) || ( mode==6 && i==1UL );
+      FD_TEST( a->_rec==(from_db ? FD_WAVESTATE_REC_NULL : interned->rec[i]) );
+      FD_TEST( !memcmp( a->pubkey, keys[i].uc, 32UL ) );
+      FD_TEST( a->prior_lamports==(i==8UL ? 0UL : 1000000000UL+i) );
+      FD_TEST( a->lamports==a->prior_lamports );
+      FD_TEST( a->_writable==out->accounts.is_writable[i] );
+    }
+    FD_TEST( !fd_executor_validate_transaction_fee_payer( env->bank, &env->txn_in, out ) );
+    FD_TEST( !fd_executor_load_accounts_plan( env->bank, &env->txn_in, out, plan ) );
+    /* 28 live keys, 376 payload bytes and one 256-byte PD. */
+    FD_TEST( out->details.loaded_accounts_data_size==28UL*64UL+376UL+64UL+256UL );
+    fd_runtime_cancel_txn( rt, env->bank, &env->txn_in, out );
+  }
+  fd_acc_t a = fd_accdb_read_one( db, active, keys[1].uc );
+  FD_TEST( a.lamports==42UL );
+  fd_accdb_unread_one( db, &a );
+  fd_wavestate_block_close( ws, 0UL );
+  fd_wavestate_settle( db, active );
+  fd_wavestate_set_stage( db, NULL, 0 );
+  fd_wavestate_attach( db, NULL );
+  free( stage );
+  free( mem );
+  FD_LOG_NOTICE(( "test_load_hints passed" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1764,6 +2085,8 @@ main( int     argc,
   fd_svm_mini_t * mini = fd_svm_test_boot( &argc, &argv, limits );
 
   test_compute_writable();
+  test_load_plan( mini );
+  test_load_hints( mini );
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );
