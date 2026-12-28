@@ -1615,25 +1615,39 @@ fd_executor_setup_accounts_plan( fd_runtime_t *           runtime,
   if( FD_UNLIKELY( has_bindings ) ) {
     staged = txn_out->accounts.account;
     need_cnt = 0UL;
+    /* WaveState bindings arrive in transaction order with holes.
+       Advance only on a match.  A missing key need not search all
+       later bindings if they match later transaction keys. */
     uint prefix = 0U;
     for( uint i=0U; i<txn_out->accounts.cnt; i++ ) {
-      fd_pubkey_t const * key = &txn_out->accounts.keys[ i ];
-
-      /* Transaction keys passed duplicate validation.  An in-order
-         prefix therefore cannot match any later key.  Once out of
-         order, search the remaining overrides in first-match order,
-         even when a later override is back at its usual index. */
-      uint s = prefix;
-      if( FD_LIKELY( i==prefix && i<sb->cnt && fd_pubkey_eq( key, &sb->acct[ i ].key ) ) ) prefix++;
-      else while( s<sb->cnt && !fd_pubkey_eq( key, &sb->acct[ s ].key ) ) s++;
-
-      if( s<sb->cnt ) {
-        bind_of[i] = (uchar)s;
-        staged[i]  = sb->acct[s].staged;
+      fd_pubkey_t const * key = &txn_out->accounts.keys[i];
+      if( FD_LIKELY( prefix<sb->cnt && fd_pubkey_eq( key, &sb->acct[prefix].key ) ) ) {
+        bind_of[i] = (uchar)prefix;
+        staged[i]  = sb->acct[prefix].staged;
         FD_TEST( staged[i] );
+        prefix++;
       } else {
         staged[i] = NULL;
         pubkeys[need_cnt++] = key->uc;
+      }
+    }
+
+    /* Other callers can supply unused, repeated or unordered keys.
+       Lock validation made transaction keys unique, so the consumed
+       prefix cannot match a hole.  Search the suffix in first-match
+       order and rebuild the find list before preflight. */
+    if( FD_UNLIKELY( prefix<sb->cnt && need_cnt ) ) {
+      need_cnt = 0UL;
+      for( uint i=0U; i<txn_out->accounts.cnt; i++ ) {
+        if( staged[i] ) continue;
+        fd_pubkey_t const * key = &txn_out->accounts.keys[i];
+        uint s = prefix;
+        while( s<sb->cnt && !fd_pubkey_eq( key, &sb->acct[s].key ) ) s++;
+        if( s<sb->cnt ) {
+          bind_of[i] = (uchar)s;
+          staged[i]  = sb->acct[s].staged;
+          FD_TEST( staged[i] );
+        } else pubkeys[need_cnt++] = key->uc;
       }
     }
   }

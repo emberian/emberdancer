@@ -1770,7 +1770,8 @@ load_keys( fd_pubkey_t keys[ LOAD_CNT ] ) {
 }
 
 static void
-load_fixture( fd_svm_mini_t * mini ) {
+load_fixture( fd_svm_mini_t * mini,
+              int             parent ) {
   setup_env( env, mini );
   fd_pubkey_t keys[ LOAD_CNT ];
   load_keys( keys );
@@ -1783,7 +1784,8 @@ load_fixture( fd_svm_mini_t * mini ) {
     if( i==8UL ) continue;
     int program = i==5UL || i==15UL;
     uint sz = program ? SIZE_OF_PROGRAM : (uint)( (i%4UL)*8UL );
-    create_test_account( env->runtime->accdb, env->fork_id, keys+i, 1000000000UL+i, sz, data,
+    create_test_account( env->runtime->accdb, parent ? env->bank->parent_accdb_fork_id : env->fork_id,
+                         keys+i, 1000000000UL+i, sz, data,
                          program ? &fd_solana_bpf_loader_upgradeable_program_id : &fd_solana_system_program_id );
   }
   create_test_account( env->runtime->accdb, env->bank->parent_accdb_fork_id, &pd, 1000000UL, sizeof(data), data,
@@ -1832,7 +1834,7 @@ load_reset( fd_txn_out_t * out,
 
 static void
 test_load_plan( fd_svm_mini_t * mini ) {
-  load_fixture( mini );
+  load_fixture( mini, 0 );
   fd_txn_p_t packet = {0};
   fd_pubkey_t keys[ LOAD_CNT ];
   fd_runtime_t * rt   = env->runtime;
@@ -2015,7 +2017,7 @@ load_turn( test_env_t * e ) {
 static void
 test_load_hints( fd_svm_mini_t * mini,
                  int             mode ) {
-  load_fixture( mini );
+  load_fixture( mini, 0 );
   fd_runtime_t * rt = env->runtime;
   fd_accdb_t *   db = rt->accdb;
   env->bank->f.features.formalize_loaded_transaction_data_size = 0UL;
@@ -2181,6 +2183,127 @@ test_load_hints( fd_svm_mini_t * mini,
   free( mem );
 }
 
+/* WaveState hands back rows by transaction position.  Early execution
+   packs the hits in order, and asks for unbound rows on the parent.
+   Also exercise other callers' unordered and unused overrides. */
+enum {
+  BIND_DENSE, BIND_FIRST_HOLE, BIND_MIDDLE_HOLE, BIND_ALT, BIND_TAIL,
+  BIND_ONE, BIND_EMPTY, BIND_SHUFFLED, BIND_STALE, BIND_FEE, BIND_MODE_CNT
+};
+
+static void
+test_sparse_bind( fd_svm_mini_t * mini,
+                  int             mode ) {
+  load_fixture( mini, 1 );
+  fd_runtime_t * rt = env->runtime;
+  fd_accdb_t *   db = rt->accdb;
+  fd_bank_t *    bank = env->bank;
+  bank->f.features.formalize_loaded_transaction_data_size = 0UL;
+  bank->f.features.loaderv3_programdata_size_floor        = 0UL;
+  fd_txn_p_t packet = {0};
+  fd_pubkey_t keys[ LOAD_CNT ];
+  load_keys( keys );
+  load_packet( &packet, keys, 5U, mode==BIND_ALT );
+
+  ulong const full = (1UL<<LOAD_CNT)-1UL;
+  ulong const masks[ BIND_MODE_CNT ] = {
+    full, full^1UL, full^(1UL<<9), full&0x15555555UL, 7UL<<(LOAD_CNT-3UL),
+    1UL<<7, 0UL, (1UL<<1)|(1UL<<2)|(1UL<<7)|(1UL<<12), (1UL<<2)|(1UL<<7),
+    full^(1UL<<2)
+  };
+  ulong want = masks[mode];
+  ulong sz = fd_wavestate_footprint( 256UL, 256UL, 8UL );
+  void * mem = aligned_alloc( FD_WAVESTATE_ALIGN, sz );
+  FD_TEST( mem && !fd_wavestate_attached( db ) );
+  fd_wavestate_t * ws = fd_wavestate_join( fd_wavestate_new( mem, 256UL, 256UL, 8UL, 79UL ) );
+  FD_TEST( ws );
+  fd_wavestate_attach( db, ws );
+  fd_wavestate_follow( db, env->fork_id, bank->parent_accdb_fork_id );
+  fd_wavestate_block_open( ws, 0UL );
+  for( ulong i=0UL; i<LOAD_CNT; i++ ) if( (want>>i)&1UL )
+    FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( ws, keys[i].uc, fd_wavestate_metrics( db ) ) ) );
+
+  fd_exec_spec_bind_t bind = { .use_fork=1, .fork_id=bank->parent_accdb_fork_id };
+  fd_acc_t staged[ LOAD_CNT ];
+  uchar own[ LOAD_CNT ][ 64 ];
+  ulong names[ LOAD_CNT ];
+  uchar local[ LOAD_CNT ];
+  for( int pass=0; pass<3; pass++ ) {
+    int fail = mode==BIND_FEE && pass==1;
+    fd_txn_out_t * out = env->txn_out;
+    load_reset( out, 65536UL );
+    if( fail ) out->details.execution_fee = 1000000001UL;
+    ulong mask = fd_wavestate_stage_batch( db, env->fork_id, LOAD_CNT, keys, NULL, names, local, staged, NULL, 0UL );
+    FD_TEST( mask==want );
+    bind.cnt = 0U;
+    for( uint i=0U; i<LOAD_CNT; i++ ) if( (mask>>i)&1UL ) {
+      uint s = bind.cnt++;
+      fd_acc_t * a = staged+i;
+      FD_TEST( a->data_len<=sizeof(own[s]) );
+      a->_writable = 1;
+      a->_own = own[s];
+      a->data = a->data_len ? a->prior_data : a->_own;
+      a->_lazy = a->data_len ? FD_ACCDB_LAZY_UNOWN : FD_ACCDB_LAZY_NONE;
+      bind.acct[s] = (fd_exec_spec_acct_t){ .key=keys[i], .staged=a, .lamports_lo=a->lamports };
+    }
+    if( mode==BIND_SHUFFLED ) {
+      fd_exec_spec_acct_t tmp = bind.acct[1];
+      bind.acct[1] = bind.acct[3];
+      bind.acct[3] = tmp;
+    }
+    if( mode==BIND_STALE ) {
+      /* An unused key differing in the last byte and a duplicate with
+         a different image must both stay unbound. */
+      bind.acct[2] = (fd_exec_spec_acct_t){ .key=keys[3], .staged=staged+7 };
+      bind.acct[2].key.uc[31] ^= 1U;
+      bind.acct[3] = (fd_exec_spec_acct_t){ .key=keys[7], .staged=staged+2 };
+      bind.cnt = 4U;
+    }
+    for( uint j=0U; j<bind.cnt; j++ ) bind.acct[j].idx_in_txn = 77;
+    fd_exec_spec_tls_bind = &bind;
+    int err = load_turn( env );
+    FD_TEST( err==(fail ? FD_RUNTIME_TXN_ERR_INSUFFICIENT_FUNDS_FOR_FEE : FD_RUNTIME_EXECUTE_SUCCESS) );
+
+    /* Independent first-match oracle.  A failed payer leaves just the
+       payer and potential nonce.  The next pass must see the old payer. */
+    int idx[ LOAD_CNT ];
+    for( uint j=0U; j<bind.cnt; j++ ) idx[j] = -1;
+    ulong acquired = 0UL;
+    uint bound = 0U;
+    for( uint i=0U; i<LOAD_CNT; i++ ) {
+      fd_acc_t * a = out->accounts.account[i];
+      if( fail && i && i!=12U ) {
+        FD_TEST( !a && !out->accounts.account_acquired[i] );
+        continue;
+      }
+      uint j=0U;
+      while( j<bind.cnt && !fd_pubkey_eq( keys+i, &bind.acct[j].key ) ) j++;
+      if( j<bind.cnt ) {
+        FD_TEST( a==bind.acct[j].staged && !out->accounts.account_acquired[i] );
+        idx[j] = (int)i;
+        bound++;
+      } else {
+        FD_TEST( a==rt->accounts.account+acquired && out->accounts.account_acquired[i] );
+        acquired++;
+      }
+      FD_TEST( !memcmp( a->pubkey, keys[i].uc, 32UL ) );
+      FD_TEST( a->prior_lamports==(i==8U ? 0UL : 1000000000UL+i) );
+      FD_TEST( a->lamports==a->prior_lamports-(!i && !fail ? LOAD_FEE : 0UL) );
+    }
+    for( uint j=0U; j<bind.cnt; j++ ) FD_TEST( bind.acct[j].idx_in_txn==idx[j] );
+    FD_TEST( bind.bound_cnt==bound && rt->accounts.account_cnt==acquired );
+    FD_TEST( rt->accounts.executable_cnt==(fail ? 0UL : 2UL) );
+    ulong charged = 2488UL + (mode==BIND_ALT ? FD_ADDRESS_LOOKUP_TABLE_BASE_SIZE : 0UL);
+    FD_TEST( out->details.loaded_accounts_data_size==(fail ? 0UL : charged) );
+    fd_runtime_cancel_txn( rt, bank, &env->txn_in, out );
+    fd_exec_spec_tls_bind = NULL;
+  }
+  fd_wavestate_block_close( ws, 0UL );
+  fd_wavestate_settle( db, env->fork_id );
+  fd_wavestate_attach( db, NULL );
+  free( mem );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2194,6 +2317,8 @@ main( int     argc,
   test_load_plan( mini );
   for( int mode=0; mode<LOAD_MODE_CNT; mode++ ) test_load_hints( mini, mode );
   FD_LOG_NOTICE(( "test_load_hints passed (%d cases)", LOAD_MODE_CNT ));
+  for( int mode=0; mode<BIND_MODE_CNT; mode++ ) test_sparse_bind( mini, mode );
+  FD_LOG_NOTICE(( "test_sparse_bind passed (%d cases)", BIND_MODE_CNT ));
   test_execute_bundles( mini );
   test_cancel_bundle( mini );
   test_inactive_stake_update( mini );
