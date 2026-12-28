@@ -1714,6 +1714,26 @@ tile_work( char const * name ) {
   return tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_POSTFRAG_OFF );
 }
 
+/* Time that execution tiles have spent on what is not a frag: early runs,
+   and looking for the next one, in ticks */
+static ulong
+early_run_work( void ) {
+#if !IS_UPSTREAM
+  return tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_EARLY_RUN_DURATION_NANOS_OFF );
+#else
+  return 0UL;
+#endif
+}
+
+static ulong
+early_check_work( void ) {
+#if !IS_UPSTREAM
+  return tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_EARLY_CHECK_DURATION_NANOS_OFF );
+#else
+  return 0UL;
+#endif
+}
+
 static ulong
 tile_busy( char const * name ) { /* ticks */
   return tile_metric( name, FD_METRICS_COUNTER_TILE_REGIME_DURATION_NANOS_PROCESSING_HOUSEKEEPING_OFF )+
@@ -2941,6 +2961,8 @@ main( int     argc,
   long          t1       = 0L;
   ulong         exec0    = 0UL;
   ulong         replay0  = 0UL;
+  ulong         run0     = 0UL;
+  ulong         check0   = 0UL;
   ulong         txn_cnt  = 0UL;
   fd_sha256_t   sha[ 1 ];
   fd_sha256_init( fd_sha256_join( fd_sha256_new( sha ) ) );
@@ -2948,6 +2970,8 @@ main( int     argc,
     if( done==warm_cnt ) {
       exec0   = tile_work( "execrp" );
       replay0 = tile_work( "replay" );
+      run0    = early_run_work();
+      check0  = early_check_work();
       if( gate_env ) { char c; FD_TEST( write( gate[ 1 ], "R", 1UL )==1L && read( gate[ 0 ], &c, 1UL )==1L ); delay0 = childs_run_delay(); }
       read_ticks = 0L;
       for( ulong i=0UL; i<4UL; i++ ) busy0[ i ] = tile_busy( busy_name[ i ] );
@@ -3118,8 +3142,12 @@ main( int     argc,
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_REMEMBERED_OFF ),
                   tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_HASHED_OFF ), tile_metric( "execrp", FD_METRICS_COUNTER_EXECRP_OOB_LTHASH_ACCOUNT_EARLY_UNDONE_OFF ) ));
 #endif
-  FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", (double)( tile_work( "execrp" )-exec0 )*ns_per_tick/1e6, (double)exec_cnt*wall,
+  double task_ms  = (double)( tile_work( "execrp" )-exec0  )*ns_per_tick/1e6;
+  double run_ms   = early==3 ? 0.0 : (double)( early_run_work()-run0 )*ns_per_tick/1e6; /* those in their own turn are part of a task */
+  double check_ms = (double)( early_check_work()   -check0 )*ns_per_tick/1e6;
+  FD_LOG_NOTICE(( "work: execrp %.1f of %.1f ms on all tiles together, replay %.1f ms", task_ms+run_ms+check_ms, (double)exec_cnt*wall,
                   (double)( tile_work( "replay" )-replay0 )*ns_per_tick/1e6 ));
+  FD_LOG_NOTICE(( "work of execrp, ms: tasks %.1f early runs %.1f looking for them %.1f", task_ms, run_ms, check_ms ));
   double delay_ms = (double)( delay1-delay0 )/1e6;
   if( FD_UNLIKELY( delay_ms>0.02*wall ) ) FD_LOG_WARNING(( "an execution tile waited %.0f ms for its CPU: other processes run there, and these times are not to be used", delay_ms ));
   else                                    FD_LOG_NOTICE (( "execution tiles waited at most %.1f ms for their CPUs", delay_ms ));

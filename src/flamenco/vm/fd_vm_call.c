@@ -557,13 +557,13 @@ call_in_the_way( fd_runtime_t const *    runtime,
 }
 
 static int
-call_once( fd_runtime_t *      runtime,
-           fd_bank_t *         bank,
-           fd_txn_in_t const * txn_in,
-           fd_txn_out_t *      txn_out,
-           fd_instr_info_t *   instr,
-           long *              ticks,
-           int *               out_err ) {
+vm_call_once( fd_runtime_t *      runtime,
+              fd_bank_t *         bank,
+              fd_txn_in_t const * txn_in,
+              fd_txn_out_t *      txn_out,
+              fd_instr_info_t *   instr,
+              long *              ticks,
+              int *               out_err ) {
   /* Whoever watches, or lends accounts that are not the transaction's,
      gets the steps */
   if( FD_UNLIKELY( fd_vm_mvcc_tls_access_hook || fd_exec_payer_tls || fd_exec_spec_tls_bind || fd_vm_gpu_tls_exec_hook || fd_exec_workload_tls ||
@@ -763,7 +763,7 @@ call_verify( fd_runtime_t *      runtime,
   struct fd_vm_call_snapshot input[ 2 ] = {0};
   fd_vm_call_snapshot = input;
   int err;
-  if( !call_once( runtime, bank, txn_in, txn_out, instr, NULL, &err ) ) {
+  if( !vm_call_once( runtime, bank, txn_in, txn_out, instr, NULL, &err ) ) {
     fd_vm_call_snapshot = NULL;
     free( pre ); free( st );
     return 0;
@@ -840,5 +840,5 @@ fd_vm_call( fd_runtime_t *      runtime,
   int const mode = __atomic_load_n( &fd_vm_call_cfg, __ATOMIC_RELAXED );
   if( FD_UNLIKELY( mode==FD_VM_CALL_OFF || call_verifying ) ) return 0;
   if( FD_UNLIKELY( mode==FD_VM_CALL_VERIFY && !runtime->instr.stack_sz ) ) return call_verify( runtime, bank, txn_in, txn_out, instr, out_err );
-  return call_once( runtime, bank, txn_in, txn_out, instr, ticks, out_err );
+  return vm_call_once( runtime, bank, txn_in, txn_out, instr, ticks, out_err );
 }
