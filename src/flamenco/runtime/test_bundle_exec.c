@@ -1993,7 +1993,8 @@ enum {
   LOAD_STAGED, LOAD_ALL_STAGED, LOAD_NO_STAGE, LOAD_NO_WS,
   LOAD_SIBLING, LOAD_PARENT, LOAD_PARENT_CHANGED,
   LOAD_BELOW, LOAD_BOUNDARY, LOAD_OVER, LOAD_READ_BOUNDARY,
-  LOAD_EXEC_MISS, LOAD_DROP_MISS, LOAD_MODE_CNT
+  LOAD_EXEC_MISS, LOAD_DROP_MISS, LOAD_WRITER, LOAD_WRITER_MISS,
+  LOAD_WRITER_PD, LOAD_READ_MISS, LOAD_MODE_CNT
 };
 
 static int
@@ -2029,14 +2030,17 @@ test_load_hints( fd_svm_mini_t * mini,
   ulong expected = 28UL*64UL + 376UL + 64UL + 256UL;
   static uchar large[ FD_WAVESTATE_STORE_MAX+1UL ];
   fd_pubkey_t pd = { .ul={ 0x56781234UL } };
-  if( mode==LOAD_EXEC_MISS ) {
+  int writer = mode==LOAD_WRITER || mode==LOAD_WRITER_MISS || mode==LOAD_WRITER_PD;
+  int big_pd = mode==LOAD_EXEC_MISS || mode==LOAD_WRITER_PD;
+  int over   = mode==LOAD_OVER || mode==LOAD_WRITER_MISS || mode==LOAD_DROP_MISS || mode==LOAD_READ_MISS;
+  if( big_pd ) {
     create_test_account( db, env->bank->parent_accdb_fork_id, &pd, 1000000UL, (uint)sizeof(large), large,
                          &fd_solana_bpf_loader_upgradeable_program_id );
     expected += sizeof(large)-256UL;
   }
-  if( mode==LOAD_BELOW || mode==LOAD_BOUNDARY || mode==LOAD_OVER || mode==LOAD_DROP_MISS || mode==LOAD_READ_BOUNDARY ) {
-    ulong i = mode==LOAD_READ_BOUNDARY ? 25UL : 9UL;
-    ulong n = FD_WAVESTATE_STORE_MAX + (ulong)(mode==LOAD_OVER || mode==LOAD_DROP_MISS) - (ulong)(mode==LOAD_BELOW);
+  if( mode==LOAD_BELOW || mode==LOAD_BOUNDARY || over || mode==LOAD_READ_BOUNDARY ) {
+    ulong i = (mode==LOAD_READ_BOUNDARY || mode==LOAD_READ_MISS) ? 25UL : 9UL;
+    ulong n = FD_WAVESTATE_STORE_MAX + (ulong)over - (ulong)(mode==LOAD_BELOW);
     create_test_account( db, env->fork_id, keys+i, 1000000000UL+i, (uint)n, large, &fd_solana_system_program_id );
     expected += n-8UL;
   }
@@ -2085,10 +2089,12 @@ test_load_hints( fd_svm_mini_t * mini,
     load_reset( out, mode==LOAD_DROP_MISS ? 1UL : 65536UL );
     fd_acc_t staged[ LOAD_CNT ];
     fd_exec_spec_bind_t bind = {0};
-    if( mode==LOAD_STAGED || mode==LOAD_ALL_STAGED ) {
-      uint off = mode==LOAD_STAGED ? 1U : 0U;
-      bind.cnt = mode==LOAD_STAGED ? 2U : (uint)LOAD_CNT;
-      ulong mask = fd_wavestate_stage_batch( db, active, bind.cnt, keys+off, NULL, NULL, NULL, staged, NULL, 0UL );
+    uchar private_data[64];
+    if( writer || mode==LOAD_STAGED || mode==LOAD_ALL_STAGED ) {
+      uint off = mode==LOAD_ALL_STAGED ? 0U : 1U;
+      bind.cnt = writer ? 1U : mode==LOAD_STAGED ? 2U : (uint)LOAD_CNT;
+      ulong mask = fd_wavestate_stage_batch( db, active, bind.cnt, keys+off, NULL, NULL, NULL, staged,
+                                              writer ? private_data : NULL, sizeof(private_data) );
       FD_TEST( mask==fd_ulong_mask_lsb( (int)bind.cnt ) );
       for( uint j=0U; j<bind.cnt; j++ ) {
         bind.acct[j].key = keys[off+j];
@@ -2112,11 +2118,12 @@ test_load_hints( fd_svm_mini_t * mini,
         FD_TEST( !a && !out->accounts.account_acquired[i] );
         continue;
       }
-      int bound = mode==LOAD_ALL_STAGED || (mode==LOAD_STAGED && (i==1UL || i==2UL));
+      int bound = (writer && i==1UL) || mode==LOAD_ALL_STAGED || (mode==LOAD_STAGED && (i==1UL || i==2UL));
       int from_db = mode==LOAD_NO_WS || mode==LOAD_SIBLING ||
                     (mode==LOAD_NO_STAGE && out->accounts.is_writable[i]) ||
                     (mode==LOAD_PARENT_CHANGED && i==1UL) ||
-                    ((mode==LOAD_BOUNDARY || mode==LOAD_OVER) && i==9UL);
+                    ((mode==LOAD_BOUNDARY || mode==LOAD_OVER || mode==LOAD_WRITER_MISS) && i==9UL) ||
+                    (mode==LOAD_READ_MISS && i==25UL);
       FD_TEST( a && !memcmp( a->pubkey, keys[i].uc, 32UL ) );
       FD_TEST( out->accounts.account_acquired[i]==!bound );
       FD_TEST( a->_writable==(!bound && out->accounts.is_writable[i]) );
@@ -2132,8 +2139,25 @@ test_load_hints( fd_svm_mini_t * mini,
     for( ulong j=0UL; j<rt->accounts.executable_cnt; j++ ) {
       fd_acc_t const * exe = out->accounts.executable[j];
       FD_TEST( !exe->_writable && !memcmp( exe->pubkey, pd.uc, 32UL ) );
-      FD_TEST( exe->data_len==(mode==LOAD_EXEC_MISS ? sizeof(large) : 256UL) );
-      if( mode==LOAD_EXEC_MISS ) FD_TEST( exe->_rec==FD_WAVESTATE_REC_NULL );
+      FD_TEST( exe->data_len==(big_pd ? sizeof(large) : 256UL) );
+      if( big_pd ) FD_TEST( exe->_rec==FD_WAVESTATE_REC_NULL );
+    }
+    if( writer ) {
+      /* The override is separate from the densely assigned writer
+         slots.  Neither it nor a database write survives cancellation. */
+      fd_acc_t * a = out->accounts.account[1];
+      FD_TEST( a==staged && bind.acct[0].idx_in_txn==1 && out->accounts.is_writable[1] );
+      FD_TEST( a->data_len==8UL && a->data==a->prior_data && a->_own==private_data );
+      fd_accdb_acc_own( a );
+      a->data[0] ^= 1U;
+      FD_TEST( a->data==private_data && a->data[0]!=a->prior_data[0] );
+      if( mode==LOAD_WRITER_MISS ) {
+        fd_acc_t * miss = out->accounts.account[9];
+        FD_TEST( miss->data_len==sizeof(large) && !memcmp( miss->data, large, sizeof(large) ) );
+        fd_accdb_acc_own( miss );
+        miss->data[0] ^= 1U;
+        FD_TEST( miss->prior_data[0]==large[0] && !miss->commit );
+      }
     }
     if( !dropped && mode!=LOAD_ALL_STAGED ) {
       fd_acc_t * a = out->accounts.account[3];

@@ -565,6 +565,81 @@ test_active_spans( void ) {
   env_fini( &e );
 }
 
+/* One reservation with holes in both spans.  The first key is held
+   before find.  A pinned 32 KiB writer needs a fresh index lookup,
+   while both oversized reads already have their database versions. */
+static void
+test_mixed_destinations( void ) {
+  env_t e;
+  env_init( &e, 2UL );
+  fd_accdb_t * db = e.joins[1];
+  fd_accdb_fork_id_t parent = fd_accdb_attach_child( db, e.root );
+  fd_pubkey_t keys[7];
+  uchar const * pk[7];
+  uchar owner[32], data[FD_WAVESTATE_STORE_MAX+1UL];
+  ulong sz[7] = { 8UL, 16UL, FD_WAVESTATE_STORE_MAX, sizeof(data), 32UL, 64UL, sizeof(data) };
+  make_key( owner, 9500UL );
+  fill_pattern( data, sizeof(data), 92UL );
+  for( ulong i=0UL; i<7UL; i++ ) {
+    make_key( keys[i].uc, 9501UL+i );
+    pk[i] = keys[i].uc;
+    write_acct_ab( db, parent, pk[i], 200UL+i, owner, data, sz[i], 0 );
+  }
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( db, parent );
+  fd_wavestate_follow( db, child, parent );
+  fd_wavestate_metrics_t * m = fd_wavestate_metrics( db );
+  for( ulong i=0UL; i<7UL; i++ )
+    FD_TEST( fd_wavestate_fill( db, fd_wavestate_make( e.ws, pk[i], m ) ) );
+
+  int wr[4] = { 1, 1, 0, 1 };
+  for( int commit=0; commit<=1; commit++ ) {
+    fd_acc_t held[1], acc[4], exe[2];
+    fd_accdb_found_t found[4], pd[2];
+    FD_TEST( fd_wavestate_stage_batch( db, child, 1UL, keys, NULL, NULL, NULL, held, NULL, 0UL )==1UL );
+    ulong calls = fd_accdb_metrics( db )->acquire_calls;
+    ulong gets  = m->acquired;
+    fd_accdb_find( db, child, 4UL, pk+1, found );
+    FD_TEST( found[1]._rec!=FD_WAVESTATE_REC_NULL && found[2]._rec==FD_WAVESTATE_REC_NULL );
+    for( ulong j=0UL; j<2UL; j++ ) {
+      int pd_write;
+      ulong len, lamp;
+      FD_TEST( !fd_accdb_find_programdata( db, child, parent, pk[5UL+j], pd+j, &pd_write, &len, &lamp ) );
+      FD_TEST( (pd[j]._rec==FD_WAVESTATE_REC_NULL)==(j==1UL) );
+    }
+    fd_accdb_acquire_ab( db, child, 4UL, pk+1, wr, found, acc, 2UL, pk+5, pd, exe );
+    FD_TEST( fd_accdb_metrics( db )->acquire_calls==calls+1UL && m->acquired==gets+3UL );
+    FD_TEST( e.shmem->joiner_epochs[1].val==ULONG_MAX && e.ws->going[1].val );
+    FD_TEST( e.shmem->cache_hazard[1].cnt==4UL );
+    uint const * hz = e.shmem->cache_hazard[1].cidx;
+    FD_TEST( hz[0]==held->_cidx && hz[1]==acc[1]._cidx && hz[2]==acc[2]._cidx && hz[3]==exe[1]._cidx );
+    FD_TEST( acc[0]._own==e.stage[1] && acc[3]._own==(uchar *)e.stage[1]+FD_WAVESTATE_STAGE_STRIDE );
+    FD_TEST( acc[1]._rec==FD_WAVESTATE_REC_NULL && acc[1]._staging!=FD_ACCDB_ACC_CIDX_INVAL );
+    for( ulong i=1UL; i<7UL; i++ ) {
+      fd_acc_t * a = i<5UL ? &acc[i-1UL] : &exe[i-5UL];
+      FD_TEST( !memcmp( a->pubkey, pk[i], 32UL ) && a->lamports==200UL+i && a->data_len==sz[i] );
+      FD_TEST( !memcmp( a->data, data, sz[i] ) && a->_writable==(i<5UL && wr[i-1UL]) );
+      if( !a->_writable ) continue;
+      fd_accdb_acc_own( a );
+      a->data[0] ^= (uchar)i;
+      a->lamports++;
+      FD_TEST( a->prior_data[0]==data[0] && a->prior_lamports==200UL+i );
+      a->commit = commit;
+    }
+    fd_accdb_release_ab( db, 4UL, acc, 2UL, exe );
+    FD_TEST( !e.shmem->cache_hazard[1].cnt && !e.ws->going[1].val );
+  }
+  fd_wavestate_settle( db, child );
+  for( int own=0; own<=1; own++ ) for( ulong i=1UL; i<=4UL; i++ ) {
+    fd_acc_t a = fd_accdb_read_one( db, own ? child : parent, pk[i] );
+    int wrote = own && wr[i-1UL];
+    FD_TEST( a.lamports==200UL+i+(ulong)wrote && a.data_len==sz[i] );
+    FD_TEST( a.data[0]==(uchar)( data[0] ^ (wrote ? i : 0UL) ) && !memcmp( a.data+1, data+1, sz[i]-1UL ) );
+    fd_accdb_unread_one( db, &a );
+  }
+  env_fini( &e );
+  FD_LOG_NOTICE(( "pass: test_mixed_destinations" ));
+}
+
 /* A bundle can name more writable rows than there are stage slots.
    The last writer needs a real database reservation. */
 static void
@@ -3260,6 +3335,7 @@ main( int argc, char ** argv ) {
   test_past();
   test_zero_copy_stage_batch_and_cow();
   test_active_spans();
+  test_mixed_destinations();
   test_active_stage_capacity();
   test_mixed_hazards();
   test_empty_parent();
