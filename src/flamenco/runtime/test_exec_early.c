@@ -14,7 +14,10 @@ exec_txn( fd_runtime_t *      runtime,
           fd_txn_out_t *      txn_out );
 #define fd_runtime_prepare_and_execute_txn exec_txn
 #define TRACK_CHECK 1
+static void read_step( ulong const * state, int using_header );
+#define FD_EARLY_READ_STEP(res,using_header) read_step( &(res)->state, (using_header) )
 #include "fd_exec_early.c"
+#undef FD_EARLY_READ_STEP
 #undef fd_runtime_prepare_and_execute_txn
 #include "fd_exec_conveyor.h"
 #include "../vm/fd_vm_trjitt.h"
@@ -3450,6 +3453,76 @@ test_block_reuse( void ) {
   }
 }
 
+/* Change just the generation, leaving the header and account bytes
+   intact.  Neither reader may use the header if the owner replaced
+   the result between fetching it and checking the generation again. */
+static early_res_t * observed;
+static int           replace_result;
+static int           headers_read;
+static int           headers_used;
+
+static void
+read_step( ulong const * state,
+           int           using_header ) {
+  if( !observed || state!=&observed->state ) return;
+  if( using_header ) {
+    headers_used++;
+  } else {
+    headers_read++;
+    if( replace_result ) observed->state += RES_MAX<<2; /* next id at the same index, also KEPT */
+  }
+}
+
+static void
+test_result_generation( void ) {
+  ulong                  root  = reset();
+  fd_exec_early_t *      early = g_early[ FD_EXEC_EARLY_ON ];
+  fd_exec_early_tile_t * T     = g_tile [ FD_EXEC_EARLY_ON ][ 0 ];
+  fd_exec_early_tile_t * H     = g_tile [ FD_EXEC_EARLY_ON ][ 1 ];
+  fd_hash_t   bh;
+  fd_bank_t * bank = bank_new( root, 2UL, &bh );
+  fd_bank_t * ref  = bank_new( root, 2UL, &bh );
+  transfer( &g_txn[ 0 ], &bh, 0UL, 1UL, 500000UL, 0 );
+  fd_exec_early_publish( early, bank->idx, 0UL, &g_txn[ 0 ], 1 );
+  fd_exec_early_open( early, bank->idx, bank->bank_seq );
+  FD_TEST( poll( H ) );
+  early_block_t * b = block_query( early, bank->idx );
+  ulong word = b->ent[ 0 ].state;
+  FD_TEST( ENT_ST( word )==ENT_DONE );
+  ulong id = ENT_ID( word );
+  early_res_t * res = &tile_shm( early, ENT_TILE( word ) )->res[ id%RES_MAX ];
+  ulong kept = res->state;
+  FD_TEST( kept==((id<<2)|RES_KEPT) );
+
+  for( int replace=0; replace<2; replace++ ) {
+    replace_result = replace;
+    observed = res;
+    fd_pubkey_t key = key_of( 1UL );
+    ulong lamports, len;
+    int executable;
+    uchar owner[32], data[1];
+    headers_read = headers_used = 0;
+    int hit = ov_find_latest( early, b, &key, 1UL, bank->bank_seq, 0UL, 0,
+                              data, sizeof(data), &lamports, &executable, owner, &len, NULL, NULL, NULL );
+    FD_TEST( headers_read==1 && headers_used==!replace && hit==!replace );
+    if( hit ) FD_TEST( lamports==FUNDS+500000UL && !len );
+    res->state = kept;
+
+    int looked;
+    headers_read = headers_used = 0;
+    set_insert( b->suspect, 0UL );
+    FD_TEST( find_suspect( H, g_mini->runtime, bank, b, 0UL, &looked )==ULONG_MAX );
+    FD_TEST( headers_read==1 && headers_used==!replace && looked==!replace );
+    res->state = kept;
+    observed = NULL;
+  }
+  FD_TEST( turn( T, bank, 0UL ) );
+  turn( NULL, ref, 0UL );
+  same_state( bank, ref );
+  fd_exec_early_close( early, bank->idx );
+  FD_LOG_NOTICE(( "PASS: test_result_generation" ));
+}
+
 /* Wavefront overlay chaining verified in both ON and VERIFY modes */
 static void
 test_overlay_chain( int mode ) {
@@ -4663,6 +4736,7 @@ main( int     argc,
   test_differs();
   test_blocks();
   test_block_reuse();
+  test_result_generation();
   test_overlay_chain( FD_EXEC_EARLY_ON     );
   test_overlay_chain( FD_EXEC_EARLY_VERIFY );
   test_wprob_gating();

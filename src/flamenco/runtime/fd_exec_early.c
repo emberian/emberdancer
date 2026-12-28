@@ -264,6 +264,11 @@ struct early_res {
 };
 typedef struct early_res early_res_t;
 
+/* test_exec_early interleaves a release with each reader in one thread. */
+#ifndef FD_EARLY_READ_STEP
+#define FD_EARLY_READ_STEP(res,using_header) ((void)0)
+#endif
+
 /* Expected pre-state witness for an account read from an uncommitted
    predecessor overlay, a predicted cross-block sysvar, or a parent-fork
    account during cross-block execution. */
@@ -1649,6 +1654,7 @@ ov_find_latest( fd_exec_early_t *   early,
   uint  r_key_off   = FD_VOLATILE_CONST( r->key_off );
   uint  r_store_off = FD_VOLATILE_CONST( r->store_off );
   int   r_txn_err   = FD_VOLATILE_CONST( r->err.txn_err );
+  FD_EARLY_READ_STEP( res, 0 );
   /* Its memory is used again soon after it was given up: no offset is to
      be followed that was not the result's */
   FD_COMPILER_MFENCE();
@@ -1660,6 +1666,7 @@ ov_find_latest( fd_exec_early_t *   early,
     if( FD_UNLIKELY( (!r_is_guess && r_bank_seq!=bank_seq) || (r_is_guess && (!b->guess_verified_seq || r_guess_seq!=b->guess_verified_seq)) ) ) return 0;
   }
   uchar const * base = (uchar const *)r;
+  FD_EARLY_READ_STEP( res, 1 );
   early_store_t st = *(early_store_t const *)( base+r_store_off+best.store_k*sizeof(early_store_t) );
   FD_COMPILER_MFENCE();
   if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) return 0;
@@ -2963,11 +2970,13 @@ find_suspect( fd_exec_early_tile_t * tile,
     FD_COMPILER_MFENCE();
     early_out_t const * from  = (early_out_t const *)( shm->mem+FD_VOLATILE_CONST( res->off )%RES_MEM_SZ );
     ulong               sz    = FD_VOLATILE_CONST( from->nonce_off );
+    FD_EARLY_READ_STEP( res, 0 );
     FD_COMPILER_MFENCE();  /* the size is the result's, not one of what is there now */
     if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept ) ) continue;
     if( FD_UNLIKELY( sz<sizeof(early_out_t) || sz>LOOK_OV_SZ ) ) continue;
     /* Keep offsets relative to the original base, skipping err and details. */
     ulong const begin = offsetof( early_out_t, bank_seq );
+    FD_EARLY_READ_STEP( res, 1 );
     memcpy( (uchar *)r+begin, (uchar const *)from+begin, sz-begin );
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( FD_VOLATILE_CONST( res->state )!=kept || r->index_in_slot!=(uint)idx ) ) continue;
